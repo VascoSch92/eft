@@ -1,0 +1,244 @@
+//! The "Done when" of the blob store and redaction, on a real file system.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use log::{
+    BlobStore, Content, Error, EventDraft, JsonlStore, LocalBlobStore, LogStore, Payload, Verdict,
+    replay,
+};
+use tempfile::TempDir;
+use types::{BlobRef, Body, By, ConversationId, Digest, Input, ModelResponse, Redacted, Tokens};
+
+const TS: &str = "2026-12-03T10:15:02.123Z";
+
+fn conv() -> ConversationId {
+    ConversationId("conv_01JE7Q".into())
+}
+
+fn draft(body: Body) -> EventDraft {
+    EventDraft {
+        ts: TS.into(),
+        call: None,
+        cand: None,
+        by: By::Kernel,
+        body,
+    }
+}
+
+/// Every regular file under `dir`.
+fn files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                out.extend(files(&path));
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_same_payload_is_stored_once() {
+    let dir = TempDir::new().unwrap();
+    let blobs = LocalBlobStore::new(dir.path());
+
+    let a = blobs.put(b"hello").unwrap();
+    let again = blobs.put(b"hello").unwrap();
+    assert_eq!(a, again);
+    assert_eq!(a.size, 5);
+    // sha256("hello")
+    let hex = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    assert_eq!(a.blob, Digest(format!("sha256:{hex}")));
+    let path = dir.path().join("blobs/sha256/2c/f2").join(hex);
+    assert_eq!(files(&dir.path().join("blobs")), vec![path.clone()]);
+    assert_eq!(fs::read(&path).unwrap(), b"hello");
+
+    let b = blobs.put(b"world").unwrap();
+    assert_ne!(a.blob, b.blob);
+    assert_eq!(files(&dir.path().join("blobs")).len(), 2);
+    assert_eq!(
+        blobs.get(&a.blob).unwrap(),
+        Content::Present(b"hello".to_vec())
+    );
+    assert_eq!(
+        blobs.get(&b.blob).unwrap(),
+        Content::Present(b"world".to_vec())
+    );
+}
+
+#[test]
+fn an_unknown_blob_is_gone_and_a_malformed_digest_is_an_error() {
+    let dir = TempDir::new().unwrap();
+    let blobs = LocalBlobStore::new(dir.path());
+    let unknown = Digest(format!("sha256:{}", "a".repeat(64)));
+    assert_eq!(blobs.get(&unknown).unwrap(), Content::Missing);
+    for bad in ["sha256:abc", "md5:00", "sha256:../../../../etc/passwd"] {
+        assert!(matches!(
+            blobs.get(&Digest(bad.into())),
+            Err(Error::InvalidDigest(_))
+        ));
+    }
+}
+
+#[test]
+fn a_redacted_conversation_verifies_and_replay_reports_what_is_gone() {
+    let dir = TempDir::new().unwrap();
+    let log = JsonlStore::new(dir.path());
+    let blobs = LocalBlobStore::new(dir.path());
+    let fence = log.acquire(&conv()).unwrap();
+
+    let question = blobs.put(b"what is in a.py?").unwrap();
+    let secret = blobs.put(b"the answer, with a secret").unwrap();
+    let lost = blobs.put(b"deleted behind the store's back").unwrap();
+    let input = |message: BlobRef| Body::InputUser(Input { message });
+    log.append(&conv(), draft(input(question.clone())), fence)
+        .unwrap();
+    log.append(
+        &conv(),
+        draft(Body::ModelResponse(ModelResponse {
+            model: "m".into(),
+            response: secret.clone(),
+            tokens: Tokens {
+                input: 10,
+                output: 5,
+            },
+        })),
+        fence,
+    )
+    .unwrap();
+    log.append(&conv(), draft(input(lost.clone())), fence)
+        .unwrap();
+    // The same payload again: one blob, two references.
+    log.append(&conv(), draft(input(secret.clone())), fence)
+        .unwrap();
+
+    let seq = blobs
+        .redact(
+            &log,
+            &conv(),
+            fence,
+            TS.into(),
+            &secret.blob,
+            "leaked a key",
+        )
+        .unwrap();
+    assert_eq!(seq, 5);
+    fs::remove_file(blobs.path(&lost.blob).unwrap()).unwrap();
+
+    assert_eq!(
+        blobs.get(&secret.blob).unwrap(),
+        Content::Redacted {
+            reason: "leaked a key".into()
+        }
+    );
+    let last = log.read(&conv(), 5, 1).unwrap().remove(0);
+    assert_eq!(
+        last.body,
+        Body::Redacted(Redacted {
+            blob: secret.blob.clone(),
+            reason: "leaked a key".into()
+        })
+    );
+    assert_eq!(log.verify(&conv()).unwrap(), Verdict::Intact { head: 5 });
+
+    let redacted = Content::Redacted {
+        reason: "leaked a key".into(),
+    };
+    assert_eq!(
+        replay(&log, &blobs, &conv()).unwrap(),
+        vec![
+            Payload {
+                seq: 1,
+                blob: question,
+                content: Content::Present(b"what is in a.py?".to_vec()),
+            },
+            Payload {
+                seq: 2,
+                blob: secret.clone(),
+                content: redacted.clone(),
+            },
+            Payload {
+                seq: 3,
+                blob: lost,
+                content: Content::Missing,
+            },
+            Payload {
+                seq: 4,
+                blob: secret,
+                content: redacted,
+            },
+        ]
+    );
+}
+
+#[test]
+fn redaction_needs_the_lease() {
+    let dir = TempDir::new().unwrap();
+    let log = JsonlStore::new(dir.path());
+    let blobs = LocalBlobStore::new(dir.path());
+    let fence = log.acquire(&conv()).unwrap();
+    let blob = blobs.put(b"payload").unwrap();
+    log.release(&conv(), fence).unwrap();
+
+    assert!(matches!(
+        blobs.redact(&log, &conv(), fence, TS.into(), &blob.blob, "r"),
+        Err(Error::StaleFence)
+    ));
+    // Nothing was logged, so nothing was deleted.
+    assert!(!blobs.get(&blob.blob).unwrap().is_gone());
+}
+
+#[test]
+fn a_shared_blob_redacted_in_one_conversation_is_redacted_in_all() {
+    let dir = TempDir::new().unwrap();
+    let log = JsonlStore::new(dir.path());
+    let blobs = LocalBlobStore::new(dir.path());
+    let a = conv();
+    let b = ConversationId("conv_other".into());
+    let fence_a = log.acquire(&a).unwrap();
+    let fence_b = log.acquire(&b).unwrap();
+
+    let secret = blobs.put(b"a key, pasted twice").unwrap();
+    let input = || {
+        draft(Body::InputUser(Input {
+            message: secret.clone(),
+        }))
+    };
+    log.append(&a, input(), fence_a).unwrap();
+    log.append(&b, input(), fence_b).unwrap();
+    log.release(&b, fence_b).unwrap();
+
+    // Only `a` logs the redaction; `b` isn't touched and needs no lease.
+    blobs
+        .redact(&log, &a, fence_a, TS.into(), &secret.blob, "leaked a key")
+        .unwrap();
+    let blob_path = blobs.path(&secret.blob).unwrap();
+    assert!(!blob_path.exists());
+    assert!(blob_path.with_extension("redacted").exists());
+    assert_eq!(log.head(&b).unwrap(), 1);
+    assert_eq!(log.verify(&b).unwrap(), Verdict::Intact { head: 1 });
+
+    // `b` sees why the payload is gone, not just that it is missing.
+    assert_eq!(
+        replay(&log, &blobs, &b).unwrap(),
+        vec![Payload {
+            seq: 1,
+            blob: secret.clone(),
+            content: Content::Redacted {
+                reason: "leaked a key".into()
+            },
+        }]
+    );
+
+    // The same bytes can't be stored again.
+    assert!(matches!(
+        blobs.put(b"a key, pasted twice"),
+        Err(Error::Redacted(d)) if d == secret.blob
+    ));
+    assert!(!blob_path.exists());
+}

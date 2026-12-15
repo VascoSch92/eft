@@ -3,7 +3,8 @@
 //! The kernel is the only writer of a conversation log (docs/19). Storage is
 //! the [`LogStore`] trait; [`JsonlStore`] is the local backend: append-only
 //! JSONL segments, fsynced before an append is acknowledged, chained by the
-//! SHA-256 of each line's raw bytes (F2).
+//! SHA-256 of each line's raw bytes (F2). Payloads live in a [`BlobStore`]
+//! next to the log (F1); [`LocalBlobStore`] keeps them as files.
 
 use std::fmt;
 use std::io;
@@ -11,8 +12,10 @@ use std::io;
 use sha2::{Digest as _, Sha256};
 use types::{Body, By, CallId, CandId, ConversationId, Digest, Event, Seq};
 
+mod blobs;
 mod jsonl;
 
+pub use blobs::{BlobStore, Content, LocalBlobStore, Payload, replay};
 pub use jsonl::{Break, DEFAULT_SEGMENT_BYTES, JsonlStore, Problem, Verdict, default_root};
 
 /// Storage for conversation logs: append-only, durable, read by seq.
@@ -20,6 +23,15 @@ pub use jsonl::{Break, DEFAULT_SEGMENT_BYTES, JsonlStore, Problem, Verdict, defa
 /// Sequence numbers start at 1 and have no gaps (O2). `head` is 0 for a
 /// conversation with no events.
 pub trait LogStore {
+    /// Take the lease on a conversation and get its fence. A conversation has
+    /// at most one lease at a time, so it has one writer, even when the
+    /// storage is shared (docs/19). Fails with [`Error::Leased`] while
+    /// another holder has it. Each lease gets a larger fence than the last.
+    fn acquire(&self, conversation: &ConversationId) -> Result<Fence>;
+
+    /// Give up the lease. Appends with `fence` fail from now on.
+    fn release(&self, conversation: &ConversationId, fence: Fence) -> Result<()>;
+
     /// Durable append; returns only after the event is safe. Never update, never delete.
     ///
     /// The store fills in `v`, `seq`, `conversation` and `prev`. Fails with
@@ -68,8 +80,12 @@ pub enum Error {
     Leased,
     /// The fence is not the token of a lease this store holds.
     StaleFence,
+    /// The bytes were redacted, so the blob store won't keep them again.
+    Redacted(Digest),
     /// The id can't be used as a directory name.
     InvalidConversation(String),
+    /// Not a `sha256:<64 lowercase hex>` digest.
+    InvalidDigest(String),
     /// A file the store wrote is not what it should be.
     Corrupt(String),
 }
@@ -83,6 +99,8 @@ impl fmt::Display for Error {
             Error::Leased => f.write_str("the conversation is leased by another writer"),
             Error::StaleFence => f.write_str("stale fence: this writer no longer holds the lease"),
             Error::InvalidConversation(id) => write!(f, "invalid conversation id `{id}`"),
+            Error::InvalidDigest(d) => write!(f, "invalid blob digest `{d}`"),
+            Error::Redacted(d) => write!(f, "blob `{}` was redacted", d.0),
             Error::Corrupt(what) => write!(f, "corrupt store: {what}"),
         }
     }
