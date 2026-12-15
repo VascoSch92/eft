@@ -15,7 +15,6 @@
 //! drops it, so a reader that stops reading never slows `append`.
 
 use std::collections::{HashMap, VecDeque};
-use std::fmt;
 use std::future::poll_fn;
 use std::sync::{Arc as StoreArc, PoisonError};
 use std::task::{Context, Poll, Waker};
@@ -72,7 +71,7 @@ struct Inbox {
 }
 
 /// What a subscription yields.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 #[expect(
     clippy::large_enum_variant,
     reason = "nearly every item is an event; boxing it would allocate per event"
@@ -314,15 +313,6 @@ impl Drop for Subscription {
         let mut inbox = lock(&self.inbox);
         inbox.gone = true;
         inbox.queue.clear();
-    }
-}
-
-impl fmt::Debug for Subscription {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Subscription")
-            .field("conversation", &self.conversation)
-            .field("next", &self.next)
-            .finish_non_exhaustive()
     }
 }
 
