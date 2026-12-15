@@ -9,6 +9,7 @@ The design lives in the architecture repo:
 
 - `crates/` — the native Rust workspace (`eft-types`, `eft-kernel`, `eft-log`,
   `eft-gateway`, `eft-host`, `eft-loop`, `eft-versions`, and `eft`, the library and CLI).
+- `wit/` — the WIT contract between kernel and plugins, copied from the architecture repo.
 - `plugins/` — plugins, a separate workspace built for `wasm32-unknown-unknown`.
 
 ## Build

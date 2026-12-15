@@ -1,0 +1,145 @@
+package harness:api@0.1.0;
+
+/// Training data the search may see: the train and dev windows only.
+/// No function can name the gate or test window (T3).
+interface train-data {
+  use types.{event, commit};
+
+  enum window { train, dev }
+
+  type conversation-ref = string;
+
+  record outcome {
+    /// Named checks from the recipe's objective, with their result.
+    checks: list<tuple<string, bool>>,
+    tokens: u64,
+  }
+
+  record param-info {
+    name: string,
+    /// source | projection | policy | effector | driver
+    kind: string,
+    /// kernel | gated | free
+    tier: string,
+    trainable: bool,
+    crate-path: string,
+  }
+
+  conversations: func(w: window) -> list<conversation-ref>;
+  trace: func(c: conversation-ref) -> list<event>;
+  score: func(c: conversation-ref, at: commit) -> outcome;
+  params: func() -> list<param-info>;
+  source: func(param: string) -> string;
+}
+
+/// Read-only history of every attempt (optimizer state).
+interface ledger {
+  use types.{cand-id};
+
+  record attempt {
+    id: cand-id,
+    param: string,
+    /// Final state: kept | rolled-back | rejected | cancelled | deferred | live | pending
+    state: string,
+    /// Present only for rejections before the gate (V6).
+    reason: option<string>,
+    /// The gate's bit, if the candidate reached the gate.
+    accepted: option<bool>,
+  }
+
+  attempts: func() -> list<attempt>;
+}
+
+/// Candidate branches. Writes are confined to the named parameter's crate.
+interface candidates {
+  use types.{cand-id, commit};
+  use train-data.{conversation-ref, outcome};
+
+  record build-report {
+    artifact-hash: string,
+    warnings: list<string>,
+  }
+
+  /// Why a candidate was rejected before the gate. A rejection at the gate
+  /// is never described: `submit` returns ok(false) (T3, V6).
+  variant rejection {
+    build-failed(string),
+    mechanical(string),
+    validator(string),
+    deferred,
+  }
+
+  new-candidate: func(base: commit) -> cand-id;
+  write: func(c: cand-id, param: string, path: string, data: string) -> result<_, string>;
+  build: func(c: cand-id) -> result<build-report, string>;
+  /// Spends the dev budget.
+  eval-dev: func(c: cand-id, s: list<conversation-ref>) -> list<outcome>;
+  /// ok(true) = accepted, ok(false) = rejected at the gate: the one bit.
+  submit: func(c: cand-id, param: string) -> result<bool, rejection>;
+}
+
+/// The optimizer's own model calls, metered by the training budget.
+interface proposer-model {
+  record request {
+    messages: string,
+    max-tokens: u32,
+  }
+  complete: func(req: request) -> result<string, string>;
+}
+
+/// Types shared by the training worlds.
+interface train-types {
+  use types.{seqno, cand-id};
+
+  record critique {
+    param: string,
+    text: string,
+    evidence: list<seqno>,
+  }
+
+  variant search-outcome {
+    submitted(cand-id),
+    nothing-to-try,
+  }
+}
+
+/// Backward pass: blame failures on parameters.
+world attributor {
+  import train-data;
+  import proposer-model;
+  use train-data.{conversation-ref};
+  use train-types.{critique};
+  export blame: func(failures: list<conversation-ref>) -> list<critique>;
+}
+
+/// Optimizer: any search method (GEPA, Meta-Harness-style, AutoSaddler-style, ...).
+world search {
+  import train-data;
+  import ledger;
+  import candidates;
+  import proposer-model;
+  use train-types.{critique, search-outcome};
+  export step: func(critiques: list<critique>) -> search-outcome;
+}
+
+/// External checks (C2): a validator or policy service the kernel calls.
+/// The kernel imposes the deadline; a timeout counts as a failed check.
+interface check {
+  record check-request {
+    /// "call" for a runtime proposal, "candidate" for a self-edit.
+    subject: string,
+    /// JSON description of the proposal or the candidate diff.
+    payload: string,
+  }
+
+  variant verdict {
+    pass,
+    fail(string),
+  }
+
+  check: func(req: check-request) -> verdict;
+}
+
+world validator {
+  export check;
+}
