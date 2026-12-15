@@ -1,5 +1,5 @@
 [package]
-name = "eft-types"
+name = "types"
 description = "Event envelope and kinds, claims, decision, vote, ids."
 version.workspace = true
 edition.workspace = true

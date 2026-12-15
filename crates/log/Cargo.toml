@@ -1,6 +1,6 @@
 [package]
-name = "eft-versions"
-description = "eft.toml bindings, candidate branches, rebuild-hash gate, promote, rollback."
+name = "log"
+description = "Log store (JSONL segments, hash chain), blobs, and subscriptions."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,5 +1,5 @@
 [package]
-name = "eft-host"
+name = "host"
 description = "Wasmtime component host: plugins per WIT world, fuel and epoch, memory limits."
 version.workspace = true
 edition.workspace = true

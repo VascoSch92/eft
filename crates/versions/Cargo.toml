@@ -1,6 +1,6 @@
 [package]
-name = "eft-loop"
-description = "The phases, the built-in driver, and runtime checks."
+name = "versions"
+description = "eft.toml bindings, candidate branches, rebuild-hash gate, promote, rollback."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
