@@ -947,6 +947,10 @@ dependencies = [
 [[package]]
 name = "kernel"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "types",
+]
 
 [[package]]
 name = "lazy_static"
