@@ -1,0 +1,346 @@
+//! The "Done when" of the JSONL log store, on a real file system in temp dirs.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use log::{Break, Error, EventDraft, Fence, JsonlStore, LogStore, Problem, Verdict, line_digest};
+use tempfile::TempDir;
+use types::{Body, By, ConversationId, ConversationState, Event, Seq};
+
+/// Small segments, so a few dozen events span several of them.
+const SEGMENT_BYTES: u64 = 600;
+
+fn conv() -> ConversationId {
+    ConversationId("conv_01JE7Q".into())
+}
+
+fn store(dir: &TempDir) -> JsonlStore {
+    JsonlStore::new(dir.path()).with_segment_bytes(SEGMENT_BYTES)
+}
+
+fn draft(step: u32) -> EventDraft {
+    EventDraft {
+        ts: "2026-12-03T10:15:02.123Z".into(),
+        call: None,
+        cand: None,
+        by: By::Kernel,
+        body: Body::ConversationState(ConversationState::Running { step }),
+    }
+}
+
+fn append_n(store: &JsonlStore, fence: Fence, n: u32) -> Vec<Seq> {
+    (0..n)
+        .map(|i| store.append(&conv(), draft(i), fence).unwrap())
+        .collect()
+}
+
+fn log_dir(dir: &TempDir) -> PathBuf {
+    dir.path().join("conversations/conv_01JE7Q/log")
+}
+
+/// Files in the log directory with this extension, sorted.
+fn files(dir: &TempDir, ext: &str) -> Vec<PathBuf> {
+    let mut out: Vec<_> = fs::read_dir(log_dir(dir))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == ext))
+        .collect();
+    out.sort();
+    out
+}
+
+fn seqs(events: &[Event]) -> Vec<Seq> {
+    events.iter().map(|e| e.seq).collect()
+}
+
+fn read_all(store: &JsonlStore) -> Vec<Event> {
+    store.read(&conv(), 0, u32::MAX).unwrap()
+}
+
+/// Every line, across segments, with the segment it is in.
+fn lines(dir: &TempDir) -> Vec<(PathBuf, String)> {
+    files(dir, "jsonl")
+        .into_iter()
+        .flat_map(|path| {
+            let text = fs::read_to_string(&path).unwrap();
+            text.lines()
+                .map(|l| (path.clone(), l.to_owned()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Replace the line for `seq` with `new`.
+fn rewrite_line(dir: &TempDir, seq: Seq, new: impl FnOnce(&str) -> String) {
+    let all = lines(dir);
+    let (path, old) = &all[(seq - 1) as usize];
+    let text = fs::read_to_string(path).unwrap();
+    let new = new(old);
+    assert_ne!(*old, new);
+    fs::write(path, text.replacen(old.as_str(), &new, 1)).unwrap();
+}
+
+fn append_raw(path: &Path, bytes: &[u8]) {
+    OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+#[test]
+fn seq_is_gapless_across_rotations_and_restarts() {
+    let dir = TempDir::new().unwrap();
+    {
+        let store = store(&dir);
+        let fence = store.acquire(&conv()).unwrap();
+        assert_eq!(append_n(&store, fence, 15), (1..=15).collect::<Vec<_>>());
+        store.release(&conv(), fence).unwrap();
+    }
+    {
+        // A restart without release: the lease ends with the process.
+        let store = store(&dir);
+        let fence = store.acquire(&conv()).unwrap();
+        assert_eq!(append_n(&store, fence, 15), (16..=30).collect::<Vec<_>>());
+    }
+    let store = store(&dir);
+    let fence = store.acquire(&conv()).unwrap();
+    assert_eq!(append_n(&store, fence, 10), (31..=40).collect::<Vec<_>>());
+
+    let segments = files(&dir, "jsonl");
+    assert!(segments.len() > 3, "only {} segments", segments.len());
+    for path in &segments {
+        let first = fs::read_to_string(path).unwrap();
+        let first: Event = serde_json::from_str(first.lines().next().unwrap()).unwrap();
+        let name = path.file_stem().unwrap().to_str().unwrap();
+        assert_eq!(name, format!("{:020}", first.seq));
+        assert!(fs::metadata(path).unwrap().len() <= SEGMENT_BYTES);
+    }
+
+    let events = read_all(&store);
+    assert_eq!(seqs(&events), (1..=40).collect::<Vec<_>>());
+    assert!(events[0].prev.is_none());
+    let raw = lines(&dir);
+    for (i, event) in events.iter().enumerate().skip(1) {
+        assert_eq!(event.prev, Some(line_digest(raw[i - 1].1.as_bytes())));
+        assert_eq!(event.conversation, conv());
+    }
+    assert_eq!(store.head(&conv()).unwrap(), 40);
+    assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 40 });
+
+    let head: serde_json::Value = serde_json::from_slice(
+        &fs::read(dir.path().join("conversations/conv_01JE7Q/head")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(head["seq"], 40);
+    assert_eq!(head["hash"], line_digest(raw[39].1.as_bytes()).0);
+}
+
+#[test]
+fn an_empty_conversation_has_head_zero() {
+    let dir = TempDir::new().unwrap();
+    let store = store(&dir);
+    assert_eq!(store.head(&conv()).unwrap(), 0);
+    assert!(read_all(&store).is_empty());
+    store.acquire(&conv()).unwrap();
+    assert_eq!(store.head(&conv()).unwrap(), 0);
+    assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 0 });
+}
+
+#[test]
+fn a_crash_mid_write_loses_only_the_unacknowledged_line() {
+    let dir = TempDir::new().unwrap();
+    let acked = {
+        let store = store(&dir);
+        let fence = store.acquire(&conv()).unwrap();
+        append_n(&store, fence, 12)
+    };
+    let last = files(&dir, "jsonl").pop().unwrap();
+    let durable_len = fs::metadata(&last).unwrap().len();
+    // The process died while writing seq 13: part of its line reached the disk.
+    append_raw(&last, br#"{"v":1,"seq":13,"ts":"2026-12-03T10:1"#);
+
+    let store = store(&dir);
+    assert_eq!(store.head(&conv()).unwrap(), 12);
+    assert_eq!(seqs(&read_all(&store)), acked);
+    assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 12 });
+
+    let fence = store.acquire(&conv()).unwrap();
+    assert_eq!(fs::metadata(&last).unwrap().len(), durable_len);
+    assert_eq!(store.append(&conv(), draft(99), fence).unwrap(), 13);
+    assert_eq!(seqs(&read_all(&store)), (1..=13).collect::<Vec<_>>());
+    assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 13 });
+}
+
+#[test]
+fn a_crash_right_after_rotation_reopens_cleanly() {
+    let dir = TempDir::new().unwrap();
+    {
+        let store = store(&dir);
+        let fence = store.acquire(&conv()).unwrap();
+        append_n(&store, fence, 10);
+    }
+    // The new segment was created, but its first line never finished.
+    let next = log_dir(&dir).join(format!("{:020}.jsonl", 11));
+    fs::write(&next, br#"{"v":1,"seq":11,"#).unwrap();
+
+    let store = store(&dir);
+    let fence = store.acquire(&conv()).unwrap();
+    assert!(!next.exists());
+    assert_eq!(append_n(&store, fence, 10), (11..=20).collect::<Vec<_>>());
+    assert_eq!(seqs(&read_all(&store)), (1..=20).collect::<Vec<_>>());
+    assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 20 });
+}
+
+#[test]
+fn verify_names_the_seq_of_any_edited_line() {
+    for edited in 1..=12 {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir);
+        let fence = store.acquire(&conv()).unwrap();
+        append_n(&store, fence, 12);
+        assert!(files(&dir, "jsonl").len() > 1);
+
+        rewrite_line(&dir, edited, |l| l.replace(".123Z", ".124Z"));
+        assert_eq!(
+            store.verify(&conv()).unwrap(),
+            Verdict::Broken(Break {
+                seq: edited,
+                problem: Problem::Edited
+            }),
+            "edited seq {edited}"
+        );
+    }
+}
+
+#[test]
+fn verify_finds_removed_lines() {
+    let dir = TempDir::new().unwrap();
+    let store = JsonlStore::new(dir.path());
+    let fence = store.acquire(&conv()).unwrap();
+    append_n(&store, fence, 6);
+    let all = lines(&dir);
+    assert_eq!(files(&dir, "jsonl").len(), 1);
+    let path = &all[0].0;
+    let text: Vec<&str> = all.iter().map(|(_, l)| l.as_str()).collect();
+
+    // Seq 3 removed.
+    let gap = [&text[..2], &text[3..]].concat().join("\n") + "\n";
+    fs::write(path, gap).unwrap();
+    assert_eq!(
+        store.verify(&conv()).unwrap(),
+        Verdict::Broken(Break {
+            seq: 3,
+            problem: Problem::WrongSeq { found: 4 }
+        })
+    );
+
+    // The last line removed: only the head file still knows it.
+    let cut = text[..5].join("\n") + "\n";
+    fs::write(path, cut).unwrap();
+    assert_eq!(
+        store.verify(&conv()).unwrap(),
+        Verdict::Broken(Break {
+            seq: 6,
+            problem: Problem::Missing
+        })
+    );
+}
+
+#[test]
+fn deleting_idx_files_changes_no_result() {
+    let dir = TempDir::new().unwrap();
+    let store = store(&dir);
+    let fence = store.acquire(&conv()).unwrap();
+    append_n(&store, fence, 30);
+    assert!(files(&dir, "idx").len() > 1);
+
+    let snapshot = |store: &JsonlStore| {
+        let reads: Vec<Vec<Event>> = (0..=32)
+            .flat_map(|start| [1, 7, 100].map(|limit| store.read(&conv(), start, limit).unwrap()))
+            .collect();
+        (
+            reads,
+            store.head(&conv()).unwrap(),
+            store.verify(&conv()).unwrap(),
+        )
+    };
+    let before = snapshot(&store);
+    assert_eq!(before.0[3 * 5 + 1].len(), 7);
+    assert_eq!(before.0[3 * 5 + 1][0].seq, 5);
+
+    for idx in files(&dir, "idx") {
+        fs::remove_file(idx).unwrap();
+    }
+    assert_eq!(snapshot(&store), before);
+
+    // Garbage in an index is as good as none.
+    for path in files(&dir, "jsonl") {
+        fs::write(path.with_extension("idx"), [0xAB; 40]).unwrap();
+    }
+    assert_eq!(snapshot(&store), before);
+
+    // The next lease rebuilds them.
+    store.release(&conv(), fence).unwrap();
+    let fence = store.acquire(&conv()).unwrap();
+    for path in files(&dir, "jsonl") {
+        let lines = fs::read_to_string(&path).unwrap().lines().count() as u64;
+        assert_eq!(
+            fs::metadata(path.with_extension("idx")).unwrap().len(),
+            lines * 8
+        );
+    }
+    assert_eq!(snapshot(&store), before);
+    assert_eq!(store.append(&conv(), draft(0), fence).unwrap(), 31);
+}
+
+#[test]
+fn a_stale_fence_cannot_append() {
+    let dir = TempDir::new().unwrap();
+    let store = store(&dir);
+    let first = store.acquire(&conv()).unwrap();
+    assert!(matches!(store.acquire(&conv()), Err(Error::Leased)));
+    // Another store on the same root, as another process would be.
+    let other = JsonlStore::new(dir.path());
+    assert!(matches!(other.acquire(&conv()), Err(Error::Leased)));
+    assert!(matches!(
+        other.append(&conv(), draft(0), first),
+        Err(Error::StaleFence)
+    ));
+
+    assert_eq!(store.append(&conv(), draft(0), first).unwrap(), 1);
+    store.release(&conv(), first).unwrap();
+    assert!(matches!(
+        store.append(&conv(), draft(0), first),
+        Err(Error::StaleFence)
+    ));
+
+    let second = other.acquire(&conv()).unwrap();
+    assert!(second > first);
+    assert!(matches!(
+        other.append(&conv(), draft(0), first),
+        Err(Error::StaleFence)
+    ));
+    assert_eq!(other.append(&conv(), draft(0), second).unwrap(), 2);
+    // Reading needs no lease.
+    assert_eq!(seqs(&read_all(&store)), vec![1, 2]);
+}
+
+#[test]
+fn ids_that_are_not_plain_names_are_refused() {
+    let dir = TempDir::new().unwrap();
+    let store = store(&dir);
+    for id in ["", "..", "../x", "a/b", ".hidden"] {
+        let id = ConversationId(id.into());
+        assert!(matches!(
+            store.acquire(&id),
+            Err(Error::InvalidConversation(_))
+        ));
+        assert!(matches!(
+            store.head(&id),
+            Err(Error::InvalidConversation(_))
+        ));
+    }
+}
