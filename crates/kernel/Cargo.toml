@@ -7,3 +7,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+types = { path = "../types" }
+
+[dev-dependencies]
+proptest = "1.12.0"
