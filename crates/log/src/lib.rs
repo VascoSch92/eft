@@ -1,1 +1,104 @@
 //! Log store (JSONL segments, hash chain), blobs, and subscriptions.
+//!
+//! The kernel is the only writer of a conversation log (docs/19). Storage is
+//! the [`LogStore`] trait; [`JsonlStore`] is the local backend: append-only
+//! JSONL segments, fsynced before an append is acknowledged, chained by the
+//! SHA-256 of each line's raw bytes (F2).
+
+use std::fmt;
+use std::io;
+
+use sha2::{Digest as _, Sha256};
+use types::{Body, By, CallId, CandId, ConversationId, Digest, Event, Seq};
+
+mod jsonl;
+
+pub use jsonl::{Break, DEFAULT_SEGMENT_BYTES, JsonlStore, Problem, Verdict, default_root};
+
+/// Storage for conversation logs: append-only, durable, read by seq.
+///
+/// Sequence numbers start at 1 and have no gaps (O2). `head` is 0 for a
+/// conversation with no events.
+pub trait LogStore {
+    /// Durable append; returns only after the event is safe. Never update, never delete.
+    ///
+    /// The store fills in `v`, `seq`, `conversation` and `prev`. Fails with
+    /// [`Error::StaleFence`] unless `fence` is the current lease's token.
+    fn append(&self, conversation: &ConversationId, ev: EventDraft, fence: Fence) -> Result<Seq>;
+
+    /// Up to `limit` events with `seq >= start`, in order. Needs no lease.
+    fn read(&self, conversation: &ConversationId, start: Seq, limit: u32) -> Result<Vec<Event>>;
+
+    /// The seq of the last durable event, or 0 if there is none.
+    fn head(&self, conversation: &ConversationId) -> Result<Seq>;
+}
+
+/// An event before the store numbers and chains it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EventDraft {
+    /// UTC time, RFC 3339, milliseconds: `2026-12-03T10:15:02.123Z`.
+    pub ts: String,
+    pub call: Option<CallId>,
+    pub cand: Option<CandId>,
+    pub by: By,
+    pub body: Body,
+}
+
+/// A fencing token from a lease on one conversation. A later lease gets a
+/// larger token; appends with an older one fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Fence(pub u64);
+
+/// The `prev` of the line after `line`: `sha256:<hex>` of its raw bytes,
+/// without the newline (F2).
+pub fn line_digest(line: &[u8]) -> Digest {
+    let hash = Sha256::digest(line);
+    let mut s = String::with_capacity(7 + 64);
+    s.push_str("sha256:");
+    for b in hash.iter() {
+        s.push_str(&format!("{b:02x}"));
+    }
+    Digest(s)
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    /// Another holder has the lease on this conversation.
+    Leased,
+    /// The fence is not the token of a lease this store holds.
+    StaleFence,
+    /// The id can't be used as a directory name.
+    InvalidConversation(String),
+    /// A file the store wrote is not what it should be.
+    Corrupt(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "i/o: {e}"),
+            Error::Leased => f.write_str("the conversation is leased by another writer"),
+            Error::StaleFence => f.write_str("stale fence: this writer no longer holds the lease"),
+            Error::InvalidConversation(id) => write!(f, "invalid conversation id `{id}`"),
+            Error::Corrupt(what) => write!(f, "corrupt store: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Error::Io(e)
+    }
+}

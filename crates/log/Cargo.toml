@@ -7,3 +7,10 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+types = { path = "../types" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
