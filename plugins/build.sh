@@ -6,7 +6,9 @@
 set -eu
 cd "$(dirname "$0")"
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-export RUSTFLAGS="--remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$PWD=/plugins"
+# Flags separated by 0x1f, so a path may contain spaces.
+CARGO_ENCODED_RUSTFLAGS="$(printf '%s\037%s' "--remap-path-prefix=$cargo_home=/cargo" "--remap-path-prefix=$PWD=/plugins")"
+export CARGO_ENCODED_RUSTFLAGS
 cargo build --release --target wasm32-unknown-unknown --locked --target-dir target
 mkdir -p target/components
 for core in target/wasm32-unknown-unknown/release/*.wasm; do

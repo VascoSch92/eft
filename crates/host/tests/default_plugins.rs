@@ -43,15 +43,22 @@ fn claims(reads: &[&str], writes: &[&str], risk: Risk) -> Claims {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn policy_base_allows_file_reads_and_asks_for_the_rest() {
+fn policy_base_allows_only_a_call_that_touches_nothing() {
     let (_d, _s, host) = host();
     let p = host.policy(&wasm("policy_base")).unwrap();
     let vote = |c: Claims| p.vote(&conv(), &CallId("1".into()), "t", "{}", &c).vote;
     let read_only = Risk::ReadOnly;
-    assert_eq!(
-        vote(claims(&["file:/w/a", "dir:/w/"], &[], read_only)),
-        Vote::Allow
-    );
+    assert_eq!(vote(claims(&[], &[], read_only)), Vote::Allow);
+    // No plugin knows the workspace's root, so every read asks: a private
+    // key, the whole disk, a secret.
+    for key in [
+        "file:/w/a",
+        "file:/home/u/.ssh/id_rsa",
+        "dir:/",
+        "secret:api",
+    ] {
+        assert_eq!(vote(claims(&[key], &[], read_only)), Vote::Ask, "{key}");
+    }
     assert_eq!(
         vote(claims(&[], &["file:/w/a"], Risk::Reversible)),
         Vote::Ask
@@ -101,7 +108,49 @@ fn context_basic_fits_the_prompt_and_recent_events_in_the_budget() {
         view,
         format!("{prompt}{}{}{}", line(97), line(98), line(99))
     );
-    assert!(view.len() <= budget.div_ceil(4) * 4);
+
+    // All 100 events fit: two pages of `read`, in order.
+    let all: String = (1..=100).map(line).collect();
+    let budget = prompt.len() + all.len();
+    let view = p.view(&conv(), 100, budget.div_ceil(4) as u32).unwrap();
+    assert_eq!(view, format!("{prompt}{all}"));
+
+    // 2^30 tokens are 2^32 bytes, which a 32-bit `usize` can't hold: still
+    // a large budget, not an empty one.
+    assert_eq!(p.view(&conv(), 0, 1 << 30).unwrap(), prompt);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn context_basic_stops_at_the_first_event_that_does_not_fit() {
+    let (_d, store, host) = host();
+    let p = host.projection(&wasm("context_basic")).unwrap();
+    let prompt = p.view(&conv(), 0, 1_000).unwrap();
+    let fence = store.acquire(&conv()).unwrap();
+    let states = [
+        ConversationState::Idle,
+        ConversationState::Idle,
+        ConversationState::Idle,
+        ConversationState::AwaitingAnswer,
+        ConversationState::Idle,
+    ];
+    for state in states {
+        let draft = EventDraft {
+            ts: "2026-12-03T10:15:02.123Z".into(),
+            call: None,
+            cand: None,
+            by: By::Kernel,
+            body: Body::ConversationState(state),
+        };
+        store.append(&conv(), draft, fence).unwrap();
+    }
+    let line =
+        |seq: u64, state: &str| format!("\n{seq} conversation.state {{\"state\":\"{state}\"}}");
+    // Room for event 5 and a short event, but not for the long event 4:
+    // event 3 would fit, and is left out so the view has no gap.
+    let budget = prompt.len() + line(5, "Idle").len() + line(3, "Idle").len();
+    let view = p.view(&conv(), 5, budget.div_ceil(4) as u32).unwrap();
+    assert_eq!(view, format!("{prompt}{}", line(5, "Idle")));
 }
 
 #[test]
@@ -138,6 +187,12 @@ fn tool_shell_claims_to_write_the_workspace() {
             .unwrap(),
         claims(&[], &["workspace:*"], Risk::Destructive)
     );
+    // And to read each secret it passes to the command.
+    let with_secret = r#"{"command":"ls","cwd":"/w","secrets":{"TOKEN":"api"}}"#;
+    assert_eq!(
+        t.declare(&conv(), with_secret).unwrap(),
+        claims(&["secret:api"], &["workspace:*"], Risk::Destructive)
+    );
 }
 
 #[test]
@@ -151,7 +206,7 @@ fn model_http_translates_chat_completions() {
         tools: r#"[{"name":"fs","description":"d","parameters":"{\"type\":\"object\"}"}]"#.into(),
         max_tokens: 64,
     };
-    let http = a.encode(&req).unwrap();
+    let http = a.encode(&req).unwrap().unwrap();
     assert_eq!(http.method, "POST");
     assert_eq!(http.url, "https://api.openai.com/v1/chat/completions");
     assert!(!http.headers.iter().any(|(n, _)| n == "authorization"));
@@ -170,7 +225,7 @@ fn model_http_translates_chat_completions() {
         headers: vec![],
         body: reply.as_bytes().to_vec(),
     };
-    let m = a.decode(&resp).unwrap();
+    let m = a.decode(&resp).unwrap().unwrap();
     assert_eq!(
         (m.content.as_str(), m.input_tokens, m.output_tokens),
         ("", 12, 3)
@@ -186,5 +241,21 @@ fn model_http_translates_chat_completions() {
         headers: vec![],
         body: b"no key".to_vec(),
     };
-    assert!(a.decode(&refused).unwrap_err().0.contains("401"));
+    // A refusal is the adapter's answer, not a crash, so the loop can retry.
+    assert!(a.decode(&refused).unwrap().unwrap_err().contains("401"));
+
+    // A malformed call or content is an error, not a call to nothing.
+    for message in [
+        r#"{"content":null,"tool_calls":[{"id":"c1","type":"function"}]}"#,
+        r#"{"content":null,"tool_calls":[{"id":"c1","function":{"name":"fs","arguments":{}}}]}"#,
+        r#"{"content":null,"tool_calls":[{"function":{"name":"fs","arguments":"{}"}}]}"#,
+        r#"{"content":[{"type":"text","text":"hi"}]}"#,
+    ] {
+        let resp = HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: format!(r#"{{"choices":[{{"message":{message}}}]}}"#).into_bytes(),
+        };
+        assert!(a.decode(&resp).unwrap().is_err(), "{message}");
+    }
 }

@@ -20,7 +20,8 @@ struct ContextBasic;
 
 impl Guest for ContextBasic {
     fn view(at: Seqno, budget_tokens: u32) -> String {
-        let budget = budget_tokens as usize * 4;
+        // `usize` is 32 bits on wasm32.
+        let budget = (budget_tokens as usize).saturating_mul(4);
         if SYSTEM.len() >= budget {
             return SYSTEM[..budget].to_string();
         }

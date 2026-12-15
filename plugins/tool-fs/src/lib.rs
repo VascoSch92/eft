@@ -47,6 +47,9 @@ fn parse(args: &str) -> Option<Op> {
 fn error(e: GatewayError) -> String {
     match e {
         GatewayError::NotGranted(what) => format!("not granted: {what}"),
+        GatewayError::StaleVersion(0) => {
+            "the file is gone since it was read; leave `version` out to create it".into()
+        }
         GatewayError::StaleVersion(v) => {
             format!("the file changed since it was read; it is now at version {v}")
         }

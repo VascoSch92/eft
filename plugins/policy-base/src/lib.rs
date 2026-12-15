@@ -1,9 +1,9 @@
-//! Default policy: allows a call that only reads files and directories,
-//! and asks about anything else: a write, a command, the network.
+//! Default policy: allows a call that touches nothing, and asks about
+//! everything else: a read, a write, a command, the network, a secret.
 //!
-//! No plugin knows the workspace's root, and in the kernel's claim keys
-//! `workspace:*` covers every file and directory. So a read of a `file:`
-//! or `dir:` key counts as a read inside the workspace.
+//! A read inside the workspace could be allowed, but no plugin knows the
+//! workspace's root yet, so a read of `/` or of `~/.ssh` can't be told
+//! apart from one. Until it can, every read asks (P1).
 
 // The generated glue for `vote-on` passes a flattened proposal.
 #![allow(clippy::too_many_arguments)]
@@ -17,17 +17,10 @@ struct PolicyBase;
 impl Guest for PolicyBase {
     fn vote_on(p: Proposal) -> Vote {
         let c = &p.claims;
-        let file_reads = c
-            .reads
-            .iter()
-            .all(|k| k.starts_with("file:/") || k.starts_with("dir:/"));
-        if c.writes.is_empty() && matches!(c.risk, Risk::ReadOnly) && file_reads {
-            Vote::Cast((Decision::Allow, "only reads files".into()))
+        if c.reads.is_empty() && c.writes.is_empty() && matches!(c.risk, Risk::ReadOnly) {
+            Vote::Cast((Decision::Allow, "touches nothing".into()))
         } else {
-            Vote::Cast((
-                Decision::Ask,
-                "writes, runs a command or reads more than files".into(),
-            ))
+            Vote::Cast((Decision::Ask, "reads, writes or runs something".into()))
         }
     }
 }

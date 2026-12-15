@@ -4,7 +4,8 @@
 //!
 //! Arguments: `{"command": "…", "cwd": "/abs", "secrets": {"VAR": "name"}}`.
 //! `secrets` is optional: it sets each variable to the named secret, whose
-//! value the tool never sees.
+//! value the tool never sees. The call claims to read `secret:<name>` for
+//! each one, which the gateway checks.
 
 wit_bindgen::generate!({ path: "../../wit", world: "harness:api/tool" });
 
@@ -70,9 +71,13 @@ impl Guest for ToolShell {
         }
     }
 
-    fn declare(_args: String) -> Claims {
+    fn declare(args: String) -> Claims {
+        let secrets = parse(&args).map(|c| c.secrets).unwrap_or_default();
         Claims {
-            reads: vec![],
+            reads: secrets
+                .iter()
+                .map(|(_, name)| format!("secret:{name}"))
+                .collect(),
             writes: vec!["workspace:*".into()],
             risk: Risk::Destructive,
         }

@@ -7,7 +7,8 @@
 //!   parameters as a JSON schema, as an object or a string. Each becomes a
 //!   `function` tool.
 //! - The proposed calls come back as `[{"id", "tool", "args"}]`, with the
-//!   arguments as a JSON string.
+//!   arguments as a JSON string. A call without a string `id`, `name` or
+//!   `arguments`, or content that is not a string, is an error.
 
 wit_bindgen::generate!({ path: "../../wit", world: "harness:api/model-adapter" });
 
@@ -31,6 +32,20 @@ fn tool(spec: &Value) -> Result<Value, String> {
             "description": spec["description"],
             "parameters": parameters,
         },
+    }))
+}
+
+/// One proposed call, `{"id", "tool", "args"}`.
+fn call(c: &Value) -> Result<Value, String> {
+    let s = |v: &Value, what: &str| {
+        v.as_str()
+            .map(str::to_string)
+            .ok_or(format!("response: a tool call's {what} is not a string"))
+    };
+    Ok(json!({
+        "id": s(&c["id"], "id")?,
+        "tool": s(&c["function"]["name"], "name")?,
+        "args": s(&c["function"]["arguments"], "arguments")?,
     }))
 }
 
@@ -70,23 +85,18 @@ impl Guest for ModelHttp {
         if !message.is_object() {
             return Err("response: no choices[0].message".into());
         }
-        let calls: Vec<Value> = message["tool_calls"]
-            .as_array()
-            .map(|calls| {
-                calls
-                    .iter()
-                    .map(|c| {
-                        json!({
-                            "id": c["id"],
-                            "tool": c["function"]["name"],
-                            "args": c["function"]["arguments"],
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let calls = match &message["tool_calls"] {
+            Value::Null => Vec::new(),
+            Value::Array(calls) => calls.iter().map(call).collect::<Result<_, _>>()?,
+            _ => return Err("response: tool_calls is not an array".into()),
+        };
+        let content = match &message["content"] {
+            Value::Null => "",
+            Value::String(s) => s,
+            _ => return Err("response: content is not a string".into()),
+        };
         Ok(ModelResponse {
-            content: message["content"].as_str().unwrap_or_default().into(),
+            content: content.into(),
             tool_calls: Value::from(calls).to_string(),
             input_tokens: tokens(&v["usage"]["prompt_tokens"]),
             output_tokens: tokens(&v["usage"]["completion_tokens"]),
