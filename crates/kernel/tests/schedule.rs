@@ -26,6 +26,9 @@ const KEYS: &[&str] = &[
     "host:api.example.com.",
     "host:other.example.com",
     "host:api.example.com:443",
+    "secret:k",
+    "secret:K",
+    "secret:",
     "net:",
     "file:a/x",
     "file:/a/../c",
@@ -57,9 +60,17 @@ fn resources(key: &str) -> Vec<&'static str> {
             vec!["api.example.com"]
         }
         "host:other.example.com" => vec!["other.example.com"],
+        "secret:k" => vec!["the secret k"],
+        "secret:K" => vec!["the secret K"],
         _ => [
             PATHS,
-            &["api.example.com", "other.example.com", "elsewhere"],
+            &[
+                "api.example.com",
+                "other.example.com",
+                "the secret k",
+                "the secret K",
+                "elsewhere",
+            ],
         ]
         .concat(),
     }

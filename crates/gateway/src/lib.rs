@@ -10,19 +10,26 @@
 //! | `read_file(path)` | `file:<path>` | read |
 //! | `write_file(path)` | `file:<path>` | write |
 //! | `exec` | `workspace:*` | write |
+//! | `exec` with a secret | `secret:<name>`, for each one | read |
 //! | `fetch`, `model` | `host:<the URL's host>` | read |
 //!
-//! Secrets are passed by name and resolved inside the effect. Their values
-//! are masked in what the effect returns, so they never reach a plugin or
-//! the log.
+//! Secrets are passed by name and resolved inside the effect, and a command
+//! gets only the secrets its call claims. Their values are also masked in
+//! what the effect returns, against an accidental echo. A command runs
+//! until it exits, its call stops or it times out, and then nothing it
+//! started is left running.
 
 use std::fmt;
-use std::fs;
-use std::io::{ErrorKind, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{self, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use kernel::{Budget, Grant, Turn};
 use reqwest::blocking::Client;
@@ -121,19 +128,34 @@ pub struct ExecReport {
     pub stderr: Vec<u8>,
 }
 
+/// Asked while a command runs: why to kill it now, if it should be.
+pub type Stop<'a> = &'a dyn Fn() -> Option<String>;
+
 /// Runs the gateway's commands. A kernel-tier slot that only you fill
 /// (docs/14).
 pub trait SandboxBackend: Send + Sync {
     /// Runs `cmd` with `env` set, confined to `claims` as far as the
-    /// backend can.
-    fn exec(&self, cmd: &Command, claims: &Claims, env: &[(String, Secret)]) -> Result<ExecReport>;
+    /// backend can. Kills it, and everything it started, as soon as `stop`
+    /// gives a reason.
+    fn exec(
+        &self,
+        cmd: &Command,
+        claims: &Claims,
+        env: &[(String, Secret)],
+        stop: Stop,
+    ) -> Result<ExecReport>;
 }
+
+/// How often a running command is checked for a stop.
+const POLL: Duration = Duration::from_millis(10);
 
 /// The `none` backend, for development: it confines nothing. So the
 /// gateway lets a command run only on a grant that writes `workspace:*`,
 /// and that claim makes the policy ask you first (docs/14).
 ///
-/// The command gets no environment but `PATH`, `HOME` and its secrets.
+/// The command gets no environment but `PATH`, `HOME` and its secrets. It
+/// runs in its own process group, which is killed when it exits or stops,
+/// so nothing it started in the background outlives it.
 pub struct NoneBackend;
 
 impl SandboxBackend for NoneBackend {
@@ -142,6 +164,7 @@ impl SandboxBackend for NoneBackend {
         cmd: &Command,
         _claims: &Claims,
         env: &[(String, Secret)],
+        stop: Stop,
     ) -> Result<ExecReport> {
         let (program, args) = cmd
             .argv
@@ -162,19 +185,64 @@ impl SandboxBackend for NoneBackend {
         for (var, secret) in env {
             c.env(var, secret.expose());
         }
+        #[cfg(unix)]
+        c.process_group(0);
         let mut child = c.spawn().map_err(|e| failed(format!("{program}: {e}")))?;
         let mut stdin = child.stdin.take().expect("stdin is piped");
         let input = cmd.stdin.clone();
         // A command may exit without reading its input.
         let writer = thread::spawn(move || stdin.write_all(&input));
-        let out = child.wait_with_output().map_err(failed)?;
+        let stdout = drain(child.stdout.take().expect("stdout is piped"));
+        let stderr = drain(child.stderr.take().expect("stderr is piped"));
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(failed)? {
+                break Ok(status);
+            }
+            if let Some(why) = stop() {
+                break Err(why);
+            }
+            thread::sleep(POLL);
+        };
+        kill_group(&mut child);
+        let status = match status {
+            Ok(status) => status,
+            Err(why) => {
+                let _ = child.wait();
+                return Err(failed(format!("{program} was killed: {why}")));
+            }
+        };
         let _ = writer.join();
         Ok(ExecReport {
-            exit_code: out.status.code().unwrap_or(-1),
-            stdout: out.stdout,
-            stderr: out.stderr,
+            exit_code: status.code().unwrap_or(-1),
+            stdout: stdout.join().unwrap_or_default(),
+            stderr: stderr.join().unwrap_or_default(),
         })
     }
+}
+
+/// Reads all of `r` on another thread.
+fn drain(mut r: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = r.read_to_end(&mut out);
+        out
+    })
+}
+
+/// Kills the command and every process in its group.
+#[cfg(unix)]
+fn kill_group(child: &mut process::Child) {
+    let group = libc::pid_t::try_from(child.id()).expect("a pid fits pid_t");
+    // SAFETY: killpg takes no pointers. The group is the command's own:
+    // `process_group(0)` made its pid the group id.
+    unsafe {
+        libc::killpg(group, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(child: &mut process::Child) {
+    let _ = child.kill();
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,6 +269,9 @@ pub struct ModelKey {
     pub prefix: String,
 }
 
+/// How long a command may run, unless the gateway is given another limit.
+pub const EXEC_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Makes every effect, each one checked against its grant.
 pub struct Gateway {
     sandbox: Box<dyn SandboxBackend>,
@@ -208,6 +279,7 @@ pub struct Gateway {
     /// Follows no redirect and uses no proxy, so a request reaches only
     /// the host its URL names.
     http: Client,
+    exec_timeout: Duration,
 }
 
 impl Gateway {
@@ -221,7 +293,14 @@ impl Gateway {
             sandbox,
             secrets,
             http,
+            exec_timeout: EXEC_TIMEOUT,
         })
+    }
+
+    /// The same gateway, killing a command after `timeout`.
+    pub fn with_exec_timeout(mut self, timeout: Duration) -> Gateway {
+        self.exec_timeout = timeout;
+        self
     }
 
     /// The file at `path` and its version.
@@ -235,6 +314,11 @@ impl Gateway {
 
     /// Writes `data` to `path` if the file is still at version `read`, or
     /// still missing if `read` is `None`. Returns the new version.
+    ///
+    /// A new file is created only if nothing is there. An existing one is
+    /// replaced by renaming a new file over it, so a hard link to it is
+    /// left alone, a symlink put there since the check is replaced, not
+    /// followed, and no reader sees half a write.
     pub fn write_file(
         &self,
         live: &dyn Live,
@@ -253,16 +337,31 @@ impl Gateway {
         if now != read {
             return Err(GatewayError::StaleVersion(now.unwrap_or(0)));
         }
-        fs::write(path, data).map_err(failed)?;
+        if now.is_none() {
+            create_new(Path::new(path), data).map_err(|e| match e.kind() {
+                // Created since the check.
+                ErrorKind::AlreadyExists => {
+                    GatewayError::StaleVersion(fs::read(path).map_or(0, |d| version(&d)))
+                }
+                _ => failed(e),
+            })?;
+        } else {
+            replace(Path::new(path), data)?;
+        }
         Ok(version(data))
     }
 
     /// Runs a command through the sandbox backend. It needs a claim to
     /// write `workspace:*`, since the `none` backend can't confine a
-    /// command to narrower claims.
+    /// command to narrower claims, and a claim to read `secret:<name>` for
+    /// each secret it gets. The command is killed once the grant is no
+    /// longer live, as when its call is stopped, or after the timeout.
     pub fn exec(&self, live: &dyn Live, g: &Grant, cmd: &Command) -> Result<ExecReport> {
         alive(live, g)?;
         covers(g, "workspace:*", true)?;
+        for (_, name) in &cmd.secrets {
+            covers(g, &format!("secret:{name}"), false)?;
+        }
         if !Path::new(&cmd.cwd).is_absolute() {
             return Err(failed(format!("cwd `{}` is not absolute", cmd.cwd)));
         }
@@ -271,7 +370,17 @@ impl Gateway {
             .iter()
             .map(|(var, name)| Ok((var.clone(), self.secret(name)?)))
             .collect::<Result<Vec<_>>>()?;
-        let mut report = self.sandbox.exec(cmd, g.claims(), &env)?;
+        let deadline = Instant::now() + self.exec_timeout;
+        let stop = || {
+            if !live.live(g) {
+                Some("its call is no longer running".to_string())
+            } else if Instant::now() >= deadline {
+                Some(format!("timed out after {:?}", self.exec_timeout))
+            } else {
+                None
+            }
+        };
+        let mut report = self.sandbox.exec(cmd, g.claims(), &env, &stop)?;
         let values: Vec<&str> = env.iter().map(|(_, s)| s.expose()).collect();
         report.stdout = mask(&report.stdout, &values);
         report.stderr = mask(&report.stderr, &values);
@@ -286,8 +395,9 @@ impl Gateway {
     }
 
     /// Sends a model request the adapter encoded, to a host the grant
-    /// claims, with the provider's key added. Refused once the budget is
-    /// spent (L4).
+    /// claims, with the provider's key added. Only over `https`, or `http`
+    /// to this machine, so the key never crosses a network in the clear.
+    /// Refused once the budget is spent (L4).
     pub fn model(
         &self,
         live: &dyn Live,
@@ -298,6 +408,12 @@ impl Gateway {
     ) -> Result<HttpResponse> {
         alive(live, g)?;
         covers(g, &host_key(&req.url)?, false)?;
+        if !encrypted_or_local(&req.url) {
+            return Err(GatewayError::NotGranted(format!(
+                "{} sends the key in the clear",
+                req.url
+            )));
+        }
         if left.is_spent() {
             return Err(failed("the budget is spent"));
         }
@@ -321,7 +437,18 @@ impl Gateway {
             .ok_or_else(|| failed(format!("no secret named `{name}`")))
     }
 
+    /// Sends `req`. A `Host` header is refused: the host is the URL's, the
+    /// one the grant was checked against.
     fn send(&self, req: HttpRequest) -> Result<HttpResponse> {
+        if req
+            .headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("host"))
+        {
+            return Err(GatewayError::NotGranted(
+                "a Host header; the host is the URL's".into(),
+            ));
+        }
         let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(failed)?;
         let mut b = self.http.request(method, &req.url).body(req.body);
         for (name, value) in &req.headers {
@@ -411,20 +538,75 @@ fn host_key(url: &str) -> Result<String> {
     }
 }
 
+/// Whether `url` is `https`, or `http` to a loopback address.
+fn encrypted_or_local(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    match (u.scheme(), u.host_str()) {
+        ("https", _) => true,
+        ("http", Some(h)) => {
+            let ip = h.trim_start_matches('[').trim_end_matches(']');
+            h.eq_ignore_ascii_case("localhost")
+                || ip
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        _ => false,
+    }
+}
+
+/// Creates `path` with `data`, failing if anything is there, even a
+/// dangling symlink.
+fn create_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(data)
+}
+
+/// Replaces the file at `path` with one holding `data`, with the same
+/// permissions, by renaming a new file in the same directory over it.
+fn replace(path: &Path, data: &[u8]) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().ok_or_else(|| failed("no file name"))?;
+    let tmp = path.with_file_name(format!(
+        ".{}.eft-{}-{}",
+        name.to_string_lossy(),
+        process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let perms = fs::symlink_metadata(path).map_err(failed)?.permissions();
+    let written = create_new(&tmp, data)
+        .and_then(|()| fs::set_permissions(&tmp, perms))
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.map_err(failed)
+}
+
 /// A file's version: the first 8 bytes of the SHA-256 of its contents.
 fn version(data: &[u8]) -> u64 {
     let hash = Sha256::digest(data);
     u64::from_be_bytes(hash[..8].try_into().expect("8 bytes"))
 }
 
-/// `bytes` with each secret value replaced by `***`.
+/// `bytes` with each secret value replaced by `***`, the longest first, so
+/// a value that contains another is masked whole.
 fn mask(bytes: &[u8], values: &[&str]) -> Vec<u8> {
-    let mut out = bytes.to_vec();
-    for v in values
+    let mut values: Vec<&[u8]> = values
         .iter()
         .map(|v| v.as_bytes())
         .filter(|v| !v.is_empty())
-    {
+        .collect();
+    let mut out = bytes.to_vec();
+    if values.is_empty() {
+        return out;
+    }
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    for v in values {
         let mut next = Vec::with_capacity(out.len());
         let mut i = 0;
         while i < out.len() {
@@ -449,5 +631,6 @@ mod tests {
     fn mask_replaces_every_occurrence() {
         assert_eq!(mask(b"a s3 b s3s3", &["s3"]), b"a *** b ******");
         assert_eq!(mask(b"abc", &["", "x"]), b"abc");
+        assert_eq!(mask(b"abcdef", &["abc", "abcdef"]), b"***");
     }
 }

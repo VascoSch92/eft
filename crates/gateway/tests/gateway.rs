@@ -7,7 +7,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use gateway::{
     Command, Gateway, GatewayError, HttpRequest, ModelKey, NoneBackend, Secret, Secrets,
@@ -214,11 +216,15 @@ fn a_path_that_is_not_canonical_is_refused() {
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let dangling = dir.join("dangling");
     std::os::unix::fs::symlink(outside.join("new"), &dangling).unwrap();
+    let linked_dir = dir.join("linked");
+    std::os::unix::fs::symlink(&outside, &linked_dir).unwrap();
 
     let (turn, g) = grant(claims(&[], &["workspace:*"]));
     for path in [
         s(&link).to_string(),
         s(&dangling).to_string(),
+        // A new file in a directory reached through a symlink.
+        s(&linked_dir.join("new")).to_string(),
         format!(
             "{}/../{}/target",
             s(&dir),
@@ -278,6 +284,25 @@ fn a_stale_write_fails_loudly() {
 }
 
 #[test]
+fn a_write_replaces_the_file_and_leaves_a_hard_link_alone() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let (_o, outside) = self::dir();
+    let target = outside.join("target");
+    fs::write(&target, b"keep").unwrap();
+    let a = dir.join("a");
+    fs::hard_link(&target, &a).unwrap();
+    let (turn, g) = grant(claims(&[], &[&file(&a)]));
+
+    let (_, v) = gw.read_file(&turn, &g, s(&a)).unwrap();
+    gw.write_file(&turn, &g, s(&a), b"new", Some(v)).unwrap();
+    assert_eq!(fs::read(&a).unwrap(), b"new");
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
+    // No temporary file is left behind.
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+#[test]
 fn exec_needs_a_claim_to_write_the_workspace() {
     let gw = gateway();
     let (_d, dir) = dir();
@@ -308,6 +333,92 @@ fn exec_needs_a_claim_to_write_the_workspace() {
         secrets: vec![],
     };
     assert_eq!(gw.exec(&turn, &g, &cat).unwrap().stdout, b"hello");
+}
+
+/// `sh -c script` in `dir`, with `secrets`.
+fn sh(dir: &Path, script: &str, secrets: &[(&str, &str)]) -> Command {
+    Command {
+        argv: vec!["sh".into(), "-c".into(), script.into()],
+        cwd: s(dir).into(),
+        stdin: vec![],
+        secrets: secrets
+            .iter()
+            .map(|(var, name)| (var.to_string(), name.to_string()))
+            .collect(),
+    }
+}
+
+#[test]
+fn a_command_gets_only_the_secrets_its_call_claims() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let print = |name| sh(&dir, "printf %s \"$K\" > out", &[("K", name)]);
+
+    // The model's key, or any secret, without a claim to read it.
+    let (turn, g) = grant(claims(&[], &["workspace:*"]));
+    assert!(not_granted(gw.exec(&turn, &g, &print("model"))));
+    let (turn, g) = grant(claims(&["secret:api"], &["workspace:*"]));
+    assert!(not_granted(gw.exec(&turn, &g, &print("model"))));
+    assert!(!dir.join("out").exists());
+
+    let report = gw.exec(&turn, &g, &print("api")).unwrap();
+    assert_eq!(report.exit_code, 0);
+    assert_eq!(fs::read(dir.join("out")).unwrap(), b"s3cr3t-api-value");
+}
+
+#[test]
+fn a_command_is_killed_when_its_call_stops_or_it_times_out() {
+    let (_d, dir) = dir();
+    let late = dir.join("late");
+    let script = format!("sleep 1; touch {}", s(&late));
+
+    let (turn, g) = grant(claims(&[], &["workspace:*"]));
+    let turn = Arc::new(Mutex::new(turn));
+    let stopper = {
+        let turn = turn.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            turn.lock().unwrap().on(kernel::Input::Stop).unwrap();
+        })
+    };
+    let start = Instant::now();
+    let r = gateway().exec(&*turn, &g, &sh(&dir, &script, &[]));
+    stopper.join().unwrap();
+    assert!(
+        matches!(&r, Err(GatewayError::Failed(why)) if why.contains("killed")),
+        "{r:?}"
+    );
+    assert!(start.elapsed() < Duration::from_millis(900));
+
+    let (turn, g) = grant(claims(&[], &["workspace:*"]));
+    let gw = gateway().with_exec_timeout(Duration::from_millis(200));
+    let r = gw.exec(&turn, &g, &sh(&dir, &script, &[]));
+    assert!(
+        matches!(&r, Err(GatewayError::Failed(why)) if why.contains("timed out")),
+        "{r:?}"
+    );
+
+    thread::sleep(Duration::from_millis(1_500));
+    assert!(!late.exists());
+}
+
+#[test]
+fn nothing_a_command_starts_outlives_it() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let late = dir.join("late");
+    let script = format!("(sleep 1; touch {}) &", s(&late));
+    let (turn, g) = grant(claims(&[], &["workspace:*"]));
+    let start = Instant::now();
+    assert_eq!(
+        gw.exec(&turn, &g, &sh(&dir, &script, &[]))
+            .unwrap()
+            .exit_code,
+        0
+    );
+    assert!(start.elapsed() < Duration::from_millis(900));
+    thread::sleep(Duration::from_millis(1_500));
+    assert!(!late.exists());
 }
 
 /// Serves `n` HTTP requests on 127.0.0.1, answering each with `status` and
@@ -364,6 +475,12 @@ fn fetch_reaches_only_claimed_hosts() {
     assert_eq!(resp.status, 302);
     gw.fetch(&turn, &g, get(port, "/two")).unwrap();
 
+    // The host is the URL's: a Host header could reach another site on
+    // the same server.
+    let mut fronted = get(port, "/fronted");
+    fronted.headers.push(("HOST".into(), "evil.example".into()));
+    assert!(not_granted(gw.fetch(&turn, &g, fronted)));
+
     let heads = server.join().unwrap();
     assert!(heads[0].starts_with("GET /one "), "{heads:?}");
     assert!(heads[1].starts_with("GET /two "), "{heads:?}");
@@ -394,6 +511,10 @@ fn a_model_call_needs_its_host_and_budget_and_gets_the_key() {
     let (turn, g) = grant(claims(&["host:example.com"], &[]));
     let r = gw.model(&turn, &g, &budget(5), get(port, "/refused"), &key());
     assert!(not_granted(r));
+    // Plain http to another machine would send the key in the clear.
+    let mut clear = get(port, "/");
+    clear.url = "http://example.com/v1".into();
+    assert!(not_granted(gw.model(&turn, &g, &budget(5), clear, &key())));
 
     let (turn, g) = grant(claims(&["host:127.0.0.1"], &[]));
     let r = gw.model(&turn, &g, &budget(0), get(port, "/spent"), &key());
@@ -465,7 +586,10 @@ fn no_secret_value_appears_in_any_event_or_blob() {
         call: CallId("1".into()),
         tool: "t".into(),
         args: blobs.put(args.as_bytes()).unwrap(),
-        claims: Some(claims(&["host:127.0.0.1"], &["workspace:*"])),
+        claims: Some(claims(
+            &["host:127.0.0.1", "secret:api", "secret:nope"],
+            &["workspace:*"],
+        )),
     };
     let g = run(&mut turn, p, &mut append);
 
