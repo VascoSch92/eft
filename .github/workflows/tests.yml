@@ -13,8 +13,13 @@ env:
 
 jobs:
   test:
-    name: cargo test
-    runs-on: ubuntu-24.04
+    name: cargo test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS too: fsync and file locks behave differently there.
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain from rust-toolchain.toml

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use types::{ConversationId, Digest, ENVELOPE_VERSION, Event, Seq};
@@ -37,14 +37,27 @@ pub fn default_root() -> Option<PathBuf> {
 pub struct JsonlStore {
     root: PathBuf,
     segment_bytes: u64,
-    writers: Mutex<HashMap<ConversationId, Writer>>,
+    /// The conversations this store holds the lease on. Each has its own
+    /// lock, so a slow fsync in one conversation never blocks another. This
+    /// map's lock is never held while waiting for a conversation's lock.
+    slots: Mutex<HashMap<ConversationId, Slot>>,
+    /// Tests set this to make the next append fail after writing its line.
+    #[cfg(test)]
+    fail_next_write: std::sync::atomic::AtomicBool,
+}
+
+struct Slot {
+    fence: Fence,
+    writer: Arc<Mutex<Writer>>,
 }
 
 /// The state of a conversation this store holds the lease on.
 struct Writer {
     /// Open and locked for as long as the lease is held.
     _lease: File,
-    fence: Fence,
+    /// False once the lease is released or an append failed; appends that
+    /// were already waiting for this writer then fail.
+    live: bool,
     dir: PathBuf,
     segment: File,
     segment_len: u64,
@@ -105,7 +118,9 @@ impl JsonlStore {
         JsonlStore {
             root: root.into(),
             segment_bytes: DEFAULT_SEGMENT_BYTES,
-            writers: Mutex::new(HashMap::new()),
+            slots: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            fail_next_write: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -125,9 +140,7 @@ impl JsonlStore {
     /// is ignored: it was never acknowledged.
     pub fn verify(&self, conversation: &ConversationId) -> Result<Verdict> {
         let dir = self.conversation_dir(conversation)?;
-        let head = fs::read(dir.join("head"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Head>(&b).ok());
+        let head = read_head(&dir);
         let segments = segments(&dir.join("log"))?;
         let broken = |seq, problem| Ok(Verdict::Broken(Break { seq, problem }));
 
@@ -176,8 +189,31 @@ impl JsonlStore {
         }
     }
 
-    fn writers(&self) -> MutexGuard<'_, HashMap<ConversationId, Writer>> {
-        self.writers.lock().unwrap_or_else(|e| e.into_inner())
+    fn slots(&self) -> MutexGuard<'_, HashMap<ConversationId, Slot>> {
+        lock(&self.slots)
+    }
+
+    /// Forget a writer after a failed append, unless a new lease replaced it.
+    fn forget(&self, conversation: &ConversationId, writer: &Arc<Mutex<Writer>>) {
+        let mut slots = self.slots();
+        if slots
+            .get(conversation)
+            .is_some_and(|s| Arc::ptr_eq(&s.writer, writer))
+        {
+            slots.remove(conversation);
+        }
+    }
+
+    /// Where tests inject a failed write.
+    fn fail_point(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self
+            .fail_next_write
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(io::Error::other("injected write failure"));
+        }
+        Ok(())
     }
 
     fn conversation_dir(&self, conversation: &ConversationId) -> Result<PathBuf> {
@@ -227,8 +263,22 @@ impl JsonlStore {
         if w.segment_len > 0 && w.segment_len + line.len() as u64 > self.segment_bytes {
             self.rotate(w, seq)?;
         }
-        w.segment.write_all(&line)?;
-        w.segment.sync_data()?;
+        let before = w.segment_len;
+        let written = w
+            .segment
+            .write_all(&line)
+            .and_then(|()| self.fail_point())
+            .and_then(|()| w.segment.sync_data());
+        if let Err(e) = written {
+            // Take back whatever reached the file, so an append that failed
+            // never stays in the log. If even that fails, the caller still
+            // loses the lease, and recovery keeps the line only if it is whole.
+            let _ = w
+                .segment
+                .set_len(before)
+                .and_then(|()| w.segment.sync_data());
+            return Err(e.into());
+        }
 
         // Durable: everything below is a cache or a summary of the log.
         if let Some(index) = &mut w.index
@@ -253,10 +303,11 @@ impl LogStore for JsonlStore {
     /// the lease.
     fn acquire(&self, conversation: &ConversationId) -> Result<Fence> {
         let dir = self.conversation_dir(conversation)?;
-        let mut writers = self.writers();
-        if writers.contains_key(conversation) {
+        if self.slots().contains_key(conversation) {
             return Err(Error::Leased);
         }
+        // From here on the OS lock keeps out every other acquire of this
+        // conversation, so recovery runs without holding `slots`.
         let log_dir = dir.join("log");
         fs::create_dir_all(&log_dir)?;
         sync_dir(&log_dir)?;
@@ -288,33 +339,43 @@ impl LogStore for JsonlStore {
         lease.write_all(format!("{}\n", fence.0).as_bytes())?;
         lease.sync_all()?;
 
-        let writer = recover(lease, fence, dir, &log_dir)?;
-        writers.insert(conversation.clone(), writer);
+        let writer = Arc::new(Mutex::new(recover(lease, dir, &log_dir)?));
+        self.slots()
+            .insert(conversation.clone(), Slot { fence, writer });
         Ok(fence)
     }
 
     fn release(&self, conversation: &ConversationId, fence: Fence) -> Result<()> {
-        let mut writers = self.writers();
-        match writers.get(conversation) {
-            Some(w) if w.fence == fence => {
-                writers.remove(conversation);
-                Ok(())
+        let slot = {
+            let mut slots = self.slots();
+            match slots.get(conversation) {
+                Some(s) if s.fence == fence => slots.remove(conversation),
+                _ => return Err(Error::StaleFence),
             }
-            _ => Err(Error::StaleFence),
+        };
+        if let Some(slot) = slot {
+            // Waits for an append in progress, then stops the ones queued behind it.
+            lock(&slot.writer).live = false;
         }
+        Ok(())
     }
 
     fn append(&self, conversation: &ConversationId, ev: EventDraft, fence: Fence) -> Result<Seq> {
-        let mut writers = self.writers();
-        let w = match writers.get_mut(conversation) {
-            Some(w) if w.fence == fence => w,
+        let writer = match self.slots().get(conversation) {
+            Some(s) if s.fence == fence => Arc::clone(&s.writer),
             _ => return Err(Error::StaleFence),
         };
-        let result = self.write(w, conversation, ev);
+        let mut w = lock(&writer);
+        if !w.live {
+            return Err(Error::StaleFence);
+        }
+        let result = self.write(&mut w, conversation, ev);
         if matches!(result, Err(Error::Io(_))) {
-            // The segment may hold part of a line, or an fsync failed: drop the
-            // lease, so the next writer recovers the log before appending.
-            writers.remove(conversation);
+            // An fsync failed, or the segment may be in a state we don't
+            // know: drop the lease, so the next writer recovers the log first.
+            w.live = false;
+            drop(w);
+            self.forget(conversation, &writer);
         }
         result
     }
@@ -324,6 +385,11 @@ impl LogStore for JsonlStore {
         let start = start.max(1);
         let limit = limit as usize;
         let segments = segments(&log_dir)?;
+        // Reading past the end is what a tail does all the time: answer it
+        // from the last line instead of scanning the segment.
+        if limit == 0 || last_seq(&segments)?.is_none_or(|last| start > last) {
+            return Ok(Vec::new());
+        }
         let from = segments
             .partition_point(|(first, _)| *first <= start)
             .saturating_sub(1);
@@ -354,19 +420,13 @@ impl LogStore for JsonlStore {
 
     fn head(&self, conversation: &ConversationId) -> Result<Seq> {
         let log_dir = self.conversation_dir(conversation)?.join("log");
-        for (_, path) in segments(&log_dir)?.iter().rev() {
-            if let Some(line) = last_line(path)? {
-                let link: Link = serde_json::from_slice(&line).map_err(|e| corrupt(path, e))?;
-                return Ok(link.seq);
-            }
-        }
-        Ok(0)
+        Ok(last_seq(&segments(&log_dir)?)?.unwrap_or(0))
     }
 }
 
 /// Cut off an incomplete last line, rebuild `.idx` files, rewrite the head
 /// file, and open the last segment for appending.
-fn recover(lease: File, fence: Fence, dir: PathBuf, log_dir: &Path) -> Result<Writer> {
+fn recover(lease: File, dir: PathBuf, log_dir: &Path) -> Result<Writer> {
     let mut segments = segments(log_dir)?;
     for pair in segments.windows(2) {
         let (first, next) = (pair[0].0, pair[1].0);
@@ -412,12 +472,13 @@ fn recover(lease: File, fence: Fence, dir: PathBuf, log_dir: &Path) -> Result<Wr
     let index = index_path(log_dir, first);
     write_index(&index, &scan.offsets)?;
     let last_seq = first + scan.offsets.len() as u64 - 1;
+    check_head(&dir, log_dir, last_seq)?;
     if let Some(hash) = &scan.last_hash {
         write_head(&dir, last_seq, Some(hash), true)?;
     }
     Ok(Writer {
         _lease: lease,
-        fence,
+        live: true,
         dir,
         segment: OpenOptions::new().append(true).open(&path)?,
         segment_len: scan.valid_len,
@@ -425,6 +486,77 @@ fn recover(lease: File, fence: Fence, dir: PathBuf, log_dir: &Path) -> Result<Wr
         last_seq,
         last_hash: scan.last_hash,
     })
+}
+
+/// Refuse to recover a log that `verify` would call broken through its head
+/// file: lines cut off the end, or an edit to the line the head file
+/// recorded (for the last line, the head file is the only witness).
+/// Rewriting the head file would hide both.
+///
+/// A head file that can't be read is rebuilt: appends don't fsync it, so a
+/// crash can leave it empty. One that names an earlier seq is fine for the
+/// same reason, as long as that line still matches.
+fn check_head(dir: &Path, log_dir: &Path, last_seq: Seq) -> Result<()> {
+    let Some(head) = read_head(dir) else {
+        return Ok(());
+    };
+    if head.seq > last_seq {
+        return Err(Error::Corrupt(format!(
+            "the head file names seq {} but the log ends at seq {last_seq}: lines were removed",
+            head.seq
+        )));
+    }
+    match line_at(log_dir, head.seq)? {
+        Some(line) if line_digest(&line) == head.hash => Ok(()),
+        _ => Err(Error::Corrupt(format!(
+            "seq {} does not match the head file: the line was changed",
+            head.seq
+        ))),
+    }
+}
+
+fn read_head(dir: &Path) -> Option<Head> {
+    let bytes = fs::read(dir.join("head")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The seq of the last complete line, or `None` for an empty log.
+fn last_seq(segments: &[(Seq, PathBuf)]) -> Result<Option<Seq>> {
+    for (_, path) in segments.iter().rev() {
+        if let Some(line) = last_line(path)? {
+            let link: Link = serde_json::from_slice(&line).map_err(|e| corrupt(path, e))?;
+            return Ok(Some(link.seq));
+        }
+    }
+    Ok(None)
+}
+
+/// The raw bytes of the line with `seq`, without its newline.
+fn line_at(log_dir: &Path, seq: Seq) -> Result<Option<Vec<u8>>> {
+    let segments = segments(log_dir)?;
+    let i = segments.partition_point(|(first, _)| *first <= seq);
+    let Some((first, path)) = i.checked_sub(1).map(|i| &segments[i]) else {
+        return Ok(None);
+    };
+    let mut file = File::open(path)?;
+    let offset = index_lookup(log_dir, *first, seq, &mut file).unwrap_or(0);
+    file.seek(SeekFrom::Start(offset))?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    while read_line(&mut reader, &mut buf)? == Line::Complete {
+        let link: Link = serde_json::from_slice(&buf).map_err(|e| corrupt(path, e))?;
+        if link.seq == seq {
+            return Ok(Some(buf));
+        }
+        if link.seq > seq {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[derive(Default)]
@@ -597,9 +729,22 @@ fn corrupt(path: &Path, e: serde_json::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
     use types::{Body, By, ConversationState};
 
     use super::*;
+
+    fn ev(step: u32) -> EventDraft {
+        EventDraft {
+            ts: "2026-12-03T10:15:02.123Z".into(),
+            call: None,
+            cand: None,
+            by: By::Kernel,
+            body: Body::ConversationState(ConversationState::Running { step }),
+        }
+    }
 
     #[test]
     fn reads_use_the_index() {
@@ -608,14 +753,7 @@ mod tests {
         let conv = ConversationId("c".into());
         let fence = store.acquire(&conv).unwrap();
         for step in 0..5 {
-            let ev = EventDraft {
-                ts: "2026-12-03T10:15:02.123Z".into(),
-                call: None,
-                cand: None,
-                by: By::Kernel,
-                body: Body::ConversationState(ConversationState::Running { step }),
-            };
-            store.append(&conv, ev, fence).unwrap();
+            store.append(&conv, ev(step), fence).unwrap();
         }
         let log_dir = dir.path().join("conversations/c/log");
         let mut segment = File::open(segment_path(&log_dir, 1)).unwrap();
@@ -623,5 +761,58 @@ mod tests {
         let offset = text.match_indices('\n').nth(2).unwrap().0 as u64 + 1;
         assert_eq!(index_lookup(&log_dir, 1, 4, &mut segment), Some(offset));
         assert_eq!(index_lookup(&log_dir, 1, 6, &mut segment), None);
+    }
+
+    #[test]
+    fn a_failed_append_leaves_no_line() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = JsonlStore::new(dir.path());
+        let conv = ConversationId("c".into());
+        let fence = store.acquire(&conv).unwrap();
+        store.append(&conv, ev(0), fence).unwrap();
+        store.append(&conv, ev(1), fence).unwrap();
+        let segment = segment_path(&dir.path().join("conversations/c/log"), 1);
+        let len = fs::metadata(&segment).unwrap().len();
+
+        // The line is written, then the write fails.
+        store.fail_next_write.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            store.append(&conv, ev(2), fence),
+            Err(Error::Io(_))
+        ));
+        assert_eq!(fs::metadata(&segment).unwrap().len(), len);
+        assert_eq!(store.head(&conv).unwrap(), 2);
+        // The lease is gone; the next writer recovers first.
+        assert!(matches!(
+            store.append(&conv, ev(2), fence),
+            Err(Error::StaleFence)
+        ));
+        let fence = store.acquire(&conv).unwrap();
+        assert_eq!(store.append(&conv, ev(2), fence).unwrap(), 3);
+        assert_eq!(store.verify(&conv).unwrap(), Verdict::Intact { head: 3 });
+    }
+
+    #[test]
+    fn one_conversation_does_not_block_another() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = JsonlStore::new(dir.path());
+        let (a, b) = (ConversationId("a".into()), ConversationId("b".into()));
+        store.acquire(&a).unwrap();
+        let fence_b = store.acquire(&b).unwrap();
+
+        // As if an append to `a` were stuck in a slow fsync.
+        let writer_a = Arc::clone(&store.slots().get(&a).unwrap().writer);
+        let held = lock(&writer_a);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let (store, b) = (&store, &b);
+            s.spawn(move || {
+                let seq = store.append(b, ev(0), fence_b).map_err(|e| e.to_string());
+                tx.send(seq).unwrap();
+            });
+            let got = rx.recv_timeout(Duration::from_secs(10));
+            drop(held);
+            assert_eq!(got.expect("the append to b waited for a").unwrap(), 1);
+        });
     }
 }
