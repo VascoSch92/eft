@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "model.response",
+  "description": "A finished model response.",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "model.response" },
+    "body": {
+      "type": "object",
+      "required": ["model", "response", "tokens"],
+      "properties": {
+        "model": { "type": "string" },
+        "response": { "$ref": "envelope.json#/$defs/blob" },
+        "tokens": {
+          "type": "object",
+          "required": ["in", "out"],
+          "properties": {
+            "in": { "type": "integer", "minimum": 0 },
+            "out": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    }
+  }
+}

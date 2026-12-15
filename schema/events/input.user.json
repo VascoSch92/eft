@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "input.user",
+  "description": "A message from you.",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "input.user" },
+    "body": {
+      "type": "object",
+      "required": ["message"],
+      "properties": { "message": { "$ref": "envelope.json#/$defs/blob" } }
+    }
+  }
+}

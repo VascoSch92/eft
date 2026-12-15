@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "call.vote",
+  "description": "One policy's vote on a call. failed is written by the kernel and counts as deny (A2).",
+  "$ref": "envelope.json",
+  "required": ["kind", "call", "body"],
+  "properties": {
+    "kind": { "const": "call.vote" },
+    "body": {
+      "type": "object",
+      "required": ["vote"],
+      "properties": {
+        "vote": { "enum": ["deny", "ask", "allow", "abstain", "failed"] },
+        "reason": { "type": "string" }
+      }
+    }
+  }
+}

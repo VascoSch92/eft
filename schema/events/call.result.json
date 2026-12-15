@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "call.result",
+  "description": "A call's final state and its output.",
+  "$ref": "envelope.json",
+  "required": ["kind", "call", "body"],
+  "properties": {
+    "kind": { "const": "call.result" },
+    "body": {
+      "type": "object",
+      "required": ["state", "output", "retention"],
+      "properties": {
+        "state": { "$ref": "envelope.json#/$defs/callState" },
+        "output": { "$ref": "envelope.json#/$defs/blob" },
+        "retention": { "enum": ["pinned", "refetchable", "summarizable", "ephemeral"] }
+      }
+    }
+  }
+}

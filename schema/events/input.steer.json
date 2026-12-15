@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "input.steer",
+  "description": "A steer, landing at the next step boundary (L5).",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "input.steer" },
+    "body": {
+      "type": "object",
+      "required": ["message"],
+      "properties": { "message": { "$ref": "envelope.json#/$defs/blob" } }
+    }
+  }
+}
