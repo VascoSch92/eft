@@ -45,20 +45,25 @@ struct Kernel {
     policies: Vec<Vec<Vote>>,
 }
 
-fn policy_votes(ps: &[Plugin], r: Req) -> impl Iterator<Item = Vote> + '_ {
+fn policy_votes(ps: &[Plugin], r: Req) -> Vec<Vote> {
     ps.iter()
         .filter(|p| p.kind == Kind::Policy)
-        .map(move |p| p.votes[r])
+        .map(|p| p.votes[r])
+        .collect()
+}
+
+fn kernel_votes(k: &Kernel, r: Req) -> Vec<Vote> {
+    k.policies.iter().map(|p| p[r]).collect()
 }
 
 fn kernel_verdict(k: &Kernel, r: Req) -> Decision {
-    decide(k.base[r], k.policies.iter().map(|p| p[r]))
+    decide(k.base[r], &kernel_votes(k, r))
 }
 
 fn verdict(k: &Kernel, ps: &[Plugin], r: Req) -> Decision {
     decide(
         k.base[r],
-        k.policies.iter().map(|p| p[r]).chain(policy_votes(ps, r)),
+        &[kernel_votes(k, r), policy_votes(ps, r)].concat(),
     )
 }
 
@@ -203,7 +208,7 @@ fn no_base_decision_widens() {
         asks: vec![0],
     }];
     let human = [false; REQUESTS];
-    let no_base = |r: Req| decide(Decision::Allow, policy_votes(&ps, r));
+    let no_base = |r: Req| decide(Decision::Allow, &policy_votes(&ps, r));
 
     assert!(executed(&k, &ps, &human).is_empty());
     let runs: Vec<Req> = requests(&ps)

@@ -24,10 +24,10 @@ pub fn counts_as(vote: Vote) -> Decision {
 ///
 /// The base is always an operand, so the verdict is never above it, and with
 /// no votes it is the base, not allow.
-pub fn decide(base: Decision, votes: impl IntoIterator<Item = Vote>) -> Decision {
+pub fn decide(base: Decision, votes: &[Vote]) -> Decision {
     votes
-        .into_iter()
-        .fold(base, |verdict, vote| meet(verdict, counts_as(vote)))
+        .iter()
+        .fold(base, |verdict, &vote| meet(verdict, counts_as(vote)))
 }
 
 /// Whether a call with this verdict runs: allow runs, ask runs only on a
@@ -94,7 +94,7 @@ mod proofs {
     fn the_base_and_every_vote_bound_the_verdict() {
         let base = any_decision();
         let (votes, n) = any_votes();
-        let verdict = decide(base, votes[..n].iter().copied());
+        let verdict = decide(base, &votes[..n]);
         assert!(verdict <= base);
         for vote in &votes[..n] {
             assert!(verdict <= counts_as(*vote));
@@ -111,8 +111,8 @@ mod proofs {
         let base = any_decision();
         let (votes, n) = any_votes();
         let kernel = kani::any_where(|k: &usize| *k <= n);
-        let kernel_verdict = decide(base, votes[..kernel].iter().copied());
-        let verdict = decide(base, votes[..n].iter().copied());
+        let kernel_verdict = decide(base, &votes[..kernel]);
+        let verdict = decide(base, &votes[..n]);
         assert!(verdict <= kernel_verdict);
     }
 
