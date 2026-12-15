@@ -1,0 +1,65 @@
+package harness:api@0.1.0;
+
+/// Types shared by every plugin world.
+interface types {
+  /// Gapless event number in the conversation log (O2).
+  type seqno = u64;
+  type call-id = string;
+  type cand-id = string;
+  type commit = string;
+  /// A typed resource key: "file:/abs/a.py", "dir:/abs/src/", "workspace:*",
+  /// "host:api.example.com", "branch:main". A host key in `reads` means network access.
+  type key = string;
+
+  enum decision { deny, ask, allow }
+  enum risk { read-only, reversible, destructive }
+  enum retention { pinned, refetchable, summarizable, ephemeral }
+
+  /// DECLARE: what one call would read and write, and how risky it is.
+  record claims {
+    reads: list<key>,
+    writes: list<key>,
+    risk: risk,
+  }
+
+  /// A policy's vote. A trap, timeout or malformed vote is recorded by the
+  /// kernel as `failed`, which counts as deny (A2). Plugins can't express "failed".
+  variant vote {
+    cast(tuple<decision, string>),
+    abstain,
+  }
+
+  /// One log event. `body` is JSON whose schema is versioned and only grows.
+  record event {
+    seq: seqno,
+    at-ms: u64,
+    kind: string,
+    call: option<call-id>,
+    body: string,
+  }
+
+  /// An event a Source wants appended; the kernel assigns seq and time.
+  record event-draft {
+    kind: string,
+    body: string,
+  }
+
+  /// A proposed tool call, after its tool declared its claims.
+  record proposal {
+    call: call-id,
+    tool: string,
+    args: string,
+    claims: claims,
+  }
+
+  /// Minted by the kernel after the gate allows one call. Valid for that call
+  /// and its claims only; the gateway checks it on every effect.
+  resource grant;
+}
+
+/// Read-only window on the log (I1). Every plugin that reads history imports this.
+interface log-read {
+  use types.{seqno, event};
+  head: func() -> seqno;
+  read: func(start: seqno, limit: u32) -> list<event>;
+}

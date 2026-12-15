@@ -2,7 +2,7 @@
 # workspace, outside the native one at the repository root.
 [workspace]
 resolver = "3"
-members = ["hello"]
+members = ["bindings-check", "hello"]
 
 [workspace.package]
 version = "0.1.0"
