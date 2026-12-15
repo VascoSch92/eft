@@ -116,8 +116,8 @@ impl From<By> for ByRepr {
     }
 }
 
-/// The outcome of a meet over votes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The outcome of a meet over votes, ordered deny < ask < allow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Decision {
     Deny,
