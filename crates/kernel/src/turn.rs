@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 
 use types::{
     BlobRef, Body, CallDeclared, CallId, CallProposed, CallResult, CallState, CallStateChange,
-    Claims, Decision, Retention, Seq, Vote,
+    Claims, ConversationId, Decision, Retention, Seq, Vote,
 };
 
 use crate::call::{Ev, Reply, State, next};
@@ -72,7 +72,7 @@ pub enum Input {
     Stop,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Action {
     /// Append this event. The loop appends them in order and confirms each
     /// with `Durable`, in the same order.
@@ -90,8 +90,9 @@ pub enum Action {
 /// kernel makes one, once per call, when its Granted event is durable. It
 /// can't be copied, and it dies when its call is final: check
 /// [`Turn::live`] as well as the claims before every effect.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Grant {
+    turn: TurnId,
     call: CallId,
     claims: Claims,
 }
@@ -116,11 +117,8 @@ impl Grant {
     }
 }
 
-/// Whether a grant lets a call act: it is that call's grant, and the call
-/// is running.
-fn acts(own_grant: bool, state: Option<State>) -> bool {
-    own_grant && state == Some(State::Enforcing)
-}
+/// A turn: its conversation, and the seq of the event that started it.
+type TurnId = (ConversationId, Seq);
 
 /// Why `on` refused an input. Nothing changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,6 +151,7 @@ struct Call {
 
 /// One turn's calls.
 pub struct Turn {
+    id: TurnId,
     limits: Limits,
     now_ms: u64,
     calls: Vec<Call>,
@@ -164,9 +163,11 @@ pub struct Turn {
 }
 
 impl Turn {
-    /// A turn starting at `now_ms`, milliseconds since 1970.
-    pub fn new(limits: Limits, now_ms: u64) -> Turn {
+    /// The turn of `conversation` that the event at `start` began, at
+    /// `now_ms` milliseconds since 1970. Its grants work only in it.
+    pub fn new(conversation: ConversationId, start: Seq, limits: Limits, now_ms: u64) -> Turn {
         Turn {
+            id: (conversation, start),
             limits,
             now_ms,
             calls: Vec::new(),
@@ -176,10 +177,10 @@ impl Turn {
         }
     }
 
-    /// Whether `grant` lets `call` act now: it is `call`'s grant, and the
-    /// call is running. False once the call is final.
+    /// Whether `grant` lets `call` act now: this turn made it for `call`,
+    /// and the call is running. False once the call is final.
     pub fn live(&self, call: &CallId, grant: &Grant) -> bool {
-        acts(&grant.call == call, self.state(call))
+        grant.turn == self.id && &grant.call == call && self.state(call) == Some(State::Enforcing)
     }
 
     /// The state of a call, if the turn has it.
@@ -272,6 +273,7 @@ impl Turn {
                     self.record(&mut out, i, None, None, None);
                     let c = &self.calls[i];
                     out.push(Action::Run(Grant {
+                        turn: self.id.clone(),
                         call: c.id.clone(),
                         claims: c.claims.clone(),
                     }));
@@ -444,25 +446,45 @@ fn rfc3339(ms: u64) -> String {
 #[cfg(kani)]
 mod proofs {
     use super::*;
-    use crate::call::proofs::{any_ev, any_state};
+    use crate::call::proofs::any_state;
 
-    /// A grant never lets another call act, and never acts for its own
-    /// call outside Enforcing; once the call is final, whatever comes next,
-    /// the grant is dead.
+    fn any_call(id: &str) -> Call {
+        Call {
+            id: CallId(id.into()),
+            tool: String::new(),
+            args: BlobRef {
+                blob: types::Digest(String::new()),
+                size: 0,
+            },
+            claims: undeclared(),
+            state: any_state(),
+            owes_finish: false,
+        }
+    }
+
+    /// In a turn with two calls in any states, a grant made by this turn
+    /// or another, for either call, lets a call act only if this turn made
+    /// it for that call and the call is Enforcing. Final states never
+    /// change (`final_states_are_absorbing`), so a grant is dead once its
+    /// call is final.
     #[kani::proof]
     #[kani::unwind(4)]
-    fn a_grant_acts_only_for_its_call_while_it_runs() {
-        let own = kani::any();
-        let start = any_state();
-        let mut s = start;
-        for _ in 0..3 {
-            if let Some(t) = next(s, any_ev()) {
-                s = t;
+    fn a_grant_acts_only_in_its_turn_for_its_call_while_it_runs() {
+        let limits = Limits {
+            base: Decision::Allow,
+            ask_ms: 0,
+        };
+        let mut t = Turn::new(ConversationId("c".into()), 1, limits, 0);
+        t.calls = vec![any_call("a"), any_call("b")];
+        let g = Grant {
+            turn: (ConversationId("c".into()), if kani::any() { 1 } else { 2 }),
+            call: CallId(if kani::any() { "a" } else { "b" }.into()),
+            claims: undeclared(),
+        };
+        for c in &t.calls {
+            if t.live(&c.id, &g) {
+                assert!(g.turn.1 == 1 && g.call == c.id && c.state == State::Enforcing);
             }
-        }
-        assert!(!acts(own, None));
-        if acts(own, Some(s)) {
-            assert!(own && s == State::Enforcing && !start.is_final());
         }
     }
 }
@@ -472,39 +494,51 @@ mod tests {
     use super::*;
     use types::Risk;
 
-    /// Keys, and which of them each one covers, written out by hand.
-    const KEYS: [&str; 6] = [
+    /// Keys, and which of them each one covers, written out by hand: a
+    /// directory covers what is at or below it, the root covers the
+    /// workspace, hosts match without case or a trailing dot, `*` covers
+    /// nothing and is covered by nothing.
+    const KEYS: [&str; 9] = [
         "workspace:*",
         "dir:/a",
         "file:/a/x",
         "file:/b",
         "host:example.com",
         "*",
+        "dir:/",
+        "dir:/a/b",
+        "host:Example.com.",
     ];
-    const COVERS: [[bool; 6]; 6] = [
-        [true, true, true, true, false, false],
-        [false, true, true, false, false, false],
-        [false, false, true, false, false, false],
-        [false, false, false, true, false, false],
-        [false, false, false, false, true, false],
-        [false, false, false, false, false, false],
+    const COVERS: [[bool; 9]; 9] = [
+        [true, true, true, true, false, false, true, true, false],
+        [false, true, true, false, false, false, false, true, false],
+        [false, false, true, false, false, false, false, false, false],
+        [false, false, false, true, false, false, false, false, false],
+        [false, false, false, false, true, false, false, false, true],
+        [
+            false, false, false, false, false, false, false, false, false,
+        ],
+        [true, true, true, true, false, false, true, true, false],
+        [false, false, false, false, false, false, false, true, false],
+        [false, false, false, false, true, false, false, false, true],
     ];
 
-    /// For every read set, write set and key of the table: an effect is
-    /// allowed exactly when a claim of the right kind covers its key, a
-    /// read by a read or write claim, a write by a write claim.
+    /// For every read set and write set of the table's keys, and every key:
+    /// an effect is allowed exactly when a claim of the right kind covers
+    /// its key, a read by a read or write claim, a write by a write claim.
     #[test]
     fn a_grant_allows_exactly_what_its_claims_cover() {
-        let subset = |m: u8| -> Vec<String> {
-            (0..6)
+        let subset = |m: u16| -> Vec<String> {
+            (0..9)
                 .filter(|i| m & (1 << i) != 0)
                 .map(|i| KEYS[i].into())
                 .collect()
         };
-        let any_covers = |m: u8, k: usize| (0..6).any(|g| m & (1 << g) != 0 && COVERS[g][k]);
-        for reads in 0..64u8 {
-            for writes in 0..64u8 {
+        let any_covers = |m: u16, k: usize| (0..9).any(|g| m & (1 << g) != 0 && COVERS[g][k]);
+        for reads in 0..512u16 {
+            for writes in 0..512u16 {
                 let g = Grant {
+                    turn: (ConversationId(String::new()), 0),
                     call: CallId(String::new()),
                     claims: Claims {
                         reads: subset(reads),
@@ -514,11 +548,11 @@ mod tests {
                 };
                 for (k, key) in KEYS.iter().enumerate() {
                     let read = any_covers(reads, k) || any_covers(writes, k);
-                    assert_eq!(g.allows_read(key), read, "{reads:06b} {writes:06b} {key}");
+                    assert_eq!(g.allows_read(key), read, "{reads:09b} {writes:09b} {key}");
                     assert_eq!(
                         g.allows_write(key),
                         any_covers(writes, k),
-                        "{writes:06b} {key}"
+                        "{writes:09b} {key}"
                     );
                 }
             }

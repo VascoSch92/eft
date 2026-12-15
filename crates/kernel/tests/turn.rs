@@ -5,7 +5,10 @@ use std::collections::{HashMap, HashSet};
 
 use kernel::{Action, Answer, Grant, Input, Limits, Proposal, Rejected, State, ToolOutput, Turn};
 use proptest::prelude::*;
-use types::{BlobRef, Body, CallId, CallState, Claims, Decision, Digest, Retention, Risk, Vote};
+use types::{
+    BlobRef, Body, CallId, CallState, Claims, ConversationId, Decision, Digest, Retention, Risk,
+    Vote,
+};
 
 fn blob(n: u64) -> BlobRef {
     BlobRef {
@@ -92,8 +95,14 @@ struct Loop {
 
 impl Loop {
     fn new(base: Decision, ask_ms: u64, proposals: Vec<Proposal>) -> Loop {
+        Loop::starting_at(0, base, ask_ms, proposals)
+    }
+
+    /// The turn that the event at `start` began.
+    fn starting_at(start: u64, base: Decision, ask_ms: u64, proposals: Vec<Proposal>) -> Loop {
+        let conversation = ConversationId("conv".into());
         let mut l = Loop {
-            turn: Turn::new(Limits { base, ask_ms }, START),
+            turn: Turn::new(conversation, start, Limits { base, ask_ms }, START),
             calls: proposals.len(),
             now: START,
             ask_ms,
@@ -309,14 +318,13 @@ impl Loop {
             self.feed(Input::Durable(self.durable as u64)).unwrap();
         }
         assert_eq!(
-            self.turn.on(Input::Durable(self.durable as u64 + 1)).err(),
-            Some(Rejected::NothingToConfirm)
+            self.turn.on(Input::Durable(self.durable as u64 + 1)),
+            Err(Rejected::NothingToConfirm)
         );
         assert_eq!(
             self.turn
-                .on(Input::Propose(vec![proposal(self.calls, true)]))
-                .err(),
-            Some(Rejected::Stopped)
+                .on(Input::Propose(vec![proposal(self.calls, true)])),
+            Err(Rejected::Stopped)
         );
         for i in 0..self.calls {
             let c = id(i);
@@ -505,8 +513,8 @@ fn stop_ends_the_turn() {
     );
     l.feed(Input::Stop).unwrap();
     assert_eq!(
-        l.turn.on(Input::Propose(vec![proposal(2, true)])).err(),
-        Some(Rejected::Stopped)
+        l.turn.on(Input::Propose(vec![proposal(2, true)])),
+        Err(Rejected::Stopped)
     );
     assert!(matches!(
         l.turn.on(Input::Finished(id(1), Ok(output()))),
@@ -534,10 +542,7 @@ fn an_answer_at_the_deadline_is_too_late() {
 fn a_stale_seq_is_rejected() {
     let mut l = Loop::new(Decision::Allow, 10, vec![proposal(0, true)]);
     run(&mut l, Input::Durable(5));
-    assert_eq!(
-        l.turn.on(Input::Durable(5)).err(),
-        Some(Rejected::StaleSeq(5))
-    );
+    assert_eq!(l.turn.on(Input::Durable(5)), Err(Rejected::StaleSeq(5)));
 }
 
 /// The run of `call`'s grant: vote allow and confirm every append.
@@ -569,14 +574,26 @@ fn a_grant_covers_its_call_its_claims_and_only_while_it_runs() {
         !g.allows_write("file:/a"),
         "a read claim doesn't cover a write"
     );
-    assert!(!l.turn.live(&id(1), &g), "another call's grant");
     l.feed(Input::Finished(id(0), Ok(output()))).unwrap();
     assert!(!l.turn.live(&id(0), &g), "after the call ended");
 
-    let g = grant(&mut l, 1);
-    assert!(l.turn.live(&id(1), &g));
+    let g1 = grant(&mut l, 1);
+    assert!(l.turn.live(&id(1), &g1));
+    assert!(!l.turn.live(&id(1), &g), "another call's grant");
     l.feed(Input::Stop).unwrap();
-    assert!(!l.turn.live(&id(1), &g), "after the call was stopped");
+    assert!(!l.turn.live(&id(1), &g1), "after the call was stopped");
+}
+
+/// A grant works only in the turn that made it, even for a call with the
+/// same id.
+#[test]
+fn a_grant_from_another_turn_is_refused() {
+    let mut earlier = Loop::starting_at(3, Decision::Allow, 10, vec![proposal(0, true)]);
+    let mut now = Loop::starting_at(9, Decision::Allow, 10, vec![proposal(0, true)]);
+    let old = grant(&mut earlier, 0);
+    let g = grant(&mut now, 0);
+    assert!(now.turn.live(&id(0), &g));
+    assert!(!now.turn.live(&id(0), &old));
 }
 
 /// A call that declared nothing may touch nothing: its grant covers no key.
