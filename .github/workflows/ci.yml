@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  WASM_TOOLS_VERSION: 1.264.0
+
+jobs:
+  native:
+    name: fmt, clippy, test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install && rustc --version
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: cargo test
+        run: cargo test --workspace --locked
+
+  plugins:
+    name: plugins (wasm32 + component)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: plugins
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install && rustc --version
+      - name: Install wasm-tools
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: wasm-tools@${{ env.WASM_TOOLS_VERSION }}
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy --target wasm32-unknown-unknown --locked -- -D warnings
+      - name: Build for wasm32-unknown-unknown
+        run: cargo build --release --target wasm32-unknown-unknown --locked
+      - name: Wrap as components and validate
+        run: |
+          mkdir -p target/components
+          for core in target/wasm32-unknown-unknown/release/*.wasm; do
+            out="target/components/$(basename "$core")"
+            wasm-tools component new "$core" -o "$out"
+            wasm-tools validate "$out"
+            wasm-tools component wit "$out"
+          done

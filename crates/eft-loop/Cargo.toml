@@ -1,0 +1,9 @@
+[package]
+name = "eft-loop"
+description = "The phases, the built-in driver, and runtime checks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]

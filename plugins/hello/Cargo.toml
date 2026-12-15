@@ -1,0 +1,13 @@
+[package]
+name = "hello"
+description = "Hello-world plugin: a minimal WebAssembly component."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64.1"
