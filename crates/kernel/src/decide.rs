@@ -64,7 +64,7 @@ mod proofs {
     }
 
     fn any_votes() -> ([Vote; MAX_VOTES], usize) {
-        let votes = [any_vote(), any_vote(), any_vote(), any_vote()];
+        let votes = core::array::from_fn(|_| any_vote());
         (votes, kani::any_where(|n: &usize| *n <= MAX_VOTES))
     }
 
@@ -80,18 +80,21 @@ mod proofs {
         }
     }
 
+    /// A cast vote counts as itself, failed as deny and abstain as the top.
     #[kani::proof]
-    fn failed_is_deny_and_abstain_is_top() {
+    fn how_each_vote_counts() {
+        assert_eq!(counts_as(Vote::Deny), Decision::Deny);
+        assert_eq!(counts_as(Vote::Ask), Decision::Ask);
+        assert_eq!(counts_as(Vote::Allow), Decision::Allow);
         assert_eq!(counts_as(Vote::Failed), Decision::Deny);
         assert_eq!(counts_as(Vote::Abstain), Decision::Allow);
-        let d = any_decision();
-        assert_eq!(meet(d, counts_as(Vote::Abstain)), d);
     }
 
-    /// The base and every vote are operands of the verdict.
+    /// The verdict is the meet of the base and every vote: below each of
+    /// them, and equal to one of them.
     #[kani::proof]
     #[kani::unwind(5)]
-    fn the_base_and_every_vote_bound_the_verdict() {
+    fn the_verdict_is_the_meet_of_the_base_and_every_vote() {
         let base = any_decision();
         let (votes, n) = any_votes();
         let verdict = decide(base, &votes[..n]);
@@ -99,9 +102,7 @@ mod proofs {
         for vote in &votes[..n] {
             assert!(verdict <= counts_as(*vote));
         }
-        if n == 0 {
-            assert_eq!(verdict, base);
-        }
+        assert!(verdict == base || votes[..n].iter().any(|v| counts_as(*v) == verdict));
     }
 
     /// Votes added after the kernel's own never raise the kernel's verdict.
@@ -116,12 +117,12 @@ mod proofs {
         assert!(verdict <= kernel_verdict);
     }
 
+    /// Allow runs, ask runs only on a yes, deny never runs (A6).
     #[kani::proof]
     fn a_human_answer_only_matters_on_ask() {
-        let verdict = any_decision();
-        if admits(verdict, true) != admits(verdict, false) {
-            assert_eq!(verdict, Decision::Ask);
-        }
-        assert!(!admits(Decision::Deny, kani::any()));
+        let yes: bool = kani::any();
+        assert!(admits(Decision::Allow, yes));
+        assert_eq!(admits(Decision::Ask, yes), yes);
+        assert!(!admits(Decision::Deny, yes));
     }
 }

@@ -235,6 +235,7 @@ fn fail_open_breaks_kernel_policy() {
         meet(Decision::Allow, fail_open(Vote::Failed)),
         false
     ));
+    assert!(!admits(decide(Decision::Allow, &[Vote::Failed]), false));
 }
 
 /// P4: a hook that rewrites the request after the verdict runs an effect the
