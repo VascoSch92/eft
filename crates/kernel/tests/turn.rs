@@ -3,9 +3,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use kernel::{Action, Answer, Input, Limits, Proposal, Rejected, State, ToolOutput, Turn};
+use kernel::{Action, Answer, Grant, Input, Limits, Proposal, Rejected, State, ToolOutput, Turn};
 use proptest::prelude::*;
-use types::{BlobRef, Body, CallId, CallState, Claims, Decision, Digest, Retention, Risk, Vote};
+use types::{
+    BlobRef, Body, CallId, CallState, Claims, ConversationId, Decision, Digest, Retention, Risk,
+    Vote,
+};
 
 fn blob(n: u64) -> BlobRef {
     BlobRef {
@@ -85,13 +88,21 @@ struct Loop {
     running: Vec<CallId>,
     /// Calls sent `Run` whose `Finished` the gateway still owes.
     owed: HashSet<CallId>,
+    /// Every grant the kernel made, kept after its call ends.
+    grants: Vec<Grant>,
     deadline: HashMap<CallId, u64>,
 }
 
 impl Loop {
     fn new(base: Decision, ask_ms: u64, proposals: Vec<Proposal>) -> Loop {
+        Loop::starting_at(0, base, ask_ms, proposals)
+    }
+
+    /// The turn that the event at `start` began.
+    fn starting_at(start: u64, base: Decision, ask_ms: u64, proposals: Vec<Proposal>) -> Loop {
+        let conversation = ConversationId("conv".into());
         let mut l = Loop {
-            turn: Turn::new(Limits { base, ask_ms }, START),
+            turn: Turn::new(conversation, start, Limits { base, ask_ms }, START),
             calls: proposals.len(),
             now: START,
             ask_ms,
@@ -101,6 +112,7 @@ impl Loop {
             asking: Vec::new(),
             running: Vec::new(),
             owed: HashSet::new(),
+            grants: Vec::new(),
             deadline: HashMap::new(),
         };
         l.feed(Input::Propose(proposals)).unwrap();
@@ -160,6 +172,21 @@ impl Loop {
                     assert_eq!(Some(g.claims()), declared, "granted other claims");
                     self.owed.insert(g.call().clone());
                     self.running.push(g.call().clone());
+                    self.grants.push(g);
+                }
+            }
+        }
+        // A grant acts only for its own call, and never after the call's
+        // final event.
+        for g in &self.grants {
+            for j in 0..self.calls {
+                if self.turn.live(&id(j), g) {
+                    assert_eq!(&id(j), g.call(), "a grant acts for another call");
+                    let ended = self
+                        .log
+                        .iter()
+                        .any(|(c, b)| c == g.call() && final_event(b));
+                    assert!(!ended, "a grant acts after its call ended");
                 }
             }
         }
@@ -516,4 +543,65 @@ fn a_stale_seq_is_rejected() {
     let mut l = Loop::new(Decision::Allow, 10, vec![proposal(0, true)]);
     run(&mut l, Input::Durable(5));
     assert_eq!(l.turn.on(Input::Durable(5)), Err(Rejected::StaleSeq(5)));
+}
+
+/// The run of `call`'s grant: vote allow and confirm every append.
+fn grant(l: &mut Loop, call: usize) -> Grant {
+    l.feed(Input::Voted(id(call), vec![Vote::Allow])).unwrap();
+    while l.durable < l.log.len() {
+        l.durable += 1;
+        l.feed(Input::Durable(l.durable as u64)).unwrap();
+    }
+    let g = l.grants.pop().unwrap();
+    assert_eq!(g.call(), &id(call));
+    g
+}
+
+/// An effect outside the claims, on another call's grant, or after the
+/// call ended is refused.
+#[test]
+fn a_grant_covers_its_call_its_claims_and_only_while_it_runs() {
+    let mut l = Loop::new(
+        Decision::Allow,
+        10,
+        vec![proposal(0, true), proposal(1, true)],
+    );
+    let g = grant(&mut l, 0);
+    assert!(l.turn.live(&id(0), &g));
+    assert!(g.allows_read("file:/a"));
+    assert!(!g.allows_read("file:/b"), "outside the claims");
+    assert!(
+        !g.allows_write("file:/a"),
+        "a read claim doesn't cover a write"
+    );
+    l.feed(Input::Finished(id(0), Ok(output()))).unwrap();
+    assert!(!l.turn.live(&id(0), &g), "after the call ended");
+
+    let g1 = grant(&mut l, 1);
+    assert!(l.turn.live(&id(1), &g1));
+    assert!(!l.turn.live(&id(1), &g), "another call's grant");
+    l.feed(Input::Stop).unwrap();
+    assert!(!l.turn.live(&id(1), &g1), "after the call was stopped");
+}
+
+/// A grant works only in the turn that made it, even for a call with the
+/// same id.
+#[test]
+fn a_grant_from_another_turn_is_refused() {
+    let mut earlier = Loop::starting_at(3, Decision::Allow, 10, vec![proposal(0, true)]);
+    let mut now = Loop::starting_at(9, Decision::Allow, 10, vec![proposal(0, true)]);
+    let old = grant(&mut earlier, 0);
+    let g = grant(&mut now, 0);
+    assert!(now.turn.live(&id(0), &g));
+    assert!(!now.turn.live(&id(0), &old));
+}
+
+/// A call that declared nothing may touch nothing: its grant covers no key.
+#[test]
+fn an_undeclared_call_gets_a_grant_that_covers_nothing() {
+    let mut l = Loop::new(Decision::Allow, 10, vec![proposal(0, false)]);
+    let g = grant(&mut l, 0);
+    for key in ["*", "workspace:*", "file:/a", "dir:/", "host:example.com"] {
+        assert!(!g.allows_read(key) && !g.allows_write(key), "{key}");
+    }
 }

@@ -94,7 +94,7 @@ pub fn next(state: State, ev: Ev) -> Option<State> {
 }
 
 #[cfg(kani)]
-mod proofs {
+pub(crate) mod proofs {
     use super::*;
 
     fn any_decision() -> Decision {
@@ -105,7 +105,7 @@ mod proofs {
         }
     }
 
-    fn any_state() -> State {
+    pub(crate) fn any_state() -> State {
         use State::*;
         match kani::any::<u8>() % 11 {
             0 => Proposed,
@@ -132,7 +132,7 @@ mod proofs {
         }
     }
 
-    fn any_ev() -> Ev {
+    pub(crate) fn any_ev() -> Ev {
         match kani::any::<u8>() % 9 {
             0 => Ev::Declare,
             1 => Ev::Schedule,
