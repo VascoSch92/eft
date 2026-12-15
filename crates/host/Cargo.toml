@@ -7,4 +7,14 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+kernel = { path = "../kernel" }
+log = { path = "../log" }
+serde_json = "1.0.157"
+types = { path = "../types" }
 wasmtime = "51.0.1"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+wat = "1.264.0"
+wit-component = "0.263.0"
+wit-parser = "0.263.0"
