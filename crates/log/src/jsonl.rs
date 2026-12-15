@@ -29,9 +29,9 @@ pub fn default_root() -> Option<PathBuf> {
 
 /// The local [`LogStore`]: one directory of JSONL segments per conversation.
 ///
-/// A writer first takes the lease with [`JsonlStore::acquire`]. The lease is
+/// A writer first takes the lease with [`LogStore::acquire`]. The lease is
 /// an OS lock on the conversation's `lease` file, held until
-/// [`JsonlStore::release`] or until the store is dropped or the process
+/// [`LogStore::release`] or until the store is dropped or the process
 /// dies. Each lease writes a larger token to that file; the token is the
 /// [`Fence`].
 pub struct JsonlStore {
@@ -117,66 +117,6 @@ impl JsonlStore {
 
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    /// Take the lease on a conversation and get its fence.
-    ///
-    /// Recovers the log first: an incomplete last line, never acknowledged,
-    /// is cut off, and missing or stale `.idx` files are rebuilt. Fails with
-    /// [`Error::Leased`] while any store, in this process or another, holds
-    /// the lease.
-    pub fn acquire(&self, conversation: &ConversationId) -> Result<Fence> {
-        let dir = self.conversation_dir(conversation)?;
-        let mut writers = self.writers();
-        if writers.contains_key(conversation) {
-            return Err(Error::Leased);
-        }
-        let log_dir = dir.join("log");
-        fs::create_dir_all(&log_dir)?;
-        sync_dir(&log_dir)?;
-        sync_dir(&dir)?;
-        sync_dir(&self.root.join("conversations"))?;
-
-        let mut lease = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("lease"))?;
-        match lease.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(Error::Leased),
-            Err(TryLockError::Error(e)) => return Err(e.into()),
-        }
-        let mut text = String::new();
-        lease.read_to_string(&mut text)?;
-        let last: u64 = match text.trim() {
-            "" => 0,
-            t => t
-                .parse()
-                .map_err(|_| Error::Corrupt(format!("lease token `{t}`")))?,
-        };
-        let fence = Fence(last + 1);
-        lease.set_len(0)?;
-        lease.seek(SeekFrom::Start(0))?;
-        lease.write_all(format!("{}\n", fence.0).as_bytes())?;
-        lease.sync_all()?;
-
-        let writer = recover(lease, fence, dir, &log_dir)?;
-        writers.insert(conversation.clone(), writer);
-        Ok(fence)
-    }
-
-    /// Give up the lease. Appends with `fence` fail from now on.
-    pub fn release(&self, conversation: &ConversationId, fence: Fence) -> Result<()> {
-        let mut writers = self.writers();
-        match writers.get(conversation) {
-            Some(w) if w.fence == fence => {
-                writers.remove(conversation);
-                Ok(())
-            }
-            _ => Err(Error::StaleFence),
-        }
     }
 
     /// Re-hash the chain and check every seq, from the first line to the head file.
@@ -305,6 +245,65 @@ impl JsonlStore {
 }
 
 impl LogStore for JsonlStore {
+    /// Takes the lease: an OS lock on the conversation's `lease` file.
+    ///
+    /// Recovers the log first: an incomplete last line, never acknowledged,
+    /// is cut off, and missing or stale `.idx` files are rebuilt. Fails with
+    /// [`Error::Leased`] while any store, in this process or another, holds
+    /// the lease.
+    fn acquire(&self, conversation: &ConversationId) -> Result<Fence> {
+        let dir = self.conversation_dir(conversation)?;
+        let mut writers = self.writers();
+        if writers.contains_key(conversation) {
+            return Err(Error::Leased);
+        }
+        let log_dir = dir.join("log");
+        fs::create_dir_all(&log_dir)?;
+        sync_dir(&log_dir)?;
+        sync_dir(&dir)?;
+        sync_dir(&self.root.join("conversations"))?;
+
+        let mut lease = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("lease"))?;
+        match lease.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(Error::Leased),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let mut text = String::new();
+        lease.read_to_string(&mut text)?;
+        let last: u64 = match text.trim() {
+            "" => 0,
+            t => t
+                .parse()
+                .map_err(|_| Error::Corrupt(format!("lease token `{t}`")))?,
+        };
+        let fence = Fence(last + 1);
+        lease.set_len(0)?;
+        lease.seek(SeekFrom::Start(0))?;
+        lease.write_all(format!("{}\n", fence.0).as_bytes())?;
+        lease.sync_all()?;
+
+        let writer = recover(lease, fence, dir, &log_dir)?;
+        writers.insert(conversation.clone(), writer);
+        Ok(fence)
+    }
+
+    fn release(&self, conversation: &ConversationId, fence: Fence) -> Result<()> {
+        let mut writers = self.writers();
+        match writers.get(conversation) {
+            Some(w) if w.fence == fence => {
+                writers.remove(conversation);
+                Ok(())
+            }
+            _ => Err(Error::StaleFence),
+        }
+    }
+
     fn append(&self, conversation: &ConversationId, ev: EventDraft, fence: Fence) -> Result<Seq> {
         let mut writers = self.writers();
         let w = match writers.get_mut(conversation) {

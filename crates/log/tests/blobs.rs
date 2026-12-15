@@ -61,8 +61,14 @@ fn the_same_payload_is_stored_once() {
     let b = blobs.put(b"world").unwrap();
     assert_ne!(a.blob, b.blob);
     assert_eq!(files(&dir.path().join("blobs")).len(), 2);
-    assert_eq!(blobs.get(&a.blob).unwrap().as_deref(), Some(&b"hello"[..]));
-    assert_eq!(blobs.get(&b.blob).unwrap().as_deref(), Some(&b"world"[..]));
+    assert_eq!(
+        blobs.get(&a.blob).unwrap(),
+        Content::Present(b"hello".to_vec())
+    );
+    assert_eq!(
+        blobs.get(&b.blob).unwrap(),
+        Content::Present(b"world".to_vec())
+    );
 }
 
 #[test]
@@ -70,7 +76,7 @@ fn an_unknown_blob_is_gone_and_a_malformed_digest_is_an_error() {
     let dir = TempDir::new().unwrap();
     let blobs = LocalBlobStore::new(dir.path());
     let unknown = Digest(format!("sha256:{}", "a".repeat(64)));
-    assert_eq!(blobs.get(&unknown).unwrap(), None);
+    assert_eq!(blobs.get(&unknown).unwrap(), Content::Missing);
     for bad in ["sha256:abc", "md5:00", "sha256:../../../../etc/passwd"] {
         assert!(matches!(
             blobs.get(&Digest(bad.into())),
@@ -124,7 +130,12 @@ fn a_redacted_conversation_verifies_and_replay_reports_what_is_gone() {
     assert_eq!(seq, 5);
     fs::remove_file(blobs.path(&lost.blob).unwrap()).unwrap();
 
-    assert_eq!(blobs.get(&secret.blob).unwrap(), None);
+    assert_eq!(
+        blobs.get(&secret.blob).unwrap(),
+        Content::Redacted {
+            reason: "leaked a key".into()
+        }
+    );
     let last = log.read(&conv(), 5, 1).unwrap().remove(0);
     assert_eq!(
         last.body,
@@ -179,5 +190,55 @@ fn redaction_needs_the_lease() {
         Err(Error::StaleFence)
     ));
     // Nothing was logged, so nothing was deleted.
-    assert!(blobs.get(&blob.blob).unwrap().is_some());
+    assert!(!blobs.get(&blob.blob).unwrap().is_gone());
+}
+
+#[test]
+fn a_shared_blob_redacted_in_one_conversation_is_redacted_in_all() {
+    let dir = TempDir::new().unwrap();
+    let log = JsonlStore::new(dir.path());
+    let blobs = LocalBlobStore::new(dir.path());
+    let a = conv();
+    let b = ConversationId("conv_other".into());
+    let fence_a = log.acquire(&a).unwrap();
+    let fence_b = log.acquire(&b).unwrap();
+
+    let secret = blobs.put(b"a key, pasted twice").unwrap();
+    let input = || {
+        draft(Body::InputUser(Input {
+            message: secret.clone(),
+        }))
+    };
+    log.append(&a, input(), fence_a).unwrap();
+    log.append(&b, input(), fence_b).unwrap();
+    log.release(&b, fence_b).unwrap();
+
+    // Only `a` logs the redaction; `b` isn't touched and needs no lease.
+    blobs
+        .redact(&log, &a, fence_a, TS.into(), &secret.blob, "leaked a key")
+        .unwrap();
+    let blob_path = blobs.path(&secret.blob).unwrap();
+    assert!(!blob_path.exists());
+    assert!(blob_path.with_extension("redacted").exists());
+    assert_eq!(log.head(&b).unwrap(), 1);
+    assert_eq!(log.verify(&b).unwrap(), Verdict::Intact { head: 1 });
+
+    // `b` sees why the payload is gone, not just that it is missing.
+    assert_eq!(
+        replay(&log, &blobs, &b).unwrap(),
+        vec![Payload {
+            seq: 1,
+            blob: secret.clone(),
+            content: Content::Redacted {
+                reason: "leaked a key".into()
+            },
+        }]
+    );
+
+    // The same bytes can't be stored again.
+    assert!(matches!(
+        blobs.put(b"a key, pasted twice"),
+        Err(Error::Redacted(d)) if d == secret.blob
+    ));
+    assert!(!blob_path.exists());
 }
