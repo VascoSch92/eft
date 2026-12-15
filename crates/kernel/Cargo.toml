@@ -7,3 +7,10 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+types = { path = "../types" }
+
+[dev-dependencies]
+proptest = "1.12.0"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
