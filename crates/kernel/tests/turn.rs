@@ -1,7 +1,7 @@
 //! The call state machine driven through `Turn::on` by a simulated loop that
 //! answers its actions in random order (V1–V5, L2).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use kernel::{Action, Answer, Input, Limits, Proposal, Rejected, State, ToolOutput, Turn};
 use proptest::prelude::*;
@@ -21,6 +21,18 @@ fn claims() -> Claims {
         risk: Risk::ReadOnly,
     }
 }
+
+/// The claims of an edit: not the ones first declared.
+fn edited() -> Claims {
+    Claims {
+        reads: vec!["file:/b".into()],
+        writes: vec!["file:/b".into()],
+        risk: Risk::Reversible,
+    }
+}
+
+/// 2026-11-30, so deadlines are logged in the right year.
+const START: u64 = 1_796_000_000_000;
 
 fn id(i: usize) -> CallId {
     CallId(format!("c{i}"))
@@ -71,21 +83,24 @@ struct Loop {
     voting: Vec<CallId>,
     asking: Vec<CallId>,
     running: Vec<CallId>,
+    /// Calls sent `Run` whose `Finished` the gateway still owes.
+    owed: HashSet<CallId>,
     deadline: HashMap<CallId, u64>,
 }
 
 impl Loop {
     fn new(base: Decision, ask_ms: u64, proposals: Vec<Proposal>) -> Loop {
         let mut l = Loop {
-            turn: Turn::new(Limits { base, ask_ms }),
+            turn: Turn::new(Limits { base, ask_ms }, START),
             calls: proposals.len(),
-            now: 0,
+            now: START,
             ask_ms,
             log: Vec::new(),
             durable: 0,
             voting: Vec::new(),
             asking: Vec::new(),
             running: Vec::new(),
+            owed: HashSet::new(),
             deadline: HashMap::new(),
         };
         l.feed(Input::Propose(proposals)).unwrap();
@@ -97,7 +112,17 @@ impl Loop {
     }
 
     fn feed(&mut self, input: Input) -> Result<(), Rejected> {
+        let finished = match &input {
+            Input::Finished(c, _) => Some(c.clone()),
+            _ => None,
+        };
         let actions = self.turn.on(input)?;
+        if let Some(c) = finished {
+            assert!(
+                self.owed.remove(&c),
+                "Finished accepted for {c:?}, which isn't running"
+            );
+        }
         // Calls run one at a time, in model order: a call is in progress
         // only when every earlier call is final.
         for j in 0..self.calls {
@@ -128,6 +153,12 @@ impl Loop {
                         granted.is_some_and(|k| k < self.durable),
                         "Run before its Granted event is durable"
                     );
+                    let declared = self.log.iter().rev().find_map(|(c, b)| match b {
+                        Body::CallDeclared(d) if c == g.call() => Some(&d.claims),
+                        _ => None,
+                    });
+                    assert_eq!(Some(g.claims()), declared, "granted other claims");
+                    self.owed.insert(g.call().clone());
                     self.running.push(g.call().clone());
                 }
             }
@@ -148,7 +179,7 @@ impl Loop {
             Ans::Deny => Answer::Deny,
             Ans::Edit(declared) => Answer::Edit {
                 args: blob(7),
-                claims: declared.then(claims),
+                claims: declared.then(edited),
             },
         };
         let before = self.log.len();
@@ -163,6 +194,15 @@ impl Loop {
             // V3: declared and decided again.
             let kinds: Vec<&str> = self.log[before..].iter().map(|(_, b)| b.kind()).collect();
             assert_eq!(kinds[0], "call.declared");
+            let Body::CallDeclared(d) = &self.log[before].1 else {
+                unreachable!()
+            };
+            let want = if matches!(a, Ans::Edit(true)) {
+                edited()
+            } else {
+                kernel::undeclared()
+            };
+            assert_eq!((&d.args, &d.claims), (&blob(7), &want));
             assert!(is_state(&self.log[before + 1].1, CallState::Scheduled));
             assert!(is_state(&self.log[before + 2].1, CallState::Deciding));
         }
@@ -186,7 +226,11 @@ impl Loop {
             Move::Answer(a) => {
                 let asking = |s| matches!(s, State::Asking { .. });
                 if let Some(c) = Self::take(&mut self.asking, &self.turn, asking) {
-                    self.answer(c, a).unwrap();
+                    if self.now < self.deadline[&c] {
+                        self.answer(c, a).unwrap();
+                    } else {
+                        assert!(self.answer(c, a).is_err(), "answered past the deadline");
+                    }
                 }
             }
             Move::Finish(ok) => {
@@ -205,7 +249,6 @@ impl Loop {
                 self.now += dt;
                 self.feed(Input::Tick { now_ms: self.now }).unwrap();
             }
-            Move::Stop => self.feed(Input::Stop).unwrap(),
             Move::Stray(k, stray) => self.stray(id(k % self.calls), stray),
         }
     }
@@ -217,7 +260,7 @@ impl Loop {
         let (r, accepts) = match stray {
             Stray::Answer(a) => (
                 self.answer(call.clone(), a),
-                matches!(before.0, State::Asking { .. }),
+                matches!(before.0, State::Asking { .. }) && self.now < self.deadline[&call],
             ),
             Stray::Vote => (
                 self.feed(Input::Voted(call.clone(), vec![])),
@@ -229,7 +272,7 @@ impl Loop {
                 } else {
                     Err("stale write".into())
                 };
-                let accepts = matches!(before.0, State::Enforcing | State::Cancelled);
+                let accepts = self.owed.contains(&call);
                 (self.feed(Input::Finished(call.clone(), r)), accepts)
             }
         };
@@ -248,8 +291,13 @@ impl Loop {
             self.feed(Input::Durable(self.durable as u64)).unwrap();
         }
         assert_eq!(
-            self.turn.on(Input::Durable(0)),
+            self.turn.on(Input::Durable(self.durable as u64 + 1)),
             Err(Rejected::NothingToConfirm)
+        );
+        assert_eq!(
+            self.turn
+                .on(Input::Propose(vec![proposal(self.calls, true)])),
+            Err(Rejected::Stopped)
         );
         for i in 0..self.calls {
             let c = id(i);
@@ -287,7 +335,6 @@ enum Move {
     Answer(Ans),
     Finish(bool),
     Tick(u64),
-    Stop,
     Stray(usize, Stray),
 }
 
@@ -301,11 +348,11 @@ fn decision() -> impl Strategy<Value = Decision> {
 
 fn vote() -> impl Strategy<Value = Vote> {
     prop_oneof![
-        Just(Vote::Deny),
-        Just(Vote::Ask),
-        Just(Vote::Allow),
-        Just(Vote::Abstain),
-        Just(Vote::Failed),
+        1 => Just(Vote::Deny),
+        2 => Just(Vote::Ask),
+        4 => Just(Vote::Allow),
+        2 => Just(Vote::Abstain),
+        1 => Just(Vote::Failed),
     ]
 }
 
@@ -324,7 +371,6 @@ fn mv() -> impl Strategy<Value = Move> {
         3 => ans().prop_map(Move::Answer),
         2 => any::<bool>().prop_map(Move::Finish),
         2 => (0..40u64).prop_map(Move::Tick),
-        1 => Just(Move::Stop),
         2 => (0..5usize, prop_oneof![
             ans().prop_map(Stray::Answer),
             Just(Stray::Vote),
@@ -345,13 +391,17 @@ proptest! {
     #[test]
     fn the_call_machine_keeps_its_rules(
         base in decision(),
-        ask_ms in 1..60u64,
+        ask_ms in 0..60u64,
         declared in prop::collection::vec(any::<bool>(), 1..5),
-        moves in prop::collection::vec(mv(), 0..80),
+        moves in prop::collection::vec(mv(), 0..120),
+        stop_at in prop::option::of(0..120usize),
     ) {
         let proposals = declared.iter().enumerate().map(|(i, &d)| proposal(i, d)).collect();
         let mut l = Loop::new(base, ask_ms, proposals);
-        for m in moves {
+        for (k, m) in moves.into_iter().enumerate() {
+            if stop_at == Some(k) {
+                l.feed(Input::Stop).unwrap();
+            }
             l.play(m);
         }
         l.finish();
@@ -388,10 +438,20 @@ fn an_expired_ask_is_refused() {
         vec![proposal(0, true), proposal(1, true)],
     );
     l.feed(Input::Voted(id(0), vec![])).unwrap();
-    assert!(matches!(l.state(&id(0)), State::Asking { deadline_ms: 10 }));
-    l.feed(Input::Tick { now_ms: 9 }).unwrap();
+    assert_eq!(
+        l.state(&id(0)),
+        State::Asking {
+            deadline_ms: START + 10
+        }
+    );
+    let deadline = l.log.iter().find_map(|(_, b)| match b {
+        Body::CallState(s) => s.deadline.clone(),
+        _ => None,
+    });
+    assert_eq!(deadline.as_deref(), Some("2026-11-30T00:53:20.010Z"));
+    l.feed(Input::Tick { now_ms: START + 9 }).unwrap();
     assert!(matches!(l.state(&id(0)), State::Asking { .. }));
-    l.feed(Input::Tick { now_ms: 10 }).unwrap();
+    l.feed(Input::Tick { now_ms: START + 10 }).unwrap();
     assert_eq!(l.state(&id(0)), State::Refused);
     assert!(matches!(
         l.turn.on(Input::Answered(id(0), Answer::Allow)),
@@ -413,4 +473,47 @@ fn a_missing_declaration_is_logged_as_touching_everything() {
         _ => None,
     });
     assert_eq!(declared, Some(kernel::undeclared()));
+}
+
+/// Stop ends the turn: no new calls, and no `Finished` for a call that
+/// never ran.
+#[test]
+fn stop_ends_the_turn() {
+    let mut l = Loop::new(
+        Decision::Allow,
+        10,
+        vec![proposal(0, true), proposal(1, true)],
+    );
+    l.feed(Input::Stop).unwrap();
+    assert_eq!(
+        l.turn.on(Input::Propose(vec![proposal(2, true)])),
+        Err(Rejected::Stopped)
+    );
+    assert!(matches!(
+        l.turn.on(Input::Finished(id(1), Ok(output()))),
+        Err(Rejected::NotAccepted {
+            state: State::Cancelled,
+            ..
+        })
+    ));
+}
+
+/// An ask with no time to answer can't be granted, even before a Tick
+/// refuses it (V2).
+#[test]
+fn an_answer_at_the_deadline_is_too_late() {
+    let mut l = Loop::new(Decision::Ask, 0, vec![proposal(0, true)]);
+    l.feed(Input::Voted(id(0), vec![])).unwrap();
+    assert!(matches!(
+        l.turn.on(Input::Answered(id(0), Answer::Allow)),
+        Err(Rejected::NotAccepted { .. })
+    ));
+}
+
+/// Confirmations carry increasing seqs.
+#[test]
+fn a_stale_seq_is_rejected() {
+    let mut l = Loop::new(Decision::Allow, 10, vec![proposal(0, true)]);
+    run(&mut l, Input::Durable(5));
+    assert_eq!(l.turn.on(Input::Durable(5)), Err(Rejected::StaleSeq(5)));
 }

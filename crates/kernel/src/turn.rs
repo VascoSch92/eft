@@ -117,6 +117,10 @@ pub enum Rejected {
     },
     /// `Durable` with no `Append` waiting for it.
     NothingToConfirm,
+    /// `Durable` with a seq no higher than the one before.
+    StaleSeq(Seq),
+    /// New calls after `Stop`.
+    Stopped,
 }
 
 struct Call {
@@ -125,6 +129,8 @@ struct Call {
     args: BlobRef,
     claims: Claims,
     state: State,
+    /// Cancelled while it ran: the gateway still owes its `Finished`.
+    owes_finish: bool,
 }
 
 /// One turn's calls.
@@ -134,15 +140,21 @@ pub struct Turn {
     calls: Vec<Call>,
     /// One entry per `Append` not yet durable: the call it grants, if any.
     unconfirmed: VecDeque<Option<usize>>,
+    /// The seq of the last `Durable`.
+    confirmed: Option<Seq>,
+    stopped: bool,
 }
 
 impl Turn {
-    pub fn new(limits: Limits) -> Turn {
+    /// A turn starting at `now_ms`, milliseconds since 1970.
+    pub fn new(limits: Limits, now_ms: u64) -> Turn {
         Turn {
             limits,
-            now_ms: 0,
+            now_ms,
             calls: Vec::new(),
             unconfirmed: VecDeque::new(),
+            confirmed: None,
+            stopped: false,
         }
     }
 
@@ -155,6 +167,9 @@ impl Turn {
         let mut out = Vec::new();
         match input {
             Input::Propose(proposals) => {
+                if self.stopped {
+                    return Err(Rejected::Stopped);
+                }
                 for (k, p) in proposals.iter().enumerate() {
                     if self.state(&p.call).is_some()
                         || proposals[..k].iter().any(|q| q.call == p.call)
@@ -174,15 +189,17 @@ impl Turn {
                         args: p.args,
                         claims: p.claims.unwrap_or_else(undeclared),
                         state: State::Proposed,
+                        owes_finish: false,
                     });
                     self.append(&mut out, i, body, false);
-                    self.declare(&mut out, i, Ev::Declare)?;
+                    self.step(i, Ev::Declare)?;
+                    self.declare(&mut out, i)?;
                 }
             }
             Input::Voted(id, votes) => {
                 let i = self.index(&id)?;
                 let verdict = decide(self.limits.base, &votes);
-                let deadline_ms = self.now_ms.saturating_add(self.limits.ask_ms);
+                let deadline_ms = self.now_ms.saturating_add(self.limits.ask_ms).min(LAST_MS);
                 let to = self.step(i, Ev::Verdict(verdict, deadline_ms))?;
                 let deadline = matches!(to, State::Asking { .. }).then(|| rfc3339(deadline_ms));
                 let reason = (to == State::Refused).then(|| "denied by policy".to_string());
@@ -193,6 +210,13 @@ impl Turn {
             }
             Input::Answered(id, answer) => {
                 let i = self.index(&id)?;
+                if let State::Asking { deadline_ms } = self.calls[i].state
+                    && self.now_ms >= deadline_ms
+                {
+                    // Too late: the next Tick refuses it (V2).
+                    let state = self.calls[i].state;
+                    return Err(Rejected::NotAccepted { call: id, state });
+                }
                 match answer {
                     Answer::Allow => {
                         self.step(i, Ev::Answer(Reply::Allow))?;
@@ -203,21 +227,22 @@ impl Turn {
                         self.record(&mut out, i, None, Some("denied by you".into()), None);
                     }
                     Answer::Edit { args, claims } => {
-                        let state = self.calls[i].state;
-                        if next(state, Ev::Answer(Reply::Edit)).is_none() {
-                            return Err(Rejected::NotAccepted { call: id, state });
-                        }
+                        self.step(i, Ev::Answer(Reply::Edit))?;
                         self.calls[i].args = args;
                         self.calls[i].claims = claims.unwrap_or_else(undeclared);
-                        self.declare(&mut out, i, Ev::Answer(Reply::Edit))?;
+                        self.declare(&mut out, i)?;
                     }
                 }
             }
-            Input::Durable(_) => {
+            Input::Durable(seq) => {
+                if self.confirmed.is_some_and(|last| seq <= last) {
+                    return Err(Rejected::StaleSeq(seq));
+                }
                 let granted = self
                     .unconfirmed
                     .pop_front()
                     .ok_or(Rejected::NothingToConfirm)?;
+                self.confirmed = Some(seq);
                 if let Some(i) = granted.filter(|&i| self.calls[i].state == State::Granted) {
                     self.step(i, Ev::Durable)?;
                     self.record(&mut out, i, None, None, None);
@@ -230,8 +255,9 @@ impl Turn {
             }
             Input::Finished(id, result) => {
                 let i = self.index(&id)?;
-                if self.calls[i].state == State::Cancelled {
+                if self.calls[i].owes_finish {
                     // Stopped while it ran: its final state is already logged.
+                    self.calls[i].owes_finish = false;
                     return Ok(out);
                 }
                 match result {
@@ -261,8 +287,10 @@ impl Turn {
                 }
             }
             Input::Stop => {
+                self.stopped = true;
                 for i in 0..self.calls.len() {
                     if !self.calls[i].state.is_final() {
+                        self.calls[i].owes_finish = self.calls[i].state == State::Enforcing;
                         self.step(i, Ev::Stop)?;
                         self.record(&mut out, i, None, None, None);
                     }
@@ -299,9 +327,8 @@ impl Turn {
         self.unconfirmed.push_back(grants.then_some(i));
     }
 
-    /// Moves call `i` to Declared by `ev`, logs its claims, and schedules it.
-    fn declare(&mut self, out: &mut Vec<Action>, i: usize, ev: Ev) -> Result<(), Rejected> {
-        self.step(i, ev)?;
+    /// Logs the claims of call `i`, just Declared, and schedules it.
+    fn declare(&mut self, out: &mut Vec<Action>, i: usize) -> Result<(), Rejected> {
         let c = &self.calls[i];
         let body = Body::CallDeclared(CallDeclared {
             tool: c.tool.clone(),
@@ -365,6 +392,9 @@ impl Turn {
     }
 }
 
+/// The last millisecond of year 9999, the latest instant RFC 3339 can write.
+const LAST_MS: u64 = 253_402_300_799_999;
+
 /// Milliseconds since 1970 as RFC 3339 UTC with milliseconds, the format of
 /// timestamps in the log.
 fn rfc3339(ms: u64) -> String {
@@ -396,5 +426,6 @@ mod tests {
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00.000Z");
         assert_eq!(rfc3339(951_782_400_000), "2000-02-29T00:00:00.000Z");
         assert_eq!(rfc3339(1_796_000_102_123), "2026-11-30T00:55:02.123Z");
+        assert_eq!(rfc3339(super::LAST_MS), "9999-12-31T23:59:59.999Z");
     }
 }
