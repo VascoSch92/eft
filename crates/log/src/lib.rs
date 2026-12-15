@@ -4,7 +4,8 @@
 //! the [`LogStore`] trait; [`JsonlStore`] is the local backend: append-only
 //! JSONL segments, fsynced before an append is acknowledged, chained by the
 //! SHA-256 of each line's raw bytes (F2). Payloads live in a [`BlobStore`]
-//! next to the log (F1); [`LocalBlobStore`] keeps them as files.
+//! next to the log (F1); [`LocalBlobStore`] keeps them as files. [`Log`]
+//! publishes each durable append to [`Subscription`]s (docs/16).
 
 use std::fmt;
 use std::io;
@@ -14,9 +15,11 @@ use types::{Body, By, CallId, CandId, ConversationId, Digest, Event, Seq};
 
 mod blobs;
 mod jsonl;
+mod subscribe;
 
 pub use blobs::{BlobStore, Content, LocalBlobStore, Payload, replay};
 pub use jsonl::{Break, DEFAULT_SEGMENT_BYTES, JsonlStore, Problem, Verdict, default_root};
+pub use subscribe::{DEFAULT_BUFFER, Item, Log, Subscription};
 
 /// Storage for conversation logs: append-only, durable, read by seq.
 ///
@@ -34,9 +37,10 @@ pub trait LogStore {
 
     /// Durable append; returns only after the event is safe. Never update, never delete.
     ///
-    /// The store fills in `v`, `seq`, `conversation` and `prev`. Fails with
-    /// [`Error::StaleFence`] unless `fence` is the current lease's token.
-    fn append(&self, conversation: &ConversationId, ev: EventDraft, fence: Fence) -> Result<Seq>;
+    /// The store fills in `v`, `seq`, `conversation` and `prev`, and returns
+    /// the event as stored. Fails with [`Error::StaleFence`] unless `fence` is
+    /// the current lease's token.
+    fn append(&self, conversation: &ConversationId, ev: EventDraft, fence: Fence) -> Result<Event>;
 
     /// Up to `limit` events with `seq >= start`, in order. Needs no lease.
     fn read(&self, conversation: &ConversationId, start: Seq, limit: u32) -> Result<Vec<Event>>;

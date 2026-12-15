@@ -31,7 +31,7 @@ fn draft(step: u32) -> EventDraft {
 
 fn append_n(store: &JsonlStore, fence: Fence, n: u32) -> Vec<Seq> {
     (0..n)
-        .map(|i| store.append(&conv(), draft(i), fence).unwrap())
+        .map(|i| store.append(&conv(), draft(i), fence).unwrap().seq)
         .collect()
 }
 
@@ -169,7 +169,7 @@ fn a_crash_mid_write_loses_only_the_unacknowledged_line() {
 
     let fence = store.acquire(&conv()).unwrap();
     assert_eq!(fs::metadata(&last).unwrap().len(), durable_len);
-    assert_eq!(store.append(&conv(), draft(99), fence).unwrap(), 13);
+    assert_eq!(store.append(&conv(), draft(99), fence).unwrap().seq, 13);
     assert_eq!(seqs(&read_all(&store)), (1..=13).collect::<Vec<_>>());
     assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 13 });
 }
@@ -293,7 +293,7 @@ fn deleting_idx_files_changes_no_result() {
         );
     }
     assert_eq!(snapshot(&store), before);
-    assert_eq!(store.append(&conv(), draft(0), fence).unwrap(), 31);
+    assert_eq!(store.append(&conv(), draft(0), fence).unwrap().seq, 31);
 }
 
 #[test]
@@ -310,7 +310,7 @@ fn a_stale_fence_cannot_append() {
         Err(Error::StaleFence)
     ));
 
-    assert_eq!(store.append(&conv(), draft(0), first).unwrap(), 1);
+    assert_eq!(store.append(&conv(), draft(0), first).unwrap().seq, 1);
     store.release(&conv(), first).unwrap();
     assert!(matches!(
         store.append(&conv(), draft(0), first),
@@ -323,7 +323,7 @@ fn a_stale_fence_cannot_append() {
         other.append(&conv(), draft(0), first),
         Err(Error::StaleFence)
     ));
-    assert_eq!(other.append(&conv(), draft(0), second).unwrap(), 2);
+    assert_eq!(other.append(&conv(), draft(0), second).unwrap().seq, 2);
     // Reading needs no lease.
     assert_eq!(seqs(&read_all(&store)), vec![1, 2]);
 }
@@ -425,12 +425,12 @@ fn a_stale_or_unreadable_head_file_still_reopens() {
     {
         let store = store(&dir);
         let fence = store.acquire(&conv()).unwrap();
-        assert_eq!(store.append(&conv(), draft(0), fence).unwrap(), 13);
+        assert_eq!(store.append(&conv(), draft(0), fence).unwrap().seq, 13);
     }
     fs::write(&head, b"").unwrap();
     let store = store(&dir);
     let fence = store.acquire(&conv()).unwrap();
-    assert_eq!(store.append(&conv(), draft(0), fence).unwrap(), 14);
+    assert_eq!(store.append(&conv(), draft(0), fence).unwrap().seq, 14);
     assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 14 });
 }
 
@@ -449,7 +449,7 @@ fn every_cut_of_the_last_line_recovers() {
     {
         let store = JsonlStore::new(full.path());
         let fence = store.acquire(&conv()).unwrap();
-        assert_eq!(store.append(&conv(), draft(5), fence).unwrap(), 6);
+        assert_eq!(store.append(&conv(), draft(5), fence).unwrap().seq, 6);
     }
     let sixth = lines(&full).pop().unwrap().1;
     let segment = files(&base, "jsonl").pop().unwrap();
@@ -464,7 +464,7 @@ fn every_cut_of_the_last_line_recovers() {
         let store = JsonlStore::new(dir.path());
         let fence = store.acquire(&conv()).unwrap();
         assert_eq!(store.head(&conv()).unwrap(), 5, "cut at byte {cut}");
-        assert_eq!(store.append(&conv(), draft(5), fence).unwrap(), 6);
+        assert_eq!(store.append(&conv(), draft(5), fence).unwrap().seq, 6);
         assert_eq!(lines(&dir).pop().unwrap().1, sixth, "cut at byte {cut}");
         assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 6 });
     }

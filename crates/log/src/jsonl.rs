@@ -243,7 +243,12 @@ impl JsonlStore {
         Ok(())
     }
 
-    fn write(&self, w: &mut Writer, conversation: &ConversationId, ev: EventDraft) -> Result<Seq> {
+    fn write(
+        &self,
+        w: &mut Writer,
+        conversation: &ConversationId,
+        ev: EventDraft,
+    ) -> Result<Event> {
         let seq = w.last_seq + 1;
         let event = Event {
             v: ENVELOPE_VERSION,
@@ -290,7 +295,7 @@ impl JsonlStore {
         w.last_seq = seq;
         w.last_hash = Some(hash);
         let _ = write_head(&w.dir, seq, w.last_hash.as_ref(), false);
-        Ok(seq)
+        Ok(event)
     }
 }
 
@@ -360,7 +365,7 @@ impl LogStore for JsonlStore {
         Ok(())
     }
 
-    fn append(&self, conversation: &ConversationId, ev: EventDraft, fence: Fence) -> Result<Seq> {
+    fn append(&self, conversation: &ConversationId, ev: EventDraft, fence: Fence) -> Result<Event> {
         let writer = match self.slots().get(conversation) {
             Some(s) if s.fence == fence => Arc::clone(&s.writer),
             _ => return Err(Error::StaleFence),
@@ -788,7 +793,7 @@ mod tests {
             Err(Error::StaleFence)
         ));
         let fence = store.acquire(&conv).unwrap();
-        assert_eq!(store.append(&conv, ev(2), fence).unwrap(), 3);
+        assert_eq!(store.append(&conv, ev(2), fence).unwrap().seq, 3);
         assert_eq!(store.verify(&conv).unwrap(), Verdict::Intact { head: 3 });
     }
 
@@ -807,7 +812,10 @@ mod tests {
         std::thread::scope(|s| {
             let (store, b) = (&store, &b);
             s.spawn(move || {
-                let seq = store.append(b, ev(0), fence_b).map_err(|e| e.to_string());
+                let seq = store
+                    .append(b, ev(0), fence_b)
+                    .map(|e| e.seq)
+                    .map_err(|e| e.to_string());
                 tx.send(seq).unwrap();
             });
             let got = rx.recv_timeout(Duration::from_secs(10));
