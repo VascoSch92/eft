@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "call.state",
+  "description": "A kernel transition of a call.",
+  "$ref": "envelope.json",
+  "required": ["kind", "call", "body"],
+  "properties": {
+    "kind": { "const": "call.state" },
+    "body": {
+      "type": "object",
+      "required": ["state"],
+      "properties": {
+        "state": { "$ref": "envelope.json#/$defs/callState" },
+        "verdict": { "$ref": "envelope.json#/$defs/decision" },
+        "reason": { "type": "string" },
+        "deadline": { "$ref": "envelope.json#/$defs/ts" }
+      }
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "call.declared",
+  "description": "The tool's claims for a call came back.",
+  "$ref": "envelope.json",
+  "required": ["kind", "call", "body"],
+  "properties": {
+    "kind": { "const": "call.declared" },
+    "body": {
+      "type": "object",
+      "required": ["tool", "claims", "args"],
+      "properties": {
+        "tool": { "type": "string", "minLength": 1 },
+        "claims": {
+          "type": "object",
+          "required": ["reads", "writes", "risk"],
+          "properties": {
+            "reads": { "type": "array", "items": { "type": "string" } },
+            "writes": { "type": "array", "items": { "type": "string" } },
+            "risk": { "enum": ["read-only", "reversible", "destructive"] }
+          }
+        },
+        "args": { "$ref": "envelope.json#/$defs/blob" }
+      }
+    }
+  }
+}

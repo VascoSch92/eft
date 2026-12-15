@@ -1,0 +1,282 @@
+//! Round trips for every kind, checked against `schema/events/`, and the
+//! reader rules of F5: unknown fields are ignored, unknown kinds are kept.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use eft_types::*;
+use serde_json::{Value, json};
+
+fn schema_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../schema/events")
+}
+
+fn digest(c: char) -> Digest {
+    Digest(format!("sha256:{}", c.to_string().repeat(64)))
+}
+
+fn blob(c: char, size: u64) -> BlobRef {
+    BlobRef {
+        blob: digest(c),
+        size,
+    }
+}
+
+fn plugin(name: &str) -> By {
+    By::Plugin {
+        plugin: name.into(),
+        artifact: digest('9'),
+    }
+}
+
+fn event(seq: Seq, call: Option<&str>, by: By, body: Body) -> Event {
+    Event {
+        v: ENVELOPE_VERSION,
+        seq,
+        ts: "2026-12-03T10:15:02.123Z".into(),
+        conversation: ConversationId("conv_01JE7Q".into()),
+        call: call.map(|c| CallId(c.into())),
+        cand: None,
+        by,
+        body,
+        prev: (seq > 1).then(|| digest('7')),
+    }
+}
+
+/// One event per known kind.
+fn examples() -> Vec<Event> {
+    let c = Some("c_17");
+    vec![
+        event(
+            1,
+            None,
+            By::Kernel,
+            Body::ConversationState(ConversationState::Running { step: 0 }),
+        ),
+        event(
+            2,
+            None,
+            plugin("source-cli"),
+            Body::InputUser(Input {
+                message: blob('a', 42),
+            }),
+        ),
+        event(
+            3,
+            None,
+            plugin("source-cli"),
+            Body::InputSteer(Input {
+                message: blob('b', 17),
+            }),
+        ),
+        event(
+            4,
+            None,
+            plugin("model-http"),
+            Body::ModelRequest(ModelRequest {
+                model: "claude-opus".into(),
+                request: blob('c', 9001),
+            }),
+        ),
+        event(
+            5,
+            None,
+            plugin("model-http"),
+            Body::ModelResponse(ModelResponse {
+                model: "claude-opus".into(),
+                response: blob('d', 5120),
+                tokens: Tokens {
+                    input: 3812,
+                    output: 402,
+                },
+            }),
+        ),
+        event(
+            6,
+            c,
+            plugin("model-http"),
+            Body::CallProposed(CallProposed {
+                tool: "write_file".into(),
+                args: blob('e', 812),
+            }),
+        ),
+        event(
+            7,
+            c,
+            plugin("tool-fs"),
+            Body::CallDeclared(CallDeclared {
+                tool: "write_file".into(),
+                claims: Claims {
+                    reads: vec![],
+                    writes: vec!["file:/repo/a.py".into()],
+                    risk: Risk::Reversible,
+                },
+                args: blob('e', 812),
+            }),
+        ),
+        event(
+            8,
+            c,
+            plugin("policy-base"),
+            Body::CallVote(CallVote {
+                vote: Vote::Allow,
+                reason: Some("inside workspace".into()),
+            }),
+        ),
+        event(
+            9,
+            c,
+            By::Kernel,
+            Body::CallState(CallStateChange {
+                state: CallState::Granted,
+                verdict: Some(Decision::Allow),
+                reason: None,
+                deadline: None,
+            }),
+        ),
+        event(
+            10,
+            c,
+            plugin("tool-fs"),
+            Body::CallResult(CallResult {
+                state: CallState::Done,
+                output: blob('f', 64),
+                retention: Retention::Refetchable,
+            }),
+        ),
+        event(
+            11,
+            None,
+            By::Kernel,
+            Body::TurnEnded(TurnEnded {
+                reason: EndReason::Completed,
+                commit: Commit("0123456789abcdef0123456789abcdef01234567".into()),
+            }),
+        ),
+        event(
+            12,
+            None,
+            By::Kernel,
+            Body::Redacted(Redacted {
+                blob: digest('a'),
+                reason: "contains a name".into(),
+            }),
+        ),
+    ]
+}
+
+fn validator(kind: &str) -> jsonschema::Validator {
+    let path = schema_dir()
+        .join(format!("{kind}.json"))
+        .canonicalize()
+        .unwrap();
+    let schema: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    jsonschema::options()
+        .with_base_uri(format!("file://{}", path.display()))
+        .build(&schema)
+        .unwrap_or_else(|e| panic!("{kind}: {e}"))
+}
+
+fn assert_valid(kind: &str, line: &Value) {
+    let errors: Vec<String> = validator(kind)
+        .iter_errors(line)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(errors.is_empty(), "{kind}: {line}\n{errors:#?}");
+}
+
+#[test]
+fn every_kind_round_trips_and_matches_its_schema() {
+    let examples = examples();
+    let covered: BTreeSet<&str> = examples.iter().map(Event::kind).collect();
+    let known: BTreeSet<&str> = Body::KINDS.iter().copied().collect();
+    assert_eq!(covered, known, "one example per known kind");
+
+    for ev in &examples {
+        let line = serde_json::to_string(ev).unwrap();
+        assert!(!line.contains('\n'));
+        assert_valid(ev.kind(), &serde_json::from_str(&line).unwrap());
+        let back: Event = serde_json::from_str(&line).unwrap();
+        assert_eq!(&back, ev, "{line}");
+    }
+}
+
+#[test]
+fn every_known_kind_has_a_schema_and_no_more() {
+    let files: BTreeSet<String> = std::fs::read_dir(schema_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|f| f != "envelope.json")
+        .collect();
+    let expected: BTreeSet<String> = Body::KINDS.iter().map(|k| format!("{k}.json")).collect();
+    assert_eq!(files, expected);
+}
+
+#[test]
+fn fields_are_written_in_doc_order() {
+    let line = serde_json::to_string(&examples()[6]).unwrap();
+    let e = "e".repeat(64);
+    let n = "9".repeat(64);
+    let p = "7".repeat(64);
+    assert_eq!(
+        line,
+        format!(
+            r#"{{"v":1,"seq":7,"ts":"2026-12-03T10:15:02.123Z","conversation":"conv_01JE7Q","kind":"call.declared","call":"c_17","by":{{"plugin":"tool-fs","artifact":"sha256:{n}"}},"body":{{"tool":"write_file","claims":{{"reads":[],"writes":["file:/repo/a.py"],"risk":"reversible"}},"args":{{"blob":"sha256:{e}","size":812}}}},"prev":"sha256:{p}"}}"#
+        )
+    );
+}
+
+#[test]
+fn unknown_fields_are_ignored() {
+    let mut line = serde_json::to_value(&examples()[7]).unwrap();
+    line["shard"] = json!("eu-1");
+    line["by"]["signature"] = json!("…");
+    line["body"]["weight"] = json!(0.5);
+    assert_valid("call.vote", &line);
+    let ev: Event = serde_json::from_value(line).unwrap();
+    assert_eq!(ev, examples()[7]);
+}
+
+#[test]
+fn unknown_kind_is_kept_opaque() {
+    let line = json!({
+        "v": 1,
+        "seq": 30,
+        "ts": "2026-12-03T10:16:00.000Z",
+        "conversation": "conv_01JE7Q",
+        "kind": "candidate.state",
+        "cand": "k_3",
+        "by": {"kernel": true},
+        "body": {"state": "Building", "parent": "0123456"},
+        "prev": digest('7'),
+    });
+    assert_valid("envelope", &line);
+    let ev: Event = serde_json::from_value(line.clone()).unwrap();
+    assert_eq!(ev.kind(), "candidate.state");
+    assert_eq!(ev.cand, Some(CandId("k_3".into())));
+    assert!(matches!(&ev.body, Body::Unknown { body, .. } if body["state"] == "Building"));
+    assert_eq!(serde_json::to_value(&ev).unwrap(), line);
+}
+
+#[test]
+fn invalid_lines_are_rejected() {
+    let base = serde_json::to_value(&examples()[6]).unwrap();
+
+    // Payloads are blob references, never inline content (F1).
+    let mut inline = base.clone();
+    inline["body"]["args"] = json!({"path": "a.py", "text": "print(1)"});
+    assert!(serde_json::from_value::<Event>(inline.clone()).is_err());
+    assert!(!validator("call.declared").is_valid(&inline));
+
+    // `by` is the kernel or a plugin, not both.
+    let mut both = base.clone();
+    both["by"]["kernel"] = json!(true);
+    assert!(serde_json::from_value::<Event>(both.clone()).is_err());
+    assert!(!validator("call.declared").is_valid(&both));
+
+    // A known kind with a body that does not fit is an error, not an unknown kind.
+    let mut wrong = base;
+    wrong["body"] = json!({"vote": "allow"});
+    let err = serde_json::from_value::<Event>(wrong).unwrap_err();
+    assert!(err.to_string().contains("call.declared"), "{err}");
+}

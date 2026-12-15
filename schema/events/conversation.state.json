@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "conversation.state",
+  "description": "A change of the conversation's state.",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "conversation.state" },
+    "body": {
+      "type": "object",
+      "required": ["state"],
+      "properties": {
+        "state": { "enum": ["Idle", "Running", "AwaitingAnswer", "Ended", "Recovering"] },
+        "step": { "type": "integer", "minimum": 0 },
+        "reason": { "$ref": "envelope.json#/$defs/endReason" }
+      },
+      "allOf": [
+        { "if": { "properties": { "state": { "const": "Running" } } }, "then": { "required": ["step"] } },
+        { "if": { "properties": { "state": { "const": "Ended" } } }, "then": { "required": ["reason"] } }
+      ]
+    }
+  }
+}

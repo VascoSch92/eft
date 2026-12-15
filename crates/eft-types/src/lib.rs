@@ -1,1 +1,341 @@
 //! Event envelope and kinds, claims, decision, vote, ids.
+//!
+//! One event is one JSONL line of a conversation log, as fixed in
+//! `docs/19-log-and-trace-format.md` of the architecture repo. Payloads never
+//! appear inline: a body holds [`BlobRef`]s (F1). Readers ignore unknown
+//! fields, and an unknown `kind` parses as [`Body::Unknown`], so old readers
+//! keep working when schemas grow (F5).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+mod event;
+
+pub use event::Event;
+
+/// The envelope version written by this crate (`v`).
+pub const ENVELOPE_VERSION: u32 = 1;
+
+/// Gapless event number in a conversation log (O2).
+pub type Seq = u64;
+
+/// A typed resource key, such as `file:/abs/a.py` or `host:api.example.com`.
+pub type Key = String;
+
+macro_rules! id {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(pub String);
+    };
+}
+
+id!(
+    /// A conversation id, such as `conv_01JE7Q`.
+    ConversationId
+);
+id!(
+    /// A tool call id, unique in its conversation.
+    CallId
+);
+id!(
+    /// A candidate self-edit id.
+    CandId
+);
+id!(
+    /// A content hash written as `sha256:<64 hex>`.
+    Digest
+);
+id!(
+    /// A git commit of the harness source (I6).
+    Commit
+);
+
+/// A payload in the blob store, referenced by hash and size (F1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRef {
+    pub blob: Digest,
+    pub size: u64,
+}
+
+/// Provenance of an event: the kernel, or a plugin and the hash of its built artifact.
+///
+/// Written as `{"kernel":true}` or `{"plugin":"tool-fs","artifact":"sha256:…"}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ByRepr", into = "ByRepr")]
+pub enum By {
+    Kernel,
+    Plugin { plugin: String, artifact: Digest },
+}
+
+#[derive(Serialize, Deserialize)]
+struct ByRepr {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    kernel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artifact: Option<Digest>,
+}
+
+impl TryFrom<ByRepr> for By {
+    type Error = &'static str;
+
+    fn try_from(r: ByRepr) -> Result<Self, Self::Error> {
+        match r {
+            ByRepr {
+                kernel: true,
+                plugin: None,
+                artifact: None,
+            } => Ok(By::Kernel),
+            ByRepr {
+                kernel: false,
+                plugin: Some(plugin),
+                artifact: Some(artifact),
+            } => Ok(By::Plugin { plugin, artifact }),
+            _ => Err(r#"`by` must be {"kernel":true} or {"plugin":…,"artifact":…}"#),
+        }
+    }
+}
+
+impl From<By> for ByRepr {
+    fn from(by: By) -> Self {
+        match by {
+            By::Kernel => ByRepr {
+                kernel: true,
+                plugin: None,
+                artifact: None,
+            },
+            By::Plugin { plugin, artifact } => ByRepr {
+                kernel: false,
+                plugin: Some(plugin),
+                artifact: Some(artifact),
+            },
+        }
+    }
+}
+
+/// The outcome of a meet over votes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Decision {
+    Deny,
+    Ask,
+    Allow,
+}
+
+/// A policy's vote as logged. `Failed` is written by the kernel for a trap,
+/// timeout or malformed vote, and counts as deny (A2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Vote {
+    Deny,
+    Ask,
+    Allow,
+    Abstain,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Risk {
+    ReadOnly,
+    Reversible,
+    Destructive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Retention {
+    Pinned,
+    Refetchable,
+    Summarizable,
+    Ephemeral,
+}
+
+/// What one call would read and write, and how risky it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claims {
+    pub reads: Vec<Key>,
+    pub writes: Vec<Key>,
+    pub risk: Risk,
+}
+
+/// The states of a tool call after it was declared (docs/15, level 1).
+/// `Proposed` and `Declared` have their own kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallState {
+    Scheduled,
+    Deciding,
+    Asking,
+    Granted,
+    Enforcing,
+    Done,
+    Refused,
+    Failed,
+    Cancelled,
+}
+
+/// Why a turn, or the conversation, ended (docs/15, level 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EndReason {
+    Completed,
+    BudgetExhausted,
+    StoppedByYou,
+    Failed,
+}
+
+/// Body of `conversation.state` (docs/15, level 0).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state")]
+pub enum ConversationState {
+    Idle,
+    Running { step: u32 },
+    AwaitingAnswer,
+    Ended { reason: EndReason },
+    Recovering,
+}
+
+/// Body of `input.user` and `input.steer`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Input {
+    pub message: BlobRef,
+}
+
+/// Body of `model.request`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRequest {
+    pub model: String,
+    pub request: BlobRef,
+}
+
+/// Body of `model.response`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelResponse {
+    pub model: String,
+    pub response: BlobRef,
+    pub tokens: Tokens,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tokens {
+    #[serde(rename = "in")]
+    pub input: u64,
+    #[serde(rename = "out")]
+    pub output: u64,
+}
+
+/// Body of `call.proposed`: the model emitted a call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallProposed {
+    pub tool: String,
+    pub args: BlobRef,
+}
+
+/// Body of `call.declared`: the tool's claims came back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallDeclared {
+    pub tool: String,
+    pub claims: Claims,
+    pub args: BlobRef,
+}
+
+/// Body of `call.vote`: one policy's vote on one call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallVote {
+    pub vote: Vote,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Body of `call.state`: a kernel transition of one call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallStateChange {
+    pub state: CallState,
+    /// The meet of the votes, once decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Decision>,
+    /// Why a call was refused or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// When an ask expires (V2); RFC 3339 UTC with milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<String>,
+}
+
+/// Body of `call.result`: the call's final state and its output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallResult {
+    pub state: CallState,
+    pub output: BlobRef,
+    pub retention: Retention,
+}
+
+/// Body of `turn.ended`. Carries the harness commit the turn ran (I6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnEnded {
+    pub reason: EndReason,
+    pub commit: Commit,
+}
+
+/// Body of `redacted`: a blob was deleted (F4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Redacted {
+    pub blob: Digest,
+    pub reason: String,
+}
+
+macro_rules! kinds {
+    ($($kind:literal => $variant:ident($ty:ty),)*) => {
+        /// The kind-specific part of an event: `kind` and `body` together.
+        #[derive(Clone, Debug, PartialEq)]
+        pub enum Body {
+            $($variant($ty),)*
+            /// A kind this reader does not know, kept as it was read.
+            Unknown { kind: String, body: Value },
+        }
+
+        impl Body {
+            /// Every kind this crate knows.
+            pub const KINDS: &[&str] = &[$($kind),*];
+
+            /// The `kind` string written in the envelope.
+            pub fn kind(&self) -> &str {
+                match self {
+                    $(Body::$variant(_) => $kind,)*
+                    Body::Unknown { kind, .. } => kind,
+                }
+            }
+
+            pub(crate) fn from_parts(kind: String, body: Value) -> Result<Self, serde_json::Error> {
+                Ok(match kind.as_str() {
+                    $($kind => Body::$variant(serde_json::from_value(body)?),)*
+                    _ => Body::Unknown { kind, body },
+                })
+            }
+
+            pub(crate) fn serialize_body<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                match self {
+                    $(Body::$variant(b) => b.serialize(s),)*
+                    Body::Unknown { body, .. } => body.serialize(s),
+                }
+            }
+        }
+    };
+}
+
+kinds! {
+    "conversation.state" => ConversationState(ConversationState),
+    "input.user" => InputUser(Input),
+    "input.steer" => InputSteer(Input),
+    "model.request" => ModelRequest(ModelRequest),
+    "model.response" => ModelResponse(ModelResponse),
+    "call.proposed" => CallProposed(CallProposed),
+    "call.declared" => CallDeclared(CallDeclared),
+    "call.vote" => CallVote(CallVote),
+    "call.state" => CallState(CallStateChange),
+    "call.result" => CallResult(CallResult),
+    "turn.ended" => TurnEnded(TurnEnded),
+    "redacted" => Redacted(Redacted),
+}

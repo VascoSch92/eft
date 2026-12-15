@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "model.request",
+  "description": "A request sent to a model.",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "model.request" },
+    "body": {
+      "type": "object",
+      "required": ["model", "request"],
+      "properties": {
+        "model": { "type": "string" },
+        "request": { "$ref": "envelope.json#/$defs/blob" }
+      }
+    }
+  }
+}

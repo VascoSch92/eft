@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "event envelope",
+  "description": "One line of a conversation log. Readers ignore unknown fields; each kind's schema adds its body.",
+  "type": "object",
+  "required": ["v", "seq", "ts", "conversation", "kind", "by", "body"],
+  "properties": {
+    "v": { "type": "integer", "minimum": 1 },
+    "seq": { "type": "integer", "minimum": 0 },
+    "ts": { "$ref": "#/$defs/ts" },
+    "conversation": { "type": "string", "minLength": 1 },
+    "kind": { "type": "string", "minLength": 1 },
+    "call": { "type": "string", "minLength": 1 },
+    "cand": { "type": "string", "minLength": 1 },
+    "by": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kernel"],
+          "properties": { "kernel": { "const": true } },
+          "not": { "anyOf": [{ "required": ["plugin"] }, { "required": ["artifact"] }] }
+        },
+        {
+          "type": "object",
+          "required": ["plugin", "artifact"],
+          "properties": {
+            "plugin": { "type": "string", "minLength": 1 },
+            "artifact": { "$ref": "#/$defs/digest" }
+          },
+          "not": { "required": ["kernel"] }
+        }
+      ]
+    },
+    "body": { "type": "object" },
+    "prev": { "$ref": "#/$defs/digest" }
+  },
+  "$defs": {
+    "ts": {
+      "description": "UTC time, RFC 3339, milliseconds.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+    },
+    "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "commit": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+    "blob": {
+      "description": "A payload in the blob store, by hash and size.",
+      "type": "object",
+      "required": ["blob", "size"],
+      "properties": {
+        "blob": { "$ref": "#/$defs/digest" },
+        "size": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "decision": { "enum": ["deny", "ask", "allow"] },
+    "callState": {
+      "enum": ["Scheduled", "Deciding", "Asking", "Granted", "Enforcing", "Done", "Refused", "Failed", "Cancelled"]
+    },
+    "endReason": { "enum": ["Completed", "BudgetExhausted", "StoppedByYou", "Failed"] }
+  }
+}
