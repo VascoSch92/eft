@@ -12,7 +12,7 @@ use types::{
 
 use crate::call::{Ev, Reply, State, next};
 use crate::decide::decide;
-use crate::schedule::undeclared;
+use crate::schedule::{covered, undeclared};
 
 /// The kernel's settings for a turn.
 #[derive(Clone, Copy, Debug)]
@@ -72,7 +72,7 @@ pub enum Input {
     Stop,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub enum Action {
     /// Append this event. The loop appends them in order and confirms each
     /// with `Durable`, in the same order.
@@ -87,8 +87,10 @@ pub enum Action {
 }
 
 /// The kernel's approval to run one call within its claims. Only the
-/// kernel makes one.
-#[derive(Clone, Debug, PartialEq)]
+/// kernel makes one, once per call, when its Granted event is durable. It
+/// can't be copied, and it dies when its call is final: check
+/// [`Turn::live`] as well as the claims before every effect.
+#[derive(Debug)]
 pub struct Grant {
     call: CallId,
     claims: Claims,
@@ -102,6 +104,22 @@ impl Grant {
     pub fn claims(&self) -> &Claims {
         &self.claims
     }
+
+    /// Whether the call may read `key`: a claim to read or write it covers it.
+    pub fn allows_read(&self, key: &str) -> bool {
+        covered(key, &self.claims.reads) || covered(key, &self.claims.writes)
+    }
+
+    /// Whether the call may write `key`: a claim to write it covers it.
+    pub fn allows_write(&self, key: &str) -> bool {
+        covered(key, &self.claims.writes)
+    }
+}
+
+/// Whether a grant lets a call act: it is that call's grant, and the call
+/// is running.
+fn acts(own_grant: bool, state: Option<State>) -> bool {
+    own_grant && state == Some(State::Enforcing)
 }
 
 /// Why `on` refused an input. Nothing changed.
@@ -156,6 +174,12 @@ impl Turn {
             confirmed: None,
             stopped: false,
         }
+    }
+
+    /// Whether `grant` lets `call` act now: it is `call`'s grant, and the
+    /// call is running. False once the call is final.
+    pub fn live(&self, call: &CallId, grant: &Grant) -> bool {
+        acts(&grant.call == call, self.state(call))
     }
 
     /// The state of a call, if the turn has it.
@@ -417,9 +441,89 @@ fn rfc3339(ms: u64) -> String {
     )
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::call::proofs::{any_ev, any_state};
+
+    /// A grant never lets another call act, and never acts for its own
+    /// call outside Enforcing; once the call is final, whatever comes next,
+    /// the grant is dead.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn a_grant_acts_only_for_its_call_while_it_runs() {
+        let own = kani::any();
+        let start = any_state();
+        let mut s = start;
+        for _ in 0..3 {
+            if let Some(t) = next(s, any_ev()) {
+                s = t;
+            }
+        }
+        assert!(!acts(own, None));
+        if acts(own, Some(s)) {
+            assert!(own && s == State::Enforcing && !start.is_final());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::rfc3339;
+    use super::*;
+    use types::Risk;
+
+    /// Keys, and which of them each one covers, written out by hand.
+    const KEYS: [&str; 6] = [
+        "workspace:*",
+        "dir:/a",
+        "file:/a/x",
+        "file:/b",
+        "host:example.com",
+        "*",
+    ];
+    const COVERS: [[bool; 6]; 6] = [
+        [true, true, true, true, false, false],
+        [false, true, true, false, false, false],
+        [false, false, true, false, false, false],
+        [false, false, false, true, false, false],
+        [false, false, false, false, true, false],
+        [false, false, false, false, false, false],
+    ];
+
+    /// For every read set, write set and key of the table: an effect is
+    /// allowed exactly when a claim of the right kind covers its key, a
+    /// read by a read or write claim, a write by a write claim.
+    #[test]
+    fn a_grant_allows_exactly_what_its_claims_cover() {
+        let subset = |m: u8| -> Vec<String> {
+            (0..6)
+                .filter(|i| m & (1 << i) != 0)
+                .map(|i| KEYS[i].into())
+                .collect()
+        };
+        let any_covers = |m: u8, k: usize| (0..6).any(|g| m & (1 << g) != 0 && COVERS[g][k]);
+        for reads in 0..64u8 {
+            for writes in 0..64u8 {
+                let g = Grant {
+                    call: CallId(String::new()),
+                    claims: Claims {
+                        reads: subset(reads),
+                        writes: subset(writes),
+                        risk: Risk::Destructive,
+                    },
+                };
+                for (k, key) in KEYS.iter().enumerate() {
+                    let read = any_covers(reads, k) || any_covers(writes, k);
+                    assert_eq!(g.allows_read(key), read, "{reads:06b} {writes:06b} {key}");
+                    assert_eq!(
+                        g.allows_write(key),
+                        any_covers(writes, k),
+                        "{writes:06b} {key}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn rfc3339_formats_known_instants() {

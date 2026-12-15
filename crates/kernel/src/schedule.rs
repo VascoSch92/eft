@@ -131,11 +131,17 @@ pub fn conflict(a: &Claims, b: &Claims) -> bool {
 /// Whether `child` lies inside `grant`: each read is covered by a key the
 /// grant reads or writes, and each write by a key it writes (W3).
 pub fn within(child: &Claims, grant: &Claims) -> bool {
-    keys(&child.reads).all(|r| {
-        keys(&grant.reads)
-            .chain(keys(&grant.writes))
-            .any(|g| covers(g, r))
-    }) && keys(&child.writes).all(|w| keys(&grant.writes).any(|g| covers(g, w)))
+    child
+        .reads
+        .iter()
+        .all(|r| covered(r, &grant.reads) || covered(r, &grant.writes))
+        && child.writes.iter().all(|w| covered(w, &grant.writes))
+}
+
+/// Whether one of `by` names everything `key` names.
+pub(crate) fn covered(key: &str, by: &[String]) -> bool {
+    let k = Key::parse(key);
+    keys(by).any(|g| covers(g, k))
 }
 
 /// Which calls of one model response run together. Whatever the groups,

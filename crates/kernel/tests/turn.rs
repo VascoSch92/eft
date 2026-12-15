@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use kernel::{Action, Answer, Input, Limits, Proposal, Rejected, State, ToolOutput, Turn};
+use kernel::{Action, Answer, Grant, Input, Limits, Proposal, Rejected, State, ToolOutput, Turn};
 use proptest::prelude::*;
 use types::{BlobRef, Body, CallId, CallState, Claims, Decision, Digest, Retention, Risk, Vote};
 
@@ -85,6 +85,8 @@ struct Loop {
     running: Vec<CallId>,
     /// Calls sent `Run` whose `Finished` the gateway still owes.
     owed: HashSet<CallId>,
+    /// Every grant the kernel made, kept after its call ends.
+    grants: Vec<Grant>,
     deadline: HashMap<CallId, u64>,
 }
 
@@ -101,6 +103,7 @@ impl Loop {
             asking: Vec::new(),
             running: Vec::new(),
             owed: HashSet::new(),
+            grants: Vec::new(),
             deadline: HashMap::new(),
         };
         l.feed(Input::Propose(proposals)).unwrap();
@@ -160,6 +163,21 @@ impl Loop {
                     assert_eq!(Some(g.claims()), declared, "granted other claims");
                     self.owed.insert(g.call().clone());
                     self.running.push(g.call().clone());
+                    self.grants.push(g);
+                }
+            }
+        }
+        // A grant acts only for its own call, and never after the call's
+        // final event.
+        for g in &self.grants {
+            for j in 0..self.calls {
+                if self.turn.live(&id(j), g) {
+                    assert_eq!(&id(j), g.call(), "a grant acts for another call");
+                    let ended = self
+                        .log
+                        .iter()
+                        .any(|(c, b)| c == g.call() && final_event(b));
+                    assert!(!ended, "a grant acts after its call ended");
                 }
             }
         }
@@ -291,13 +309,14 @@ impl Loop {
             self.feed(Input::Durable(self.durable as u64)).unwrap();
         }
         assert_eq!(
-            self.turn.on(Input::Durable(self.durable as u64 + 1)),
-            Err(Rejected::NothingToConfirm)
+            self.turn.on(Input::Durable(self.durable as u64 + 1)).err(),
+            Some(Rejected::NothingToConfirm)
         );
         assert_eq!(
             self.turn
-                .on(Input::Propose(vec![proposal(self.calls, true)])),
-            Err(Rejected::Stopped)
+                .on(Input::Propose(vec![proposal(self.calls, true)]))
+                .err(),
+            Some(Rejected::Stopped)
         );
         for i in 0..self.calls {
             let c = id(i);
@@ -486,8 +505,8 @@ fn stop_ends_the_turn() {
     );
     l.feed(Input::Stop).unwrap();
     assert_eq!(
-        l.turn.on(Input::Propose(vec![proposal(2, true)])),
-        Err(Rejected::Stopped)
+        l.turn.on(Input::Propose(vec![proposal(2, true)])).err(),
+        Some(Rejected::Stopped)
     );
     assert!(matches!(
         l.turn.on(Input::Finished(id(1), Ok(output()))),
@@ -515,5 +534,57 @@ fn an_answer_at_the_deadline_is_too_late() {
 fn a_stale_seq_is_rejected() {
     let mut l = Loop::new(Decision::Allow, 10, vec![proposal(0, true)]);
     run(&mut l, Input::Durable(5));
-    assert_eq!(l.turn.on(Input::Durable(5)), Err(Rejected::StaleSeq(5)));
+    assert_eq!(
+        l.turn.on(Input::Durable(5)).err(),
+        Some(Rejected::StaleSeq(5))
+    );
+}
+
+/// The run of `call`'s grant: vote allow and confirm every append.
+fn grant(l: &mut Loop, call: usize) -> Grant {
+    l.feed(Input::Voted(id(call), vec![Vote::Allow])).unwrap();
+    while l.durable < l.log.len() {
+        l.durable += 1;
+        l.feed(Input::Durable(l.durable as u64)).unwrap();
+    }
+    let g = l.grants.pop().unwrap();
+    assert_eq!(g.call(), &id(call));
+    g
+}
+
+/// An effect outside the claims, on another call's grant, or after the
+/// call ended is refused.
+#[test]
+fn a_grant_covers_its_call_its_claims_and_only_while_it_runs() {
+    let mut l = Loop::new(
+        Decision::Allow,
+        10,
+        vec![proposal(0, true), proposal(1, true)],
+    );
+    let g = grant(&mut l, 0);
+    assert!(l.turn.live(&id(0), &g));
+    assert!(g.allows_read("file:/a"));
+    assert!(!g.allows_read("file:/b"), "outside the claims");
+    assert!(
+        !g.allows_write("file:/a"),
+        "a read claim doesn't cover a write"
+    );
+    assert!(!l.turn.live(&id(1), &g), "another call's grant");
+    l.feed(Input::Finished(id(0), Ok(output()))).unwrap();
+    assert!(!l.turn.live(&id(0), &g), "after the call ended");
+
+    let g = grant(&mut l, 1);
+    assert!(l.turn.live(&id(1), &g));
+    l.feed(Input::Stop).unwrap();
+    assert!(!l.turn.live(&id(1), &g), "after the call was stopped");
+}
+
+/// A call that declared nothing may touch nothing: its grant covers no key.
+#[test]
+fn an_undeclared_call_gets_a_grant_that_covers_nothing() {
+    let mut l = Loop::new(Decision::Allow, 10, vec![proposal(0, false)]);
+    let g = grant(&mut l, 0);
+    for key in ["*", "workspace:*", "file:/a", "dir:/", "host:example.com"] {
+        assert!(!g.allows_read(key) && !g.allows_write(key), "{key}");
+    }
 }
