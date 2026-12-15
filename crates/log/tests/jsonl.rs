@@ -344,3 +344,176 @@ fn ids_that_are_not_plain_names_are_refused() {
         ));
     }
 }
+
+/// Copy a store root, so each case starts from the same files.
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let dest = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_dir(&path, &dest);
+        } else {
+            fs::copy(&path, &dest).unwrap();
+        }
+    }
+}
+
+#[test]
+fn reopening_does_not_hide_an_edited_last_line() {
+    let dir = TempDir::new().unwrap();
+    {
+        let store = store(&dir);
+        let fence = store.acquire(&conv()).unwrap();
+        append_n(&store, fence, 12);
+    }
+    // Only the head file covers the last line.
+    rewrite_line(&dir, 12, |l| l.replace(".123Z", ".124Z"));
+
+    let store = store(&dir);
+    assert!(matches!(store.acquire(&conv()), Err(Error::Corrupt(_))));
+    assert_eq!(
+        store.verify(&conv()).unwrap(),
+        Verdict::Broken(Break {
+            seq: 12,
+            problem: Problem::Edited
+        })
+    );
+}
+
+#[test]
+fn reopening_does_not_hide_removed_lines() {
+    let dir = TempDir::new().unwrap();
+    {
+        let store = store(&dir);
+        let fence = store.acquire(&conv()).unwrap();
+        append_n(&store, fence, 12);
+    }
+    let (path, last) = lines(&dir).pop().unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replacen(&format!("{last}\n"), "", 1)).unwrap();
+
+    let store = store(&dir);
+    assert!(matches!(store.acquire(&conv()), Err(Error::Corrupt(_))));
+    assert_eq!(
+        store.verify(&conv()).unwrap(),
+        Verdict::Broken(Break {
+            seq: 12,
+            problem: Problem::Missing
+        })
+    );
+}
+
+#[test]
+fn a_stale_or_unreadable_head_file_still_reopens() {
+    let dir = TempDir::new().unwrap();
+    let head = dir.path().join("conversations/conv_01JE7Q/head");
+    {
+        let store = store(&dir);
+        let fence = store.acquire(&conv()).unwrap();
+        append_n(&store, fence, 8);
+    }
+    let old = fs::read(&head).unwrap();
+    {
+        let store = store(&dir);
+        let fence = store.acquire(&conv()).unwrap();
+        append_n(&store, fence, 4);
+    }
+    // Appends don't fsync the head file: after a crash it can lag behind
+    // the log, or be empty.
+    fs::write(&head, &old).unwrap();
+    {
+        let store = store(&dir);
+        let fence = store.acquire(&conv()).unwrap();
+        assert_eq!(store.append(&conv(), draft(0), fence).unwrap(), 13);
+    }
+    fs::write(&head, b"").unwrap();
+    let store = store(&dir);
+    let fence = store.acquire(&conv()).unwrap();
+    assert_eq!(store.append(&conv(), draft(0), fence).unwrap(), 14);
+    assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 14 });
+}
+
+#[test]
+fn every_cut_of_the_last_line_recovers() {
+    // Five acknowledged lines, in one segment.
+    let base = TempDir::new().unwrap();
+    {
+        let store = JsonlStore::new(base.path());
+        let fence = store.acquire(&conv()).unwrap();
+        append_n(&store, fence, 5);
+    }
+    // The exact bytes the sixth append writes.
+    let full = TempDir::new().unwrap();
+    copy_dir(base.path(), full.path());
+    {
+        let store = JsonlStore::new(full.path());
+        let fence = store.acquire(&conv()).unwrap();
+        assert_eq!(store.append(&conv(), draft(5), fence).unwrap(), 6);
+    }
+    let sixth = lines(&full).pop().unwrap().1;
+    let segment = files(&base, "jsonl").pop().unwrap();
+    let segment = segment.strip_prefix(base.path()).unwrap();
+
+    // The process dies after any number of the sixth line's bytes reached the disk.
+    for cut in 1..=sixth.len() {
+        let dir = TempDir::new().unwrap();
+        copy_dir(base.path(), dir.path());
+        append_raw(&dir.path().join(segment), &sixth.as_bytes()[..cut]);
+
+        let store = JsonlStore::new(dir.path());
+        let fence = store.acquire(&conv()).unwrap();
+        assert_eq!(store.head(&conv()).unwrap(), 5, "cut at byte {cut}");
+        assert_eq!(store.append(&conv(), draft(5), fence).unwrap(), 6);
+        assert_eq!(lines(&dir).pop().unwrap().1, sixth, "cut at byte {cut}");
+        assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 6 });
+    }
+}
+
+#[test]
+fn concurrent_appends_keep_every_log_gapless() {
+    let dir = TempDir::new().unwrap();
+    let store = store(&dir);
+    let ids: Vec<ConversationId> = (0..4).map(|i| ConversationId(format!("par{i}"))).collect();
+    let fences: Vec<Fence> = ids.iter().map(|c| store.acquire(c).unwrap()).collect();
+
+    // Three threads per conversation, four conversations at once.
+    std::thread::scope(|s| {
+        for (c, fence) in ids.iter().zip(&fences) {
+            for _ in 0..3 {
+                let store = &store;
+                s.spawn(move || {
+                    for i in 0..10 {
+                        store.append(c, draft(i), *fence).unwrap();
+                    }
+                });
+            }
+        }
+    });
+
+    for c in &ids {
+        let events = store.read(c, 1, u32::MAX).unwrap();
+        assert_eq!(seqs(&events), (1..=30).collect::<Vec<_>>());
+        assert_eq!(store.verify(c).unwrap(), Verdict::Intact { head: 30 });
+    }
+}
+
+#[test]
+fn reading_past_the_end_does_not_scan() {
+    let dir = TempDir::new().unwrap();
+    let store = JsonlStore::new(dir.path());
+    let fence = store.acquire(&conv()).unwrap();
+    append_n(&store, fence, 5);
+    assert!(store.read(&conv(), 6, 10).unwrap().is_empty());
+    assert!(store.read(&conv(), 1000, 10).unwrap().is_empty());
+    assert!(store.read(&conv(), 1, 0).unwrap().is_empty());
+
+    // Break line 2 and drop the index: a scan would now fail, so an empty
+    // answer past the end shows that none happened.
+    rewrite_line(&dir, 2, |_| "not json".into());
+    for idx in files(&dir, "idx") {
+        fs::remove_file(idx).unwrap();
+    }
+    assert!(store.read(&conv(), 6, 10).unwrap().is_empty());
+    assert!(store.read(&conv(), 1, 10).is_err());
+}
