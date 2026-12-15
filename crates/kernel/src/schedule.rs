@@ -14,10 +14,11 @@ enum Key<'a> {
     Dir(&'a str),
     /// `file:/abs/path`.
     File(&'a str),
-    /// `host:name`, compared without case.
+    /// `host:name`: ASCII, no port, a trailing dot dropped, compared
+    /// without case.
     Host(&'a str),
-    /// A malformed key or an unknown kind. It fails closed: it overlaps every
-    /// key, and only another unknown key covers it (P1).
+    /// A malformed key, an unknown kind, or `*`. It fails closed: it
+    /// overlaps every key and covers none (P1).
     Unknown,
 }
 
@@ -31,8 +32,12 @@ impl<'a> Key<'a> {
             path(p)
                 .filter(|p| !p.is_empty())
                 .map_or(Key::Unknown, Key::File)
-        } else if let Some(h) = key.strip_prefix("host:").filter(|h| !h.is_empty()) {
-            Key::Host(h)
+        } else if let Some(h) = key.strip_prefix("host:") {
+            let h = h.strip_suffix('.').unwrap_or(h);
+            let ok = !h.is_empty()
+                && h.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+            if ok { Key::Host(h) } else { Key::Unknown }
         } else {
             Key::Unknown
         }
@@ -52,21 +57,32 @@ fn path(p: &str) -> Option<&str> {
         .then_some(&p[..rest.len() + 1])
 }
 
-/// Whether path `p` is directory `d` or below it.
+/// Whether path `p` is directory `d` or below it, spelled exactly.
 fn at_or_below(p: &str, d: &str) -> bool {
     p.strip_prefix(d)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || d.is_empty())
 }
 
-/// Whether two keys name a common resource.
+/// Whether path `p` may be directory `d` or below it on a disk that ignores
+/// case. A path with non-ASCII bytes may be spelled in several ways, so it
+/// is assumed to match.
+fn may_be_at_or_below(p: &str, d: &str) -> bool {
+    !p.is_ascii()
+        || !d.is_ascii()
+        || (p.len() >= d.len()
+            && p[..d.len()].eq_ignore_ascii_case(d)
+            && (p.len() == d.len() || p.as_bytes()[d.len()] == b'/' || d.is_empty()))
+}
+
+/// Whether two keys may name a common resource.
 fn overlaps(a: Key, b: Key) -> bool {
     use Key::*;
     match (a, b) {
         (Unknown, _) | (_, Unknown) => true,
         (Workspace, Workspace | Dir(_) | File(_)) | (Dir(_) | File(_), Workspace) => true,
-        (Dir(d), Dir(e)) => at_or_below(d, e) || at_or_below(e, d),
-        (Dir(d), File(f)) | (File(f), Dir(d)) => at_or_below(f, d),
-        (File(f), File(g)) => f == g,
+        (Dir(d), Dir(e)) => may_be_at_or_below(d, e) || may_be_at_or_below(e, d),
+        (Dir(d), File(f)) | (File(f), Dir(d)) => may_be_at_or_below(f, d),
+        (File(f), File(g)) => may_be_at_or_below(f, g) && may_be_at_or_below(g, f),
         (Host(h), Host(g)) => h.eq_ignore_ascii_case(g),
         (Host(_), _) | (_, Host(_)) => false,
     }
@@ -76,9 +92,9 @@ fn overlaps(a: Key, b: Key) -> bool {
 fn covers(a: Key, b: Key) -> bool {
     use Key::*;
     match (a, b) {
-        (Unknown, _) => true,
-        (_, Unknown) => false,
+        (Unknown, _) | (_, Unknown) => false,
         (Workspace, Workspace | Dir(_) | File(_)) => true,
+        (Dir(""), Workspace) => true,
         (Dir(d), Dir(e) | File(e)) => at_or_below(e, d),
         (File(f), File(g)) => f == g,
         (Host(h), Host(g)) => h.eq_ignore_ascii_case(g),
@@ -94,11 +110,12 @@ fn any_overlap(a: &[String], b: &[String]) -> bool {
     keys(a).any(|x| keys(b).any(|y| overlaps(x, y)))
 }
 
-/// The claims of a call that declared none: a `workspace:*` write (P1, I7).
+/// The claims of a call that declared none: it may write anything, so it
+/// conflicts with every call that touches something (P1, I7).
 pub fn undeclared() -> Claims {
     Claims {
         reads: vec![],
-        writes: vec!["workspace:*".into()],
+        writes: vec!["*".into()],
         risk: Risk::Destructive,
     }
 }
@@ -121,32 +138,29 @@ pub fn within(child: &Claims, grant: &Claims) -> bool {
     }) && keys(&child.writes).all(|w| keys(&grant.writes).any(|g| covers(g, w)))
 }
 
-/// Which calls of one model response run together.
+/// Which calls of one model response run together. Whatever the groups,
+/// results are appended in model order (L3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Schedule {
     /// Groups run one after another; the calls of one group may run
     /// together. Each holds indices into the calls, in model order.
     pub groups: Vec<Vec<usize>>,
     /// Calls refused because their claims lie outside their ancestors'
-    /// grant (W3).
+    /// grants (W3).
     pub refused: Vec<usize>,
-    /// The order in which results are appended: model order (L3).
-    pub commit: Vec<usize>,
 }
 
 /// Schedules the calls of one model response, in model order. A call with
-/// no declaration counts as a `workspace:*` write (P1, I7).
+/// no declaration gets [`undeclared`] claims (P1, I7).
 ///
 /// `held_by_ancestors` holds the grants of the calls that started this
-/// subagent, its parent's first, and is empty for a top-level call. A
-/// subagent's call must lie inside each of them, and never waits for them
-/// (W3). A call takes all its claims at once (W2): it
-/// goes in the group after the last earlier call it conflicts with.
+/// subagent, and is empty for a top-level call. A subagent's call must lie
+/// inside each of them, and never waits for them (W3). A call takes all its
+/// claims at once (W2): it goes in the group after the last earlier call it
+/// conflicts with.
 pub fn schedule(calls: &[Option<Claims>], held_by_ancestors: &[Claims]) -> Schedule {
-    let claims: Vec<Claims> = calls
-        .iter()
-        .map(|c| c.clone().unwrap_or_else(undeclared))
-        .collect();
+    let none = undeclared();
+    let claims: Vec<&Claims> = calls.iter().map(|c| c.as_ref().unwrap_or(&none)).collect();
     let mut group = vec![None; claims.len()];
     let mut refused = Vec::new();
     for (i, c) in claims.iter().enumerate() {
@@ -155,7 +169,7 @@ pub fn schedule(calls: &[Option<Claims>], held_by_ancestors: &[Claims]) -> Sched
             continue;
         }
         let after = (0..i)
-            .filter_map(|j| group[j].filter(|_| conflict(&claims[j], c)))
+            .filter_map(|j| group[j].filter(|_| conflict(claims[j], c)))
             .max();
         group[i] = Some(after.map_or(0, |g: usize| g + 1));
     }
@@ -168,9 +182,5 @@ pub fn schedule(calls: &[Option<Claims>], held_by_ancestors: &[Claims]) -> Sched
             groups[g].push(i);
         }
     }
-    Schedule {
-        groups,
-        refused,
-        commit: (0..calls.len()).collect(),
-    }
+    Schedule { groups, refused }
 }

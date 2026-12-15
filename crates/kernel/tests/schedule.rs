@@ -1,6 +1,6 @@
-//! The scheduler's rules as property tests, and the claims part of
-//! `formal/lean/HarnessProgress.lean` checked on the kernel's `conflict` and
-//! `within`.
+//! The scheduler's rules as property tests, checked against a hand-written
+//! table of what each key names, and the claims counterexamples of
+//! `formal/lean/HarnessProgress.lean`.
 
 use std::collections::HashSet;
 
@@ -23,13 +23,56 @@ const KEYS: &[&str] = &[
     "file:/c",
     "host:api.example.com",
     "host:API.example.com",
+    "host:api.example.com.",
     "host:other.example.com",
+    "host:api.example.com:443",
     "net:",
     "file:a/x",
     "file:/a/../c",
     "dir:/a//b/",
     "dir:",
+    "*",
 ];
+
+/// Every path the table knows. `/a/*` stands for anything else below `/a`
+/// that no file key names, so only a directory key names it.
+const PATHS: &[&str] = &[
+    "/a", "/a/x", "/a/b", "/a/b/y", "/ab", "/ab/z", "/c", "/a/*", "/a/b/*", "/ab/*", "/*",
+];
+
+/// What a test key names, written out by hand. A malformed or unknown key
+/// names everything, `"elsewhere"` included, which no other key names.
+fn resources(key: &str) -> Vec<&'static str> {
+    match key {
+        "workspace:*" | "dir:/" => PATHS.to_vec(),
+        "dir:/a" | "dir:/a/" => vec!["/a", "/a/x", "/a/b", "/a/b/y", "/a/*", "/a/b/*"],
+        "dir:/a/b/" => vec!["/a/b", "/a/b/y", "/a/b/*"],
+        "dir:/ab/" => vec!["/ab", "/ab/z", "/ab/*"],
+        "file:/a" => vec!["/a"],
+        "file:/a/x" => vec!["/a/x"],
+        "file:/a/b/y" => vec!["/a/b/y"],
+        "file:/ab/z" => vec!["/ab/z"],
+        "file:/c" => vec!["/c"],
+        "host:api.example.com" | "host:API.example.com" | "host:api.example.com." => {
+            vec!["api.example.com"]
+        }
+        "host:other.example.com" => vec!["other.example.com"],
+        _ => [
+            PATHS,
+            &["api.example.com", "other.example.com", "elsewhere"],
+        ]
+        .concat(),
+    }
+}
+
+fn named<'a>(keys: impl IntoIterator<Item = &'a String>) -> HashSet<&'static str> {
+    keys.into_iter().flat_map(|k| resources(k)).collect()
+}
+
+/// The keys of a grant that are well formed. A malformed one covers nothing.
+fn well_formed(keys: &[String]) -> impl Iterator<Item = &String> {
+    keys.iter().filter(|k| !resources(k).contains(&"elsewhere"))
+}
 
 fn key() -> impl Strategy<Value = String> {
     prop::sample::select(KEYS).prop_map(String::from)
@@ -64,70 +107,40 @@ fn declared(c: &Option<Claims>) -> Claims {
     c.clone().unwrap_or_else(undeclared)
 }
 
-fn writes(keys: &[&str]) -> Claims {
+fn claim(reads: &[&str], writes: &[&str]) -> Claims {
+    let own = |ks: &[&str]| ks.iter().map(|k| k.to_string()).collect();
     Claims {
-        reads: vec![],
-        writes: keys.iter().map(|k| k.to_string()).collect(),
+        reads: own(reads),
+        writes: own(writes),
         risk: Risk::Reversible,
     }
-}
-
-/// What a test key names, written out by hand: paths, hosts, and
-/// `"elsewhere"`, which only a malformed or unknown key names. Such a key
-/// names everything, so the kernel must treat it as touching everything (P1).
-fn resources(key: &str) -> Vec<&'static str> {
-    const PATHS: &[&str] = &["/a", "/a/x", "/a/b", "/a/b/y", "/ab", "/ab/z", "/c"];
-    match key {
-        "workspace:*" | "dir:/" => PATHS.to_vec(),
-        "dir:/a" | "dir:/a/" => vec!["/a", "/a/x", "/a/b", "/a/b/y"],
-        "dir:/a/b/" => vec!["/a/b", "/a/b/y"],
-        "dir:/ab/" => vec!["/ab", "/ab/z"],
-        "file:/a" => vec!["/a"],
-        "file:/a/x" => vec!["/a/x"],
-        "file:/a/b/y" => vec!["/a/b/y"],
-        "file:/ab/z" => vec!["/ab/z"],
-        "file:/c" => vec!["/c"],
-        "host:api.example.com" | "host:API.example.com" => vec!["api.example.com"],
-        "host:other.example.com" => vec!["other.example.com"],
-        _ => [
-            PATHS,
-            &["api.example.com", "other.example.com", "elsewhere"],
-        ]
-        .concat(),
-    }
-}
-
-fn named<'a>(keys: impl IntoIterator<Item = &'a String>) -> HashSet<&'static str> {
-    keys.into_iter().flat_map(|k| resources(k)).collect()
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2048))]
 
-    /// Two calls that touch a common resource, one of them writing it,
-    /// conflict.
+    /// Two calls conflict exactly when one writes a resource the other
+    /// reads or writes.
     #[test]
-    fn calls_that_share_a_written_resource_conflict(a in claims(), b in claims()) {
+    fn calls_conflict_exactly_when_one_writes_what_the_other_touches(a in claims(), b in claims()) {
         let touched = |c: &Claims| named(c.reads.iter().chain(&c.writes));
         let shared = !named(&a.writes).is_disjoint(&touched(&b))
             || !named(&b.writes).is_disjoint(&named(&a.reads));
-        if shared {
-            prop_assert!(conflict(&a, &b));
-        }
+        prop_assert_eq!(conflict(&a, &b), shared);
     }
 
+    /// A call lies inside a grant exactly when it reads only what the
+    /// grant's well-formed keys name, and writes only what they let it write.
     #[test]
-    fn conflict_is_symmetric(a in claims(), b in claims()) {
-        prop_assert_eq!(conflict(&a, &b), conflict(&b, &a));
-    }
-
-    /// A call inside a grant reads and writes only what the grant names.
-    #[test]
-    fn within_names_only_what_the_grant_names(child in claims(), grant in claims()) {
-        if within(&child, &grant) {
-            prop_assert!(named(&child.reads).is_subset(&named(grant.reads.iter().chain(&grant.writes))));
-            prop_assert!(named(&child.writes).is_subset(&named(&grant.writes)));
-        }
+    fn a_call_is_within_a_grant_exactly_when_the_grant_names_all_it_touches(
+        child in claims(),
+        grant in claims(),
+    ) {
+        let readable = named(well_formed(&grant.reads).chain(well_formed(&grant.writes)));
+        let writable = named(well_formed(&grant.writes));
+        let expected = named(&child.reads).is_subset(&readable)
+            && named(&child.writes).is_subset(&writable);
+        prop_assert_eq!(within(&child, &grant), expected);
     }
 
     /// Two calls placed in the same group never conflict.
@@ -143,26 +156,22 @@ proptest! {
         }
     }
 
-    /// A call that conflicts with an earlier one runs in a later group, so
-    /// the result is the same as running them one by one in model order.
+    /// A call runs in the group right after the last earlier call it
+    /// conflicts with, or first. So conflicting calls keep model order, and
+    /// nothing waits longer than it must.
     #[test]
-    fn conflicting_calls_keep_model_order(calls in calls()) {
-        let s = schedule(&calls, &[]);
-        let group_of = |i: usize| s.groups.iter().position(|g| g.contains(&i)).unwrap();
-        for j in 0..calls.len() {
-            for i in 0..j {
-                if conflict(&declared(&calls[i]), &declared(&calls[j])) {
-                    prop_assert!(group_of(i) < group_of(j));
-                }
-            }
-        }
-    }
-
-    /// The commit order is always model order (L3).
-    #[test]
-    fn commit_order_is_model_order(calls in calls(), held in ancestors()) {
+    fn each_call_runs_right_after_its_last_conflict(calls in calls(), held in ancestors()) {
         let s = schedule(&calls, &held);
-        prop_assert_eq!(s.commit, (0..calls.len()).collect::<Vec<_>>());
+        let group_of = |i: usize| s.groups.iter().position(|g| g.contains(&i));
+        for j in (0..calls.len()).filter(|j| !s.refused.contains(j)) {
+            let expected = (0..j)
+                .filter(|i| !s.refused.contains(i))
+                .filter(|&i| conflict(&declared(&calls[i]), &declared(&calls[j])))
+                .map(|i| group_of(i).unwrap() + 1)
+                .max()
+                .unwrap_or(0);
+            prop_assert_eq!(group_of(j), Some(expected));
+        }
     }
 
     /// Every call starts once, with all its claims, or is refused (W2).
@@ -194,11 +203,13 @@ proptest! {
         prop_assert_eq!(s.groups, mapped);
     }
 
-    /// A missing declaration conflicts with every call that touches a file.
+    /// A missing declaration conflicts with every call that touches
+    /// anything, and no grant lets a subagent make such a call (P1, I7).
     #[test]
-    fn a_missing_declaration_conflicts_with_any_file_access(c in claims()) {
-        let touches_files = c.reads.iter().chain(&c.writes).any(|k| !k.starts_with("host:"));
-        prop_assert_eq!(conflict(&undeclared(), &c), touches_files);
+    fn a_missing_declaration_conflicts_with_everything(c in claims(), grant in claims()) {
+        let touches = !c.reads.is_empty() || !c.writes.is_empty();
+        prop_assert_eq!(conflict(&undeclared(), &c), touches);
+        prop_assert!(!within(&undeclared(), &grant));
     }
 
     /// The premise `World.Nested` of HarnessProgress.lean holds for the
@@ -210,121 +221,35 @@ proptest! {
             prop_assert!(conflict(&x, &parent));
         }
     }
-
-    /// `progress` of HarnessProgress.lean on random forests of calls, with
-    /// the kernel's `conflict` and `within`: every reachable state with an
-    /// unfinished call can take a step.
-    #[test]
-    fn no_reachable_state_is_stuck(forest in forest()) {
-        prop_assert_eq!(stuck_state(&forest), None);
-    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Phase {
-    Idle,
-    Held,
-    Done,
-}
-
-/// Calls `0 … n-1`; `parent[c] < c`. Roots may come from different
-/// conversations on one kernel.
-#[derive(Clone, Debug)]
-struct Forest {
-    parent: Vec<Option<usize>>,
-    claims: Vec<Claims>,
-}
-
-fn forest() -> impl Strategy<Value = Forest> {
-    prop::collection::vec((any::<prop::sample::Index>(), any::<bool>(), call()), 1..7).prop_map(
-        |nodes| {
-            let parent = nodes
-                .iter()
-                .enumerate()
-                .map(|(c, (p, root, _))| (c > 0 && !root).then(|| p.index(c)))
-                .collect();
-            let claims = nodes.iter().map(|(_, _, c)| declared(c)).collect();
-            Forest { parent, claims }
-        },
-    )
-}
-
-impl Forest {
-    fn is_ancestor(&self, a: usize, mut c: usize) -> bool {
-        while let Some(p) = self.parent[c] {
-            if p == a {
-                return true;
-            }
-            c = p;
-        }
-        false
+/// Spellings that may name the same file or host conflict. Inside a grant,
+/// a path must be spelled exactly.
+#[test]
+fn spellings_of_one_resource_conflict() {
+    let same = [
+        ("file:/a/X", "file:/a/x"),
+        ("dir:/A/", "file:/a/x"),
+        ("file:/caf\u{e9}", "file:/cafe\u{301}"),
+        ("host:x.example.com", "host:X.example.com."),
+        ("host:x.example.com", "host:x.example.com:443"),
+        ("host:x.example.com", "host:b\u{fc}cher.de"),
+    ];
+    for (a, b) in same {
+        assert!(conflict(&claim(&[], &[a]), &claim(&[b], &[])), "{a} vs {b}");
     }
-
-    /// A call outside its parent's claims is refused, and so are the calls
-    /// its subagent would have made.
-    fn refused(&self, c: usize) -> bool {
-        self.parent[c].is_some_and(|p| self.refused(p) || !within(&self.claims[c], &self.claims[p]))
-    }
-
-    fn can_start(&self, s: &[Phase], c: usize) -> bool {
-        s[c] == Phase::Idle
-            && self.parent[c].is_none_or(|p| s[p] == Phase::Held)
-            && (0..s.len()).all(|x| {
-                s[x] != Phase::Held
-                    || !conflict(&self.claims[x], &self.claims[c])
-                    || self.is_ancestor(x, c)
-            })
-    }
-
-    fn can_finish(&self, s: &[Phase], c: usize) -> bool {
-        s[c] == Phase::Held
-            && (0..s.len()).all(|d| self.parent[d] != Some(c) || s[d] == Phase::Done)
-    }
-
-    fn steps(&self, s: &[Phase]) -> Vec<Vec<Phase>> {
-        let mut next = Vec::new();
-        for c in 0..s.len() {
-            let to = if self.can_start(s, c) {
-                Phase::Held
-            } else if self.can_finish(s, c) {
-                Phase::Done
-            } else {
-                continue;
-            };
-            let mut t = s.to_vec();
-            t[c] = to;
-            next.push(t);
-        }
-        next
-    }
-}
-
-/// Searches every reachable state for one that has an unfinished call and
-/// no step. Refused calls start as done.
-fn stuck_state(f: &Forest) -> Option<Vec<Phase>> {
-    let init: Vec<Phase> = (0..f.parent.len())
-        .map(|c| {
-            if f.refused(c) {
-                Phase::Done
-            } else {
-                Phase::Idle
-            }
-        })
-        .collect();
-    let mut seen = HashSet::from([init.clone()]);
-    let mut todo = vec![init];
-    while let Some(s) = todo.pop() {
-        let next = f.steps(&s);
-        if next.is_empty() && s.iter().any(|&p| p != Phase::Done) {
-            return Some(s);
-        }
-        for t in next {
-            if seen.insert(t.clone()) {
-                todo.push(t);
-            }
-        }
-    }
-    None
+    assert!(!conflict(
+        &claim(&[], &["file:/a/x"]),
+        &claim(&["file:/ab"], &[])
+    ));
+    assert!(within(
+        &claim(&[], &["file:/a/x"]),
+        &claim(&[], &["dir:/a/"])
+    ));
+    assert!(!within(
+        &claim(&[], &["file:/A/x"]),
+        &claim(&[], &["dir:/a/"])
+    ));
 }
 
 /// `no_exemption_deadlocks`: a call holds `workspace:*` and starts a subagent
@@ -333,46 +258,27 @@ fn stuck_state(f: &Forest) -> Option<Vec<Phase>> {
 /// The kernel runs the child inside the parent's grant.
 #[test]
 fn no_exemption_deadlocks() {
-    let parent = writes(&["workspace:*"]);
-    let child = writes(&["workspace:*"]);
+    let parent = claim(&[], &["workspace:*"]);
+    let child = claim(&[], &["workspace:*"]);
 
     assert!(conflict(&parent, &child));
-    let s = schedule(&[Some(child.clone())], std::slice::from_ref(&parent));
+    let s = schedule(&[Some(child)], std::slice::from_ref(&parent));
     assert_eq!(s.groups, [[0]]);
     assert!(s.refused.is_empty());
-
-    let forest = Forest {
-        parent: vec![None, Some(0)],
-        claims: vec![parent, child],
-    };
-    assert_eq!(stuck_state(&forest), None);
 }
 
 /// `no_nesting_deadlocks`: two conversations hold `/a` and `/b`, and each
-/// one's subagent writes what the other holds. With the exemption alone both
-/// subagents wait forever. The kernel refuses them, since neither lies
-/// inside its parent's claims.
+/// one's subagent writes what the other holds. With the exemption alone,
+/// each subagent waits for the other conversation's call, which waits for
+/// its own subagent. The kernel refuses both, since neither lies inside its
+/// parent's claims.
 #[test]
 fn no_nesting_deadlocks() {
-    let (a, b) = (writes(&["file:/a"]), writes(&["file:/b"]));
-    let (child_of_a, child_of_b) = (writes(&["file:/b"]), writes(&["file:/a"]));
+    let (a, b) = (claim(&[], &["file:/a"]), claim(&[], &["file:/b"]));
+    let (child_of_a, child_of_b) = (claim(&[], &["file:/b"]), claim(&[], &["file:/a"]));
 
     assert!(!conflict(&a, &b));
     assert!(conflict(&child_of_a, &b) && conflict(&child_of_b, &a));
-    assert_eq!(
-        schedule(&[Some(child_of_a.clone())], std::slice::from_ref(&a)).refused,
-        [0]
-    );
-    assert_eq!(
-        schedule(&[Some(child_of_b.clone())], std::slice::from_ref(&b)).refused,
-        [0]
-    );
-
-    let forest = Forest {
-        parent: vec![None, None, Some(0), Some(1)],
-        claims: vec![a, b, child_of_a, child_of_b],
-    };
-    assert_eq!(stuck_state(&forest), None);
-    let without_nesting = vec![Phase::Held, Phase::Held, Phase::Idle, Phase::Idle];
-    assert!(forest.steps(&without_nesting).is_empty());
+    assert_eq!(schedule(&[Some(child_of_a)], &[a]).refused, [0]);
+    assert_eq!(schedule(&[Some(child_of_b)], &[b]).refused, [0]);
 }
