@@ -4,11 +4,13 @@
 
 use std::fs;
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use gateway::{Gateway, NoneBackend, Secret, Secrets};
 use host::{Crash, Grant, Host, Limits, LoadError, ModelRequest, Tool, ToolOutput};
 use kernel::{Action, Input, Proposal, Turn};
-use log::{EventDraft, JsonlStore, LogStore};
+use log::{EventDraft, Fence, JsonlStore, LogStore};
 use types::{
     BlobRef, Body, By, CallId, Claims, ConversationId, ConversationState, Decision, Digest,
     Retention, Risk, Vote,
@@ -195,13 +197,31 @@ const MIB: usize = 1 << 20;
 fn host(fuel: u64, time_ms: u64) -> (tempfile::TempDir, Arc<JsonlStore>, Host) {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(JsonlStore::new(dir.path()));
-    let limits = Limits {
+    let host = Host::new(store.clone(), limits(fuel, time_ms)).unwrap();
+    (dir, store, host)
+}
+
+fn limits(fuel: u64, time_ms: u64) -> Limits {
+    Limits {
         fuel,
         time_ms,
         memory_bytes: 4 * MIB,
-    };
-    let host = Host::new(store.clone(), limits).unwrap();
-    (dir, store, host)
+    }
+}
+
+/// Appends `n` events to conversation `c`, at seqs 1 to `n`.
+fn append(store: &JsonlStore, c: &ConversationId, n: usize) {
+    let fence = store.acquire(c).unwrap();
+    for _ in 0..n {
+        let draft = EventDraft {
+            ts: "2026-12-03T10:15:02.123Z".into(),
+            call: None,
+            cand: None,
+            by: By::Kernel,
+            body: Body::ConversationState(ConversationState::Idle),
+        };
+        store.append(c, draft, fence).unwrap();
+    }
 }
 
 /// Out of fuel long before the time limit.
@@ -285,7 +305,7 @@ impl Secrets for NoSecrets {
 }
 
 /// Invokes `t` with `args`, on a fresh grant for `claims`.
-fn invoke(t: &Tool, args: &str, claims: Claims) -> Result<ToolOutput, String> {
+fn invoke(t: &Tool, args: &str, claims: Claims) -> Result<Result<ToolOutput, String>, Crash> {
     let gateway = Arc::new(Gateway::new(Box::new(NoneBackend), Box::new(NoSecrets)).unwrap());
     let (turn, g) = grant(claims);
     t.invoke(&conv(), args, &gateway, Arc::new(Mutex::new(turn)), g)
@@ -404,38 +424,40 @@ fn plugins_of_each_kind_load_and_run() {
         content: "done".into(),
         retention: Retention::Pinned,
     };
-    assert_eq!(invoke(&t, "{}", claims()), Ok(out));
+    assert_eq!(invoke(&t, "{}", claims()), Ok(Ok(out)));
 
     let a = host
         .model_adapter(&model_adapter("model-adapter", false))
         .unwrap();
-    let req = a.encode(&request()).unwrap();
+    let req = a.encode(&request()).unwrap().unwrap();
     assert_eq!((&*req.method, &*req.url), ("POST", "u"));
     let resp = host::HttpResponse {
         status: 200,
         headers: vec![],
         body: vec![],
     };
-    assert_eq!(a.decode(&resp).unwrap_err(), Crash("no".into()));
+    // An error the adapter returns is its answer, not a crash.
+    assert_eq!(a.decode(&resp).unwrap().unwrap_err(), "no");
 }
 
 #[test]
 fn a_projection_sees_no_event_after_its_seq() {
     let (_d, store, host) = fuel_bound();
     let c = conv();
-    let fence = store.acquire(&c).unwrap();
-    for _ in 0..3 {
-        let draft = EventDraft {
-            ts: "2026-12-03T10:15:02.123Z".into(),
-            call: None,
-            cand: None,
-            by: By::Kernel,
-            body: Body::ConversationState(ConversationState::Idle),
-        };
-        store.append(&c, draft, fence).unwrap();
-    }
+    append(&store, &c, 3);
     let p = host.projection(&projection_reading_head()).unwrap();
     assert_eq!(p.view(&c, 2, 100).unwrap(), "xx");
+    assert_eq!(p.view(&c, 9, 100).unwrap(), "xxx");
+
+    // `read` from 1 returns the events up to `at`, and none after.
+    let read = r#"(import "harness:api/log-read@0.1.0" "read" (func $read (param i64 i32 i32)))"#;
+    let count =
+        "(call $read (i64.const 1) (i32.const 100) (i32.const 512)) (i32.load (i32.const 516))";
+    let p = host
+        .projection(&component("projection", &projection_of(read, count)))
+        .unwrap();
+    assert_eq!(p.view(&c, 2, 100).unwrap(), "xx");
+    assert_eq!(p.view(&c, 0, 100).unwrap(), "");
     assert_eq!(p.view(&c, 9, 100).unwrap(), "xxx");
 }
 
@@ -501,8 +523,7 @@ fn a_loop_in_any_other_kind_is_a_crash() {
 
         let t = host.tool(&tool("tool", true)).unwrap();
         assert!(is_cause(&t.declare(&c, "{}").unwrap_err()));
-        let err = invoke(&t, "{}", claims()).unwrap_err();
-        assert!(is_cause(&Crash(err)));
+        assert!(is_cause(&invoke(&t, "{}", claims()).unwrap_err()));
 
         let a = host
             .model_adapter(&model_adapter("model-adapter", true))
@@ -566,10 +587,94 @@ fn a_tool_writes_through_the_gateway_within_its_claims() {
         risk: Risk::Reversible,
     };
 
-    let out = invoke(&t, a, claims.clone()).unwrap();
+    let out = invoke(&t, a, claims.clone()).unwrap().unwrap();
     assert_eq!(out.content, "done");
     assert_eq!(fs::read(a).unwrap(), b"hi");
 
-    assert_eq!(invoke(&t, b, claims), Err("refused".into()));
+    assert_eq!(invoke(&t, b, claims), Ok(Err("refused".into())));
     assert!(!fs::exists(b).unwrap());
+}
+
+#[test]
+fn more_memories_or_a_large_table_count_against_one_memory_limit() {
+    let (_d, _s, host) = time_bound();
+    // Two more memories of just under 4 MiB each: each fits the limit,
+    // all of them together don't.
+    let memories = component(
+        "projection",
+        &projection_of("(memory 63) (memory 63)", "(i32.const 1)"),
+    );
+    let crash = host
+        .projection(&memories)
+        .unwrap()
+        .view(&conv(), 0, 100)
+        .unwrap_err();
+    assert!(crash.0.contains("growing memory"), "{crash:?}");
+
+    // 100M table elements are 800 MB.
+    let grow = "(drop (table.grow 0 (ref.null func) (i32.const 100000000))) (i32.const 1)";
+    let table = component("projection", &projection_of("(table 0 funcref)", grow));
+    let crash = host
+        .projection(&table)
+        .unwrap()
+        .view(&conv(), 0, 100)
+        .unwrap_err();
+    assert!(crash.0.contains("growing tables"), "{crash:?}");
+}
+
+/// A log whose `head` takes 300 ms.
+struct SlowLog(JsonlStore);
+
+impl LogStore for SlowLog {
+    fn acquire(&self, c: &ConversationId) -> log::Result<Fence> {
+        self.0.acquire(c)
+    }
+    fn release(&self, c: &ConversationId, fence: Fence) -> log::Result<()> {
+        self.0.release(c, fence)
+    }
+    fn append(
+        &self,
+        c: &ConversationId,
+        ev: EventDraft,
+        fence: Fence,
+    ) -> log::Result<types::Event> {
+        self.0.append(c, ev, fence)
+    }
+    fn read(&self, c: &ConversationId, start: u64, limit: u32) -> log::Result<Vec<types::Event>> {
+        self.0.read(c, start, limit)
+    }
+    fn head(&self, c: &ConversationId) -> log::Result<u64> {
+        thread::sleep(Duration::from_millis(300));
+        self.0.head(c)
+    }
+}
+
+#[test]
+fn time_in_host_calls_does_not_count_against_the_time_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let slow = Arc::new(SlowLog(JsonlStore::new(dir.path())));
+    let host = Host::new(slow, limits(10_000_000_000, 100)).unwrap();
+    // The projection's own code is quick: one `head` call, which takes
+    // 300 ms, then a short loop, where the time limit is checked.
+    let imports = r#"(import "harness:api/log-read@0.1.0" "head" (func $head (result i64)))
+        (global $i (mut i32) (i32.const 0))"#;
+    let count = "(drop (call $head))
+        (loop $l
+          (global.set $i (i32.add (global.get $i) (i32.const 1)))
+          (br_if $l (i32.lt_u (global.get $i) (i32.const 1000))))
+        (i32.const 0)";
+    let p = host
+        .projection(&component("projection", &projection_of(imports, count)))
+        .unwrap();
+    assert_eq!(p.view(&conv(), 0, 100).unwrap(), "");
+}
+
+#[test]
+fn a_plugin_runs_within_its_own_limits() {
+    let (_d, _s, host) = fuel_bound();
+    let p = host
+        .projection(&looping_projection())
+        .unwrap()
+        .with_limits(limits(10_000_000_000, 50));
+    assert!(is_interrupt(&p.view(&conv(), 0, 100).unwrap_err()));
 }

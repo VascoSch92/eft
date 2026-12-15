@@ -9,7 +9,8 @@
 //! the log. Every call runs with fuel, a time limit and a memory limit. A
 //! trap, a timeout or running out of fuel is a [`Crash`]: a failed vote for
 //! a Policy, which counts as deny, and a failed call for the other kinds
-//! (A2, W1).
+//! (A2, W1). An error a tool or model adapter returns is its answer, not a
+//! crash.
 
 pub mod bindings;
 
@@ -17,7 +18,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bindings::model_adapter::{ModelAdapter as AdapterWorld, ModelAdapterPre};
 use bindings::policy::{Policy as PolicyWorld, PolicyPre};
@@ -30,7 +31,7 @@ use log::LogStore;
 use types::{CallId, CallVote, Claims, ConversationId, Retention, Risk, Seq, Vote};
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, HasSelf, InstancePre, Linker, Resource, ResourceTable};
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap};
+use wasmtime::{CallHook, Config, Engine, ResourceLimiter, Store, Trap, UpdateDeadline};
 
 pub use bindings::Grant;
 pub use bindings::tool::harness::api::plugin_types::ToolSpec;
@@ -47,14 +48,17 @@ const WIRE_TYPES: &str = "harness:api/wire-types@0.1.0";
 const PLUGIN_TYPES: &str = "harness:api/plugin-types@0.1.0";
 const GATEWAY: &str = "harness:api/gateway@0.1.0";
 
-/// What one plugin call may use. Every kind gets the same limits (W1).
+/// What one plugin call may use. A plugin gets its host's limits unless it
+/// is given its own with `with_limits` (W1).
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// About one unit per Wasm instruction.
     pub fuel: u64,
-    /// Wall time, checked every 10 ms.
+    /// Wall time in the plugin's own code, checked every 10 ms. Time in host
+    /// calls, such as the gateway's effects, doesn't count.
     pub time_ms: u64,
-    /// Linear memory of the call's instance.
+    /// Every linear memory and table of the call's instance together. A
+    /// table element counts as the size of a pointer.
     pub memory_bytes: usize,
 }
 
@@ -130,8 +134,8 @@ impl Drop for Shared {
     }
 }
 
-/// The state of one call: what its `log-read` import may see, and for
-/// `invoke`, where its `gateway` import goes.
+/// The state of one call: what its `log-read` import may see, for `invoke`
+/// where its `gateway` import goes, and what it has used.
 struct Ctx {
     log: Arc<dyn LogStore + Send + Sync>,
     /// The conversation it reads, and the last seq it may see. `None` for a
@@ -139,8 +143,83 @@ struct Ctx {
     reads: Option<(ConversationId, Seq)>,
     /// The gateway, and the turn that says whether the grant is live.
     effects: Option<(Arc<Gateway>, Arc<dyn Live>)>,
-    limits: StoreLimits,
+    memory: Memory,
+    clock: Clock,
     table: ResourceTable,
+}
+
+/// Counts every memory and table of a call against one budget, so more
+/// memories or a large table don't get around it.
+struct Memory {
+    used: usize,
+    limit: usize,
+}
+
+impl Memory {
+    fn grow(
+        &mut self,
+        what: &str,
+        current: usize,
+        desired: usize,
+        unit: usize,
+    ) -> wasmtime::Result<bool> {
+        let total = desired
+            .saturating_sub(current)
+            .saturating_mul(unit)
+            .saturating_add(self.used);
+        if total > self.limit {
+            wasmtime::bail!(
+                "growing {what} to {total} bytes in all, over the limit of {} bytes",
+                self.limit
+            );
+        }
+        self.used = total;
+        Ok(true)
+    }
+}
+
+impl ResourceLimiter for Memory {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        _: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        self.grow("memory", current, desired, 1)
+    }
+
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        _: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        self.grow("tables", current, desired, size_of::<usize>())
+    }
+}
+
+/// The wall time a call has spent in its own code: since it started, less
+/// the time in host calls.
+struct Clock {
+    limit: Duration,
+    start: Instant,
+    in_host: Duration,
+    entered: Option<Instant>,
+}
+
+impl Clock {
+    fn left(&self) -> Option<Duration> {
+        let used = self.start.elapsed().saturating_sub(self.in_host);
+        self.limit.checked_sub(used).filter(|d| !d.is_zero())
+    }
+}
+
+/// Epoch ticks that last at least `d`.
+fn ticks(d: Duration) -> u64 {
+    u64::try_from(d.as_millis())
+        .unwrap_or(u64::MAX)
+        .div_ceil(TICK_MS)
+        + 1
 }
 
 impl Host {
@@ -174,6 +253,7 @@ impl Host {
         })?;
         Ok(Projection {
             shared: self.shared.clone(),
+            limits: self.shared.limits,
             pre: ProjectionPre::new(pre).map_err(mismatch)?,
         })
     }
@@ -185,6 +265,7 @@ impl Host {
         })?;
         Ok(Policy {
             shared: self.shared.clone(),
+            limits: self.shared.limits,
             pre: PolicyPre::new(pre).map_err(mismatch)?,
         })
     }
@@ -197,10 +278,13 @@ impl Host {
         let pre = ToolPre::new(pre).map_err(mismatch)?;
         let spec = self
             .shared
-            .run(None, |store| pre.instantiate(&mut *store)?.call_spec(store))
+            .run(&self.shared.limits, None, |store| {
+                pre.instantiate(&mut *store)?.call_spec(store)
+            })
             .map_err(LoadError::Crash)?;
         Ok(Tool {
             shared: self.shared.clone(),
+            limits: self.shared.limits,
             pre,
             spec,
         })
@@ -213,6 +297,7 @@ impl Host {
         })?;
         Ok(ModelAdapter {
             shared: self.shared.clone(),
+            limits: self.shared.limits,
             pre: ModelAdapterPre::new(pre).map_err(mismatch)?,
         })
     }
@@ -259,26 +344,53 @@ impl Host {
 }
 
 impl Shared {
-    /// Runs `f` in a fresh store with this host's limits.
+    /// Runs `f` in a fresh store within `limits`.
     fn run<R>(
         &self,
+        limits: &Limits,
         reads: Option<(ConversationId, Seq)>,
         f: impl FnOnce(&mut Store<Ctx>) -> wasmtime::Result<R>,
     ) -> Result<R, Crash> {
+        let limit = Duration::from_millis(limits.time_ms);
         let ctx = Ctx {
             log: self.log.clone(),
             reads,
             effects: None,
-            limits: StoreLimitsBuilder::new()
-                .memory_size(self.limits.memory_bytes)
-                .trap_on_grow_failure(true)
-                .build(),
+            memory: Memory {
+                used: 0,
+                limit: limits.memory_bytes,
+            },
+            clock: Clock {
+                limit,
+                start: Instant::now(),
+                in_host: Duration::ZERO,
+                entered: None,
+            },
             table: ResourceTable::new(),
         };
         let mut store = Store::new(&self.engine, ctx);
-        store.limiter(|c| &mut c.limits);
-        store.set_fuel(self.limits.fuel).map_err(crash)?;
-        store.set_epoch_deadline(self.limits.time_ms.div_ceil(TICK_MS).max(1));
+        store.limiter(|c| &mut c.memory);
+        store.set_fuel(limits.fuel).map_err(crash)?;
+        store.call_hook(|mut s, hook| {
+            let clock = &mut s.data_mut().clock;
+            match hook {
+                CallHook::CallingHost => clock.entered = Some(Instant::now()),
+                CallHook::ReturningFromHost => {
+                    if let Some(t) = clock.entered.take() {
+                        clock.in_host += t.elapsed();
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        });
+        store.epoch_deadline_callback(|s| {
+            Ok(match s.data().clock.left() {
+                Some(left) => UpdateDeadline::Continue(ticks(left)),
+                None => UpdateDeadline::Interrupt,
+            })
+        });
+        store.set_epoch_deadline(ticks(limit));
         f(&mut store).map_err(crash)
     }
 
@@ -289,9 +401,24 @@ impl Shared {
     }
 }
 
+macro_rules! with_limits {
+    ($($kind:ty),*) => {$(
+        impl $kind {
+            /// The same plugin, run within `limits` instead of its host's.
+            pub fn with_limits(mut self, limits: Limits) -> Self {
+                self.limits = limits;
+                self
+            }
+        }
+    )*};
+}
+
+with_limits!(Projection, Policy, Tool, ModelAdapter);
+
 /// A Projection: a pure function of the log (I2).
 pub struct Projection {
     shared: Arc<Shared>,
+    limits: Limits,
     pre: ProjectionPre<Ctx>,
 }
 
@@ -299,17 +426,19 @@ impl Projection {
     /// The view of conversation `c` at seq `at`. The plugin reads no event
     /// after `at`.
     pub fn view(&self, c: &ConversationId, at: Seq, budget_tokens: u32) -> Result<String, Crash> {
-        self.shared.run(Some((c.clone(), at)), |store| {
-            self.pre
-                .instantiate(&mut *store)?
-                .call_view(store, at, budget_tokens)
-        })
+        self.shared
+            .run(&self.limits, Some((c.clone(), at)), |store| {
+                self.pre
+                    .instantiate(&mut *store)?
+                    .call_view(store, at, budget_tokens)
+            })
     }
 }
 
 /// A Policy: votes on one proposal (I4).
 pub struct Policy {
     shared: Arc<Shared>,
+    limits: Limits,
     pre: PolicyPre<Ctx>,
 }
 
@@ -331,7 +460,7 @@ impl Policy {
             claims: to_wit(claims),
         };
         let vote = self.shared.reads_now(c).and_then(|reads| {
-            self.shared.run(reads, |store| {
+            self.shared.run(&self.limits, reads, |store| {
                 self.pre.instantiate(&mut *store)?.call_vote_on(store, &p)
             })
         });
@@ -366,6 +495,7 @@ pub struct ToolOutput {
 /// A Tool: declares, then acts through the gateway with a grant (A5).
 pub struct Tool {
     shared: Arc<Shared>,
+    limits: Limits,
     pre: ToolPre<Ctx>,
     spec: ToolSpec,
 }
@@ -377,17 +507,19 @@ impl Tool {
 
     /// What a call with `args` in conversation `c` would read and write.
     pub fn declare(&self, c: &ConversationId, args: &str) -> Result<Claims, Crash> {
-        let claims = self.shared.run(self.shared.reads_now(c)?, |store| {
-            self.pre.instantiate(&mut *store)?.call_declare(store, args)
-        })?;
+        let claims = self
+            .shared
+            .run(&self.limits, self.shared.reads_now(c)?, |store| {
+                self.pre.instantiate(&mut *store)?.call_declare(store, args)
+            })?;
         Ok(from_wit(claims))
     }
 
     /// Runs the call with the grant the kernel minted for it. Its effects
     /// go through `gateway`, which asks `live` whether the grant may still
     /// act before each one. The tool only borrows the grant, and the grant
-    /// is dropped when the call returns. A crash is an error, like one the
-    /// tool returns.
+    /// is dropped when the call returns. `Ok(Err(..))` is an error the tool
+    /// returned; `Err` is a crash.
     pub fn invoke(
         &self,
         c: &ConversationId,
@@ -395,19 +527,16 @@ impl Tool {
         gateway: &Arc<Gateway>,
         live: Arc<dyn Live>,
         grant: Grant,
-    ) -> Result<ToolOutput, String> {
-        let reads = self.shared.reads_now(c).map_err(|c| c.0)?;
-        let out = self
-            .shared
-            .run(reads, |store| {
-                store.data_mut().effects = Some((gateway.clone(), live));
-                let g = store.data_mut().table.push(grant)?;
-                self.pre
-                    .instantiate(&mut *store)?
-                    .call_invoke(store, args, g)
-            })
-            .map_err(|c| c.0)??;
-        Ok(ToolOutput {
+    ) -> Result<Result<ToolOutput, String>, Crash> {
+        let reads = self.shared.reads_now(c)?;
+        let out = self.shared.run(&self.limits, reads, |store| {
+            store.data_mut().effects = Some((gateway.clone(), live));
+            let g = store.data_mut().table.push(grant)?;
+            self.pre
+                .instantiate(&mut *store)?
+                .call_invoke(store, args, g)
+        })?;
+        Ok(out.map(|out| ToolOutput {
             content: out.content,
             retention: match out.retention {
                 wit::Retention::Pinned => Retention::Pinned,
@@ -415,7 +544,7 @@ impl Tool {
                 wit::Retention::Summarizable => Retention::Summarizable,
                 wit::Retention::Ephemeral => Retention::Ephemeral,
             },
-        })
+        }))
     }
 }
 
@@ -423,26 +552,26 @@ impl Tool {
 /// provider's HTTP format. It imports nothing.
 pub struct ModelAdapter {
     shared: Arc<Shared>,
+    limits: Limits,
     pre: ModelAdapterPre<Ctx>,
 }
 
 impl ModelAdapter {
-    /// The HTTP request for `req`. An error the adapter returns is a crash too.
-    pub fn encode(&self, req: &ModelRequest) -> Result<HttpRequest, Crash> {
-        self.shared
-            .run(None, |store| {
-                self.pre.instantiate(&mut *store)?.call_encode(store, req)
-            })?
-            .map_err(Crash)
+    /// The HTTP request for `req`. `Ok(Err(..))` is an error the adapter
+    /// returned; `Err` is a crash.
+    pub fn encode(&self, req: &ModelRequest) -> Result<Result<HttpRequest, String>, Crash> {
+        self.shared.run(&self.limits, None, |store| {
+            self.pre.instantiate(&mut *store)?.call_encode(store, req)
+        })
     }
 
-    /// The model's answer in `resp`. An error the adapter returns is a crash too.
-    pub fn decode(&self, resp: &HttpResponse) -> Result<ModelResponse, Crash> {
-        self.shared
-            .run(None, |store| {
-                self.pre.instantiate(&mut *store)?.call_decode(store, resp)
-            })?
-            .map_err(Crash)
+    /// The model's answer in `resp`, such as a refusal of a 429, which the
+    /// loop can retry. `Ok(Err(..))` is an error the adapter returned; `Err`
+    /// is a crash.
+    pub fn decode(&self, resp: &HttpResponse) -> Result<Result<ModelResponse, String>, Crash> {
+        self.shared.run(&self.limits, None, |store| {
+            self.pre.instantiate(&mut *store)?.call_decode(store, resp)
+        })
     }
 }
 
@@ -492,13 +621,17 @@ impl log_read::Host for Ctx {
 
     fn read(&mut self, start: Seq, limit: u32) -> wasmtime::Result<Vec<wit::Event>> {
         let (c, upto) = self.reads()?;
+        if start > upto {
+            return Ok(Vec::new());
+        }
+        // Ask the store for nothing past `upto`, so the host doesn't load it.
+        let limit = (upto - start).saturating_add(1).min(u64::from(limit)) as u32;
         let events = self
             .log
             .read(c, start, limit)
             .map_err(|e| wasmtime::format_err!("{e}"))?;
         events
             .into_iter()
-            .take_while(|e| e.seq <= upto)
             .map(|e| {
                 let at_ms = epoch_ms(&e.ts)
                     .ok_or_else(|| wasmtime::format_err!("bad timestamp `{}`", e.ts))?;
@@ -643,7 +776,8 @@ fn wit_error(e: GatewayError) -> wit_gateway::GatewayError {
 /// Milliseconds since 1970 of a log timestamp, `2026-12-03T10:15:02.123Z`.
 fn epoch_ms(ts: &str) -> Option<u64> {
     let b = ts.as_bytes();
-    if b.len() != 24 || &ts[4..5] != "-" || &ts[7..8] != "-" || &ts[10..11] != "T" {
+    if !ts.is_ascii() || b.len() != 24 || &ts[4..5] != "-" || &ts[7..8] != "-" || &ts[10..11] != "T"
+    {
         return None;
     }
     if &ts[13..14] != ":" || &ts[16..17] != ":" || &ts[19..20] != "." || &ts[23..] != "Z" {
@@ -687,5 +821,7 @@ mod tests {
         );
         assert_eq!(epoch_ms("2026-11-30 00:55:02.123Z"), None);
         assert_eq!(epoch_ms("2026-13-30T00:55:02.123Z"), None);
+        // Non-ASCII of the right byte length is refused, not a panic.
+        assert_eq!(epoch_ms("2026é12-03T10:15:02.12Z"), None);
     }
 }
