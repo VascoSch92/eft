@@ -1,0 +1,10 @@
+[package]
+name = "bindings-check"
+description = "Generates and compiles guest bindings for the nine plugin worlds in wit/agent.wit."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+wit-bindgen = "0.64.1"

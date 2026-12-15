@@ -1,0 +1,196 @@
+package harness:api@0.1.0;
+
+/// Request and response records, apart from the gateway so a world can name them
+/// without importing the gateway.
+interface wire-types {
+  record http-request {
+    method: string,
+    url: string,
+    headers: list<tuple<string, string>>,
+    body: list<u8>,
+  }
+
+  record http-response {
+    status: u16,
+    headers: list<tuple<string, string>>,
+    body: list<u8>,
+  }
+
+  record model-request {
+    model: string,
+    /// JSON: messages in the adapter's normalized format.
+    messages: string,
+    /// JSON: tool specs visible to this request.
+    tools: string,
+    max-tokens: u32,
+  }
+
+  record model-response {
+    content: string,
+    /// JSON: proposed tool calls.
+    tool-calls: string,
+    input-tokens: u32,
+    output-tokens: u32,
+  }
+}
+
+/// The only way to touch the world (I3). Every call re-checks the grant
+/// against the call's claims: this is where wrong declarations get caught (ENFORCE).
+interface gateway {
+  use types.{grant};
+  use wire-types.{http-request, http-response, model-request, model-response};
+
+  variant gateway-error {
+    /// The path, host or command is outside the grant's claims.
+    not-granted(string),
+    /// Optimistic version check failed: the file changed since it was read.
+    stale-version(u64),
+    /// The sandbox backend refused the action.
+    sandbox-refused(string),
+    failed(string),
+  }
+
+  record exec-report {
+    exit-code: s32,
+    stdout: list<u8>,
+    stderr: list<u8>,
+  }
+
+  read-file: func(g: borrow<grant>, path: string) -> result<tuple<list<u8>, u64>, gateway-error>;
+  write-file: func(g: borrow<grant>, path: string, data: list<u8>, read-version: option<u64>) -> result<u64, gateway-error>;
+  /// `secrets` maps environment variable names to secret names; the gateway
+  /// resolves them inside the sandbox, so a value never reaches the plugin or the log.
+  exec: func(g: borrow<grant>, argv: list<string>, cwd: string, stdin: list<u8>, secrets: list<tuple<string, string>>) -> result<exec-report, gateway-error>;
+  fetch: func(g: borrow<grant>, req: http-request) -> result<http-response, gateway-error>;
+  /// Model calls are metered against the conversation budget (C3, L4).
+  model: func(g: borrow<grant>, req: model-request) -> result<model-response, gateway-error>;
+}
+
+/// Types used by the plugin worlds below.
+interface plugin-types {
+  use types.{seqno, retention, proposal};
+
+  record tool-spec {
+    name: string,
+    description: string,
+    /// JSON schema of the arguments.
+    parameters: string,
+  }
+
+  record tool-output {
+    content: string,
+    retention: retention,
+  }
+
+  /// Seqs to drop from the view, and the summary that replaces them. The kernel
+  /// re-checks invariants (calls stay with their results) before using it.
+  record condensation {
+    drop: list<seqno>,
+    summary: string,
+  }
+
+  record call-result {
+    call: string,
+    /// done | refused | failed | cancelled, with the content the model sees.
+    status: string,
+    content: string,
+  }
+
+  variant verify-outcome {
+    pass,
+    fail(string),
+    skipped,
+  }
+
+  variant step-outcome {
+    continue,
+    propose-stop(string),
+  }
+}
+
+/// What a Driver may call. Each slot call is checked against L1–L7 by the kernel.
+interface slots {
+  use types.{proposal};
+  use plugin-types.{call-result, verify-outcome};
+  /// Build the next request through the bound Projections and compactor.
+  assemble: func() -> string;
+  /// Call the model through the bound adapter, under the budget; returns declared proposals.
+  call-model: func(context: string) -> list<proposal>;
+  /// The kernel schedules, gates, executes and commits the batch in model order.
+  run-batch: func(calls: list<proposal>) -> list<call-result>;
+  verify: func() -> verify-outcome;
+}
+
+/// Source: turns outside input into events. Imports nothing.
+world source {
+  use types.{event-draft};
+  export ingest: func(raw: list<u8>) -> list<event-draft>;
+}
+
+/// Projection: a pure function of the log (I2). Context assembly, memory recall,
+/// skills index, stuck signals.
+world projection {
+  import log-read;
+  use types.{seqno};
+  export view: func(at: seqno, budget-tokens: u32) -> string;
+}
+
+/// Compactor: a Projection with a typed result.
+world compactor {
+  import log-read;
+  use types.{seqno};
+  use plugin-types.{condensation};
+  export condense: func(at: seqno, budget-tokens: u32) -> condensation;
+}
+
+/// Policy: votes on one proposal. Can't act and can't see other votes (I4).
+world policy {
+  import log-read;
+  use types.{proposal, vote};
+  export vote-on: func(p: proposal) -> vote;
+}
+
+/// Tool (Effector): the only kind that imports the gateway (A5).
+world tool {
+  import log-read;
+  import gateway;
+  use types.{claims, grant};
+  use plugin-types.{tool-spec, tool-output};
+  export spec: func() -> tool-spec;
+  /// DECLARE. Pure; called before the gate.
+  export declare: func(args: string) -> claims;
+  /// ACT. Impossible without a grant the kernel minted for this call.
+  export invoke: func(args: string, g: borrow<grant>) -> result<tool-output, string>;
+}
+
+/// Driver: the control loop. No gateway import; it can only call slots.
+world driver {
+  import log-read;
+  import slots;
+  use types.{seqno};
+  use plugin-types.{step-outcome};
+  export step: func(at: seqno) -> step-outcome;
+}
+
+/// Model adapter: translates between the normalized request and one provider's
+/// HTTP format. Imports nothing: the kernel sends the request and holds the key.
+world model-adapter {
+  use wire-types.{http-request, http-response, model-request, model-response};
+  export encode: func(req: model-request) -> result<http-request, string>;
+  export decode: func(resp: http-response) -> result<model-response, string>;
+}
+
+/// Verifier: judges the step from the log. Running a test suite is a tool call.
+world verifier {
+  import log-read;
+  use types.{seqno};
+  use plugin-types.{verify-outcome};
+  export verify: func(at: seqno) -> verify-outcome;
+}
+
+/// Stop voter: may veto the end of a turn, with a reason. The kernel caps vetoes.
+world stop-voter {
+  import log-read;
+  use types.{seqno};
+  export veto: func(at: seqno) -> option<string>;
+}

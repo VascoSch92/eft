@@ -7,3 +7,4 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+wasmtime = "51.0.1"
