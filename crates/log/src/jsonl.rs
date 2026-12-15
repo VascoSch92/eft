@@ -588,7 +588,7 @@ fn index_path(log_dir: &Path, first: Seq) -> PathBuf {
     log_dir.join(format!("{first:020}.idx"))
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 

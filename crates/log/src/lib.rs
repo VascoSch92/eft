@@ -3,7 +3,8 @@
 //! The kernel is the only writer of a conversation log (docs/19). Storage is
 //! the [`LogStore`] trait; [`JsonlStore`] is the local backend: append-only
 //! JSONL segments, fsynced before an append is acknowledged, chained by the
-//! SHA-256 of each line's raw bytes (F2).
+//! SHA-256 of each line's raw bytes (F2). Payloads live in a [`BlobStore`]
+//! next to the log (F1); [`LocalBlobStore`] keeps them as files.
 
 use std::fmt;
 use std::io;
@@ -11,8 +12,10 @@ use std::io;
 use sha2::{Digest as _, Sha256};
 use types::{Body, By, CallId, CandId, ConversationId, Digest, Event, Seq};
 
+mod blobs;
 mod jsonl;
 
+pub use blobs::{BlobStore, Content, LocalBlobStore, Payload, replay};
 pub use jsonl::{Break, DEFAULT_SEGMENT_BYTES, JsonlStore, Problem, Verdict, default_root};
 
 /// Storage for conversation logs: append-only, durable, read by seq.
@@ -70,6 +73,8 @@ pub enum Error {
     StaleFence,
     /// The id can't be used as a directory name.
     InvalidConversation(String),
+    /// Not a `sha256:<64 lowercase hex>` digest.
+    InvalidDigest(String),
     /// A file the store wrote is not what it should be.
     Corrupt(String),
 }
@@ -83,6 +88,7 @@ impl fmt::Display for Error {
             Error::Leased => f.write_str("the conversation is leased by another writer"),
             Error::StaleFence => f.write_str("stale fence: this writer no longer holds the lease"),
             Error::InvalidConversation(id) => write!(f, "invalid conversation id `{id}`"),
+            Error::InvalidDigest(d) => write!(f, "invalid blob digest `{d}`"),
             Error::Corrupt(what) => write!(f, "corrupt store: {what}"),
         }
     }
