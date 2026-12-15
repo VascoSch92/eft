@@ -22,8 +22,10 @@ use std::time::Duration;
 use bindings::model_adapter::{ModelAdapter as AdapterWorld, ModelAdapterPre};
 use bindings::policy::{Policy as PolicyWorld, PolicyPre};
 use bindings::projection::{Projection as ProjectionWorld, ProjectionPre};
-use bindings::tool::harness::api::{gateway, log_read, plugin_types, types as wit, wire_types};
+use bindings::tool::harness::api::gateway as wit_gateway;
+use bindings::tool::harness::api::{log_read, plugin_types, types as wit, wire_types};
 use bindings::tool::{Tool as ToolWorld, ToolPre};
+use gateway::{Gateway, GatewayError, Live};
 use log::LogStore;
 use types::{CallId, CallVote, Claims, ConversationId, Retention, Risk, Seq, Vote};
 use wasmtime::component::types::ComponentItem;
@@ -128,12 +130,15 @@ impl Drop for Shared {
     }
 }
 
-/// The state of one call: what its `log-read` import may see.
+/// The state of one call: what its `log-read` import may see, and for
+/// `invoke`, where its `gateway` import goes.
 struct Ctx {
     log: Arc<dyn LogStore + Send + Sync>,
     /// The conversation it reads, and the last seq it may see. `None` for a
     /// call with no conversation, which can't read.
     reads: Option<(ConversationId, Seq)>,
+    /// The gateway, and the turn that says whether the grant is live.
+    effects: Option<(Arc<Gateway>, Arc<dyn Live>)>,
     limits: StoreLimits,
     table: ResourceTable,
 }
@@ -263,6 +268,7 @@ impl Shared {
         let ctx = Ctx {
             log: self.log.clone(),
             reads,
+            effects: None,
             limits: StoreLimitsBuilder::new()
                 .memory_size(self.limits.memory_bytes)
                 .trap_on_grow_failure(true)
@@ -377,19 +383,24 @@ impl Tool {
         Ok(from_wit(claims))
     }
 
-    /// Runs the call with the grant the kernel minted for it. The tool only
-    /// borrows the grant, and the grant is dropped when the call returns.
-    /// A crash is an error, like one the tool returns.
+    /// Runs the call with the grant the kernel minted for it. Its effects
+    /// go through `gateway`, which asks `live` whether the grant may still
+    /// act before each one. The tool only borrows the grant, and the grant
+    /// is dropped when the call returns. A crash is an error, like one the
+    /// tool returns.
     pub fn invoke(
         &self,
         c: &ConversationId,
         args: &str,
+        gateway: &Arc<Gateway>,
+        live: Arc<dyn Live>,
         grant: Grant,
     ) -> Result<ToolOutput, String> {
         let reads = self.shared.reads_now(c).map_err(|c| c.0)?;
         let out = self
             .shared
             .run(reads, |store| {
+                store.data_mut().effects = Some((gateway.clone(), live));
                 let g = store.data_mut().table.push(grant)?;
                 self.pre
                     .instantiate(&mut *store)?
@@ -513,56 +524,120 @@ impl Ctx {
     }
 }
 
-/// The gateway is not wired in yet: every effect is refused.
-impl gateway::Host for Ctx {
+impl Ctx {
+    /// The gateway, the turn and the grant for one effect, or `None`
+    /// outside `invoke`.
+    fn effect(
+        &self,
+        g: &Resource<Grant>,
+    ) -> wasmtime::Result<Option<(&Gateway, &dyn Live, &Grant)>> {
+        let Some((gateway, live)) = &self.effects else {
+            return Ok(None);
+        };
+        Ok(Some((gateway, &**live, self.table.get(g)?)))
+    }
+}
+
+/// Every effect goes to the gateway, which checks the grant.
+impl wit_gateway::Host for Ctx {
     fn read_file(
         &mut self,
-        _g: Resource<Grant>,
-        _path: String,
-    ) -> wasmtime::Result<Result<(Vec<u8>, u64), gateway::GatewayError>> {
-        Ok(Err(no_gateway()))
+        g: Resource<Grant>,
+        path: String,
+    ) -> wasmtime::Result<Result<(Vec<u8>, u64), wit_gateway::GatewayError>> {
+        let Some((gateway, live, grant)) = self.effect(&g)? else {
+            return Ok(Err(outside_invoke()));
+        };
+        Ok(gateway.read_file(live, grant, &path).map_err(wit_error))
     }
 
     fn write_file(
         &mut self,
-        _g: Resource<Grant>,
-        _path: String,
-        _data: Vec<u8>,
-        _read_version: Option<u64>,
-    ) -> wasmtime::Result<Result<u64, gateway::GatewayError>> {
-        Ok(Err(no_gateway()))
+        g: Resource<Grant>,
+        path: String,
+        data: Vec<u8>,
+        read_version: Option<u64>,
+    ) -> wasmtime::Result<Result<u64, wit_gateway::GatewayError>> {
+        let Some((gateway, live, grant)) = self.effect(&g)? else {
+            return Ok(Err(outside_invoke()));
+        };
+        let written = gateway.write_file(live, grant, &path, &data, read_version);
+        Ok(written.map_err(wit_error))
     }
 
     fn exec(
         &mut self,
-        _g: Resource<Grant>,
-        _argv: Vec<String>,
-        _cwd: String,
-        _stdin: Vec<u8>,
-        _secrets: Vec<(String, String)>,
-    ) -> wasmtime::Result<Result<gateway::ExecReport, gateway::GatewayError>> {
-        Ok(Err(no_gateway()))
+        g: Resource<Grant>,
+        argv: Vec<String>,
+        cwd: String,
+        stdin: Vec<u8>,
+        secrets: Vec<(String, String)>,
+    ) -> wasmtime::Result<Result<wit_gateway::ExecReport, wit_gateway::GatewayError>> {
+        let Some((gateway, live, grant)) = self.effect(&g)? else {
+            return Ok(Err(outside_invoke()));
+        };
+        let cmd = gateway::Command {
+            argv,
+            cwd,
+            stdin,
+            secrets,
+        };
+        Ok(gateway
+            .exec(live, grant, &cmd)
+            .map(|r| wit_gateway::ExecReport {
+                exit_code: r.exit_code,
+                stdout: r.stdout,
+                stderr: r.stderr,
+            })
+            .map_err(wit_error))
     }
 
     fn fetch(
         &mut self,
-        _g: Resource<Grant>,
-        _req: HttpRequest,
-    ) -> wasmtime::Result<Result<HttpResponse, gateway::GatewayError>> {
-        Ok(Err(no_gateway()))
+        g: Resource<Grant>,
+        req: HttpRequest,
+    ) -> wasmtime::Result<Result<HttpResponse, wit_gateway::GatewayError>> {
+        let Some((gateway, live, grant)) = self.effect(&g)? else {
+            return Ok(Err(outside_invoke()));
+        };
+        let req = gateway::HttpRequest {
+            method: req.method,
+            url: req.url,
+            headers: req.headers,
+            body: req.body,
+        };
+        Ok(gateway
+            .fetch(live, grant, req)
+            .map(|r| HttpResponse {
+                status: r.status,
+                headers: r.headers,
+                body: r.body,
+            })
+            .map_err(wit_error))
     }
 
+    /// Refused: a tool has no model adapter or budget to call a model with.
     fn model(
         &mut self,
         _g: Resource<Grant>,
         _req: ModelRequest,
-    ) -> wasmtime::Result<Result<ModelResponse, gateway::GatewayError>> {
-        Ok(Err(no_gateway()))
+    ) -> wasmtime::Result<Result<ModelResponse, wit_gateway::GatewayError>> {
+        let why = "a tool can't call a model yet".into();
+        Ok(Err(wit_gateway::GatewayError::NotGranted(why)))
     }
 }
 
-fn no_gateway() -> gateway::GatewayError {
-    gateway::GatewayError::NotGranted("no gateway in this host".into())
+fn outside_invoke() -> wit_gateway::GatewayError {
+    wit_gateway::GatewayError::NotGranted("no grant outside invoke".into())
+}
+
+fn wit_error(e: GatewayError) -> wit_gateway::GatewayError {
+    match e {
+        GatewayError::NotGranted(what) => wit_gateway::GatewayError::NotGranted(what),
+        GatewayError::StaleVersion(v) => wit_gateway::GatewayError::StaleVersion(v),
+        GatewayError::SandboxRefused(why) => wit_gateway::GatewayError::SandboxRefused(why),
+        GatewayError::Failed(why) => wit_gateway::GatewayError::Failed(why),
+    }
 }
 
 /// Milliseconds since 1970 of a log timestamp, `2026-12-03T10:15:02.123Z`.

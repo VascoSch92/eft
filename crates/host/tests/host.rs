@@ -2,9 +2,11 @@
 //! with its world's imports and exports, and a loop, a timeout or too much
 //! memory is a crash, which is a failed vote for a Policy (I2, I3, A2, W1).
 
-use std::sync::Arc;
+use std::fs;
+use std::sync::{Arc, Mutex};
 
-use host::{Crash, Grant, Host, Limits, LoadError, ModelRequest, ToolOutput};
+use gateway::{Gateway, NoneBackend, Secret, Secrets};
+use host::{Crash, Grant, Host, Limits, LoadError, ModelRequest, Tool, ToolOutput};
 use kernel::{Action, Input, Proposal, Turn};
 use log::{EventDraft, JsonlStore, LogStore};
 use types::{
@@ -233,8 +235,9 @@ fn request() -> ModelRequest {
     }
 }
 
-/// A grant for one call with `claims`, minted by a real turn.
-fn grant(claims: Claims) -> Grant {
+/// A grant for one call with `claims`, minted by a real turn, and the turn,
+/// where the call is running.
+fn grant(claims: Claims) -> (Turn, Grant) {
     let limits = kernel::Limits {
         base: Decision::Allow,
         ask_ms: 1_000,
@@ -263,7 +266,7 @@ fn grant(claims: Claims) -> Grant {
                     Input::Durable(seq)
                 }
                 Action::CollectVotes(id) => Input::Voted(id, vec![]),
-                Action::Run(g) => return g,
+                Action::Run(g) => return (turn, g),
                 Action::AskUser(_) => unreachable!("the base allows"),
             };
             next.extend(turn.on(input).unwrap());
@@ -271,6 +274,21 @@ fn grant(claims: Claims) -> Grant {
         actions = next;
     }
     unreachable!("the call was never granted")
+}
+
+struct NoSecrets;
+
+impl Secrets for NoSecrets {
+    fn resolve(&self, _name: &str) -> Option<Secret> {
+        None
+    }
+}
+
+/// Invokes `t` with `args`, on a fresh grant for `claims`.
+fn invoke(t: &Tool, args: &str, claims: Claims) -> Result<ToolOutput, String> {
+    let gateway = Arc::new(Gateway::new(Box::new(NoneBackend), Box::new(NoSecrets)).unwrap());
+    let (turn, g) = grant(claims);
+    t.invoke(&conv(), args, &gateway, Arc::new(Mutex::new(turn)), g)
 }
 
 fn is_out_of_fuel(c: &Crash) -> bool {
@@ -386,7 +404,7 @@ fn plugins_of_each_kind_load_and_run() {
         content: "done".into(),
         retention: Retention::Pinned,
     };
-    assert_eq!(t.invoke(&c, "{}", grant(claims())), Ok(out));
+    assert_eq!(invoke(&t, "{}", claims()), Ok(out));
 
     let a = host
         .model_adapter(&model_adapter("model-adapter", false))
@@ -483,7 +501,7 @@ fn a_loop_in_any_other_kind_is_a_crash() {
 
         let t = host.tool(&tool("tool", true)).unwrap();
         assert!(is_cause(&t.declare(&c, "{}").unwrap_err()));
-        let err = t.invoke(&c, "{}", grant(claims())).unwrap_err();
+        let err = invoke(&t, "{}", claims()).unwrap_err();
         assert!(is_cause(&Crash(err)));
 
         let a = host
@@ -506,4 +524,52 @@ fn a_plugin_over_its_memory_limit_crashes_and_the_host_goes_on() {
 
     let ok = host.projection(&projection_reading_head()).unwrap();
     assert_eq!(ok.view(&conv(), 0, 100).unwrap(), "");
+}
+
+/// A tool that writes "hi" to the path in its arguments, through the
+/// gateway, and fails with "refused" if the gateway refuses.
+fn writing_tool() -> Vec<u8> {
+    let body = r#"(import "harness:api/types@0.1.0" "[resource-drop]grant" (func $drop (param i32)))
+        (import "harness:api/gateway@0.1.0" "write-file"
+          (func $write (param i32 i32 i32 i32 i32 i32 i64 i32)))
+        (data (i32.const 128) "\00\01\00\00\01\00\00\00\01\01\00\00\01\00\00\00\02\01\00\00\02\00\00\00")
+        (data (i32.const 256) "td{}")
+        (data (i32.const 160) "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\02")
+        (data (i32.const 192) "\00\00\00\00\50\01\00\00\04\00\00\00\00")
+        (data (i32.const 336) "done")
+        (data (i32.const 224) "\01\00\00\00\60\01\00\00\07\00\00\00")
+        (data (i32.const 352) "refused")
+        (data (i32.const 400) "hi")
+        (func (export "spec") (result i32) (i32.const 128))
+        (func (export "declare") (param i32 i32) (result i32) (i32.const 160))
+        (func (export "invoke") (param i32 i32 i32) (result i32)
+          (call $write (local.get 2) (local.get 0) (local.get 1)
+            (i32.const 400) (i32.const 2) (i32.const 0) (i64.const 0) (i32.const 512))
+          (call $drop (local.get 2))
+          (if (result i32) (i32.load8_u (i32.const 512))
+            (then (i32.const 224))
+            (else (i32.const 192))))"#;
+    component("tool", body)
+}
+
+#[test]
+fn a_tool_writes_through_the_gateway_within_its_claims() {
+    let (_d, _s, host) = fuel_bound();
+    let t = host.tool(&writing_tool()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(dir.path()).unwrap();
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+    let claims = Claims {
+        reads: vec![],
+        writes: vec![format!("file:{a}")],
+        risk: Risk::Reversible,
+    };
+
+    let out = invoke(&t, a, claims.clone()).unwrap();
+    assert_eq!(out.content, "done");
+    assert_eq!(fs::read(a).unwrap(), b"hi");
+
+    assert_eq!(invoke(&t, b, claims), Err("refused".into()));
+    assert!(!fs::exists(b).unwrap());
 }
