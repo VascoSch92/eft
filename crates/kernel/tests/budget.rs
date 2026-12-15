@@ -1,8 +1,8 @@
-//! The budget and the continue rule (L4, L6) as property tests. A turn is
-//! driven as in `HarnessLoop.lean`: check the budget, call the model, apply
-//! the continue rule.
+//! The budget and the continue rule (L4, L6). A turn is driven as in
+//! `HarnessLoop.lean`: check the budget, call the model, apply the continue
+//! rule.
 
-use kernel::{Budget, Next, Vetoes, keep_going, may_call_model};
+use kernel::{Budget, Next, Vetoes, keep_going};
 use proptest::prelude::*;
 use types::EndReason;
 
@@ -13,16 +13,12 @@ const ZERO: Budget = Budget {
     wall_ms: 0,
 };
 
-const UNLIMITED: Budget = Budget {
+const PLENTY: Budget = Budget {
     tokens: u64::MAX,
     cost_micro_usd: u64::MAX,
-    model_calls: u64::MAX,
+    model_calls: 1_000_000,
     wall_ms: u64::MAX,
 };
-
-fn every_meter_left(b: &Budget) -> bool {
-    b.tokens > 0 && b.cost_micro_usd > 0 && b.model_calls > 0 && b.wall_ms > 0
-}
 
 fn add(a: &Budget, b: &Budget) -> Budget {
     Budget {
@@ -38,7 +34,7 @@ fn meter(small: u64) -> impl Strategy<Value = u64> {
     prop_oneof![4 => 0..small, 1 => Just(0), 1 => Just(u64::MAX)]
 }
 
-/// A limit. Model calls are always limited, so every turn ends.
+/// A limit. Model calls are always a real limit, as `Budget` requires.
 fn limit() -> impl Strategy<Value = Budget> {
     (meter(2_000), meter(500), 0..20u64, meter(2_000)).prop_map(
         |(tokens, cost_micro_usd, model_calls, wall_ms)| Budget {
@@ -48,15 +44,6 @@ fn limit() -> impl Strategy<Value = Budget> {
             wall_ms,
         },
     )
-}
-
-fn budget() -> impl Strategy<Value = Budget> {
-    (0..4u64, 0..4u64, 0..4u64, 0..4u64).prop_map(|(t, c, m, w)| Budget {
-        tokens: t,
-        cost_micro_usd: c,
-        model_calls: m,
-        wall_ms: w,
-    })
 }
 
 /// What one model call spends.
@@ -103,25 +90,29 @@ struct Outcome {
     vetoes: u32,
 }
 
-/// Runs a turn. Panics if a model call starts with a meter at zero, or if
-/// the turn takes more model calls than `max_calls`.
-fn run(t: &Turn, max_calls: u64) -> Outcome {
+/// Runs a turn. Panics if a model call starts when some meter's usage has
+/// reached its limit, compared on the raw counters.
+fn run(t: &Turn) -> Outcome {
     let (mut used, mut vetoes) = (ZERO, 0);
     for step in 0.. {
-        let left = t.limit.left(&used);
-        if !may_call_model(&left) {
+        if t.limit.left(&used).is_spent() {
             return Outcome {
                 reason: EndReason::BudgetExhausted,
                 model_calls: used.model_calls,
                 vetoes,
             };
         }
-        assert!(every_meter_left(&left), "a model call past the budget");
-        assert!(used.model_calls < max_calls, "the turn does not end");
+        assert!(
+            used.tokens < t.limit.tokens
+                && used.cost_micro_usd < t.limit.cost_micro_usd
+                && used.model_calls < t.limit.model_calls
+                && used.wall_ms < t.limit.wall_ms,
+            "a model call past the budget: used {used:?} of {:?}",
+            t.limit,
+        );
         used = add(&used, &t.per_call);
         let v = Vetoes {
-            used: vetoes,
-            cap: t.cap,
+            left: t.cap - vetoes,
             vetoed: t.vetoed[step % t.vetoed.len()],
         };
         match keep_going(
@@ -144,21 +135,21 @@ fn run(t: &Turn, max_calls: u64) -> Outcome {
 }
 
 proptest! {
-    /// No model call starts with a meter at zero, and every turn ends within
-    /// its model calls (L4).
+    /// No model call starts once a meter's usage has reached its limit, and
+    /// every turn ends within its model calls and its veto cap (L4, L6).
     #[test]
     fn no_model_call_past_the_budget(t in turn()) {
-        let out = run(&t, t.limit.model_calls);
+        let out = run(&t);
         prop_assert!(out.model_calls <= t.limit.model_calls);
         prop_assert!(out.vetoes <= t.cap);
     }
 
-    /// With no budget limit, a model that never calls tools and voters that
-    /// always veto, the cap still ends the turn (L6).
+    /// A model that never calls tools and voters that always veto: the cap
+    /// ends the turn, long before the budget does (L6).
     #[test]
     fn the_veto_cap_ends_the_turn(cap in 0..50u32, per_call in per_call()) {
-        let t = Turn { limit: UNLIMITED, per_call, made_calls: vec![false], vetoed: vec![true], cap };
-        let out = run(&t, u64::from(cap) + 1);
+        let t = Turn { limit: PLENTY, per_call, made_calls: vec![false], vetoed: vec![true], cap };
+        let out = run(&t);
         prop_assert_eq!(out.reason, EndReason::Completed);
         prop_assert_eq!(out.vetoes, cap);
         prop_assert_eq!(out.model_calls, u64::from(cap) + 1);
@@ -174,38 +165,9 @@ proptest! {
             2 => t.limit.model_calls = 0,
             _ => t.limit.wall_ms = 0,
         }
-        let out = run(&t, 0);
+        let out = run(&t);
         prop_assert_eq!(out.reason, EndReason::BudgetExhausted);
         prop_assert_eq!(out.model_calls, 0);
-    }
-
-    /// The model may be called exactly when every meter has some left.
-    #[test]
-    fn the_model_is_called_only_with_every_meter_left(left in budget()) {
-        prop_assert_eq!(may_call_model(&left), every_meter_left(&left));
-    }
-
-    /// The continue rule of docs/04: an exhausted budget ends the turn; tool
-    /// calls continue; a veto continues only below the cap.
-    #[test]
-    fn keep_going_follows_the_continue_rule(
-        left in budget(),
-        made_calls in any::<bool>(),
-        used in 0..4u32,
-        cap in 0..4u32,
-        vetoed in any::<bool>(),
-    ) {
-        let next = keep_going(&left, made_calls, Vetoes { used, cap, vetoed });
-        let expected = if !every_meter_left(&left) {
-            Next::End(EndReason::BudgetExhausted)
-        } else if made_calls {
-            Next::Step
-        } else if vetoed && used < cap {
-            Next::Vetoed
-        } else {
-            Next::End(EndReason::Completed)
-        };
-        prop_assert_eq!(next, expected);
     }
 
     /// What is left is never more than the budget, on every meter.
@@ -216,5 +178,44 @@ proptest! {
         prop_assert!(left.cost_micro_usd <= limit.cost_micro_usd);
         prop_assert!(left.model_calls <= limit.model_calls);
         prop_assert!(left.wall_ms <= limit.wall_ms);
+    }
+}
+
+/// The continue rule of docs/04, case by case.
+#[test]
+fn the_continue_rule() {
+    use EndReason::*;
+    use Next::*;
+    let one = Budget {
+        tokens: 1,
+        cost_micro_usd: 1,
+        model_calls: 1,
+        wall_ms: 1,
+    };
+    let veto = |left, vetoed| Vetoes { left, vetoed };
+    let spent = [
+        Budget { tokens: 0, ..one },
+        Budget {
+            cost_micro_usd: 0,
+            ..one
+        },
+        Budget {
+            model_calls: 0,
+            ..one
+        },
+        Budget { wall_ms: 0, ..one },
+    ];
+
+    assert!(!one.is_spent());
+    assert_eq!(keep_going(&one, true, veto(0, false)), Step);
+    assert_eq!(keep_going(&one, false, veto(1, true)), Vetoed);
+    assert_eq!(keep_going(&one, false, veto(0, true)), End(Completed));
+    assert_eq!(keep_going(&one, false, veto(1, false)), End(Completed));
+    for b in &spent {
+        assert!(b.is_spent());
+        assert_eq!(keep_going(b, true, veto(1, true)), End(BudgetExhausted));
+        assert_eq!(keep_going(b, false, veto(1, true)), End(BudgetExhausted));
+        // The work is done: the turn completed, on its last allowed call.
+        assert_eq!(keep_going(b, false, veto(1, false)), End(Completed));
     }
 }

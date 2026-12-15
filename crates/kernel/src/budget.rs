@@ -5,15 +5,18 @@
 
 use types::EndReason;
 
-/// What a turn may spend, or what is left of it. A meter at zero is spent;
-/// no limit is `u64::MAX`. Only the kernel holds it, so no plugin can raise
-/// it (L4).
+/// What a turn may spend, or what is left of it. A meter at zero is spent.
+/// Only the kernel holds it, so no plugin can raise it (L4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
+    /// `u64::MAX` for no limit.
     pub tokens: u64,
+    /// `u64::MAX` for no limit.
     pub cost_micro_usd: u64,
-    /// Model calls, the steps of the loop.
+    /// Model calls, the steps of the loop. Every call spends one, so this
+    /// meter bounds every turn; it must be a real limit.
     pub model_calls: u64,
+    /// `u64::MAX` for no limit.
     pub wall_ms: u64,
 }
 
@@ -28,26 +31,20 @@ impl Budget {
         }
     }
 
-    /// Whether some meter is at zero.
+    /// Whether some meter is at zero. Checked on what is left before every
+    /// model call, the first of a turn included (L4): if it is spent, the
+    /// turn ends at once with `BudgetExhausted`, so a zero budget never
+    /// leaves a turn waiting (`zero_budget_stuck`).
     pub fn is_spent(&self) -> bool {
         self.tokens == 0 || self.cost_micro_usd == 0 || self.model_calls == 0 || self.wall_ms == 0
     }
 }
 
-/// Checked before every model call, the first of a turn included (L4). If
-/// it says no, the turn ends at once with `BudgetExhausted`, so a zero
-/// budget never leaves a turn waiting (`zero_budget_stuck`).
-pub fn may_call_model(left: &Budget) -> bool {
-    !left.is_spent()
-}
-
 /// The stop voters' vetoes in this turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Vetoes {
-    /// Vetoes already granted in this turn.
-    pub used: u32,
-    /// The kernel's cap on them.
-    pub cap: u32,
+    /// Vetoes the kernel still allows in this turn.
+    pub left: u32,
     /// Whether some voter vetoes this stop.
     pub vetoed: bool,
 }
@@ -67,19 +64,23 @@ pub enum Next {
 /// The continue rule (L6), after each step:
 ///
 /// ```text
-/// stop     if budget exhausted
 /// continue if the model made tool calls
-/// continue if some voter vetoes the stop and vetoes < cap
+/// continue if some voter vetoes the stop and vetoes are left
+/// but stop if the budget is spent
 /// stop     otherwise
 /// ```
+///
+/// A turn whose work is done ends `Completed`, even on its last allowed
+/// call.
 pub fn keep_going(budget_left: &Budget, made_calls: bool, vetoes: Vetoes) -> Next {
-    if budget_left.is_spent() {
+    let vetoed = vetoes.vetoed && vetoes.left > 0;
+    if !made_calls && !vetoed {
+        Next::End(EndReason::Completed)
+    } else if budget_left.is_spent() {
         Next::End(EndReason::BudgetExhausted)
     } else if made_calls {
         Next::Step
-    } else if vetoes.vetoed && vetoes.used < vetoes.cap {
-        Next::Vetoed
     } else {
-        Next::End(EndReason::Completed)
+        Next::Vetoed
     }
 }

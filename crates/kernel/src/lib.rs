@@ -2,4 +2,4 @@
 
 mod budget;
 
-pub use budget::{Budget, Next, Vetoes, keep_going, may_call_model};
+pub use budget::{Budget, Next, Vetoes, keep_going};
