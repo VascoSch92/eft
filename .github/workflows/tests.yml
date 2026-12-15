@@ -26,3 +26,16 @@ jobs:
         run: rustup toolchain install && rustc --version
       - name: cargo test
         run: cargo test --workspace --locked
+
+  loom:
+    name: loom (subscriptions)
+    runs-on: ubuntu-24.04
+    env:
+      # Builds the log crate on loom's mutexes, so loom can try every interleaving.
+      RUSTFLAGS: --cfg loom
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install && rustc --version
+      - name: loom models
+        run: cargo test -p log@0.1.0 --lib --release --locked subscribe::tests::models

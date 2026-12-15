@@ -128,7 +128,7 @@ impl BlobStore for LocalBlobStore {
                 reason: reason.to_owned(),
             }),
         };
-        let seq = log.append(conversation, event, fence)?;
+        let seq = log.append(conversation, event, fence)?.seq;
         let marker = marker_path(&path);
         if !marker.exists() {
             let marker_bytes = serde_json::to_vec(&Marker {
