@@ -1,6 +1,6 @@
 [package]
-name = "eft-gateway"
-description = "Effects behind grants: fs, exec, fetch, model; the sandbox backend trait."
+name = "loop"
+description = "The phases, the built-in driver, and runtime checks."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
