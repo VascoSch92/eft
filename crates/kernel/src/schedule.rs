@@ -137,11 +137,12 @@ pub struct Schedule {
 /// Schedules the calls of one model response, in model order. A call with
 /// no declaration counts as a `workspace:*` write (P1, I7).
 ///
-/// `held_by_ancestors` is the grant of the call that started this subagent,
-/// or `None` for a top-level call. A subagent's call must lie inside it, and
-/// it never waits for it (W3). A call takes all its claims at once (W2): it
+/// `held_by_ancestors` holds the grants of the calls that started this
+/// subagent, its parent's first, and is empty for a top-level call. A
+/// subagent's call must lie inside each of them, and never waits for them
+/// (W3). A call takes all its claims at once (W2): it
 /// goes in the group after the last earlier call it conflicts with.
-pub fn schedule(calls: &[Option<Claims>], held_by_ancestors: Option<&Claims>) -> Schedule {
+pub fn schedule(calls: &[Option<Claims>], held_by_ancestors: &[Claims]) -> Schedule {
     let claims: Vec<Claims> = calls
         .iter()
         .map(|c| c.clone().unwrap_or_else(undeclared))
@@ -149,7 +150,7 @@ pub fn schedule(calls: &[Option<Claims>], held_by_ancestors: Option<&Claims>) ->
     let mut group = vec![None; claims.len()];
     let mut refused = Vec::new();
     for (i, c) in claims.iter().enumerate() {
-        if held_by_ancestors.is_some_and(|g| !within(c, g)) {
+        if !held_by_ancestors.iter().all(|g| within(c, g)) {
             refused.push(i);
             continue;
         }

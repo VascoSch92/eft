@@ -55,6 +55,11 @@ fn calls() -> impl Strategy<Value = Vec<Option<Claims>>> {
     prop::collection::vec(call(), 0..8)
 }
 
+/// The grants of a subagent's ancestors; empty for a top-level call.
+fn ancestors() -> impl Strategy<Value = Vec<Claims>> {
+    prop::collection::vec(claims(), 0..3)
+}
+
 fn declared(c: &Option<Claims>) -> Claims {
     c.clone().unwrap_or_else(undeclared)
 }
@@ -127,8 +132,8 @@ proptest! {
 
     /// Two calls placed in the same group never conflict.
     #[test]
-    fn same_group_calls_never_conflict(calls in calls(), grant in prop::option::of(claims())) {
-        let s = schedule(&calls, grant.as_ref());
+    fn same_group_calls_never_conflict(calls in calls(), held in ancestors()) {
+        let s = schedule(&calls, &held);
         for g in &s.groups {
             for (n, &i) in g.iter().enumerate() {
                 for &j in &g[n + 1..] {
@@ -142,7 +147,7 @@ proptest! {
     /// the result is the same as running them one by one in model order.
     #[test]
     fn conflicting_calls_keep_model_order(calls in calls()) {
-        let s = schedule(&calls, None);
+        let s = schedule(&calls, &[]);
         let group_of = |i: usize| s.groups.iter().position(|g| g.contains(&i)).unwrap();
         for j in 0..calls.len() {
             for i in 0..j {
@@ -155,34 +160,36 @@ proptest! {
 
     /// The commit order is always model order (L3).
     #[test]
-    fn commit_order_is_model_order(calls in calls(), grant in prop::option::of(claims())) {
-        let s = schedule(&calls, grant.as_ref());
+    fn commit_order_is_model_order(calls in calls(), held in ancestors()) {
+        let s = schedule(&calls, &held);
         prop_assert_eq!(s.commit, (0..calls.len()).collect::<Vec<_>>());
     }
 
     /// Every call starts once, with all its claims, or is refused (W2).
     #[test]
-    fn every_call_starts_once_or_is_refused(calls in calls(), grant in prop::option::of(claims())) {
-        let s = schedule(&calls, grant.as_ref());
+    fn every_call_starts_once_or_is_refused(calls in calls(), held in ancestors()) {
+        let s = schedule(&calls, &held);
         let mut seen: Vec<usize> = s.groups.iter().flatten().chain(&s.refused).copied().collect();
         seen.sort();
         prop_assert_eq!(seen, (0..calls.len()).collect::<Vec<_>>());
     }
 
-    /// A subagent's call runs only inside its ancestors' grant, and the grant
-    /// never delays it: it is scheduled as if the ancestors held nothing (W3).
+    /// A subagent's call runs only inside its ancestors' grants, and they
+    /// never delay it: it is scheduled as if the ancestors held nothing (W3).
     #[test]
     fn subagent_calls_are_checked_against_the_grant_never_queued_behind_it(
         calls in calls(),
-        grant in claims(),
+        held in ancestors(),
     ) {
-        let s = schedule(&calls, Some(&grant));
-        let inside: Vec<usize> = (0..calls.len()).filter(|&i| within(&declared(&calls[i]), &grant)).collect();
+        let s = schedule(&calls, &held);
+        let inside: Vec<usize> = (0..calls.len())
+            .filter(|&i| held.iter().all(|g| within(&declared(&calls[i]), g)))
+            .collect();
         let outside: Vec<usize> = (0..calls.len()).filter(|i| !inside.contains(i)).collect();
         prop_assert_eq!(&s.refused, &outside);
 
         let kept: Vec<Option<Claims>> = inside.iter().map(|&i| calls[i].clone()).collect();
-        let alone = schedule(&kept, None);
+        let alone = schedule(&kept, &[]);
         let mapped: Vec<Vec<usize>> = alone.groups.iter().map(|g| g.iter().map(|&k| inside[k]).collect()).collect();
         prop_assert_eq!(s.groups, mapped);
     }
@@ -330,7 +337,7 @@ fn no_exemption_deadlocks() {
     let child = writes(&["workspace:*"]);
 
     assert!(conflict(&parent, &child));
-    let s = schedule(&[Some(child.clone())], Some(&parent));
+    let s = schedule(&[Some(child.clone())], std::slice::from_ref(&parent));
     assert_eq!(s.groups, [[0]]);
     assert!(s.refused.is_empty());
 
@@ -352,8 +359,14 @@ fn no_nesting_deadlocks() {
 
     assert!(!conflict(&a, &b));
     assert!(conflict(&child_of_a, &b) && conflict(&child_of_b, &a));
-    assert_eq!(schedule(&[Some(child_of_a.clone())], Some(&a)).refused, [0]);
-    assert_eq!(schedule(&[Some(child_of_b.clone())], Some(&b)).refused, [0]);
+    assert_eq!(
+        schedule(&[Some(child_of_a.clone())], std::slice::from_ref(&a)).refused,
+        [0]
+    );
+    assert_eq!(
+        schedule(&[Some(child_of_b.clone())], std::slice::from_ref(&b)).refused,
+        [0]
+    );
 
     let forest = Forest {
         parent: vec![None, None, Some(0), Some(1)],
