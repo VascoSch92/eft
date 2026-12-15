@@ -1,0 +1,9 @@
+[package]
+name = "eft-gateway"
+description = "Effects behind grants: fs, exec, fetch, model; the sandbox backend trait."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]

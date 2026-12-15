@@ -1,0 +1,9 @@
+[package]
+name = "eft-versions"
+description = "eft.toml bindings, candidate branches, rebuild-hash gate, promote, rollback."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]

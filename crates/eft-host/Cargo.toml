@@ -1,0 +1,9 @@
+[package]
+name = "eft-host"
+description = "Wasmtime component host: plugins per WIT world, fuel and epoch, memory limits."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]

@@ -1,0 +1,13 @@
+[package]
+name = "eft"
+description = "Host API (Harness, Conversation) and the CLI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "eft"
+path = "src/main.rs"
+
+[dependencies]

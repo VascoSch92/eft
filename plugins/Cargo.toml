@@ -1,0 +1,14 @@
+# Plugins build for wasm32-unknown-unknown, so they live in their own
+# workspace, outside the native one at the repository root.
+[workspace]
+resolver = "3"
+members = ["hello"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[profile.release]
+opt-level = "s"
+strip = true
