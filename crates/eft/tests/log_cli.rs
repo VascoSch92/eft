@@ -195,6 +195,22 @@ fn show_filters_by_kind() {
 }
 
 #[test]
+fn show_warns_about_a_kind_it_does_not_know() {
+    let (dir, _store, _) = build();
+    let out = run(
+        dir.path(),
+        &["log", "show", CONV, "--kind", "input.user,inptu.user"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out).len(), 2);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        err,
+        "eft: `inptu.user` is not a kind this version of eft knows\n"
+    );
+}
+
+#[test]
 fn show_json_prints_the_events_as_stored() {
     let (dir, _store, _) = build();
     let out = run(dir.path(), &["log", "show", CONV, "--json"]);
