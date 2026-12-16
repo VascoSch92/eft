@@ -12,11 +12,13 @@ use crate::exit_codes;
 /// built them when eft was built. See `build.rs`.
 const PLUGINS: Option<&[(&str, &[u8])]> = include!(concat!(env!("OUT_DIR"), "/plugins.rs"));
 
-/// The model, unless `--model` names another. From
-/// <https://developers.openai.com/api/docs/models>: OpenAI's model "for
-/// everyday work, from coding to powering agents at scale", with tool
-/// calls over chat completions.
-const MODEL: &str = "gpt-6.2-sol";
+/// The model, unless `--model` names another. eft sends tools over chat
+/// completions, and from GPT-5.4 on OpenAI allows that only with reasoning
+/// effort `none`. That is this model's default; newer ones default to more
+/// or refuse `none`.
+/// <https://developers.openai.com/api/docs/guides/migrate-to-responses>
+/// <https://developers.openai.com/api/docs/models/gpt-5.4>
+const MODEL: &str = "gpt-5.4";
 
 /// The key's secret, when the model needs one.
 const SECRET: &str = "openai";
@@ -29,7 +31,8 @@ const SECRET: &str = "openai";
     exit_codes!()
 ))]
 pub struct InitArgs {
-    /// The model's name at the provider.
+    /// The model's name at the provider. It must take tool calls over chat
+    /// completions, which OpenAI's newest models don't.
     #[arg(long, value_name = "NAME", default_value = MODEL)]
     model: String,
     /// The full chat-completions URL of an OpenAI-compatible server
