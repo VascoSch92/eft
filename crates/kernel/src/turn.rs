@@ -131,6 +131,9 @@ pub enum Rejected {
         call: CallId,
         state: State,
     },
+    /// An answer at or after the call's deadline: the next Tick refuses
+    /// the call (V2).
+    Expired(CallId),
     /// `Durable` with no `Append` waiting for it.
     NothingToConfirm,
     /// `Durable` with a seq no higher than the one before.
@@ -270,9 +273,7 @@ impl Turn {
         if let State::Asking { deadline_ms } = self.calls[i].state
             && self.now_ms >= deadline_ms
         {
-            // Too late: the next Tick refuses it (V2).
-            let state = self.calls[i].state;
-            return Err(Rejected::NotAccepted { call: id, state });
+            return Err(Rejected::Expired(id));
         }
         match answer {
             Answer::Allow => {

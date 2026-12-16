@@ -252,7 +252,8 @@ impl Loop {
                     if self.now < self.deadline[&c] {
                         self.answer(c, a).unwrap();
                     } else {
-                        assert!(self.answer(c, a).is_err(), "answered past the deadline");
+                        let r = self.answer(c.clone(), a);
+                        assert_eq!(r, Err(Rejected::Expired(c)), "answered past the deadline");
                     }
                 }
             }
@@ -527,10 +528,10 @@ fn stop_ends_the_turn() {
 fn an_answer_at_the_deadline_is_too_late() {
     let mut l = Loop::new(Decision::Ask, 0, vec![proposal(0, true)]);
     l.feed(Input::Voted(id(0), vec![])).unwrap();
-    assert!(matches!(
+    assert_eq!(
         l.turn.on(Input::Answered(id(0), Answer::Allow)),
-        Err(Rejected::NotAccepted { .. })
-    ));
+        Err(Rejected::Expired(id(0)))
+    );
 }
 
 /// Confirmations carry increasing seqs.
