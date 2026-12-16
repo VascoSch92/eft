@@ -95,7 +95,8 @@ impl Conversation {
     }
 
     /// Queues a message. It opens the next turn, once the one that runs
-    /// has ended.
+    /// has ended. It is logged only then, so a message still queued when the
+    /// handle is dropped is lost.
     pub fn send(&self, text: &str) -> Result<(), Error> {
         let wake = self.worker()?;
         self.inbox.send(Item::Message(text.into()));

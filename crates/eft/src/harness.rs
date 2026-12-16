@@ -316,9 +316,16 @@ fn check(budget: &Budget) -> Result<(), Error> {
     Ok(())
 }
 
-/// Runs `git` in `source` and returns what it prints.
+/// Runs `git` in `source` and returns what it prints. It gets no `GIT_*`
+/// variable: in a git hook, `GIT_DIR` names another repo.
 fn git(source: &Path, args: &[&str]) -> Result<Vec<u8>, Error> {
-    let out = Command::new("git")
+    let mut git = Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            git.env_remove(name);
+        }
+    }
+    let out = git
         .arg("-C")
         .arg(source)
         .args(args)

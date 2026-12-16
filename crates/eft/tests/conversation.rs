@@ -500,6 +500,30 @@ fn only_head_of_a_git_source_loads() {
 }
 
 #[test]
+fn git_variables_do_not_change_the_source() {
+    const SOURCE: &str = "EFT_TEST_SOURCE";
+    // The test runs itself again with `GIT_DIR` set, as in a git hook.
+    if let Some(source) = std::env::var_os(SOURCE) {
+        let e = Harness::load(Path::new(&source), None, Arc::new(Vault));
+        let e = e.err().unwrap();
+        assert!(matches!(e, Error::Manifest(_)), "{e}");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("eft.toml"), "nonsense = 1\n").unwrap();
+    git(tmp.path(), &["init", "-q"]);
+    git(tmp.path(), &["add", "."]);
+    git(tmp.path(), &["commit", "-q", "-m", "one"]);
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "git_variables_do_not_change_the_source"])
+        .env(SOURCE, tmp.path())
+        .env("GIT_DIR", tmp.path().join("missing"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
 fn handles_can_be_shared_between_threads() {
     fn shared<T: Send + Sync>() {}
     shared::<Harness>();
