@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod init;
 mod log_cli;
 
 /// The exit codes, for `--help`.
@@ -39,6 +40,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Make the agent's source, ~/.eft/source, and the store.
+    Init(init::InitArgs),
     /// Show, verify and tail conversation logs.
     Log(log_cli::LogArgs),
 }
@@ -50,6 +53,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     match cli.command {
+        Command::Init(args) => init::run(&root, args),
         Command::Log(args) => log_cli::run(&root, args),
     }
 }
