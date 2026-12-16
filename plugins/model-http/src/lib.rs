@@ -3,6 +3,8 @@
 //!
 //! - The normalized messages are chat-completion messages, so they pass
 //!   through as they are.
+//! - The token cap goes as `max_completion_tokens`: OpenAI's reasoning
+//!   models reject the older `max_tokens`.
 //! - The tools are `[{"name", "description", "parameters"}]`, with the
 //!   parameters as a JSON schema, as an object or a string. Each becomes a
 //!   `function` tool.
@@ -60,7 +62,7 @@ impl Guest for ModelHttp {
         let mut body = json!({
             "model": req.model,
             "messages": parse("messages", &req.messages)?,
-            "max_tokens": req.max_tokens,
+            "max_completion_tokens": req.max_tokens,
         });
         let specs = parse("tools", &req.tools)?;
         let specs = specs.as_array().ok_or("tools: not an array")?;
@@ -105,3 +107,22 @@ impl Guest for ModelHttp {
 }
 
 export!(ModelHttp);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_token_cap_goes_as_max_completion_tokens() {
+        let req = ModelRequest {
+            model: "gpt-x".into(),
+            messages: "[]".into(),
+            tools: "[]".into(),
+            max_tokens: 64,
+        };
+        let http = ModelHttp::encode(req).unwrap();
+        let body: Value = serde_json::from_slice(&http.body).unwrap();
+        assert_eq!(body["max_completion_tokens"], 64);
+        assert!(body.get("max_tokens").is_none());
+    }
+}
