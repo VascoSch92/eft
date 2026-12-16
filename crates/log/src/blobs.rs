@@ -65,12 +65,19 @@ pub trait BlobStore {
 /// The local [`BlobStore`]: one file per blob under `<root>/blobs/sha256/`.
 pub struct LocalBlobStore {
     root: PathBuf,
+    /// Tests set this to run between `put`'s check for a redaction and its write.
+    #[cfg(test)]
+    before_write: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl LocalBlobStore {
     /// `root` is the store root, the same one the [`crate::JsonlStore`] uses.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        LocalBlobStore { root: root.into() }
+        LocalBlobStore {
+            root: root.into(),
+            #[cfg(test)]
+            before_write: std::sync::Mutex::new(None),
+        }
     }
 
     /// Where a blob's bytes live: `<root>/blobs/sha256/ab/cd/abcd…`.
@@ -87,6 +94,14 @@ impl LocalBlobStore {
             .join(&hex[2..4])
             .join(hex))
     }
+
+    /// Where tests make a redaction race a `put`.
+    fn race_point(&self) {
+        #[cfg(test)]
+        if let Some(f) = self.before_write.lock().unwrap().take() {
+            f();
+        }
+    }
 }
 
 impl BlobStore for LocalBlobStore {
@@ -99,10 +114,16 @@ impl BlobStore for LocalBlobStore {
         if marker_path(&path).exists() {
             return Err(Error::Redacted(blob.blob));
         }
-        if path.exists() {
-            return Ok(blob);
+        if !path.exists() {
+            self.race_point();
+            write_file(&path, bytes)?;
         }
-        write_file(&path, bytes)?;
+        // A redaction that ran since the check above may have deleted the
+        // bytes before they were written: take them back.
+        if marker_path(&path).exists() {
+            remove(&path)?;
+            return Err(Error::Redacted(blob.blob));
+        }
         Ok(blob)
     }
 
@@ -168,11 +189,7 @@ impl BlobStore for LocalBlobStore {
             .expect("a marker serializes");
             write_file(&marker, &marker_bytes)?;
         }
-        match fs::remove_file(&path) {
-            Ok(()) => sync_dir(path.parent().expect("a blob path has a parent"))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        remove(&path)?;
         Ok(seq)
     }
 }
@@ -294,6 +311,16 @@ fn read_marker(blob_path: &Path) -> Result<Option<Marker>> {
     }
 }
 
+/// Delete a blob's bytes, if they are there.
+fn remove(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => sync_dir(path.parent().expect("a blob path has a parent"))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
 /// Write aside, fsync and rename, so the file is either whole or absent.
 fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().expect("a blob path has a parent");
@@ -318,4 +345,37 @@ fn write_durably(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file: File = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::JsonlStore;
+
+    #[test]
+    fn a_put_racing_a_redaction_does_not_bring_the_bytes_back() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let blobs = LocalBlobStore::new(dir.path());
+        let blob = line_digest(b"a key");
+        // `put` finds no marker, then this redaction runs before it writes.
+        let (root, target) = (dir.path().to_owned(), blob.clone());
+        *blobs.before_write.lock().unwrap() = Some(Box::new(move || {
+            let log = JsonlStore::new(&root);
+            let conv = ConversationId("c".into());
+            let fence = log.acquire(&conv).unwrap();
+            let ts = "2026-12-03T10:15:02.123Z".to_owned();
+            LocalBlobStore::new(&root)
+                .redact(&log, &conv, fence, ts, &target, "leaked")
+                .unwrap();
+        }));
+
+        assert!(matches!(blobs.put(b"a key"), Err(Error::Redacted(d)) if d == blob));
+        assert!(!blobs.path(&blob).unwrap().exists());
+        assert_eq!(
+            blobs.get(&blob).unwrap(),
+            Content::Redacted {
+                reason: "leaked".into()
+            }
+        );
+    }
 }
