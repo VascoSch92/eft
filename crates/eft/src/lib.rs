@@ -59,7 +59,7 @@ use std::path::PathBuf;
 use types::{CallId, Commit, ConversationId};
 
 pub use conversation::{Chunk, Conversation, Watch};
-pub use eft_loop::Reply;
+pub use eft_loop::{Model, Reply};
 pub use gateway::Pipe;
 pub use harness::{ConversationSpec, Harness, default_source};
 #[cfg(unix)]

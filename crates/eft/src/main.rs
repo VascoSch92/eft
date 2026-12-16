@@ -8,6 +8,8 @@ use clap::{Parser, Subcommand};
 mod init;
 mod log_cli;
 #[cfg(unix)]
+mod run_cli;
+#[cfg(unix)]
 mod secret_cli;
 
 /// The exit codes, for `--help`.
@@ -17,6 +19,7 @@ macro_rules! exit_codes {
   0  ok
   1  error
   2  usage error
+  3  stopped by you: Ctrl-C left eft run
   4  eft log verify found the log broken"
     };
 }
@@ -47,6 +50,9 @@ enum Command {
     Init(init::InitArgs),
     /// Show, verify and tail conversation logs.
     Log(log_cli::LogArgs),
+    /// Chat with the agent in the terminal.
+    #[cfg(unix)]
+    Run(run_cli::RunArgs),
     /// Set, list and delete secrets.
     #[cfg(unix)]
     Secret(secret_cli::SecretArgs),
@@ -63,6 +69,8 @@ fn main() -> ExitCode {
             };
             log_cli::run(&root, args)
         }
+        #[cfg(unix)]
+        Command::Run(args) => run_cli::run(args),
         #[cfg(unix)]
         Command::Secret(args) => secret_cli::run(args),
     }

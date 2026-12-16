@@ -249,6 +249,11 @@ impl Harness {
         &self.shared.config.commit
     }
 
+    /// The model its conversations call, as `eft.toml` sets it.
+    pub fn model(&self) -> &Model {
+        &self.shared.config.model
+    }
+
     /// Starts a new conversation. Its first event, `conversation.started`,
     /// records its workspace.
     pub fn start(&self, spec: ConversationSpec) -> Result<Conversation, Error> {

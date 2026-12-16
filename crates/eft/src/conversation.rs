@@ -8,8 +8,8 @@ use std::thread::{self, JoinHandle};
 use eft_loop::{AgentLoop, Config, Inbox, Item, Reply};
 use gateway::{Gateway, Pipe, SandboxBackend};
 use kernel::Budget;
-use log::{LogStore, Subscription};
-use types::{Body, CallId, CallState, ConversationId, ConversationState, Seq};
+use log::{BlobStore, Content, LogStore, Subscription};
+use types::{BlobRef, Body, CallId, CallState, ConversationId, ConversationState, Seq};
 
 use crate::Error;
 use crate::harness::Shared;
@@ -138,6 +138,12 @@ impl Conversation {
     /// one.
     pub fn subscribe(&self, from: Seq) -> Result<Subscription, Error> {
         Ok(self.shared.log.subscribe(&self.id, from)?)
+    }
+
+    /// A payload an event refers to, such as a call's arguments or a
+    /// model's reply: its bytes, or why they are gone.
+    pub fn blob(&self, blob: &BlobRef) -> Result<Content, Error> {
+        Ok(self.shared.blobs.get(&blob.blob)?)
     }
 
     /// The conversation's state now, then each change.
