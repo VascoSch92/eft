@@ -155,6 +155,10 @@ proptest! {
     }
 
     /// Every executed effect was requested by an Effector.
+    ///
+    /// Documents the Lean theorem, not kernel code: it holds by how the
+    /// model's `requests` filters on `imports_gateway`. The WIT worlds
+    /// enforce it in the harness (P5).
     #[test]
     fn only_effectors_act(k in kernel(), ps in plugins(), human in human()) {
         for e in executed(&k, &ps, &human) {
@@ -240,6 +244,9 @@ fn fail_open_breaks_kernel_policy() {
 
 /// P4: a hook that rewrites the request after the verdict runs an effect the
 /// kernel denies.
+///
+/// Documents the Lean counterexample, not kernel code: the rewrite is the
+/// closure below. The harness has no such hook.
 #[test]
 fn rewrite_after_decision_widens() {
     let mut base = vec![Decision::Allow; REQUESTS];
