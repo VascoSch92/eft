@@ -18,7 +18,12 @@ interface wire-types {
 
   record model-request {
     model: string,
-    /// JSON: messages in the adapter's normalized format.
+    /// JSON: the messages, in chat-completions form. One system message
+    /// first; then user messages, assistant messages with their
+    /// `tool_calls`, and one `tool` message per call right after the
+    /// assistant message that made it, in order. An assistant message may
+    /// carry `echo: {"model", "value"}`: the `echo` its reply had, and the
+    /// model that sent it.
     messages: string,
     /// JSON: tool specs visible to this request.
     tools: string,
@@ -31,6 +36,10 @@ interface wire-types {
     tool-calls: string,
     input-tokens: u32,
     output-tokens: u32,
+    /// JSON: what the adapter wants back with this reply in later requests
+    /// to the same model, such as the model's reasoning. The log keeps it,
+    /// and the messages builder passes it on unread. Empty for nothing.
+    echo: string,
   }
 }
 
@@ -117,7 +126,7 @@ interface plugin-types {
 interface slots {
   use types.{proposal};
   use plugin-types.{call-result, verify-outcome};
-  /// Build the next request through the bound Projections and compactor.
+  /// Build the next request through the bound messages builder, Projections and compactor.
   assemble: func() -> string;
   /// Call the model through the bound adapter, under the budget; returns declared proposals.
   call-model: func(context: string) -> list<proposal>;
@@ -132,12 +141,23 @@ world source {
   export ingest: func(raw: list<u8>) -> list<event-draft>;
 }
 
-/// Projection: a pure function of the log (I2). Context assembly, memory recall,
-/// skills index, stuck signals.
+/// Projection: a pure function of the log (I2). Its view is text added to the
+/// system prompt: memory recall, skills index, stuck signals.
 world projection {
   import log-read;
   use types.{seqno};
   export view: func(at: seqno, budget-tokens: u32) -> string;
+}
+
+/// Messages: builds the messages of the next model request from the log, a
+/// pure function of it (I2). One plugin fills this slot.
+world messages {
+  import log-read;
+  use types.{seqno};
+  /// JSON: the messages in the form `model-request` names, within about
+  /// `budget-tokens`. `system` is the projections' text, for the system
+  /// message. `Err` says why they can't be built.
+  export build: func(at: seqno, budget-tokens: u32, system: string) -> result<string, string>;
 }
 
 /// Compactor: a Projection with a typed result.

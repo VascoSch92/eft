@@ -1,6 +1,6 @@
 [package]
 name = "context-basic"
-description = "Default context: the system prompt and the recent history within the token budget."
+description = "Default messages builder: the chat messages of the next request, from the log."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

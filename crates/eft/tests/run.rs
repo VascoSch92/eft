@@ -186,7 +186,7 @@ fn source(h: &Home, port: u16, ask_ms: u64) {
         r#"ask_ms = {ask_ms}
 
 [plugins]
-context = ["context-basic"]
+messages = "context-basic"
 policies = ["policy-base"]
 tools = ["tool-fs", "tool-shell"]
 models = ["model-http"]

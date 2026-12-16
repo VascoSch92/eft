@@ -189,7 +189,7 @@ fn harness_with(d: &Dirs, port: u16, key: &str, secrets: Arc<dyn Secrets>) -> Ha
 store = "../store"
 
 [plugins]
-context = ["context-basic"]
+messages = "context-basic"
 policies = ["policy-base"]
 tools = ["tool-fs", "tool-shell"]
 models = ["model-http"]
@@ -702,6 +702,54 @@ fn git_variables_do_not_change_the_source() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
+}
+
+/// Commits an `eft.toml` with this `[plugins]` table, and loads it.
+fn load_plugins(d: &Dirs, plugins: &str) -> Result<Harness, Error> {
+    let manifest = format!(
+        "store = \"../store\"\n\n[plugins]\n{plugins}\n\n[model]\nadapter = \"model-http\"\nname = \"m\"\n\
+         max_tokens = 1\ncontext_tokens = 1000\n\n[budget]\nmodel_calls = 1\n"
+    );
+    fs::write(d.source.join("eft.toml"), manifest).unwrap();
+    git(&d.source, &["add", "."]);
+    git(&d.source, &["commit", "-q", "-m", "source"]);
+    Harness::load(&d.source, None, Arc::new(Vault))
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_source_from_before_eft_built_messages_says_what_to_do() {
+    let d = dirs();
+    let models = "models = [\"model-http\"]";
+    // The `eft.toml` of an older `eft init`.
+    let old = format!("context = [\"context-basic\"]\n{models}");
+    let e = load_plugins(&d, &old).err().unwrap();
+    assert!(matches!(e, Error::Manifest(_)), "{e}");
+    let e = e.to_string();
+    for what in [
+        "add `messages = \"context-basic\"`",
+        "take \"context-basic\" out of `context`",
+        "plugins/model-http.wasm",
+        "eft init",
+    ] {
+        assert!(e.contains(what), "{what}: {e}");
+    }
+    // The builder named as a context plugin, and a plugin of another kind
+    // as the builder.
+    let both = format!("messages = \"context-basic\"\ncontext = [\"context-basic\"]\n{models}");
+    let e = load_plugins(&d, &both).err().unwrap().to_string();
+    assert!(
+        e.contains("name it in plugins.messages, not plugins.context"),
+        "{e}"
+    );
+    let other = format!("messages = \"policy-base\"\n{models}");
+    let e = load_plugins(&d, &other).err().unwrap().to_string();
+    assert!(
+        e.contains("put this eft's plugins/policy-base.wasm in the source"),
+        "{e}"
+    );
+    let new = format!("messages = \"context-basic\"\n{models}");
+    load_plugins(&d, &new).unwrap();
 }
 
 #[test]

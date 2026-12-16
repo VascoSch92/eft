@@ -66,4 +66,7 @@ interface log-read {
   /// most `max-bytes`. None if it is missing, was redacted, or `digest` is
   /// not a blob digest.
   blob: func(digest: string, max-bytes: u32) -> option<string>;
+  /// Like `blob`, from byte `start` on. A character that `start` splits is
+  /// left out too.
+  blob-range: func(digest: string, start: u64, max-bytes: u32) -> option<string>;
 }

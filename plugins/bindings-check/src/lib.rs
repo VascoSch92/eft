@@ -1,4 +1,4 @@
-//! Guest bindings for the nine plugin worlds in `wit/agent.wit`.
+//! Guest bindings for the ten plugin worlds in `wit/agent.wit`.
 //!
 //! Each module generates one world and exports a stub, so the export glue
 //! compiles too. Nothing here is a real plugin.
@@ -25,6 +25,20 @@ pub mod projection {
     impl Guest for Stub {
         fn view(_at: Seqno, _budget_tokens: u32) -> String {
             String::new()
+        }
+    }
+
+    export!(Stub);
+}
+
+pub mod messages {
+    wit_bindgen::generate!({ path: "../../wit", world: "harness:api/messages" });
+
+    struct Stub;
+
+    impl Guest for Stub {
+        fn build(_at: Seqno, _budget_tokens: u32, _system: String) -> Result<String, String> {
+            Ok(String::new())
         }
     }
 
