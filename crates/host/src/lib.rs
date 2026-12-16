@@ -458,7 +458,8 @@ impl Shared {
 }
 
 /// A plugin of one kind, loaded by [`Host`]. Every call gets a fresh
-/// instance of it.
+/// instance of it, so a clone is the same plugin, without compiling it again.
+#[derive(Clone)]
 pub struct Plugin<P> {
     shared: Arc<Shared>,
     limits: Limits,
