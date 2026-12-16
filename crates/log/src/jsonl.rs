@@ -211,6 +211,13 @@ impl JsonlStore {
         Ok(self.conversation_dir(conversation)?.is_dir())
     }
 
+    /// The seq the head file names, or 0 if it can't be read. An append
+    /// writes the head file only once its line is durable, so a reader that
+    /// stops there never sees a line that a failed append takes back.
+    pub fn anchored(&self, conversation: &ConversationId) -> Result<Seq> {
+        Ok(read_head(&self.conversation_dir(conversation)?).map_or(0, |h| h.seq))
+    }
+
     /// Re-hash the chain and check every seq, from the first line to the head file.
     ///
     /// Returns the first seq where the log breaks. An incomplete last line

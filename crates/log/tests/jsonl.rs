@@ -647,3 +647,23 @@ fn a_bad_last_line_does_not_hide_the_lines_before_it() {
     // Nothing says where the log ends.
     assert!(matches!(store.head(&conv()), Err(Error::Corrupt(_))));
 }
+
+#[test]
+fn anchored_is_the_seq_the_head_file_names() {
+    let dir = TempDir::new().unwrap();
+    let store = store(&dir);
+    assert_eq!(store.anchored(&conv()).unwrap(), 0);
+    let fence = store.acquire(&conv()).unwrap();
+    append_n(&store, fence, 3);
+    assert_eq!(store.anchored(&conv()).unwrap(), 3);
+
+    // A line in the file but not yet durable, as while its append waits for the fsync.
+    let line = lines(&dir).pop().unwrap().1;
+    let line = line.replacen("\"seq\":3", "\"seq\":4", 1);
+    append_raw(
+        files(&dir, "jsonl").last().unwrap(),
+        format!("{line}\n").as_bytes(),
+    );
+    assert_eq!(read_all(&store).len(), 4);
+    assert_eq!(store.anchored(&conv()).unwrap(), 3);
+}

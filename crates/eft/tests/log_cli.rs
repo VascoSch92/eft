@@ -451,6 +451,55 @@ fn tail_prints_the_log_then_follows_it() {
 }
 
 #[test]
+fn tail_waits_for_the_head_file_to_name_a_line() {
+    let (dir, _store, _) = build();
+    // Line 8 is in the file, but its append has not acknowledged it yet:
+    // a failed fsync could still take it back.
+    let path = segment(dir.path());
+    let text = fs::read_to_string(&path).unwrap();
+    let mut event: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    event["seq"] = 8.into();
+    event["prev"] = line_digest(text.lines().last().unwrap().as_bytes())
+        .0
+        .into();
+    let line = event.to_string();
+    fs::write(&path, format!("{text}{line}\n")).unwrap();
+
+    let mut child = eft(dir.path(), &["log", "tail", CONV])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = BufReader::new(child.stdout.take().unwrap());
+    thread::spawn(move || {
+        for line in reader.lines() {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let seq = |line: String| line.split_whitespace().next().unwrap().to_owned();
+    for want in 1..=7 {
+        let line = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(seq(line), want.to_string());
+    }
+    let early = rx.recv_timeout(Duration::from_secs(1));
+    assert!(
+        early.is_err(),
+        "tail printed an unacknowledged line: {early:?}"
+    );
+
+    // The append succeeds: it writes the head file.
+    let head = serde_json::json!({"seq": 8, "hash": line_digest(line.as_bytes()).0});
+    let head_path = dir.path().join("conversations").join(CONV).join("head");
+    fs::write(head_path, format!("{head}\n")).unwrap();
+    let line = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(seq(line), "8");
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
 fn help_and_version() {
     let dir = TempDir::new().unwrap();
     let out = run(dir.path(), &["--version"]);
