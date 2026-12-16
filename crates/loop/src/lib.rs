@@ -204,8 +204,10 @@ pub enum Error {
     /// The kernel refused an input: a bug in the loop.
     Kernel(Rejected),
     Violation(Violation),
-    /// No adapter is loaded under this key.
+    /// No adapter is loaded under the model's key.
     NoAdapter(String),
+    /// Two tools have this name.
+    DuplicateTool(String),
     /// A finite cost budget: nothing meters cost yet, so it could not be
     /// kept. Set `cost_micro_usd` to `u64::MAX`.
     CostNotMetered,
@@ -218,6 +220,7 @@ impl fmt::Display for Error {
             Error::Kernel(r) => write!(f, "the kernel refused an input: {r:?}"),
             Error::Violation(v) => v.fmt(f),
             Error::NoAdapter(key) => write!(f, "no model adapter `{key}`"),
+            Error::DuplicateTool(name) => write!(f, "two tools are named `{name}`"),
             Error::CostNotMetered => {
                 write!(f, "a cost budget can't be kept yet: nothing meters cost")
             }
@@ -372,7 +375,9 @@ impl Drop for AgentLoop {
 }
 
 impl AgentLoop {
-    /// Fails with [`Error::CostNotMetered`] for a finite cost budget.
+    /// Fails with [`Error::CostNotMetered`] for a finite cost budget,
+    /// [`Error::NoAdapter`] if the model's adapter is not loaded, and
+    /// [`Error::DuplicateTool`] if two tools have one name.
     pub fn new(
         plugins: Plugins,
         log: Arc<dyn LogStore + Send + Sync>,
@@ -383,6 +388,9 @@ impl AgentLoop {
         if config.budget.cost_micro_usd != u64::MAX {
             return Err(Error::CostNotMetered);
         }
+        if !plugins.models.contains_key(&config.model.adapter) {
+            return Err(Error::NoAdapter(config.model.adapter.clone()));
+        }
         let mut tools = Vec::new();
         let mut tool_index = HashMap::new();
         for (i, t) in plugins.tools.iter().enumerate() {
@@ -390,7 +398,9 @@ impl AgentLoop {
             tools.push(
                 json!({"name": s.name, "description": s.description, "parameters": s.parameters}),
             );
-            tool_index.entry(s.name.clone()).or_insert(i);
+            if tool_index.insert(s.name.clone(), i).is_some() {
+                return Err(Error::DuplicateTool(s.name.clone()));
+            }
         }
         Ok(AgentLoop {
             plugins,
@@ -646,7 +656,7 @@ impl AgentLoop {
         let Some((response, calls)) = run.reply.take() else {
             return Ok(StepStart::End(EndReason::Failed, None));
         };
-        let by = self.adapter()?.by();
+        let by = self.adapter().by();
         let body = Body::ModelResponse(response);
         self.log(run.c, &mut run.open, None, by, body)?;
         Ok(StepStart::Calls(self.propose(run, calls)?))
@@ -659,7 +669,7 @@ impl AgentLoop {
         c: &ConversationId,
     ) -> Result<Result<(ModelRequest, HttpRequest), String>, Error> {
         let m = &self.config.model;
-        let adapter = self.adapter()?;
+        let adapter = self.adapter();
         let at = self.log.head(c)?;
         let mut views = Vec::new();
         for p in &self.plugins.context {
@@ -779,7 +789,7 @@ impl AgentLoop {
                 Action::Append { call, body } => {
                     let by = match (&body, run.calls.get(&call).map(|x| &x.target)) {
                         (Body::CallResult(_), Some(Target::Tool(i))) => self.plugins.tools[*i].by(),
-                        (Body::CallResult(_), Some(Target::Model(_))) => self.adapter()?.by(),
+                        (Body::CallResult(_), Some(Target::Model(_))) => self.adapter().by(),
                         _ => By::Kernel,
                     };
                     run.checks.may_log(&call, &body)?;
@@ -951,7 +961,7 @@ impl AgentLoop {
                     headers: resp.headers,
                     body: resp.body,
                 };
-                let reply = match self.adapter()?.plugin.decode(&resp) {
+                let reply = match self.adapter().plugin.decode(&resp) {
                     Ok(Ok(reply)) => reply,
                     Ok(Err(e)) => return Ok(Err(e)),
                     Err(crash) => return Ok(Err(format!("the model adapter crashed: {crash}"))),
@@ -985,12 +995,9 @@ impl AgentLoop {
         Ok(lock(&run.turn).on(input)?)
     }
 
-    fn adapter(&self) -> Result<&Named<ModelAdapter>, Error> {
-        let key = &self.config.model.adapter;
-        self.plugins
-            .models
-            .get(key)
-            .ok_or_else(|| Error::NoAdapter(key.clone()))
+    /// The model's adapter, which `new` found loaded.
+    fn adapter(&self) -> &Named<ModelAdapter> {
+        &self.plugins.models[&self.config.model.adapter]
     }
 
     /// What is left of the turn's budget. Its time counts from its first

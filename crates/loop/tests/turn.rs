@@ -1282,3 +1282,25 @@ fn a_steer_that_was_not_logged_goes_back_to_the_inbox() {
         .count();
     assert_eq!(steers, 1);
 }
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_missing_adapter_or_two_tools_of_one_name_are_refused() {
+    let d = dirs();
+    let setup = Setup {
+        adapter: "nope",
+        ..Setup::default()
+    };
+    assert!(matches!(
+        try_agent(&d.root, 1, setup),
+        Err(Error::NoAdapter(key)) if key == "nope"
+    ));
+    let setup = Setup {
+        tools: vec!["tool-fs", "tool-shell", "tool-fs"],
+        ..Setup::default()
+    };
+    assert!(matches!(
+        try_agent(&d.root, 1, setup),
+        Err(Error::DuplicateTool(name)) if name == "fs"
+    ));
+}
