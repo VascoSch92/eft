@@ -6,6 +6,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 mod log_cli;
+#[cfg(unix)]
+mod run_cli;
 
 /// The exit codes, for `--help`.
 macro_rules! exit_codes {
@@ -14,6 +16,7 @@ macro_rules! exit_codes {
   0  ok
   1  error
   2  usage error
+  3  stopped by you: Ctrl-C left eft run
   4  eft log verify found the log broken"
     };
 }
@@ -41,6 +44,9 @@ struct Cli {
 enum Command {
     /// Show, verify and tail conversation logs.
     Log(log_cli::LogArgs),
+    /// Chat with the agent in the terminal.
+    #[cfg(unix)]
+    Run(run_cli::RunArgs),
 }
 
 fn main() -> ExitCode {
@@ -51,5 +57,7 @@ fn main() -> ExitCode {
     };
     match cli.command {
         Command::Log(args) => log_cli::run(&root, args),
+        #[cfg(unix)]
+        Command::Run(args) => run_cli::run(args),
     }
 }
