@@ -1,9 +1,10 @@
 //! Default policy: allows a call that touches nothing, and asks about
 //! everything else: a read, a write, a command, the network, a secret.
 //!
-//! A read inside the workspace could be allowed, but no plugin knows the
-//! workspace's root yet, so a read of `/` or of `~/.ssh` can't be told
-//! apart from one. Until it can, every read asks (P1).
+//! The workspace's root is in the log, in the `conversation.started`
+//! event, so a read inside it could be told apart from a read of `/` or of
+//! `~/.ssh`. But the `none` sandbox confines nothing, and with it every
+//! effect asks (docs/14), so every read asks too (P1).
 
 // The generated glue for `vote-on` passes a flattened proposal.
 #![allow(clippy::too_many_arguments)]

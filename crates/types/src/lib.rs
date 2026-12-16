@@ -209,6 +209,14 @@ pub enum ConversationState {
     Recovering,
 }
 
+/// Body of `conversation.started`, the first event of a conversation: the
+/// directory it works in, as an absolute, canonical path. Plugins learn it
+/// from the log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationStarted {
+    pub workspace: String,
+}
+
 /// Body of `input.user` and `input.steer`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Input {
@@ -350,6 +358,7 @@ macro_rules! kinds {
 }
 
 kinds! {
+    "conversation.started" => ConversationStarted(ConversationStarted),
     "conversation.state" => ConversationState(ConversationState),
     "input.user" => InputUser(Input),
     "input.steer" => InputSteer(Input),
