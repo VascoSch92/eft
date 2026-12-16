@@ -16,7 +16,8 @@ pub enum Item {
     /// Taken only by the call it names, while that call is asking (V1).
     Answer(CallId, Reply),
     /// Kills a running command, and is taken at the next step boundary,
-    /// ask, or end of a tool call.
+    /// ask, or end of a tool call. One sent before a turn's first message
+    /// came too late for the turn before, and is dropped.
     Stop,
 }
 
@@ -65,6 +66,18 @@ impl Inbox {
             None => true,
         });
         taken
+    }
+
+    /// Drops every stop queued before the first message.
+    pub(crate) fn drop_stale_stops(&self) {
+        let mut q = lock(&self.0.0);
+        let first = q.iter().position(|i| matches!(i, Item::Message(_)));
+        let first = first.unwrap_or(q.len());
+        let mut k = 0;
+        q.retain(|i| {
+            k += 1;
+            k > first || *i != Item::Stop
+        });
     }
 
     /// Whether a stop is waiting.

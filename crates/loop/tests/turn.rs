@@ -1042,6 +1042,24 @@ fn a_stop_ends_the_turn_at_the_next_step_boundary() {
     final_states(&log);
 }
 
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_stop_sent_before_the_message_stops_no_turn() {
+    let d = dirs();
+    let server = serve(vec![reply("done", &[])], Box::new(|_, _| {}));
+    let (mut agent, _, _) = agent(&d.root, server.port, Setup::default());
+    let inbox = Inbox::default();
+    inbox.send(Item::Stop);
+    assert_eq!(agent.turn(&conv(), &inbox).unwrap(), None);
+    inbox.send(Item::Stop);
+    inbox.send(Item::Message("Go.".into()));
+    assert_eq!(
+        agent.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::Completed)
+    );
+    assert!(inbox.pending().is_empty());
+}
+
 /// Sends `item` once the log shows the conversation waiting for you.
 fn send_when_asked(root: &Path, inbox: &Inbox, item: Item) -> JoinHandle<()> {
     send_when(root, inbox, item, |e| {
