@@ -209,8 +209,11 @@ pub enum Error {
     /// Two tools have this name.
     DuplicateTool(String),
     /// A finite cost budget: nothing meters cost yet, so it could not be
-    /// kept. Set `cost_micro_usd` to `u64::MAX`.
+    /// kept. Set `cost_micro_usd` to [`Budget::UNLIMITED`].
     CostNotMetered,
+    /// An unlimited `model_calls` budget: it is what bounds every turn, so
+    /// it must be a real limit.
+    UnlimitedModelCalls,
 }
 
 impl fmt::Display for Error {
@@ -224,6 +227,7 @@ impl fmt::Display for Error {
             Error::CostNotMetered => {
                 write!(f, "a cost budget can't be kept yet: nothing meters cost")
             }
+            Error::UnlimitedModelCalls => write!(f, "the model_calls budget must be a real limit"),
         }
     }
 }
@@ -384,6 +388,7 @@ impl Drop for AgentLoop {
 
 impl AgentLoop {
     /// Fails with [`Error::CostNotMetered`] for a finite cost budget,
+    /// [`Error::UnlimitedModelCalls`] for an unlimited `model_calls`,
     /// [`Error::NoAdapter`] if the model's adapter is not loaded, and
     /// [`Error::DuplicateTool`] if two tools have one name.
     pub fn new(
@@ -393,8 +398,11 @@ impl AgentLoop {
         gateway: Arc<Gateway>,
         config: Config,
     ) -> Result<AgentLoop, Error> {
-        if config.budget.cost_micro_usd != u64::MAX {
+        if Budget::is_limited(config.budget.cost_micro_usd) {
             return Err(Error::CostNotMetered);
+        }
+        if !Budget::is_limited(config.budget.model_calls) {
+            return Err(Error::UnlimitedModelCalls);
         }
         if !plugins.models.contains_key(&config.model.adapter) {
             return Err(Error::NoAdapter(config.model.adapter.clone()));
