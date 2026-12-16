@@ -1,6 +1,6 @@
 [package]
 name = "policy-base"
-description = "Default policy: allows reads of files and directories, asks for anything else."
+description = "Default policy: allows a call that touches nothing, asks about everything else."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
