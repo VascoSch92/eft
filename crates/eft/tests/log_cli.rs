@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use log::{BlobStore, EventDraft, Fence, JsonlStore, LocalBlobStore, LogStore};
+use log::{BlobStore, EventDraft, Fence, JsonlStore, LocalBlobStore, LogStore, line_digest};
 use serde_json::Value;
 use tempfile::TempDir;
 use types::{
@@ -309,7 +309,7 @@ fn verify_an_intact_log() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         json_lines(&out),
-        [serde_json::json!({"intact": true, "head": 7})]
+        [serde_json::json!({"intact": true, "head": 7, "anchored": 7})]
     );
 }
 
@@ -465,4 +465,162 @@ fn help_and_version() {
         "{help}"
     );
     assert_eq!(run(dir.path(), &["log", "show"]).status.code(), Some(2));
+}
+
+fn head_file(root: &Path) -> PathBuf {
+    root.join("conversations").join(CONV).join("head")
+}
+
+/// Appends a line written by hand after the last one, chained to it, and
+/// moves the head file to it. Returns the line.
+fn append_by_hand(root: &Path, kind: &str, call: &str, body: &str) -> String {
+    let path = segment(root);
+    let text = fs::read_to_string(&path).unwrap();
+    let last = text.lines().last().unwrap();
+    let seq = text.lines().count() + 1;
+    let line = format!(
+        r#"{{"v":1,"seq":{seq},"ts":"2026-12-03T10:15:02.123Z","conversation":"{CONV}","kind":{},"call":{},"by":{{"kernel":true}},"body":{body},"prev":"{}"}}"#,
+        serde_json::to_string(kind).unwrap(),
+        serde_json::to_string(call).unwrap(),
+        line_digest(last.as_bytes()).0
+    );
+    fs::write(&path, format!("{text}{line}\n")).unwrap();
+    let head = serde_json::json!({"seq": seq, "hash": line_digest(line.as_bytes()).0});
+    fs::write(head_file(root), format!("{head}\n")).unwrap();
+    line
+}
+
+#[test]
+fn show_json_prints_a_line_byte_for_byte_and_text_escapes_control_characters() {
+    let (dir, store, _) = build();
+    drop(store);
+    // A kind this version doesn't know, numbers serde would rewrite, and
+    // escape sequences in the kind and the call.
+    let line = append_by_hand(
+        dir.path(),
+        "x.custom\u{1b}[31m",
+        "c\u{1b}[2J",
+        r#"{"z":1.50,"a":1e3}"#,
+    );
+    let out = run(dir.path(), &["log", "show", CONV, "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(stdout(&out).last().unwrap(), &line);
+
+    let out = run(dir.path(), &["log", "show", CONV]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains('\u{1b}'), "{text}");
+    assert!(text.contains(r"x.custom\u{1b}[31m"), "{text}");
+    assert!(text.contains(r"call=c\u{1b}[2J"), "{text}");
+}
+
+#[test]
+fn verify_says_when_the_head_file_anchors_fewer_lines() {
+    let (dir, store, fence) = build();
+    let at_7 = fs::read(head_file(dir.path())).unwrap();
+    store.append(&conv(), running(9), fence).unwrap();
+    // As after a crash between an append and its head write, or a line
+    // added by hand.
+    fs::write(head_file(dir.path()), at_7).unwrap();
+
+    let out = run(dir.path(), &["log", "verify", CONV]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        stdout(&out),
+        [
+            "intact: 8 events, but the head file only anchors up to seq 7: \
+          the last 1 chain correctly and nothing vouches for them"
+        ]
+    );
+    let out = run(dir.path(), &["log", "verify", CONV, "--json"]);
+    assert_eq!(
+        json_lines(&out),
+        [serde_json::json!({"intact": true, "head": 8, "anchored": 7})]
+    );
+}
+
+#[test]
+fn verify_exits_4_on_a_broken_log_even_when_stdout_is_closed() {
+    let (dir, store, _) = build();
+    drop(store);
+    let path = segment(dir.path());
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replacen("fs.read", "fs.wipe", 1)).unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = eft(dir.path(), &["log", "verify", CONV])
+        .stdout(writer)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(4));
+}
+
+#[test]
+fn show_inline_blobs_flags_a_blob_that_does_not_match_its_digest() {
+    let (dir, store, _) = build();
+    drop(store);
+    let blobs = LocalBlobStore::new(dir.path());
+    let path = blobs.path(&line_digest(b"hello world")).unwrap();
+    let mut perms = fs::metadata(&path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    fs::set_permissions(&path, perms).unwrap();
+    fs::write(&path, b"hello WORLD").unwrap();
+
+    let out = run(dir.path(), &["log", "show", CONV, "--inline-blobs"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        stdout(&out)[1].contains("[does not match its digest]"),
+        "{out:?}"
+    );
+    let out = run(
+        dir.path(),
+        &["log", "show", CONV, "--inline-blobs", "--json"],
+    );
+    assert_eq!(json_lines(&out)[1]["body"]["message"]["corrupt"], true);
+}
+
+#[test]
+fn show_prints_the_lines_before_one_it_cannot_read_and_names_its_seq() {
+    let (dir, store, _) = build();
+    drop(store);
+    let path = segment(dir.path());
+    let text = fs::read_to_string(&path).unwrap();
+    let third = text.lines().nth(2).unwrap();
+    fs::write(&path, text.replacen(third, "not json", 1)).unwrap();
+
+    let out = run(dir.path(), &["log", "show", CONV]);
+    assert_eq!(out.status.code(), Some(1));
+    let seqs: Vec<String> = stdout(&out)
+        .iter()
+        .map(|l| l.split_whitespace().next().unwrap().to_owned())
+        .collect();
+    assert_eq!(seqs, ["1", "2"]);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("seq 3 can't be read"), "{err}");
+}
+
+#[test]
+fn tail_stops_when_its_reader_goes_away_while_the_log_is_idle() {
+    let (dir, _store, _) = build();
+    let mut child = eft(dir.path(), &["log", "tail", CONV])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Read every line it prints, so it is idle when the pipe closes.
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    for _ in 0..7 {
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+    }
+    drop(out);
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(5) {
+            child.kill().unwrap();
+            panic!("tail kept running with no reader");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(child.wait().unwrap().code(), Some(0));
 }

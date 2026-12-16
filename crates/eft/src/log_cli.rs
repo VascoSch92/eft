@@ -1,14 +1,14 @@
 //! `eft log`: show, verify and tail a conversation log.
 
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use log::{BlobStore, Break, Content, JsonlStore, LocalBlobStore, LogStore, Problem, Verdict};
+use log::{BlobStore, Break, Content, JsonlStore, LocalBlobStore, Problem, Verdict, line_digest};
 use serde_json::{Value, json};
 use types::{Body, ConversationId, Digest, Event, Seq};
 
@@ -56,9 +56,9 @@ enum LogCommand {
         /// A redacted, missing or binary blob is shown as such.
         #[arg(long)]
         inline_blobs: bool,
-        /// One JSON object per line, each event as stored. With
-        /// --inline-blobs, each blob ref gains `text`, `redacted`, `missing`
-        /// or `binary`.
+        /// One JSON object per line: each line exactly as stored. With
+        /// --inline-blobs, the event is written out again and each blob ref
+        /// gains `text`, `redacted`, `missing`, `binary` or `corrupt`.
         #[arg(long)]
         json: bool,
     },
@@ -157,24 +157,53 @@ fn show(
     } else {
         None
     };
-    let mut out = io::stdout().lock();
-    each_event(store, conv, 1, |event| {
+    let mut out = BufWriter::new(io::stdout().lock());
+    each_event(store, conv, 1, |event, line| {
         if kinds.is_empty() || kinds.iter().any(|k| k == event.kind()) {
-            writeln!(out, "{}", format_event(event, inliner.as_ref(), json)?)?;
+            if json && inliner.is_none() {
+                out.write_all(line)?;
+                out.write_all(b"\n")?;
+            } else {
+                writeln!(out, "{}", format_event(event, inliner.as_ref(), json)?)?;
+            }
         }
         Ok(())
     })?;
+    out.flush()?;
     Ok(ExitCode::SUCCESS)
 }
 
+/// Exits 4 on a broken log, even when stdout is already closed.
 fn verify(store: &JsonlStore, conv: &ConversationId, json: bool) -> Result<ExitCode, Failure> {
     let verdict = store.verify(conv)?;
+    let code = match verdict {
+        Verdict::Intact { .. } => ExitCode::SUCCESS,
+        Verdict::Broken(_) => ExitCode::from(BROKEN),
+    };
+    match print_verdict(&verdict, json) {
+        Ok(()) | Err(Failure::Pipe) => Ok(code),
+        Err(e) => Err(e),
+    }
+}
+
+fn print_verdict(verdict: &Verdict, json: bool) -> Result<(), Failure> {
     let mut out = io::stdout().lock();
-    match &verdict {
-        Verdict::Intact { head } if json => {
-            writeln!(out, "{}", json!({"intact": true, "head": head}))?
+    match verdict {
+        Verdict::Intact { head, anchored } if json => writeln!(
+            out,
+            "{}",
+            json!({"intact": true, "head": head, "anchored": anchored})
+        )?,
+        Verdict::Intact { head: 0, .. } => writeln!(out, "intact: the log is empty")?,
+        Verdict::Intact { head, anchored } if anchored == head => {
+            writeln!(out, "intact: {head} events, the head file matches")?
         }
-        Verdict::Intact { head } => writeln!(out, "intact: {head} events, the head file matches")?,
+        Verdict::Intact { head, anchored } => writeln!(
+            out,
+            "intact: {head} events, but the head file only anchors up to seq {anchored}: \
+            the last {} chain correctly and nothing vouches for them",
+            head - anchored
+        )?,
         Verdict::Broken(Break { seq, problem }) => {
             let (name, reason) = match problem {
                 Problem::Unreadable => (
@@ -213,51 +242,86 @@ fn verify(store: &JsonlStore, conv: &ConversationId, json: bool) -> Result<ExitC
             }
         }
     }
-    Ok(match verdict {
-        Verdict::Intact { .. } => ExitCode::SUCCESS,
-        Verdict::Broken(_) => ExitCode::from(BROKEN),
-    })
+    Ok(())
 }
 
 /// Print every event, then poll the store for new ones. The subscriptions
 /// of [`log::Log`] only see appends made in the writer's process, so a
-/// reader in another process reads the store.
+/// reader in another process reads the store. Stops when stdout is closed,
+/// as by `| head`, even while no event comes.
 fn tail(store: &JsonlStore, conv: &ConversationId) -> Result<ExitCode, Failure> {
     let mut out = io::stdout().lock();
     let mut next = 1;
     loop {
-        next = each_event(store, conv, next, |event| {
+        next = each_event(store, conv, next, |event, _| {
             writeln!(out, "{}", format_event(event, None, false)?)?;
             Ok(())
         })?;
         out.flush()?;
+        if stdout_closed() {
+            return Ok(ExitCode::SUCCESS);
+        }
         thread::sleep(POLL);
     }
 }
 
-/// Call `f` on each event with `seq >= from`, in order. Returns the seq after the last one.
+/// Whether the reader of stdout is gone, without writing to it.
+#[cfg(unix)]
+fn stdout_closed() -> bool {
+    let mut fd = libc::pollfd {
+        fd: libc::STDOUT_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // macOS reports a closed pipe only for an fd polled for writing.
+    // SAFETY: one valid `pollfd`, and a timeout of 0.
+    let n = unsafe { libc::poll(&mut fd, 1, 0) };
+    n > 0 && fd.revents & (libc::POLLERR | libc::POLLHUP) != 0
+}
+
+#[cfg(not(unix))]
+fn stdout_closed() -> bool {
+    false
+}
+
+/// Call `f` on each event with `seq >= from`, in order, with its line as
+/// stored. Returns the seq after the last one. A line that can't be read
+/// ends it with an error naming its seq, after the lines before it.
 fn each_event(
     store: &JsonlStore,
     conv: &ConversationId,
     mut from: Seq,
-    mut f: impl FnMut(&Event) -> Result<(), Failure>,
+    mut f: impl FnMut(&Event, &[u8]) -> Result<(), Failure>,
 ) -> Result<Seq, Failure> {
+    let bad = |seq: Seq, e: &dyn std::fmt::Display| {
+        Failure::Message(format!("seq {seq} can't be read: {e}"))
+    };
+    let mut page_size = PAGE;
     loop {
-        let page = store.read(conv, from, PAGE)?;
-        let Some(last) = page.last() else {
-            return Ok(from);
+        let page = match store.read_raw(conv, from, page_size) {
+            Ok(page) => page,
+            // One line at a time, so the lines before the bad one still show.
+            Err(_) if page_size > 1 => {
+                page_size = 1;
+                continue;
+            }
+            Err(e) => return Err(bad(from, &e)),
         };
-        from = last.seq + 1;
-        page.iter().try_for_each(&mut f)?;
+        if page.is_empty() {
+            return Ok(from);
+        }
+        for line in &page {
+            let event: Event = serde_json::from_slice(line).map_err(|e| bad(from, &e))?;
+            f(&event, line)?;
+            from = event.seq + 1;
+        }
     }
 }
 
-/// One line of output: the event as JSON, or `seq  time  kind  [call=…]  body`.
+/// One line of output: the event as JSON with its blobs inlined, or
+/// `seq  time  kind  [call=…]  body`.
 fn format_event(event: &Event, inliner: Option<&Inliner>, json: bool) -> Result<String, Failure> {
     let encode = |e: serde_json::Error| Failure::Message(e.to_string());
-    if json && inliner.is_none() {
-        return serde_json::to_string(event).map_err(encode);
-    }
     let mut body = serde_json::to_value(event).map_err(encode)?["body"].take();
     if let Some(inliner) = inliner {
         inliner.inline(&mut body, json);
@@ -272,15 +336,30 @@ fn format_event(event: &Event, inliner: Option<&Inliner>, json: bool) -> Result<
         return serde_json::to_string(&event).map_err(encode);
     }
     let call = match &event.call {
-        Some(call) => format!("  call={}", call.0),
+        Some(call) => format!("  call={}", clean(&call.0)),
         None => String::new(),
     };
     Ok(format!(
         "{:>6}  {}  {:<18}{call}  {body}",
         event.seq,
-        event.ts,
-        event.kind()
+        clean(&event.ts),
+        clean(event.kind())
     ))
+}
+
+/// `s` with its control characters escaped, so a log can't move the
+/// cursor or change the terminal's colours. The body is JSON, already
+/// escaped.
+fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 /// Puts blob contents into bodies for `--inline-blobs`.
@@ -297,13 +376,15 @@ enum Shown {
     Binary(u64),
     Redacted(String),
     Missing,
+    /// The bytes don't hash to the blob's digest.
+    Corrupt,
     Unreadable(String),
 }
 
 impl Inliner {
     fn new(store: &JsonlStore, conv: &ConversationId) -> Result<Self, Failure> {
         let mut redacted = HashMap::new();
-        each_event(store, conv, 1, |event| {
+        each_event(store, conv, 1, |event, _| {
             if let Body::Redacted(r) = &event.body {
                 redacted.insert(r.blob.clone(), r.reason.clone());
             }
@@ -326,6 +407,7 @@ impl Inliner {
                     Shown::Binary(_) => ("binary", json!(true)),
                     Shown::Redacted(reason) => ("redacted", json!(reason)),
                     Shown::Missing => ("missing", json!(true)),
+                    Shown::Corrupt => ("corrupt", json!(true)),
                     Shown::Unreadable(e) => ("unreadable", json!(e)),
                 };
                 value[key] = v;
@@ -335,6 +417,7 @@ impl Inliner {
                     Shown::Binary(size) => format!("[{size} bytes, not UTF-8]"),
                     Shown::Redacted(reason) => format!("[redacted: {reason}]"),
                     Shown::Missing => "[missing]".to_owned(),
+                    Shown::Corrupt => "[does not match its digest]".to_owned(),
                     Shown::Unreadable(e) => format!("[unreadable: {e}]"),
                 });
             }
@@ -352,6 +435,7 @@ impl Inliner {
             return Shown::Redacted(reason.clone());
         }
         match self.blobs.get(blob) {
+            Ok(Content::Present(bytes)) if line_digest(&bytes) != *blob => Shown::Corrupt,
             Ok(Content::Present(bytes)) => match String::from_utf8(bytes) {
                 Ok(text) => Shown::Text(cut(text)),
                 Err(e) => Shown::Binary(e.as_bytes().len() as u64),

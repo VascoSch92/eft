@@ -597,6 +597,7 @@ name = "eft"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "log 0.1.0",
  "serde_json",
  "tempfile",

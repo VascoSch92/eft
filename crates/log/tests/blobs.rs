@@ -144,7 +144,13 @@ fn a_redacted_conversation_verifies_and_replay_reports_what_is_gone() {
             reason: "leaked a key".into()
         })
     );
-    assert_eq!(log.verify(&conv()).unwrap(), Verdict::Intact { head: 5 });
+    assert_eq!(
+        log.verify(&conv()).unwrap(),
+        Verdict::Intact {
+            head: 5,
+            anchored: 5
+        }
+    );
 
     let redacted = Content::Redacted {
         reason: "leaked a key".into(),
@@ -221,7 +227,13 @@ fn a_shared_blob_redacted_in_one_conversation_is_redacted_in_all() {
     assert!(!blob_path.exists());
     assert!(blob_path.with_extension("redacted").exists());
     assert_eq!(log.head(&b).unwrap(), 1);
-    assert_eq!(log.verify(&b).unwrap(), Verdict::Intact { head: 1 });
+    assert_eq!(
+        log.verify(&b).unwrap(),
+        Verdict::Intact {
+            head: 1,
+            anchored: 1
+        }
+    );
 
     // `b` sees why the payload is gone, not just that it is missing.
     assert_eq!(
