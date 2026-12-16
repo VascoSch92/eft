@@ -95,6 +95,11 @@ fn init_makes_a_source_that_loads_and_the_store() {
 
     let manifest = load(&home);
     assert!(manifest.contains(r#"secret = "openai""#), "{manifest}");
+    assert!(
+        manifest.contains("\nmessages = \"context-basic\" "),
+        "{manifest}"
+    );
+    assert!(manifest.contains("\ncontext = [] "), "{manifest}");
     assert!(!manifest.contains("url ="), "{manifest}");
     assert!(!manifest.contains("store ="), "{manifest}");
     let dir = home.join(".eft");

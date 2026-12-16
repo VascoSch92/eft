@@ -241,11 +241,10 @@ fn try_agent(root: &Path, port: u16, s: Setup) -> Result<Agent, Error> {
     let host = Host::new(store.clone(), blobs.clone(), limits).unwrap();
     let fuel = |fuel| Limits { fuel, ..limits };
     let plugins = Plugins {
-        context: vec![named("context-basic", |b| {
-            host.projection(b)
-                .unwrap()
-                .with_limits(fuel(s.context_fuel))
-        })],
+        messages: named("context-basic", |b| {
+            host.messages(b).unwrap().with_limits(fuel(s.context_fuel))
+        }),
+        context: Vec::new(),
         models: HashMap::from([(
             "model-http".to_string(),
             named("model-http", |b| {
@@ -494,11 +493,22 @@ fn every_effect_follows_its_granted_event_and_every_call_ends_once() {
     assert_eq!(written, "hello from the model");
     assert!(granted_and_open(log_text, "1.1.3"));
 
-    // The second request shows the model your message and the outputs,
-    // each with its call, but not the first request again.
-    assert!(bodies[1].contains("Write a.txt, then show me the log."));
-    assert!(bodies[1].contains("hello from the model"));
-    assert!(bodies[1].contains("call.result call=1.1.3 "));
+    // The second request shows the model your message, its reply, and
+    // each output right after it, but not the first request again.
+    let body: Value = serde_json::from_str(&bodies[1]).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles,
+        ["system", "user", "assistant", "tool", "tool", "tool"]
+    );
+    assert_eq!(messages[1]["content"], "Write a.txt, then show me the log.");
+    assert_eq!(messages[5]["tool_call_id"], "call_1_1_3");
+    let output = messages[5]["content"].as_str().unwrap();
+    assert!(output.contains("hello from the model"), "{output}");
     assert_eq!(bodies[1].matches("You are eft").count(), 1, "{}", bodies[1]);
 }
 

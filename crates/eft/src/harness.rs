@@ -28,6 +28,14 @@ const PLUGIN_LIMITS: host::Limits = host::Limits {
 /// How long an ask waits for you, unless `eft.toml` says otherwise.
 const ASK_MS: u64 = 5 * 60 * 1000;
 
+/// What to do with an `eft.toml` made before eft built messages.
+const UPGRADE: &str = "[plugins] has no `messages`, the plugin that builds what the model sees. \
+Since this eft, context-basic builds the messages and the plugins in `context` only add \
+to the system prompt. Under [plugins], add `messages = \"context-basic\"` and take \
+\"context-basic\" out of `context`; put this eft's plugins/context-basic.wasm and \
+plugins/model-http.wasm in the source (`HOME=$(mktemp -d) eft init` writes them under \
+that HOME's .eft/source); then commit";
+
 /// `~/.eft/source`, or `None` if `HOME` is not set.
 pub fn default_source() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".eft").join("source"))
@@ -47,6 +55,8 @@ struct Manifest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Slots {
+    /// `None` in an `eft.toml` made before eft built messages.
+    messages: Option<String>,
     #[serde(default)]
     context: Vec<String>,
     #[serde(default)]
@@ -143,6 +153,9 @@ impl Harness {
         let text = show(source, &commit, "eft.toml")?;
         let text = String::from_utf8(text).map_err(|e| Error::Manifest(e.to_string()))?;
         let m: Manifest = toml::from_str(&text).map_err(|e| Error::Manifest(e.to_string()))?;
+        let Some(builder) = &m.plugins.messages else {
+            return Err(Error::Manifest(UPGRADE.into()));
+        };
         if !m.plugins.models.contains(&m.model.adapter) {
             let why = format!(
                 "model.adapter `{}` is not in plugins.models",
@@ -190,6 +203,7 @@ impl Harness {
         }
         let s = &m.plugins;
         let mut plugins = Plugins {
+            messages: named(builder, load(builder)?, |b| host.messages(b))?,
             context: Vec::new(),
             models: HashMap::new(),
             tools: Vec::new(),

@@ -313,6 +313,15 @@ fn invoke(t: &Tool, args: &str, claims: Claims) -> Result<Result<ToolOutput, Str
 }
 
 #[test]
+fn a_projection_does_not_load_as_a_messages_builder() {
+    let (_d, _s, host) = host(10_000_000, 1_000);
+    match host.messages(&projection_reading_head()) {
+        Err(LoadError::Export(name)) => assert_eq!(name, "view"),
+        other => panic!("{:?}", other.err()),
+    }
+}
+
+#[test]
 fn a_projection_importing_the_gateway_fails_to_load() {
     let (_d, _s, host) = fuel_bound();
     let wasm = component(

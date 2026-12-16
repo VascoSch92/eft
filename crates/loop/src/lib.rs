@@ -7,7 +7,9 @@
 //!
 //! - **wake**: the queued messages open a turn;
 //! - **budget**: the turn ends once a meter is spent (L4);
-//! - **assemble**: the context plugins' views of the log;
+//! - **assemble**: the messages plugin builds the messages from the log,
+//!   with the context plugins' views in the system message, and the loop
+//!   checks that every call in them is answered once, right after it;
 //! - **call model**: a call like any other, logged and gated, whose grant
 //!   claims to read the provider's host;
 //! - **parse**: the model's calls, each with the claims its tool declares;
@@ -31,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gateway::{Gateway, HttpRequest, Live, ModelKey};
-use host::{ModelAdapter, ModelRequest, Policy, Projection, Tool};
+use host::{Messages, ModelAdapter, ModelRequest, Policy, Projection, Tool};
 use kernel::{
     Action, Answer, Budget, Grant, Input, Next, Proposal, State, ToolOutput, Turn, Vetoes,
 };
@@ -74,6 +76,9 @@ impl<T> Named<T> {
 /// type yet, so their slots come later.
 #[derive(Clone)]
 pub struct Plugins {
+    /// Builds the messages of each request.
+    pub messages: Named<Messages>,
+    /// Each adds its view to the system message.
     pub context: Vec<Named<Projection>>,
     pub models: HashMap<String, Named<ModelAdapter>>,
     pub tools: Vec<Named<Tool>>,
@@ -101,7 +106,7 @@ pub struct Config {
     pub limits: kernel::Limits,
     /// What one turn may spend.
     pub budget: Budget,
-    /// The token budget of the assembled context.
+    /// The token budget of the messages.
     pub context_tokens: u32,
     pub model: Model,
     /// The harness commit the turns run (I6).
@@ -542,8 +547,9 @@ impl AgentLoop {
         Ok(StepStart::Calls(self.propose(run, calls)?))
     }
 
-    /// Assembles the context plugins' views into a model request, and
-    /// encodes it with the adapter. `Err` says why a plugin failed.
+    /// Builds the messages of a model request, with the context plugins'
+    /// views, checks them, and encodes the request with the adapter. `Err`
+    /// says why a plugin failed or the messages are wrong.
     fn assemble(
         &self,
         c: &ConversationId,
@@ -554,6 +560,7 @@ impl AgentLoop {
         let mut views = Vec::new();
         for p in &self.plugins.context {
             match p.plugin.view(c, at, self.config.context_tokens) {
+                Ok(view) if view.is_empty() => {}
                 Ok(view) => views.push(view),
                 Err(crash) => {
                     let name = &p.name;
@@ -561,9 +568,28 @@ impl AgentLoop {
                 }
             }
         }
+        let builder = &self.plugins.messages;
+        let name = &builder.name;
+        let built = builder
+            .plugin
+            .build(c, at, self.config.context_tokens, &views.join("\n\n"));
+        let messages = match built {
+            Ok(Ok(messages)) => messages,
+            Ok(Err(e)) => return Ok(Err(format!("the messages plugin `{name}` failed: {e}"))),
+            Err(crash) => {
+                return Ok(Err(format!(
+                    "the messages plugin `{name}` crashed: {crash}"
+                )));
+            }
+        };
+        if let Err(e) = check::messages(&messages) {
+            return Ok(Err(format!(
+                "the messages plugin `{name}` built wrong messages: {e}"
+            )));
+        }
         let req = ModelRequest {
             model: m.name.clone(),
-            messages: json!([{"role": "user", "content": views.join("\n\n")}]).to_string(),
+            messages,
             tools: self.tool_list.clone(),
             max_tokens: m.max_tokens,
         };
@@ -842,7 +868,16 @@ impl AgentLoop {
                     Ok(calls) => calls,
                     Err(e) => return Ok(Err(e)),
                 };
-                let text = json!({"content": reply.content, "tool_calls": calls}).to_string();
+                let mut text = json!({"content": reply.content, "tool_calls": calls});
+                if !reply.echo.is_empty() {
+                    match serde_json::from_str::<Value>(&reply.echo) {
+                        Ok(echo) => text["echo"] = echo,
+                        Err(e) => {
+                            return Ok(Err(format!("the model adapter's echo is not JSON: {e}")));
+                        }
+                    }
+                }
+                let text = text.to_string();
                 let output = self.blobs.put(text.as_bytes())?;
                 let response = types::ModelResponse {
                     model: self.config.model.name.clone(),

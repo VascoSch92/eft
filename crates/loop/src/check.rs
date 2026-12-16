@@ -1,4 +1,5 @@
-//! Runtime checks of L1 and L2, on what the loop appends and runs.
+//! Runtime checks of L1 and L2, on what the loop appends and runs, and of
+//! the messages a plugin builds.
 //!
 //! The kernel already orders its actions this way; these checks catch a
 //! loop that carries them out in the wrong order. A violation stops the
@@ -7,6 +8,8 @@
 
 use std::collections::HashSet;
 use std::fmt;
+
+use serde_json::Value;
 
 use types::{Body, CallId, CallState};
 
@@ -76,6 +79,76 @@ impl Checks {
     }
 }
 
+/// Checks the messages of a request as a strict provider would: one
+/// system message first, known roles, and each tool call answered by one
+/// tool message, right after the assistant message that made it, in order.
+/// A wrong builder would otherwise cause confusing provider errors.
+pub(crate) fn messages(json: &str) -> Result<(), String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("not JSON: {e}"))?;
+    let ms = v.as_array().ok_or("not an array")?;
+    let mut ids = HashSet::new();
+    // The ids of the last assistant message's calls not answered yet.
+    let mut owed: Vec<&str> = Vec::new();
+    for (i, m) in ms.iter().enumerate() {
+        let role = m["role"].as_str().unwrap_or("");
+        if let Some(id) = owed.first()
+            && (role != "tool" || m["tool_call_id"] != *id)
+        {
+            return Err(format!(
+                "call `{id}` is not answered right after its message"
+            ));
+        }
+        match role {
+            "system" if i == 0 => {}
+            "system" => return Err(format!("message {i} is a system message, not the first")),
+            _ if i == 0 => return Err("the first message is not a system message".into()),
+            "user" => {}
+            "assistant" => {
+                let calls = match &m["tool_calls"] {
+                    Value::Null => &[][..],
+                    Value::Array(calls) => calls,
+                    _ => return Err(format!("message {i}: tool_calls is not an array")),
+                };
+                for c in calls {
+                    let (Some(id), Some(_), Some(_)) = (
+                        c["id"].as_str(),
+                        c["function"]["name"].as_str(),
+                        c["function"]["arguments"].as_str(),
+                    ) else {
+                        return Err(format!(
+                            "message {i}: a call without a string id, name or arguments"
+                        ));
+                    };
+                    if !ids.insert(id) {
+                        return Err(format!("two calls have the id `{id}`"));
+                    }
+                    owed.push(id);
+                }
+            }
+            "tool" if !owed.is_empty() => {
+                owed.remove(0);
+            }
+            "tool" => {
+                let id = &m["tool_call_id"];
+                return Err(format!(
+                    "message {i} answers {id}, which is no call just before it"
+                ));
+            }
+            role => return Err(format!("message {i} has role `{role}`")),
+        }
+        if role != "assistant" && !m["content"].is_string() {
+            return Err(format!("message {i} has no text"));
+        }
+    }
+    match (ms.is_empty(), owed.first()) {
+        (true, _) => Err("no messages".into()),
+        (_, Some(id)) => Err(format!(
+            "call `{id}` is not answered right after its message"
+        )),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +214,80 @@ mod tests {
         );
         c.ran(&id());
         log(&mut c, &done()).unwrap();
+    }
+
+    #[test]
+    fn each_call_is_answered_once_right_after_its_message() {
+        let sys = r#"{"role":"system","content":"s"}"#;
+        let call = |id: &str| {
+            format!(
+                r#"{{"id":"{id}","type":"function","function":{{"name":"fs","arguments":"{{}}"}}}}"#
+            )
+        };
+        let asks = |ids: &[&str]| {
+            let calls: Vec<String> = ids.iter().map(|id| call(id)).collect();
+            format!(
+                r#"{{"role":"assistant","content":null,"tool_calls":[{}]}}"#,
+                calls.join(",")
+            )
+        };
+        let tool = |id: &str| format!(r#"{{"role":"tool","tool_call_id":"{id}","content":"x"}}"#);
+        let user = r#"{"role":"user","content":"u"}"#;
+        let ok = [
+            vec![sys.to_string(), user.into()],
+            vec![
+                sys.into(),
+                user.into(),
+                asks(&["a", "b"]),
+                tool("a"),
+                tool("b"),
+                user.into(),
+            ],
+            vec![
+                sys.into(),
+                user.into(),
+                r#"{"role":"assistant","content":"hi"}"#.into(),
+            ],
+        ];
+        for ms in ok {
+            let json = format!("[{}]", ms.join(","));
+            assert_eq!(messages(&json), Ok(()), "{json}");
+        }
+        let bad = [
+            (
+                vec![user.to_string()],
+                "the first message is not a system message",
+            ),
+            (
+                vec![sys.into(), asks(&["a"])],
+                "call `a` is not answered right after its message",
+            ),
+            (
+                vec![sys.into(), asks(&["a", "b"]), tool("b"), tool("a")],
+                "call `a` is not",
+            ),
+            (
+                vec![sys.into(), asks(&["a"]), user.into(), tool("a")],
+                "call `a` is not",
+            ),
+            (
+                vec![sys.into(), asks(&["a"]), tool("a"), tool("a")],
+                "which is no call just before it",
+            ),
+            (
+                vec![sys.into(), asks(&["a"]), tool("a"), asks(&["a"]), tool("a")],
+                "two calls have the id `a`",
+            ),
+            (
+                vec![sys.into(), sys.into()],
+                "message 1 is a system message, not the first",
+            ),
+        ];
+        for (ms, why) in bad {
+            let json = format!("[{}]", ms.join(","));
+            let e = messages(&json).unwrap_err();
+            assert!(e.contains(why), "{json}: {e}");
+        }
     }
 
     #[test]

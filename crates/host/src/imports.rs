@@ -163,17 +163,39 @@ impl log_read::Host for Ctx {
     /// Blobs are named by their content, so reading one keeps a call a
     /// function of the log.
     fn blob(&mut self, digest: String, max_bytes: u32) -> wasmtime::Result<Option<String>> {
+        self.blob_range(digest, 0, max_bytes)
+    }
+
+    fn blob_range(
+        &mut self,
+        digest: String,
+        start: u64,
+        max_bytes: u32,
+    ) -> wasmtime::Result<Option<String>> {
         self.reads()?;
-        let bytes = match self.blobs.get_prefix(&Digest(digest), max_bytes as usize) {
+        let content = self
+            .blobs
+            .get_range(&Digest(digest), start, max_bytes as usize);
+        let bytes = match content {
             Ok(Content::Present(bytes)) => bytes,
             Ok(Content::Redacted { .. } | Content::Missing) => return Ok(None),
             Err(log::Error::InvalidDigest(_)) => return Ok(None),
             Err(e) => wasmtime::bail!("{e}"),
         };
-        // A character the cut split in two is left out, not shown as U+FFFD.
-        let bytes = match std::str::from_utf8(&bytes) {
+        // A character the cut split in two is left out, not shown as U+FFFD:
+        // the bytes of one that `start` split, and of one at the end.
+        let lead = match start {
+            0 => 0,
+            _ => bytes
+                .iter()
+                .take(3)
+                .take_while(|b| (0x80..0xc0).contains(*b))
+                .count(),
+        };
+        let bytes = &bytes[lead..];
+        let bytes = match std::str::from_utf8(bytes) {
             Err(e) if e.error_len().is_none() => &bytes[..e.valid_up_to()],
-            _ => &bytes[..],
+            _ => bytes,
         };
         let mut text = String::from_utf8_lossy(bytes).into_owned();
         let mut end = text.len().min(max_bytes as usize);

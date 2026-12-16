@@ -2,7 +2,12 @@
 //! translates: the gateway sends the request and adds the key.
 //!
 //! - The normalized messages are chat-completion messages, so they pass
-//!   through as they are.
+//!   through as they are, but for `echo`.
+//! - A reply's reasoning fields, as DeepSeek, vLLM or OpenRouter return
+//!   them, go into its `echo`. They go back on its assistant message, but
+//!   only to the model that wrote them: DeepSeek answers 400 if a request
+//!   with tools leaves out an earlier `reasoning_content`, and another
+//!   model could misread them.
 //! - The token cap goes as `max_completion_tokens`: OpenAI's reasoning
 //!   models reject the older `max_tokens`.
 //! - The tools are `[{"name", "description", "parameters"}]`, with the
@@ -17,6 +22,9 @@ wit_bindgen::generate!({ path: "../../wit", world: "harness:api/model-adapter" }
 use serde_json::{Value, json};
 
 const URL: &str = "https://api.openai.com/v1/chat/completions";
+
+/// The fields of a reply that hold the model's reasoning.
+const REASONING: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_details"];
 
 fn parse(what: &str, s: &str) -> Result<Value, String> {
     serde_json::from_str(s).map_err(|e| format!("{what}: {e}"))
@@ -51,6 +59,22 @@ fn call(c: &Value) -> Result<Value, String> {
     }))
 }
 
+/// `m` as the provider takes it: without `echo`, and with the fields it
+/// holds if `model` wrote them.
+fn message(mut m: Value, model: &str) -> Value {
+    let Some(echo) = m.as_object_mut().and_then(|o| o.remove("echo")) else {
+        return m;
+    };
+    if echo["model"] == model
+        && let Value::Object(fields) = &echo["value"]
+    {
+        for (k, v) in fields {
+            m[k] = v.clone();
+        }
+    }
+    m
+}
+
 fn tokens(v: &Value) -> u32 {
     v.as_u64().map_or(0, |n| n.min(u32::MAX as u64) as u32)
 }
@@ -59,9 +83,13 @@ struct ModelHttp;
 
 impl Guest for ModelHttp {
     fn encode(req: ModelRequest) -> Result<HttpRequest, String> {
+        let messages = match parse("messages", &req.messages)? {
+            Value::Array(ms) => ms.into_iter().map(|m| message(m, &req.model)).collect(),
+            _ => return Err("messages: not an array".into()),
+        };
         let mut body = json!({
             "model": req.model,
-            "messages": parse("messages", &req.messages)?,
+            "messages": Value::Array(messages),
             "max_completion_tokens": req.max_tokens,
         });
         let specs = parse("tools", &req.tools)?;
@@ -97,11 +125,21 @@ impl Guest for ModelHttp {
             Value::String(s) => s,
             _ => return Err("response: content is not a string".into()),
         };
+        let reasoning: serde_json::Map<String, Value> = REASONING
+            .iter()
+            .filter(|k| !message[**k].is_null())
+            .map(|k| (k.to_string(), message[*k].clone()))
+            .collect();
         Ok(ModelResponse {
             content: content.into(),
             tool_calls: Value::from(calls).to_string(),
             input_tokens: tokens(&v["usage"]["prompt_tokens"]),
             output_tokens: tokens(&v["usage"]["completion_tokens"]),
+            echo: if reasoning.is_empty() {
+                String::new()
+            } else {
+                Value::Object(reasoning).to_string()
+            },
         })
     }
 }
@@ -124,5 +162,49 @@ mod tests {
         let body: Value = serde_json::from_slice(&http.body).unwrap();
         assert_eq!(body["max_completion_tokens"], 64);
         assert!(body.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn reasoning_goes_back_only_to_the_model_that_wrote_it() {
+        let resp = HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: br#"{"choices":[{"message":{"content":"hi","reasoning_content":"r",
+                "reasoning":null,"refusal":null}}]}"#
+                .to_vec(),
+        };
+        let echo = ModelHttp::decode(resp).unwrap().echo;
+        assert_eq!(echo, r#"{"reasoning_content":"r"}"#);
+        let messages = json!([
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "hi",
+             "echo": {"model": "deep", "value": serde_json::from_str::<Value>(&echo).unwrap()}},
+        ]);
+        let sent = |model: &str| {
+            let req = ModelRequest {
+                model: model.into(),
+                messages: messages.to_string(),
+                tools: "[]".into(),
+                max_tokens: 64,
+            };
+            let http = ModelHttp::encode(req).unwrap();
+            let body: Value = serde_json::from_slice(&http.body).unwrap();
+            body["messages"][1].clone()
+        };
+        assert_eq!(
+            sent("deep"),
+            json!({"role": "assistant", "content": "hi", "reasoning_content": "r"})
+        );
+        assert_eq!(sent("other"), json!({"role": "assistant", "content": "hi"}));
+        assert_eq!(
+            ModelHttp::decode(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: br#"{"choices":[{"message":{"content":"hi"}}]}"#.to_vec(),
+            })
+            .unwrap()
+            .echo,
+            ""
+        );
     }
 }

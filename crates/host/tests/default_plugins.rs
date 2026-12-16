@@ -13,9 +13,9 @@ use kernel::{Action, Proposal, Turn};
 use log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
 use serde_json::{Value, json};
 use types::{
-    BlobRef, Body, By, CallDeclared, CallId, CallProposed, CallResult, CallState, Claims,
-    ConversationId, ConversationStarted, ConversationState, Decision, Digest, Input, ModelResponse,
-    Retention, Risk, Timestamp, Tokens, Vote,
+    BlobRef, Body, By, CallDeclared, CallId, CallProposed, CallResult, CallState, CallStateChange,
+    Claims, ConversationId, ConversationStarted, ConversationState, Decision, Digest, Input,
+    ModelResponse, Retention, Risk, Timestamp, Tokens, Vote,
 };
 
 fn wasm(name: &str) -> Vec<u8> {
@@ -106,122 +106,214 @@ fn policy_base_allows_reads_inside_the_workspace_and_asks_about_the_rest() {
     );
 }
 
-#[test]
-#[ignore = "needs the components from plugins/build.sh"]
-fn context_basic_fits_the_prompt_and_recent_events_in_the_budget() {
-    let (_d, store, host) = host();
-    let p = host.projection(&wasm("context_basic")).unwrap();
-    let prompt = p.view(&conv(), 0, 1_000).unwrap();
-    assert!(prompt.starts_with("You are eft"), "{prompt}");
-    assert_eq!(p.view(&conv(), 0, 2).unwrap(), prompt[..8]);
-
+/// Appends events to the conversation, each with its call id, if any.
+fn append(store: &JsonlStore, events: Vec<(Option<&str>, Body)>) {
     let fence = store.acquire(&conv()).unwrap();
-    for _ in 0..100 {
+    for (call, body) in events {
         let draft = EventDraft {
             ts: "2026-12-03T10:15:02.123Z".parse().unwrap(),
-            call: None,
+            call: call.map(|c| CallId(c.into())),
             cand: None,
             by: By::Kernel,
-            body: Body::ConversationState(ConversationState::Idle),
+            body,
         };
         store.append(&conv(), draft, fence).unwrap();
     }
-    let line = |seq: u64| format!("\n{seq} conversation.state {{\"state\":\"Idle\"}}");
-    // Room for the prompt and the three newest events at `at`.
-    let budget = prompt.len() + line(97).len() + line(98).len() + line(99).len();
-    let view = p.view(&conv(), 99, budget.div_ceil(4) as u32).unwrap();
-    assert_eq!(
-        view,
-        format!("{prompt}{}{}{}", line(97), line(98), line(99))
-    );
-
-    // All 100 events fit: two pages of `read`, in order.
-    let all: String = (1..=100).map(line).collect();
-    let budget = prompt.len() + all.len();
-    let view = p.view(&conv(), 100, budget.div_ceil(4) as u32).unwrap();
-    assert_eq!(view, format!("{prompt}{all}"));
-
-    // 2^30 tokens are 2^32 bytes, which a 32-bit `usize` can't hold: still
-    // a large budget, not an empty one.
-    assert_eq!(p.view(&conv(), 0, 1 << 30).unwrap(), prompt);
+    store.release(&conv(), fence).unwrap();
 }
 
-#[test]
-#[ignore = "needs the components from plugins/build.sh"]
-fn context_basic_shows_the_text_of_the_payloads() {
-    let (d, store, host) = host();
-    let p = host.projection(&wasm("context_basic")).unwrap();
-    let blobs = LocalBlobStore::new(d.path());
-    let fence = store.acquire(&conv()).unwrap();
-    let long = "y".repeat(5_000);
-    let gone = BlobRef {
-        blob: Digest(format!("sha256:{}", "0".repeat(64))),
-        size: 3,
-    };
-    for message in [
-        blobs.put(b"hello \"there\"").unwrap(),
-        blobs.put(long.as_bytes()).unwrap(),
-        gone,
-    ] {
-        let draft = EventDraft {
-            ts: "2026-12-03T10:15:02.123Z".parse().unwrap(),
-            call: None,
-            cand: None,
-            by: By::Kernel,
-            body: Body::InputUser(Input { message }),
-        };
-        store.append(&conv(), draft, fence).unwrap();
-    }
-    let view = p.view(&conv(), 3, 100_000).unwrap();
-    let lines: Vec<&str> = view.lines().skip(1).collect();
-    assert_eq!(lines[0], r#"1 input.user {"message":"hello \"there\""}"#);
-    // A payload is cut to 4096 bytes, and a missing one is null.
-    assert_eq!(
-        lines[1],
-        format!(r#"2 input.user {{"message":"{}"}}"#, &long[..4096])
-    );
-    assert_eq!(lines[2], r#"3 input.user {"message":null}"#);
+fn state(state: CallState, reason: Option<&str>) -> Body {
+    Body::CallState(CallStateChange {
+        state,
+        verdict: None,
+        reason: reason.map(str::to_string),
+        deadline: None,
+    })
 }
 
-#[test]
-#[ignore = "needs the components from plugins/build.sh"]
-fn context_basic_leaves_out_the_model_calls_own_request_and_reply() {
-    let (d, store, host) = host();
-    let p = host.projection(&wasm("context_basic")).unwrap();
-    let blobs = LocalBlobStore::new(d.path());
-    let fence = store.acquire(&conv()).unwrap();
-    let request = blobs.put(b"AN EARLIER VIEW").unwrap();
-    let reply = blobs.put(b"THE REPLY").unwrap();
-    let args = blobs.put(b"ls").unwrap();
-    let claims = Claims {
-        reads: vec![],
-        writes: vec![],
-        risk: Risk::ReadOnly,
-    };
-    let model = Some(CallId("1.1.model".into()));
-    let tool = Some(CallId("1.1.1".into()));
-    let events = [
+/// The events of call `id` of `tool` with `args`, until its Granted state.
+fn granted(id: &'static str, tool: &str, args: &BlobRef) -> Vec<(Option<&'static str>, Body)> {
+    let claims = claims(&[], &[], Risk::ReadOnly);
+    vec![
         (
-            model.clone(),
+            Some(id),
+            Body::CallProposed(CallProposed {
+                tool: tool.into(),
+                args: args.clone(),
+            }),
+        ),
+        (
+            Some(id),
+            Body::CallDeclared(CallDeclared {
+                tool: tool.into(),
+                claims,
+                args: args.clone(),
+            }),
+        ),
+        (Some(id), state(CallState::Scheduled, None)),
+        (Some(id), state(CallState::Deciding, None)),
+        (Some(id), state(CallState::Granted, None)),
+    ]
+}
+
+fn build(host: &Host, at: u64, budget: u32) -> Result<Vec<Value>, String> {
+    let b = host.messages(&wasm("context_basic")).unwrap();
+    let built = b.build(&conv(), at, budget, "").unwrap()?;
+    Ok(serde_json::from_str(&built).unwrap())
+}
+
+/// A log as eft wrote it before it built messages: two messages of yours
+/// open a turn, a reply makes three calls, and eft crashes while the
+/// second runs. Recovery cancels the two left open, and the turn resumes
+/// with a steer.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn context_basic_builds_the_chat_from_a_log_made_before_this_change() {
+    let (d, store, host) = host();
+    let blobs = LocalBlobStore::new(d.path());
+    let put = |s: &str| blobs.put(s.as_bytes()).unwrap();
+    let request = put("AN EARLIER REQUEST");
+    let reply = put(&json!({"content": "Looking.", "tool_calls": [
+        {"id": "x0", "tool": "fs", "args": "{\"op\":\"read_file\",\"path\":\"/w/a\"}"},
+        {"id": "x0", "tool": "shell", "args": "{\"command\":\"make\",\"cwd\":\"/w\"}"},
+        {"id": "x0", "tool": "shell", "args": "{\"command\":\"ls\",\"cwd\":\"/w\"}"},
+    ]})
+    .to_string());
+    let long = format!("{}Now fix the bug.", "x".repeat(6_000));
+    let mut events = vec![
+        (
+            None,
+            Body::ConversationStarted(ConversationStarted {
+                workspace: "/w".into(),
+            }),
+        ),
+        (
+            None,
+            Body::InputUser(Input {
+                message: put("Hi."),
+            }),
+        ),
+        (
+            None,
+            Body::InputUser(Input {
+                message: put(&long),
+            }),
+        ),
+        (
+            None,
+            Body::ConversationState(ConversationState::Running { step: 1 }),
+        ),
+    ];
+    events.extend(granted("2.1.model", "model", &request));
+    events.push((
+        Some("2.1.model"),
+        Body::CallResult(CallResult {
+            state: CallState::Done,
+            output: reply.clone(),
+            retention: Retention::Summarizable,
+        }),
+    ));
+    events.push((
+        None,
+        Body::ModelResponse(ModelResponse {
+            model: "m".into(),
+            response: reply,
+            tokens: Tokens {
+                input: 1,
+                output: 1,
+            },
+        }),
+    ));
+    let (read, make, ls) = (put("a"), put("b"), put("c"));
+    events.extend(granted("2.1.1", "fs", &read));
+    events.push((Some("2.1.1"), state(CallState::Enforcing, None)));
+    events.push((
+        Some("2.1.1"),
+        Body::CallResult(CallResult {
+            state: CallState::Done,
+            output: put("{\"version\":7,\"content\":\"fn main() {}\"}"),
+            retention: Retention::Refetchable,
+        }),
+    ));
+    events.extend(granted("2.1.2", "shell", &make));
+    events.push((Some("2.1.2"), state(CallState::Enforcing, None)));
+    events.extend(granted("2.1.3", "shell", &ls).into_iter().take(1));
+    let crash = Some("the loop stopped before the call ended");
+    events.push((None, Body::ConversationState(ConversationState::Recovering)));
+    events.push((Some("2.1.2"), state(CallState::Cancelled, crash)));
+    events.push((Some("2.1.3"), state(CallState::Cancelled, crash)));
+    events.push((
+        None,
+        Body::InputSteer(Input {
+            message: put("Hurry."),
+        }),
+    ));
+    let n = events.len() as u64;
+    append(&store, events);
+
+    let messages = build(&host, n, 32_000).unwrap();
+    let call = |id: &str, tool: &str, args: &str| json!({"id": id, "type": "function", "function": {"name": tool, "arguments": args}});
+    let reply = json!({
+        "role": "assistant",
+        "content": "Looking.",
+        "tool_calls": [
+            call("call_2_1_1", "fs", "{\"op\":\"read_file\",\"path\":\"/w/a\"}"),
+            call("call_2_1_2", "shell", "{\"command\":\"make\",\"cwd\":\"/w\"}"),
+            call("call_2_1_3", "shell", "{\"command\":\"ls\",\"cwd\":\"/w\"}"),
+        ],
+    });
+    let tool =
+        |id: &str, content: &str| json!({"role": "tool", "tool_call_id": id, "content": content});
+    let system = messages[0]["content"].as_str().unwrap();
+    assert!(system.starts_with("You are eft"), "{system}");
+    assert!(system.ends_with("\n\nThe workspace is /w."), "{system}");
+    assert_eq!(
+        messages[1..],
+        [
+            json!({"role": "user", "content": "Hi."}),
+            // Whole, though it is over 4 KB.
+            json!({"role": "user", "content": long}),
+            reply,
+            tool("call_2_1_1", "{\"version\":7,\"content\":\"fn main() {}\"}"),
+            tool(
+                "call_2_1_2",
+                "[eft stopped while this call ran. It may have done part or all of its work.]"
+            ),
+            tool(
+                "call_2_1_3",
+                "[eft stopped before this call ran. It did not run.]"
+            ),
+            json!({"role": "user", "content": "Hurry."}),
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn context_basic_keeps_the_start_and_end_of_a_long_output_and_marks_the_cut() {
+    let (d, store, host) = host();
+    let blobs = LocalBlobStore::new(d.path());
+    let put = |s: &str| blobs.put(s.as_bytes()).unwrap();
+    let reply = put(r#"{"content":"","tool_calls":[{"id":"","tool":"shell","args":"{}"}]}"#);
+    // 100 KB of output, with a character of two bytes across each cut.
+    let out = format!(
+        "START{}é{}é{}END",
+        "a".repeat(16_378),
+        "b".repeat(67_230),
+        "c".repeat(16_380)
+    );
+    let mut events = vec![
+        (
+            None,
+            Body::InputUser(Input {
+                message: put("Run it."),
+            }),
+        ),
+        (
+            Some("1.1.model"),
             Body::CallProposed(CallProposed {
                 tool: "model".into(),
-                args: request.clone(),
-            }),
-        ),
-        (
-            model.clone(),
-            Body::CallDeclared(CallDeclared {
-                tool: "model".into(),
-                claims: claims.clone(),
-                args: request,
-            }),
-        ),
-        (
-            model,
-            Body::CallResult(CallResult {
-                state: CallState::Done,
-                output: reply.clone(),
-                retention: Retention::Summarizable,
+                args: put("r"),
             }),
         ),
         (
@@ -235,66 +327,48 @@ fn context_basic_leaves_out_the_model_calls_own_request_and_reply() {
                 },
             }),
         ),
-        (
-            tool,
-            Body::CallProposed(CallProposed {
-                tool: "shell".into(),
-                args,
-            }),
-        ),
     ];
-    for (call, body) in events {
-        let draft = EventDraft {
-            ts: "2026-12-03T10:15:02.123Z".parse().unwrap(),
-            call,
-            cand: None,
-            by: By::Kernel,
-            body,
-        };
-        store.append(&conv(), draft, fence).unwrap();
-    }
-    let view = p.view(&conv(), 5, 100_000).unwrap();
-    let lines: Vec<&str> = view.lines().skip(1).collect();
+    events.extend(granted("1.1.1", "shell", &put("{}")));
+    events.push((
+        Some("1.1.1"),
+        Body::CallResult(CallResult {
+            state: CallState::Done,
+            output: put(&out),
+            retention: Retention::Summarizable,
+        }),
+    ));
+    let n = events.len() as u64;
+    append(&store, events);
+    let messages = build(&host, n, 64_000).unwrap();
+    let text = messages[3]["content"].as_str().unwrap();
+    // 32 KB stay, half from the start and half from the end.
+    let (head, rest) = text.split_once("\n[eft cut ").unwrap();
+    let (line, tail) = rest.split_once("]\n").unwrap();
+    assert_eq!(out.len(), 100_000);
+    assert_eq!(head, &out[..16_383]);
+    assert_eq!(tail, &out[100_000 - 16_383..]);
     assert_eq!(
-        lines,
-        [
-            r#"4 model.response {"model":"m","response":"THE REPLY","tokens":{"in":1,"out":1}}"#,
-            r#"5 call.proposed call=1.1.1 {"args":"ls","tool":"shell"}"#,
-        ]
+        line,
+        format!(
+            "{} of 100000 bytes here. To see them, ask for less at a time, such as a \
+             range of lines, or write long output to a file and read it in parts.",
+            100_000 - 16_383 - 16_383
+        )
     );
 }
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn context_basic_stops_at_the_first_event_that_does_not_fit() {
-    let (_d, store, host) = host();
-    let p = host.projection(&wasm("context_basic")).unwrap();
-    let prompt = p.view(&conv(), 0, 1_000).unwrap();
-    let fence = store.acquire(&conv()).unwrap();
-    let states = [
-        ConversationState::Idle,
-        ConversationState::Idle,
-        ConversationState::Idle,
-        ConversationState::AwaitingAnswer,
-        ConversationState::Idle,
-    ];
-    for state in states {
-        let draft = EventDraft {
-            ts: "2026-12-03T10:15:02.123Z".parse().unwrap(),
-            call: None,
-            cand: None,
-            by: By::Kernel,
-            body: Body::ConversationState(state),
-        };
-        store.append(&conv(), draft, fence).unwrap();
-    }
-    let line =
-        |seq: u64, state: &str| format!("\n{seq} conversation.state {{\"state\":\"{state}\"}}");
-    // Room for event 5 and a short event, but not for the long event 4:
-    // event 3 would fit, and is left out so the view has no gap.
-    let budget = prompt.len() + line(5, "Idle").len() + line(3, "Idle").len();
-    let view = p.view(&conv(), 5, budget.div_ceil(4) as u32).unwrap();
-    assert_eq!(view, format!("{prompt}{}", line(5, "Idle")));
+fn context_basic_says_so_when_your_messages_alone_do_not_fit() {
+    let (d, store, host) = host();
+    let blobs = LocalBlobStore::new(d.path());
+    let message = blobs.put("x".repeat(40_000).as_bytes()).unwrap();
+    append(&store, vec![(None, Body::InputUser(Input { message }))]);
+    let e = build(&host, 1, 8_000).unwrap_err();
+    assert!(e.contains("more than context_tokens = 8000"), "{e}");
+    assert!(e.contains("raise it in eft.toml"), "{e}");
+    // A large budget is not an empty one.
+    assert_eq!(build(&host, 1, u32::MAX).unwrap().len(), 2);
 }
 
 #[test]

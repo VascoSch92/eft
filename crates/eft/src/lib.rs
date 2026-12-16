@@ -20,7 +20,8 @@
 //!                                # and relative to the source if relative
 //!
 //! [plugins]                      # each name is the file plugins/<name>.wasm
-//! context = ["context-basic"]
+//! messages = "context-basic"     # builds the messages the model sees
+//! context = []                   # each adds text to the system prompt
 //! policies = ["policy-base"]
 //! tools = ["tool-fs", "tool-shell"]
 //! models = ["model-http"]
@@ -30,7 +31,7 @@
 //! name = "gpt-4o-mini"           # the model's name at the provider
 //! url = "http://localhost:11434/v1/chat/completions"  # optional: a server with the same API
 //! max_tokens = 4096
-//! context_tokens = 32000         # the token budget of the assembled context
+//! context_tokens = 32000         # the token budget of the messages
 //! key = { secret = "openai", header = "authorization", prefix = "Bearer " }  # optional
 //!
 //! [budget]                       # what one turn may spend
@@ -101,7 +102,30 @@ impl fmt::Display for Error {
                 write!(f, "commit {} is not HEAD; only HEAD can be loaded yet", c.0)
             }
             Error::Host(why) => write!(f, "the plugin host: {why}"),
-            Error::Plugin(name, e) => write!(f, "plugin `{name}`: {e}"),
+            Error::Plugin(name, e) => {
+                write!(f, "plugin `{name}`: {e}")?;
+                let fresh = format!(
+                    "put this eft's plugins/{name}.wasm in the source, as `eft init` writes it, \
+                     and commit"
+                );
+                match e {
+                    host::LoadError::Export(x) if x == "build" => write!(
+                        f,
+                        "; it builds the messages: name it in plugins.messages, not plugins.context"
+                    ),
+                    host::LoadError::Export(x) if x == "view" => write!(
+                        f,
+                        "; it is a context plugin, or a build from before eft built messages: \
+                         name it in plugins.context, or {fresh}"
+                    ),
+                    host::LoadError::Import(_)
+                    | host::LoadError::Export(_)
+                    | host::LoadError::Mismatch(_) => {
+                        write!(f, "; if it was built for another eft, {fresh}")
+                    }
+                    _ => Ok(()),
+                }
+            }
             Error::Log(e) => write!(f, "log: {e}"),
             Error::Loop(e) => write!(f, "the loop: {e}"),
             Error::Gateway(e) => write!(f, "the gateway: {e}"),

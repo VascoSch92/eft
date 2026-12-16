@@ -220,7 +220,8 @@ fn manifest(args: &InitArgs, store: Option<&Path>) -> String {
 #   git commit -am "Say what changed"
 
 {store}[plugins]                          # each name is the file plugins/<name>.wasm
-context = ["context-basic"]        # what the model sees: the latest events that fit
+messages = "context-basic"         # what the model sees: the chat, from the log
+context = []                       # plugins that add text to the system prompt
 policies = ["policy-base"]         # allows reads in the workspace, asks you about the rest
 tools = ["tool-fs", "tool-shell"]  # read and write files, run commands
 models = ["model-http"]            # OpenAI-compatible chat completions

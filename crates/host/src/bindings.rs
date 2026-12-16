@@ -28,6 +28,17 @@ pub mod projection {
     });
 }
 
+pub mod messages {
+    wasmtime::component::bindgen!({
+        path: "../../wit",
+        world: "harness:api/messages",
+        with: {
+            "harness:api/types": super::tool::harness::api::types,
+            "harness:api/log-read": super::tool::harness::api::log_read,
+        },
+    });
+}
+
 pub mod policy {
     wasmtime::component::bindgen!({
         path: "../../wit",

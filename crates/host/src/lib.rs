@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bindings::messages::{Messages as MessagesWorld, MessagesPre};
 use bindings::model_adapter::{ModelAdapter as AdapterWorld, ModelAdapterPre};
 use bindings::policy::{Policy as PolicyWorld, PolicyPre};
 use bindings::projection::{Projection as ProjectionWorld, ProjectionPre};
@@ -299,6 +300,16 @@ impl Host {
         )
     }
 
+    pub fn messages(&self, wasm: &[u8]) -> Result<Messages, LoadError> {
+        self.load(
+            wasm,
+            &[TYPES, LOG_READ],
+            &["build"],
+            |l| MessagesWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c),
+            MessagesPre::new,
+        )
+    }
+
     pub fn policy(&self, wasm: &[u8]) -> Result<Policy, LoadError> {
         self.load(
             wasm,
@@ -486,6 +497,30 @@ impl Projection {
                 self.pre
                     .instantiate(&mut *store)?
                     .call_view(store, at, budget_tokens)
+            })
+    }
+}
+
+/// A messages builder: a pure function of the log (I2).
+pub type Messages = Plugin<MessagesPre<Ctx>>;
+
+impl Messages {
+    /// The messages of the next request in conversation `c` at seq `at`,
+    /// with `system`, the projections' text. The plugin reads no event
+    /// after `at`. `Ok(Err(..))` is an error the plugin returned; `Err` is
+    /// a crash.
+    pub fn build(
+        &self,
+        c: &ConversationId,
+        at: Seq,
+        budget_tokens: u32,
+        system: &str,
+    ) -> Result<Result<String, String>, Crash> {
+        self.shared
+            .run(&self.limits, Some((c.clone(), at)), |store| {
+                self.pre
+                    .instantiate(&mut *store)?
+                    .call_build(store, at, budget_tokens, system)
             })
     }
 }

@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,6 +36,20 @@ pub trait BlobStore {
     /// Like [`get`](BlobStore::get), but at most the first `max` bytes, for a
     /// reader that needs no more.
     fn get_prefix(&self, blob: &Digest, max: usize) -> Result<Content>;
+
+    /// Like [`get_prefix`](BlobStore::get_prefix), from byte `start` on.
+    fn get_range(&self, blob: &Digest, start: u64, max: usize) -> Result<Content> {
+        Ok(match self.get(blob)? {
+            Content::Present(bytes) => {
+                let start = bytes
+                    .len()
+                    .min(usize::try_from(start).unwrap_or(usize::MAX));
+                let end = bytes.len().min(start.saturating_add(max));
+                Content::Present(bytes[start..end].to_vec())
+            }
+            gone => gone,
+        })
+    }
 
     /// Delete a blob and record why (F4): appends a `redacted` event to
     /// `conversation` with `fence`, marks the blob redacted for every
@@ -87,20 +101,22 @@ impl LocalBlobStore {
             .join(hex))
     }
 
-    /// A blob's first `max` bytes, or why they are gone.
-    fn read(&self, blob: &Digest, max: u64) -> Result<Content> {
+    /// At most `max` bytes of a blob from byte `start` on, or why they are gone.
+    fn read(&self, blob: &Digest, start: u64, max: u64) -> Result<Content> {
         let path = self.path(blob)?;
         if let Some(marker) = read_marker(&path)? {
             return Ok(Content::Redacted {
                 reason: marker.reason,
             });
         }
-        let file = match File::open(&path) {
+        let mut file = match File::open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Content::Missing),
             Err(e) => return Err(e.into()),
         };
-        let mut bytes = Vec::with_capacity(file.metadata()?.len().min(max) as usize);
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(start.min(len)))?;
+        let mut bytes = Vec::with_capacity(len.saturating_sub(start).min(max) as usize);
         file.take(max).read_to_end(&mut bytes)?;
         Ok(Content::Present(bytes))
     }
@@ -141,11 +157,15 @@ impl BlobStore for LocalBlobStore {
     }
 
     fn get(&self, blob: &Digest) -> Result<Content> {
-        self.read(blob, u64::MAX)
+        self.read(blob, 0, u64::MAX)
     }
 
     fn get_prefix(&self, blob: &Digest, max: usize) -> Result<Content> {
-        self.read(blob, max as u64)
+        self.read(blob, 0, max as u64)
+    }
+
+    fn get_range(&self, blob: &Digest, start: u64, max: usize) -> Result<Content> {
+        self.read(blob, start, max as u64)
     }
 
     fn redact(
