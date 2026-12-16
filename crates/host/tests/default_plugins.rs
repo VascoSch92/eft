@@ -3,13 +3,18 @@
 //! before these tests.
 
 use std::fs;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-use host::{Host, HttpResponse, Limits, ModelRequest};
+use gateway::{Gateway, Live, NoneBackend, Secret, Secrets};
+use host::{Grant, Host, HttpResponse, Limits, ModelRequest, Tool};
+use kernel::{Action, Proposal, Turn};
 use log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
+use serde_json::{Value, json};
 use types::{
     BlobRef, Body, By, CallDeclared, CallId, CallProposed, CallResult, CallState, Claims,
-    ConversationId, ConversationStarted, ConversationState, Digest, Input, ModelResponse,
+    ConversationId, ConversationStarted, ConversationState, Decision, Digest, Input, ModelResponse,
     Retention, Risk, Timestamp, Tokens, Vote,
 };
 
@@ -298,21 +303,399 @@ fn tool_fs_claims_exactly_its_file() {
     let (_d, _s, host) = host();
     let t = host.tool(&wasm("tool_fs")).unwrap();
     assert_eq!(t.spec().name, "fs");
-    let read = r#"{"op":"read_file","path":"/w/a.rs"}"#;
+    let read = r#"{"op":"read_file","path":"/w/a.rs","first_line":3,"lines":2}"#;
+    let edit = r#"{"op":"edit_file","path":"/w/a.rs","old_text":"x","new_text":"y"}"#;
     let write = r#"{"op":"write_file","path":"/w/a.rs","content":"x","version":7}"#;
     assert_eq!(
         t.declare(&conv(), read).unwrap(),
         claims(&["file:/w/a.rs"], &[], Risk::ReadOnly)
     );
-    assert_eq!(
-        t.declare(&conv(), write).unwrap(),
-        claims(&[], &["file:/w/a.rs"], Risk::Reversible)
-    );
+    for args in [edit, write] {
+        assert_eq!(
+            t.declare(&conv(), args).unwrap(),
+            claims(&[], &["file:/w/a.rs"], Risk::Reversible)
+        );
+    }
     // Arguments it can't read claim everything, which covers nothing.
     assert_eq!(
         t.declare(&conv(), r#"{"op":"delete"}"#).unwrap(),
         claims(&[], &["*"], Risk::Destructive)
     );
+}
+
+/// A grant for one call with `claims`, minted by a real turn, and the
+/// turn, where the call is running.
+fn grant(claims: Claims) -> (Turn, Grant) {
+    let limits = kernel::Limits {
+        base: Decision::Allow,
+        ask_ms: 1_000,
+    };
+    let mut turn = Turn::new(conv(), 1, limits, 0);
+    let args = BlobRef {
+        blob: Digest(format!("sha256:{}", "0".repeat(64))),
+        size: 0,
+    };
+    let mut actions = turn
+        .on(kernel::Input::Propose(vec![Proposal {
+            call: CallId("1".into()),
+            tool: "fs".into(),
+            args,
+            claims: Some(claims),
+        }]))
+        .unwrap();
+    let mut seq = 1;
+    while !actions.is_empty() {
+        let mut next = Vec::new();
+        for a in actions {
+            let input = match a {
+                Action::Append { .. } => {
+                    seq += 1;
+                    kernel::Input::Durable(seq)
+                }
+                Action::CollectVotes(id) => kernel::Input::Voted(id, vec![]),
+                Action::Run(g) => return (turn, g),
+                Action::AskUser(_) => unreachable!("the base allows"),
+            };
+            next.extend(turn.on(input).unwrap());
+        }
+        actions = next;
+    }
+    unreachable!("the call was never granted")
+}
+
+struct NoSecrets;
+
+impl Secrets for NoSecrets {
+    fn resolve(&self, _name: &str) -> Option<Secret> {
+        None
+    }
+}
+
+/// The turn a call runs in. Before the gateway's `at`th effect, counted
+/// from 1, it calls `hook`: the file can change between a read and a write.
+struct Hooked {
+    turn: Mutex<Turn>,
+    effects: AtomicUsize,
+    at: usize,
+    hook: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Live for Hooked {
+    fn live(&self, g: &Grant) -> bool {
+        if self.effects.fetch_add(1, Ordering::SeqCst) + 1 == self.at {
+            (self.hook)();
+        }
+        self.turn.lock().unwrap().live(g)
+    }
+}
+
+/// Runs `t` with `args`, granted what it declares, through a real
+/// gateway, calling `hook` before its `at`th effect.
+fn run_hooked(
+    t: &Tool,
+    args: &Value,
+    at: usize,
+    hook: impl Fn() + Send + Sync + 'static,
+) -> Result<String, String> {
+    let args = args.to_string();
+    let gateway = Arc::new(Gateway::new(Box::new(NoneBackend), Box::new(NoSecrets)).unwrap());
+    let (turn, g) = grant(t.declare(&conv(), &args).unwrap());
+    let live = Arc::new(Hooked {
+        turn: Mutex::new(turn),
+        effects: AtomicUsize::new(0),
+        at,
+        hook: Box::new(hook),
+    });
+    let out = t.invoke(&conv(), &args, &gateway, live, g).unwrap();
+    out.map(|o| o.content)
+}
+
+fn run(t: &Tool, args: &Value) -> Result<String, String> {
+    run_hooked(t, args, 0, || {})
+}
+
+/// A file's version, as the gateway sees it.
+fn version_of(path: &Path) -> u64 {
+    let path = path.to_str().unwrap();
+    let gateway = Gateway::new(Box::new(NoneBackend), Box::new(NoSecrets)).unwrap();
+    let (turn, g) = grant(claims(&[&format!("file:{path}")], &[], Risk::ReadOnly));
+    gateway.read_file(&turn, &g, path).unwrap().1
+}
+
+/// A read's notes, and the text after them.
+fn notes_and_text(shown: &str) -> (&str, &str) {
+    shown.split_once("\n-----\n").expect(shown)
+}
+
+/// A canonical temporary directory.
+fn work() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fs::canonicalize(dir.path()).unwrap();
+    (dir, path)
+}
+
+const PARTIAL: &str = "Not the whole file, so no version: change it with edit_file.";
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn tool_fs_reads_a_50_kb_file_in_parts_and_changes_one_line() {
+    let (_d, _s, host) = host();
+    let t = host.tool(&wasm("tool_fs")).unwrap();
+    let (_w, work) = work();
+    let path = work.join("big.txt");
+    let lines: Vec<String> = (1..=1000)
+        .map(|k| format!("line {k:04}: {}\n", "x".repeat(39)))
+        .collect();
+    let before = lines.concat();
+    assert_eq!(before.len(), 51_000);
+    fs::write(&path, &before).unwrap();
+
+    // Read on as the notes say, until they don't.
+    let mut seen = String::new();
+    let mut first = Some(1);
+    let mut reads = Vec::new();
+    while let Some(line) = first {
+        let shown = run(
+            &t,
+            &json!({"op": "read_file", "path": path, "first_line": line}),
+        )
+        .unwrap();
+        let (notes, text) = notes_and_text(&shown);
+        assert!(notes.ends_with(PARTIAL), "{notes}");
+        assert!(!notes.contains("version "), "{notes}");
+        seen.push_str(text);
+        first = notes
+            .split_once("To read on, use first_line ")
+            .map(|(_, rest)| rest.split('.').next().unwrap().parse::<u64>().unwrap());
+        reads.push(notes.lines().next().unwrap().to_string());
+    }
+    let name = path.display();
+    assert_eq!(
+        reads,
+        [
+            format!("{name}: lines 1-321 of 1000. To read on, use first_line 322."),
+            format!("{name}: lines 322-642 of 1000. To read on, use first_line 643."),
+            format!("{name}: lines 643-963 of 1000. To read on, use first_line 964."),
+            format!("{name}: lines 964-1000 of 1000."),
+        ]
+    );
+    assert_eq!(seen, before);
+
+    // Copied from what the reads showed.
+    let old = seen.lines().nth(499).unwrap();
+    let out = run(
+        &t,
+        &json!({"op": "edit_file", "path": path, "old_text": old, "new_text": "line 0500: changed"}),
+    )
+    .unwrap();
+    assert_eq!(out, format!("Replaced the text at line 500 of {name}."));
+    let mut after = lines.clone();
+    after[499] = "line 0500: changed\n".into();
+    assert_eq!(fs::read_to_string(&path).unwrap(), after.concat());
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn tool_fs_edits_only_text_that_appears_once() {
+    let (_d, _s, host) = host();
+    let t = host.tool(&wasm("tool_fs")).unwrap();
+    let (_w, work) = work();
+    let path = work.join("a.rs");
+    let before = "let x = 1;\nlet y = 1;\n";
+    fs::write(&path, before).unwrap();
+    let edit = |old: &str| {
+        run(
+            &t,
+            &json!({"op": "edit_file", "path": path, "old_text": old, "new_text": "z"}),
+        )
+    };
+    let name = path.display();
+    assert_eq!(
+        edit("let z"),
+        Err(format!(
+            "old_text is not in {name}. Copy it exactly from a read, with its spaces and line ends."
+        ))
+    );
+    assert_eq!(
+        edit(" = 1;"),
+        Err(format!(
+            "old_text appears 2 times in {name}; it must appear once. Add lines around it to make it unique."
+        ))
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn tool_fs_writes_nothing_over_a_change_made_since_its_read() {
+    let (_d, _s, host) = host();
+    let t = host.tool(&wasm("tool_fs")).unwrap();
+    let (_w, work) = work();
+    let path = work.join("a.txt");
+    fs::write(&path, "one\ntwo\n").unwrap();
+    let name = path.display();
+
+    // An edit reads, then writes: the file changes in between.
+    let p = path.clone();
+    let edited = run_hooked(
+        &t,
+        &json!({"op": "edit_file", "path": path, "old_text": "one", "new_text": "ONE"}),
+        2,
+        move || fs::write(&p, "one\ntwo\nthree\n").unwrap(),
+    );
+    assert_eq!(
+        edited,
+        Err(format!(
+            "{name} changed while it was being edited, so nothing was written. Try again."
+        ))
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\nthree\n");
+
+    // A write with the version of a read from before a change.
+    let shown = run(&t, &json!({"op": "read_file", "path": path})).unwrap();
+    let version = version_of(&path);
+    assert_eq!(
+        notes_and_text(&shown).0,
+        format!("{name}: lines 1-3 of 3, the whole file, version {version}.")
+    );
+    fs::write(&path, "changed\n").unwrap();
+    let write = json!({"op": "write_file", "path": path, "content": "mine\n", "version": version});
+    let e = run(&t, &write).unwrap_err();
+    assert_eq!(
+        e,
+        format!(
+            "{name} changed since that version was read, so nothing was written. Change it with edit_file, or read all of it again."
+        )
+    );
+    assert!(!e.contains(&version_of(&path).to_string()), "{e}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "changed\n");
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn tool_fs_keeps_line_ends_and_a_missing_final_newline() {
+    let (_d, _s, host) = host();
+    let t = host.tool(&wasm("tool_fs")).unwrap();
+    let (_w, work) = work();
+    let (crlf, bare) = (work.join("crlf.txt"), work.join("bare.txt"));
+    fs::write(&crlf, b"one\r\ntwo\r\nthree").unwrap();
+    fs::write(&bare, b"one\ntwo").unwrap();
+
+    let shown = run(&t, &json!({"op": "read_file", "path": crlf})).unwrap();
+    let (notes, text) = notes_and_text(&shown);
+    assert_eq!(text, "one\r\ntwo\r\nthree");
+    assert!(
+        notes.ends_with("\nThe file does not end with a newline.\nLines end with CRLF."),
+        "{notes}"
+    );
+    // A model copies with `\n`; the file keeps `\r\n`.
+    let edit =
+        json!({"op": "edit_file", "path": crlf, "old_text": "one\ntwo\n", "new_text": "1\n2\n"});
+    run(&t, &edit).unwrap();
+    assert_eq!(fs::read(&crlf).unwrap(), b"1\r\n2\r\nthree");
+
+    let edit = json!({"op": "edit_file", "path": bare, "old_text": "two", "new_text": "2"});
+    run(&t, &edit).unwrap();
+    assert_eq!(fs::read(&bare).unwrap(), b"one\n2");
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn tool_fs_never_replaces_a_file_it_showed_only_part_of() {
+    let (_d, _s, host) = host();
+    let t = host.tool(&wasm("tool_fs")).unwrap();
+    let (_w, work) = work();
+    let path = work.join("a.txt");
+    let before = "one\ntwo\nthree\n";
+    fs::write(&path, before).unwrap();
+    let version = version_of(&path).to_string();
+    let name = path.display();
+
+    let shown = run(
+        &t,
+        &json!({"op": "read_file", "path": path, "first_line": 2, "lines": 1}),
+    )
+    .unwrap();
+    assert_eq!(
+        shown,
+        format!("{name}: lines 2-2 of 3. To read on, use first_line 3.\n{PARTIAL}\n-----\ntwo\n")
+    );
+    // Without a version, or with a made-up one, the write is refused, and
+    // the error gives no version to copy.
+    let write = |version: Option<u64>| {
+        let mut args = json!({"op": "write_file", "path": path, "content": "two\n"});
+        if let Some(v) = version {
+            args["version"] = v.into();
+        }
+        run(&t, &args).unwrap_err()
+    };
+    let without = write(None);
+    assert_eq!(
+        without,
+        format!(
+            "{name} exists. Change it with edit_file, or replace it with the version from a read that showed all of it."
+        )
+    );
+    let made_up = write(Some(1));
+    assert!(made_up.contains("Change it with edit_file"), "{made_up}");
+    for e in [&without, &made_up] {
+        assert!(!e.contains(&version), "{e}");
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn tool_fs_reads_an_empty_file_and_refuses_past_the_end_or_not_utf8() {
+    let (_d, _s, host) = host();
+    let t = host.tool(&wasm("tool_fs")).unwrap();
+    let (_w, work) = work();
+    let (empty, latin1) = (work.join("empty.txt"), work.join("latin1.txt"));
+    fs::write(&empty, b"").unwrap();
+    let latin1_bytes = b"caf\xe9\nna\xefve\n";
+    fs::write(&latin1, latin1_bytes).unwrap();
+    let read = |path: &Path, first: Option<u64>| {
+        let mut args = json!({"op": "read_file", "path": path});
+        if let Some(f) = first {
+            args["first_line"] = f.into();
+        }
+        run(&t, &args)
+    };
+
+    let version = version_of(&empty);
+    assert_eq!(
+        read(&empty, None),
+        Ok(format!(
+            "{}: empty, the whole file, version {version}.\n-----\n",
+            empty.display()
+        ))
+    );
+    assert_eq!(
+        read(&empty, Some(2)),
+        Err(format!(
+            "{} has 0 lines; first_line 2 is past its end",
+            empty.display()
+        ))
+    );
+    // The whole file was seen, so it can be replaced.
+    let write = json!({"op": "write_file", "path": empty, "content": "a\nb\n", "version": version});
+    assert!(run(&t, &write).unwrap().starts_with("Wrote 4 bytes to "));
+    assert_eq!(
+        read(&empty, Some(3)),
+        Err(format!(
+            "{} has 2 lines; first_line 3 is past its end",
+            empty.display()
+        ))
+    );
+
+    let not_text = format!(
+        "{} is not UTF-8 text: line 1 has a byte that isn't. fs reads and edits only UTF-8 text.",
+        latin1.display()
+    );
+    assert_eq!(read(&latin1, None), Err(not_text.clone()));
+    let edit = json!({"op": "edit_file", "path": latin1, "old_text": "caf", "new_text": "CAF"});
+    assert_eq!(run(&t, &edit), Err(not_text));
+    assert_eq!(fs::read(&latin1).unwrap(), latin1_bytes);
 }
 
 #[test]

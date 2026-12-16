@@ -635,6 +635,7 @@ fn summary(tool: &str, args: &str) -> String {
     let s = |key: &str| v[key].as_str().map(clean);
     match (tool, v["op"].as_str(), s("path"), s("command"), s("cwd")) {
         ("fs", Some("read_file"), Some(path), ..) => format!("fs read {path}"),
+        ("fs", Some("edit_file"), Some(path), ..) => format!("fs edit {path}"),
         ("fs", Some("write_file"), Some(path), ..) => format!("fs write {path}"),
         ("shell", _, _, Some(command), Some(cwd)) => {
             let first = command.lines().next().unwrap_or("");
@@ -677,6 +678,17 @@ fn describe(call: &Call) -> String {
                 "ask: {tool} would write {path}, {over}, {} bytes:\n{}",
                 v["content"].as_str().map_or(0, str::len),
                 indent(&shorten(&content))
+            )
+        }
+        ("fs", Some("edit_file"), Some(path), ..) => {
+            let text = |key: &str, what: &str| match s(key).unwrap_or_default() {
+                t if t.is_empty() => format!("{what} nothing\n"),
+                t => format!("{what}:\n{}", indent(&shorten(&t))),
+            };
+            format!(
+                "ask: {tool} would edit {path}, {}{}",
+                text("old_text", "replacing"),
+                text("new_text", "  with")
             )
         }
         ("fs", Some("read_file"), Some(path), ..) => format!("ask: {tool} would read {path}\n"),
