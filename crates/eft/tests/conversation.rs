@@ -275,7 +275,8 @@ fn ended_with(reason: EndReason) -> ConversationState {
     ConversationState::Ended { reason }
 }
 
-/// Reads `watch` until it shows `state`.
+/// Reads `watch` until it shows `state`. The state is logged just after the
+/// turn's end, so a test that saw the end waits for it.
 fn watch_until(watch: &mut eft::Watch, state: &ConversationState) {
     while block_on(watch.next()).unwrap().unwrap() != *state {}
 }
@@ -325,6 +326,7 @@ fn a_conversation_runs_through_the_api_with_an_answered_and_an_expired_ask() {
     assert_eq!(fs::read_to_string(&a).unwrap(), "hello");
     assert!(!d.work.join("never.txt").exists());
     assert_eq!(ended(&events), [EndReason::Completed]);
+    watch_until(&mut c.watch().unwrap(), &ended_with(EndReason::Completed));
     assert_eq!(c.state().unwrap(), ended_with(EndReason::Completed));
 
     // Only a call that is asking takes an answer (V1).
@@ -402,7 +404,10 @@ fn stop_cancels_an_asking_call_and_a_stop_while_idle_stops_nothing() {
     let events = until_ended(&mut sub, |e| panic!("asked {e:?}"));
     assert_eq!(final_states(&events), [(call, CallState::Cancelled)]);
     assert_eq!(ended(&events), [EndReason::StoppedByYou]);
-    assert_eq!(c.state().unwrap(), ended_with(EndReason::StoppedByYou));
+    watch_until(
+        &mut c.watch().unwrap(),
+        &ended_with(EndReason::StoppedByYou),
+    );
 
     // A stop with no turn running is for none: the next turn runs.
     c.stop().unwrap();
