@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use types::{BlobRef, Body, By, ConversationId, Digest, Redacted, Seq};
+use types::{BlobRef, Body, By, ConversationId, Digest, Event, Redacted, Seq};
 
 use crate::jsonl::sync_dir;
 use crate::{Error, EventDraft, Fence, LogStore, Result, line_digest};
@@ -35,15 +35,7 @@ pub trait BlobStore {
 
     /// Like [`get`](BlobStore::get), but at most the first `max` bytes, for a
     /// reader that needs no more.
-    fn get_prefix(&self, blob: &Digest, max: usize) -> Result<Content> {
-        Ok(match self.get(blob)? {
-            Content::Present(mut bytes) => {
-                bytes.truncate(max);
-                Content::Present(bytes)
-            }
-            other => other,
-        })
-    }
+    fn get_prefix(&self, blob: &Digest, max: usize) -> Result<Content>;
 
     /// Delete a blob and record why (F4): appends a `redacted` event to
     /// `conversation` with `fence`, marks the blob redacted for every
@@ -95,6 +87,24 @@ impl LocalBlobStore {
             .join(hex))
     }
 
+    /// A blob's first `max` bytes, or why they are gone.
+    fn read(&self, blob: &Digest, max: u64) -> Result<Content> {
+        let path = self.path(blob)?;
+        if let Some(marker) = read_marker(&path)? {
+            return Ok(Content::Redacted {
+                reason: marker.reason,
+            });
+        }
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Content::Missing),
+            Err(e) => return Err(e.into()),
+        };
+        let mut bytes = Vec::with_capacity(file.metadata()?.len().min(max) as usize);
+        file.take(max).read_to_end(&mut bytes)?;
+        Ok(Content::Present(bytes))
+    }
+
     /// Where tests make a redaction race a `put`.
     fn race_point(&self) {
         #[cfg(test)]
@@ -128,34 +138,11 @@ impl BlobStore for LocalBlobStore {
     }
 
     fn get(&self, blob: &Digest) -> Result<Content> {
-        let path = self.path(blob)?;
-        if let Some(marker) = read_marker(&path)? {
-            return Ok(Content::Redacted {
-                reason: marker.reason,
-            });
-        }
-        match fs::read(&path) {
-            Ok(bytes) => Ok(Content::Present(bytes)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Content::Missing),
-            Err(e) => Err(e.into()),
-        }
+        self.read(blob, u64::MAX)
     }
 
     fn get_prefix(&self, blob: &Digest, max: usize) -> Result<Content> {
-        let path = self.path(blob)?;
-        if let Some(marker) = read_marker(&path)? {
-            return Ok(Content::Redacted {
-                reason: marker.reason,
-            });
-        }
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Content::Missing),
-            Err(e) => return Err(e.into()),
-        };
-        let mut bytes = Vec::new();
-        file.take(max as u64).read_to_end(&mut bytes)?;
-        Ok(Content::Present(bytes))
+        self.read(blob, max as u64)
     }
 
     fn redact(
@@ -216,12 +203,6 @@ pub enum Content {
     Missing,
 }
 
-impl Content {
-    pub fn is_gone(&self) -> bool {
-        !matches!(self, Content::Present(_))
-    }
-}
-
 /// Walk a conversation and resolve every blob it references, in order.
 ///
 /// A redacted or missing blob is reported as gone; it never stops the walk.
@@ -241,48 +222,54 @@ pub fn replay(
             break;
         }
     }
-    let redacted: HashMap<&Digest, &str> = events
-        .iter()
-        .filter_map(|e| match &e.body {
-            Body::Redacted(r) => Some((&r.blob, r.reason.as_str())),
-            _ => None,
-        })
-        .collect();
-
+    let redacted = redactions(&events);
     let mut out = Vec::new();
     for event in &events {
-        for blob in blob_refs(&event.body) {
-            let content = match redacted.get(&blob.blob) {
-                Some(reason) => Content::Redacted {
-                    reason: (*reason).to_owned(),
-                },
-                None => blobs.get(&blob.blob)?,
-            };
-            out.push(Payload {
-                seq: event.seq,
-                blob: blob.clone(),
-                content,
-            });
-        }
+        let Some(blob) = blob_ref(&event.body) else {
+            continue;
+        };
+        let content = match redacted.get(&blob.blob) {
+            Some(reason) => Content::Redacted {
+                reason: reason.clone(),
+            },
+            None => blobs.get(&blob.blob)?,
+        };
+        out.push(Payload {
+            seq: event.seq,
+            blob: blob.clone(),
+            content,
+        });
     }
     Ok(out)
 }
 
-/// The payloads an event's body references.
-fn blob_refs(body: &Body) -> Vec<&BlobRef> {
+/// The blobs that `redacted` events among `events` name, with the reason.
+/// They count as redacted even if the bytes are still there (F4).
+pub fn redactions<'a>(events: impl IntoIterator<Item = &'a Event>) -> HashMap<Digest, String> {
+    events
+        .into_iter()
+        .filter_map(|e| match &e.body {
+            Body::Redacted(r) => Some((r.blob.clone(), r.reason.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The payload an event's body references, if any.
+fn blob_ref(body: &Body) -> Option<&BlobRef> {
     match body {
-        Body::InputUser(b) | Body::InputSteer(b) => vec![&b.message],
-        Body::ModelRequest(b) => vec![&b.request],
-        Body::ModelResponse(b) => vec![&b.response],
-        Body::CallProposed(b) => vec![&b.args],
-        Body::CallDeclared(b) => vec![&b.args],
-        Body::CallResult(b) => vec![&b.output],
+        Body::InputUser(b) | Body::InputSteer(b) => Some(&b.message),
+        Body::ModelRequest(b) => Some(&b.request),
+        Body::ModelResponse(b) => Some(&b.response),
+        Body::CallProposed(b) => Some(&b.args),
+        Body::CallDeclared(b) => Some(&b.args),
+        Body::CallResult(b) => Some(&b.output),
         Body::ConversationState(_)
         | Body::CallVote(_)
         | Body::CallState(_)
         | Body::TurnEnded(_)
         | Body::Redacted(_)
-        | Body::Unknown { .. } => vec![],
+        | Body::Unknown { .. } => None,
     }
 }
 

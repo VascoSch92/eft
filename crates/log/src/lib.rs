@@ -7,7 +7,7 @@
 //! next to the log (F1); [`LocalBlobStore`] keeps them as files. [`Log`]
 //! publishes each durable append to [`Subscription`]s (docs/16).
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io;
 
 use sha2::{Digest as _, Sha256};
@@ -17,7 +17,7 @@ mod blobs;
 mod jsonl;
 mod subscribe;
 
-pub use blobs::{BlobStore, Content, LocalBlobStore, Payload, replay};
+pub use blobs::{BlobStore, Content, LocalBlobStore, Payload, redactions, replay};
 pub use jsonl::{Break, DEFAULT_SEGMENT_BYTES, JsonlStore, Problem, Verdict, default_root};
 pub use subscribe::{DEFAULT_BUFFER, Item, Log, Subscription};
 
@@ -72,7 +72,7 @@ pub fn line_digest(line: &[u8]) -> Digest {
     let mut s = String::with_capacity(7 + 64);
     s.push_str("sha256:");
     for b in hash.iter() {
-        s.push_str(&format!("{b:02x}"));
+        let _ = write!(s, "{b:02x}");
     }
     Digest(s)
 }
@@ -90,7 +90,9 @@ pub enum Error {
     InvalidConversation(String),
     /// Not a `sha256:<64 lowercase hex>` digest.
     InvalidDigest(String),
-    /// A file the store wrote is not what it should be.
+    /// The store is not as it should be: a file it wrote (a log line, the
+    /// head or lease file, a redaction marker) was changed, or the log lacks
+    /// events that were published. Also an event that can't be serialized.
     Corrupt(String),
 }
 

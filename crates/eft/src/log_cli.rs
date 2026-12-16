@@ -301,25 +301,21 @@ fn each_event(
     let bad = |seq: Seq, e: &dyn std::fmt::Display| {
         Failure::Message(format!("seq {seq} can't be read: {e}"))
     };
-    let mut page_size = PAGE;
     while from <= to {
-        let limit = (to - from + 1).min(Seq::from(page_size)) as u32;
-        let page = match store.read_raw(conv, from, limit) {
-            Ok(page) => page,
-            // One line at a time, so the lines before the bad one still show.
-            Err(_) if page_size > 1 => {
-                page_size = 1;
-                continue;
-            }
-            Err(e) => return Err(bad(from, &e)),
-        };
+        let limit = (to - from + 1).min(Seq::from(PAGE)) as u32;
+        // The store parses only the first line of a page, so a bad line
+        // later in it comes back as it is, and the lines before it show.
+        let page = store
+            .read_raw(conv, from, limit)
+            .map_err(|e| bad(from, &e))?;
         if page.is_empty() {
             break;
         }
         for line in &page {
             let event: Event = serde_json::from_slice(line).map_err(|e| bad(from, &e))?;
             f(&event, line)?;
-            from = event.seq + 1;
+            // `max`: a line out of order in a broken log can't send us back.
+            from = from.max(event.seq + 1);
         }
     }
     Ok(from)
@@ -372,8 +368,8 @@ fn clean(s: &str) -> String {
 /// Puts blob contents into bodies for `--inline-blobs`.
 struct Inliner {
     blobs: LocalBlobStore,
-    /// Blobs the conversation's `redacted` events name, with the reason.
-    /// They count as redacted even if the bytes are still there (F4).
+    /// Blobs the conversation's `redacted` events name, with the reason:
+    /// [`log::redactions`].
     redacted: HashMap<Digest, String>,
 }
 
@@ -392,9 +388,7 @@ impl Inliner {
     fn new(store: &JsonlStore, conv: &ConversationId) -> Result<Self, Failure> {
         let mut redacted = HashMap::new();
         each_event(store, conv, 1, Seq::MAX, |event, _| {
-            if let Body::Redacted(r) = &event.body {
-                redacted.insert(r.blob.clone(), r.reason.clone());
-            }
+            redacted.extend(log::redactions([event]));
             Ok(())
         })?;
         Ok(Inliner {

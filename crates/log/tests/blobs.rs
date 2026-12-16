@@ -213,7 +213,10 @@ fn redaction_needs_the_lease() {
         Err(Error::StaleFence)
     ));
     // Nothing was logged, so nothing was deleted.
-    assert!(!blobs.get(&blob.blob).unwrap().is_gone());
+    assert_eq!(
+        blobs.get(&blob.blob).unwrap(),
+        Content::Present(b"payload".to_vec())
+    );
 }
 
 #[test]
