@@ -1,8 +1,8 @@
 //! The host API against the issue's "done when": a conversation driven
 //! only through `Harness` and `Conversation`, with an ask that is answered
 //! and one that expires. Also: watching without the lease, taking it on
-//! send, stop, resuming a subscription from a seq, and streaming a
-//! command's output.
+//! send, stop, resuming a subscription from a seq, streaming a command's
+//! output, a model with no key, and secrets set with `eft secret`.
 //!
 //! The source is a git repo made for each test, holding `eft.toml` and the
 //! default plugins, built by `plugins/build.sh`, which the plugins CI job
@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle, Thread};
@@ -65,6 +65,12 @@ fn block_on<F: Future>(future: F) -> F::Output {
 /// A scripted model: serves one chat completion per request, in order.
 /// Returns its port, and how many requests it answered.
 fn serve(replies: Vec<String>) -> (u16, JoinHandle<usize>) {
+    serve_with(Some("bearer test-key"), replies)
+}
+
+/// The same, checking that each request's `authorization` header is
+/// `auth`, in lower case, or that there is none.
+fn serve_with(auth: Option<&'static str>, replies: Vec<String>) -> (u16, JoinHandle<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
@@ -77,7 +83,10 @@ fn serve(replies: Vec<String>) -> (u16, JoinHandle<usize>) {
                 head.push(byte[0]);
             }
             let head = String::from_utf8(head).unwrap().to_lowercase();
-            assert!(head.contains("authorization: bearer test-key"), "{head}");
+            match auth {
+                Some(auth) => assert!(head.contains(&format!("authorization: {auth}")), "{head}"),
+                None => assert!(!head.contains("authorization"), "{head}"),
+            }
             let len: usize = head
                 .lines()
                 .find_map(|l| l.strip_prefix("content-length: "))
@@ -169,6 +178,12 @@ fn dirs() -> Dirs {
 
 /// Commits an `eft.toml` whose model is served on `port`, and loads it.
 fn harness(d: &Dirs, port: u16) -> Harness {
+    let key = r#"key = { secret = "model", header = "authorization", prefix = "Bearer " }"#;
+    harness_with(d, port, key, Arc::new(Vault))
+}
+
+/// The same, with `key` as the model's key line, and `secrets`.
+fn harness_with(d: &Dirs, port: u16, key: &str, secrets: Arc<dyn Secrets>) -> Harness {
     let manifest = format!(
         r#"ask_ms = {ASK_MS}
 store = "../store"
@@ -185,7 +200,7 @@ name = "scripted"
 url = "http://127.0.0.1:{port}/v1/chat/completions"
 max_tokens = 256
 context_tokens = 32000
-key = {{ secret = "model", header = "authorization", prefix = "Bearer " }}
+{key}
 
 [budget]
 model_calls = 10
@@ -194,7 +209,7 @@ model_calls = 10
     fs::write(d.source.join("eft.toml"), manifest).unwrap();
     git(&d.source, &["add", "."]);
     git(&d.source, &["commit", "-q", "-m", "source"]);
-    let h = Harness::load(&d.source, None, Arc::new(Vault)).unwrap();
+    let h = Harness::load(&d.source, None, secrets).unwrap();
     assert_eq!(*h.version(), Commit(git(&d.source, &["rev-parse", "HEAD"])));
     h
 }
@@ -511,6 +526,132 @@ fn stream_carries_a_commands_output_as_it_runs() {
 
     // With no turn running, a stream ends at once.
     assert_eq!(c.stream(&call).iter().count(), 0);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_model_without_a_key_gets_no_header_and_needs_no_secret() {
+    struct NoSecrets;
+    impl Secrets for NoSecrets {
+        fn resolve(&self, name: &str) -> Option<Secret> {
+            panic!("resolved `{name}`")
+        }
+    }
+    let d = dirs();
+    let (port, server) = serve_with(None, vec![reply("done", &[])]);
+    let h = harness_with(&d, port, "", Arc::new(NoSecrets));
+    let c = h.start(ConversationSpec::new(&d.work)).unwrap();
+    let mut sub = c.subscribe(1).unwrap();
+    c.send("Hello.").unwrap();
+    let events = until_ended(&mut sub, |e| panic!("asked {e:?}"));
+    assert_eq!(ended(&events), [EndReason::Completed]);
+    assert_eq!(server.join().unwrap(), 1);
+}
+
+/// Every file under `root`, recursively.
+fn files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(files(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Secrets set with `eft secret set`, in a `HOME` of the test's own: the
+/// model's key reaches the model, a command that claims a secret gets it
+/// and one that doesn't, doesn't. No value is in the log, in `eft log show
+/// --inline-blobs`, or in what a command printed.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_secret_set_with_the_cli_is_used_and_never_shown() {
+    let d = dirs();
+    let home = d.work.parent().unwrap().join("home");
+    fs::create_dir(&home).unwrap();
+    let eft = |args: &[&str], input: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_eft"))
+            .env("HOME", &home)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+    };
+    let values = ["s3cr3t-model-key", "s3cr3t-api-value"];
+    let mut shown = vec![
+        eft(&["secret", "set", "model"], &format!("{}\n", values[0])),
+        eft(&["secret", "set", "api"], &format!("{}\n", values[1])),
+        eft(&["secret", "list"], ""),
+    ];
+    assert_eq!(shown[2], "api\nmodel\n");
+    let secrets = eft::FileSecrets::open(&home.join(".eft/secrets.toml")).unwrap();
+
+    let cwd = d.work.to_str().unwrap();
+    let with_secret =
+        json!({"command": "echo \"one=$TOKEN\"", "cwd": cwd, "secrets": {"TOKEN": "api"}});
+    let (port, server) = serve_with(
+        Some("bearer s3cr3t-model-key"),
+        vec![
+            reply("", &[("shell", with_secret)]),
+            reply("", &[shell(&d.work, "echo \"two=${TOKEN:-none}\"")]),
+            reply("done", &[]),
+        ],
+    );
+    let key = r#"key = { secret = "model", header = "authorization", prefix = "Bearer " }"#;
+    let h = harness_with(&d, port, key, Arc::new(secrets));
+    let c = h.start(ConversationSpec::new(&d.work)).unwrap();
+    let mut sub = c.subscribe(1).unwrap();
+    c.send("Echo the token, twice.").unwrap();
+    let events = until_ended(&mut sub, |e| {
+        c.answer(&e.call.clone().unwrap(), Reply::Allow).unwrap();
+    });
+    assert_eq!(ended(&events), [EndReason::Completed]);
+    assert_eq!(server.join().unwrap(), 3);
+
+    let store = d.work.parent().unwrap().join("store");
+    let root = store.to_str().unwrap();
+    let id = c.id().0.as_str();
+    let log = eft(&["--root", root, "log", "show", id, "--inline-blobs"], "");
+    assert!(log.contains("one=***") && log.contains("two=none"), "{log}");
+    shown.push(log);
+    shown.push(eft(
+        &[
+            "--root",
+            root,
+            "log",
+            "show",
+            id,
+            "--inline-blobs",
+            "--json",
+        ],
+        "",
+    ));
+    shown.push(eft(&["secret", "rm", "api"], ""));
+    for text in &shown {
+        for value in values {
+            assert!(!text.contains(value), "{value} in {text}");
+        }
+    }
+    let stored = files(&store);
+    assert!(stored.len() > 3, "{stored:?}");
+    for path in stored {
+        let bytes = fs::read(&path).unwrap();
+        for value in values {
+            let found = bytes.windows(value.len()).any(|w| w == value.as_bytes());
+            assert!(!found, "{value} in {}", path.display());
+        }
+    }
 }
 
 #[test]

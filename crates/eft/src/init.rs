@@ -65,7 +65,8 @@ fn parse_url(url: &str) -> Result<Url, String> {
     })
 }
 
-pub fn run(root: &Path, args: InitArgs) -> ExitCode {
+/// `root` is the store, if `--root` names one.
+pub fn run(root: Option<PathBuf>, args: InitArgs) -> ExitCode {
     match init(root, &args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(m) => {
@@ -75,7 +76,7 @@ pub fn run(root: &Path, args: InitArgs) -> ExitCode {
     }
 }
 
-fn init(root: &Path, args: &InitArgs) -> Result<(), String> {
+fn init(root: Option<PathBuf>, args: &InitArgs) -> Result<(), String> {
     let plugins = PLUGINS.ok_or(
         "this eft was built without its plugins: run plugins/build.sh, then build eft again",
     )?;
@@ -98,9 +99,11 @@ fn init(root: &Path, args: &InitArgs) -> Result<(), String> {
         }
         _ => {}
     }
-    let elsewhere = Some(root) != log::default_root().as_deref();
-    fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let default = log::default_root().ok_or("HOME is not set")?;
+    let elsewhere = root.as_ref().is_some_and(|r| *r != default);
+    let root = root.unwrap_or(default);
+    fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let root = fs::canonicalize(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     let store = elsewhere.then_some(root.as_path());
 
     // Made next to the source and renamed, so there is never half a source.

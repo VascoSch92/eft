@@ -280,11 +280,11 @@ fn try_agent(root: &Path, port: u16, s: Setup) -> Result<Agent, Error> {
             adapter: s.adapter.into(),
             name: "scripted".into(),
             max_tokens: 256,
-            key: ModelKey {
+            key: Some(ModelKey {
                 secret: "model".into(),
                 header: "authorization".into(),
                 prefix: "Bearer ".into(),
-            },
+            }),
             url: Some(format!("http://127.0.0.1:{port}/v1/chat/completions")),
         },
         commit: Commit("test".into()),
