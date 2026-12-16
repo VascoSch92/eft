@@ -65,6 +65,12 @@ fn block_on<F: Future>(future: F) -> F::Output {
 /// A scripted model: serves one chat completion per request, in order.
 /// Returns its port, and how many requests it answered.
 fn serve(replies: Vec<String>) -> (u16, JoinHandle<usize>) {
+    serve_with(Some("bearer test-key"), replies)
+}
+
+/// The same, checking that each request's `authorization` header is
+/// `auth`, in lower case, or that there is none.
+fn serve_with(auth: Option<&'static str>, replies: Vec<String>) -> (u16, JoinHandle<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
@@ -77,7 +83,10 @@ fn serve(replies: Vec<String>) -> (u16, JoinHandle<usize>) {
                 head.push(byte[0]);
             }
             let head = String::from_utf8(head).unwrap().to_lowercase();
-            assert!(head.contains("authorization: bearer test-key"), "{head}");
+            match auth {
+                Some(auth) => assert!(head.contains(&format!("authorization: {auth}")), "{head}"),
+                None => assert!(!head.contains("authorization"), "{head}"),
+            }
             let len: usize = head
                 .lines()
                 .find_map(|l| l.strip_prefix("content-length: "))
@@ -169,6 +178,12 @@ fn dirs() -> Dirs {
 
 /// Commits an `eft.toml` whose model is served on `port`, and loads it.
 fn harness(d: &Dirs, port: u16) -> Harness {
+    let key = r#"key = { secret = "model", header = "authorization", prefix = "Bearer " }"#;
+    harness_with(d, port, key, Arc::new(Vault))
+}
+
+/// The same, with `key` as the model's key line, and `secrets`.
+fn harness_with(d: &Dirs, port: u16, key: &str, secrets: Arc<dyn Secrets>) -> Harness {
     let manifest = format!(
         r#"ask_ms = {ASK_MS}
 store = "../store"
@@ -185,7 +200,7 @@ name = "scripted"
 url = "http://127.0.0.1:{port}/v1/chat/completions"
 max_tokens = 256
 context_tokens = 32000
-key = {{ secret = "model", header = "authorization", prefix = "Bearer " }}
+{key}
 
 [budget]
 model_calls = 10
@@ -194,7 +209,7 @@ model_calls = 10
     fs::write(d.source.join("eft.toml"), manifest).unwrap();
     git(&d.source, &["add", "."]);
     git(&d.source, &["commit", "-q", "-m", "source"]);
-    let h = Harness::load(&d.source, None, Arc::new(Vault)).unwrap();
+    let h = Harness::load(&d.source, None, secrets).unwrap();
     assert_eq!(*h.version(), Commit(git(&d.source, &["rev-parse", "HEAD"])));
     h
 }
@@ -476,6 +491,26 @@ fn stream_carries_a_commands_output_as_it_runs() {
 
     // With no turn running, a stream ends at once.
     assert_eq!(c.stream(&call).iter().count(), 0);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_model_without_a_key_gets_no_header_and_needs_no_secret() {
+    struct NoSecrets;
+    impl Secrets for NoSecrets {
+        fn resolve(&self, name: &str) -> Option<Secret> {
+            panic!("resolved `{name}`")
+        }
+    }
+    let d = dirs();
+    let (port, server) = serve_with(None, vec![reply("done", &[])]);
+    let h = harness_with(&d, port, "", Arc::new(NoSecrets));
+    let c = h.start(ConversationSpec::new(&d.work)).unwrap();
+    let mut sub = c.subscribe(1).unwrap();
+    c.send("Hello.").unwrap();
+    let events = until_ended(&mut sub, |e| panic!("asked {e:?}"));
+    assert_eq!(ended(&events), [EndReason::Completed]);
+    assert_eq!(server.join().unwrap(), 1);
 }
 
 #[test]

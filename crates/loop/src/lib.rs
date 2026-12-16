@@ -88,8 +88,9 @@ pub struct Model {
     /// Its name at the provider.
     pub name: String,
     pub max_tokens: u32,
-    /// Where the gateway finds the provider's key.
-    pub key: ModelKey,
+    /// Where the gateway finds the provider's key. `None` for a server
+    /// that takes none, as one on this machine.
+    pub key: Option<ModelKey>,
     /// Send the request here instead of to the adapter's URL, as for a
     /// server that speaks the same API elsewhere.
     pub url: Option<String>,
@@ -826,7 +827,7 @@ impl AgentLoop {
                 // Its Enforcing event spent this call: what was left before it.
                 let mut left = self.left(run);
                 left.model_calls = left.model_calls.saturating_add(1);
-                let key = &self.config.model.key;
+                let key = self.config.model.key.as_ref();
                 let resp = match self.gateway.model(&*run.turn, &grant, &left, req, key) {
                     Ok(resp) => resp,
                     Err(e) => return Ok(Err(e.to_string())),

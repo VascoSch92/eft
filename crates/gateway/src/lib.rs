@@ -522,28 +522,32 @@ impl Gateway {
     }
 
     /// Sends a model request the adapter encoded, to a host the grant
-    /// claims, with the provider's key added. Only over `https`, or `http`
-    /// to this machine, so the key never crosses a network in the clear.
-    /// Refused once the budget is spent (L4).
+    /// claims, with the provider's key added if it has one. Only over
+    /// `https`, or `http` to this machine, with a key or without, so
+    /// neither the key nor the conversation crosses a network in the
+    /// clear. Refused once the budget is spent (L4).
     pub fn model(
         &self,
         live: &dyn Live,
         g: &Grant,
         left: &Budget,
         mut req: HttpRequest,
-        key: &ModelKey,
+        key: Option<&ModelKey>,
     ) -> Result<HttpResponse> {
         alive(live, g)?;
         covers(g, &host_key(&req.url)?, false)?;
         if !encrypted_or_local(&req.url) {
             return Err(GatewayError::NotGranted(format!(
-                "{} sends the key in the clear",
+                "{} is neither https nor this machine",
                 req.url
             )));
         }
         if left.is_spent() {
             return Err(failed("the budget is spent"));
         }
+        let Some(key) = key else {
+            return self.send(req);
+        };
         let secret = self.secret(&key.secret)?;
         req.headers
             .retain(|(name, _)| !name.eq_ignore_ascii_case(&key.header));

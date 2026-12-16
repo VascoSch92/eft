@@ -665,22 +665,28 @@ fn a_model_call_needs_its_host_and_budget_and_gets_the_key() {
     let (port, server) = serve(1, "200 OK");
 
     let (turn, g) = grant(claims(&["host:example.com"], &[]));
-    let r = gw.model(&turn, &g, &budget(5), get(port, "/refused"), &key());
+    let r = gw.model(&turn, &g, &budget(5), get(port, "/refused"), Some(&key()));
     assert!(not_granted(r));
     // Plain http to another machine would send the key in the clear.
     let mut clear = get(port, "/");
     clear.url = "http://example.com/v1".into();
-    assert!(not_granted(gw.model(&turn, &g, &budget(5), clear, &key())));
+    assert!(not_granted(gw.model(
+        &turn,
+        &g,
+        &budget(5),
+        clear,
+        Some(&key())
+    )));
 
     let (turn, g) = grant(claims(&["host:127.0.0.1"], &[]));
-    let r = gw.model(&turn, &g, &budget(0), get(port, "/spent"), &key());
+    let r = gw.model(&turn, &g, &budget(0), get(port, "/spent"), Some(&key()));
     assert!(matches!(r, Err(GatewayError::Failed(_))));
 
     // The adapter can't choose the key header's value.
     let mut req = get(port, "/ok");
     req.headers
         .push(("Authorization".into(), "Bearer forged".into()));
-    let resp = gw.model(&turn, &g, &budget(5), req, &key()).unwrap();
+    let resp = gw.model(&turn, &g, &budget(5), req, Some(&key())).unwrap();
     let echoed = String::from_utf8(resp.body).unwrap();
     assert!(echoed.contains("authorization: Bearer ***"), "{echoed}");
     assert!(!echoed.contains("forged"), "{echoed}");
@@ -689,6 +695,33 @@ fn a_model_call_needs_its_host_and_budget_and_gets_the_key() {
     assert!(heads[0].starts_with("GET /ok "), "{heads:?}");
     assert!(
         heads[0].contains("authorization: Bearer s3cr3t-model-key"),
+        "{heads:?}"
+    );
+}
+
+#[test]
+fn a_model_call_without_a_key_adds_no_header_and_reads_no_secret() {
+    struct NoSecrets;
+    impl Secrets for NoSecrets {
+        fn resolve(&self, name: &str) -> Option<Secret> {
+            panic!("resolved `{name}`")
+        }
+    }
+    let gw = Gateway::new(Box::new(NoneBackend), Box::new(NoSecrets)).unwrap();
+    let (port, server) = serve(1, "200 OK");
+    let (turn, g) = grant(claims(&["host:127.0.0.1", "host:example.com"], &[]));
+
+    // Still only https or this machine: the request holds the conversation.
+    let mut clear = get(port, "/");
+    clear.url = "http://example.com/v1".into();
+    assert!(not_granted(gw.model(&turn, &g, &budget(5), clear, None)));
+
+    let resp = gw.model(&turn, &g, &budget(5), get(port, "/ok"), None);
+    assert_eq!(resp.unwrap().status, 200);
+    let heads = server.join().unwrap();
+    assert!(heads[0].starts_with("GET /ok "), "{heads:?}");
+    assert!(
+        !heads[0].to_lowercase().contains("authorization"),
         "{heads:?}"
     );
 }
@@ -760,7 +793,7 @@ fn no_secret_value_appears_in_any_event_or_blob() {
     let report = gw.exec(&turn, &g, &echo).unwrap();
     let (port, server) = serve(1, "200 OK");
     let resp = gw
-        .model(&turn, &g, &budget(5), get(port, "/"), &key())
+        .model(&turn, &g, &budget(5), get(port, "/"), Some(&key()))
         .unwrap();
     server.join().unwrap();
     let mut missing = echo.clone();
