@@ -8,3 +8,14 @@ exclude = ["plugins"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+
+# The tests load the plugins on every start, and an unoptimized Cranelift
+# needs 11 s of CPU to compile them, against 1 s when it is optimized.
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+
+[profile.dev.package.regalloc2]
+opt-level = 3
+
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3

@@ -234,7 +234,7 @@ context_tokens = 64000             # the most of the conversation sent with each
 {key}
 [budget]                           # what one turn may spend before it stops
 model_calls = 50                   # requests to the model
-tokens = 500000                    # tokens in and out, over all its requests
+tokens = 4000000                   # tokens in and out: each request counts all it sends again
 wall_ms = 1800000                  # 30 minutes, waiting for your answers included
 "#,
         name = format!("name = {}", quote(&args.model)),

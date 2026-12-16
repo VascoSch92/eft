@@ -102,6 +102,11 @@ fn init_makes_a_source_that_loads_and_the_store() {
     assert!(manifest.contains("\ncontext = [] "), "{manifest}");
     assert!(!manifest.contains("url ="), "{manifest}");
     assert!(!manifest.contains("store ="), "{manifest}");
+    // The token budget lets a turn make all its requests with a full context.
+    let t: toml::Table = manifest.parse().unwrap();
+    let n = |table: &str, key: &str| t[table][key].as_integer().unwrap();
+    let request = n("model", "context_tokens") + n("model", "max_tokens");
+    assert!(n("budget", "tokens") >= n("budget", "model_calls") * request);
     let dir = home.join(".eft");
     assert_eq!(
         fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
