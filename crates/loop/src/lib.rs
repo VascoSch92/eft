@@ -53,6 +53,7 @@ pub use inbox::{Inbox, Item, Reply};
 pub const MODEL_TOOL: &str = "model";
 
 /// A loaded plugin, with the name and artifact hash its events carry.
+#[derive(Clone)]
 pub struct Named<T> {
     pub name: String,
     pub artifact: Digest,
@@ -71,6 +72,7 @@ impl<T> Named<T> {
 /// The plugins of one version, by slot (docs/17). The built-in loop is the
 /// driver. Sources, the compactor, verifiers and stop voters have no host
 /// type yet, so their slots come later.
+#[derive(Clone)]
 pub struct Plugins {
     pub context: Vec<Named<Projection>>,
     pub models: HashMap<String, Named<ModelAdapter>>,
@@ -79,6 +81,7 @@ pub struct Plugins {
 }
 
 /// The model the loop calls.
+#[derive(Clone)]
 pub struct Model {
     /// Its adapter's key in [`Plugins::models`].
     pub adapter: String,
@@ -92,6 +95,7 @@ pub struct Model {
     pub url: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub limits: kernel::Limits,
     /// What one turn may spend.
@@ -311,7 +315,9 @@ impl AgentLoop {
             Some(open) => open,
             None => {
                 // Wake: the queued messages open the turn. A message not
-                // logged goes back to the inbox.
+                // logged goes back to the inbox. A stop before them came
+                // after the last turn ended.
+                inbox.drop_stale_stops();
                 let messages = inbox.take_map(|i| match i {
                     Item::Message(text) => Some(text.clone()),
                     _ => None,

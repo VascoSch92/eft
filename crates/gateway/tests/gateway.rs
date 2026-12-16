@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use gateway::{
     CUT, CUT_HEADER, Command, Gateway, GatewayError, HttpRequest, ModelKey, NoneBackend,
-    OUTPUT_LIMIT, Secret, Secrets,
+    OUTPUT_LIMIT, Pipe, Secret, Secrets,
 };
 use kernel::{Action, Budget, Grant, Input, Proposal, ToolOutput, Turn};
 use log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
@@ -366,6 +366,40 @@ fn a_command_gets_only_the_secrets_its_call_claims() {
     let report = gw.exec(&turn, &g, &print("api")).unwrap();
     assert_eq!(report.exit_code, 0);
     assert_eq!(fs::read(dir.join("out")).unwrap(), b"s3cr3t-api-value");
+}
+
+#[test]
+fn a_tap_sees_what_a_command_prints_unless_it_gets_a_secret() {
+    type Seen = Arc<Mutex<Vec<(CallId, Pipe, Vec<u8>)>>>;
+    let seen: Seen = Arc::default();
+    let tapped = seen.clone();
+    let gw = gateway().with_tap(Box::new(move |call, pipe, bytes| {
+        tapped
+            .lock()
+            .unwrap()
+            .push((call.clone(), pipe, bytes.to_vec()))
+    }));
+    let (_d, dir) = dir();
+    let (turn, g) = grant(claims(&["secret:api"], &["workspace:*"]));
+    let script = "echo one; sleep 0.2; echo two; echo err >&2";
+    let report = gw.exec(&turn, &g, &sh(&dir, script, &[])).unwrap();
+    let got = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(got.iter().all(|(call, _, _)| call == g.call()));
+    let joined = |pipe| -> Vec<u8> {
+        got.iter()
+            .filter(|(_, p, _)| *p == pipe)
+            .flat_map(|(_, _, b)| b.clone())
+            .collect()
+    };
+    assert_eq!(joined(Pipe::Stdout), report.stdout);
+    assert_eq!(joined(Pipe::Stderr), report.stderr);
+    assert_eq!(report.stdout, b"one\ntwo\n");
+    // `one` came while the command ran, before `two`.
+    assert!(got.len() >= 3, "{got:?}");
+
+    let secret = sh(&dir, "printf %s \"$K\"", &[("K", "api")]);
+    assert_eq!(gw.exec(&turn, &g, &secret).unwrap().stdout, b"***");
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 #[test]

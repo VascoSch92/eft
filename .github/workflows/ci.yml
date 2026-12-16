@@ -66,3 +66,6 @@ jobs:
       - name: Run turns through the loop with the default plugins
         working-directory: .
         run: cargo test -p loop --test turn --locked -- --ignored
+      - name: Drive conversations through the host API
+        working-directory: .
+        run: cargo test -p eft --test conversation --locked -- --ignored

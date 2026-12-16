@@ -18,7 +18,8 @@
 //! what the effect returns, against an accidental echo. A command runs
 //! until it exits, its call stops or it times out, and then nothing it
 //! started is left running. What a command prints, and the body of an HTTP
-//! response, is cut at [`OUTPUT_LIMIT`] bytes.
+//! response, is cut at [`OUTPUT_LIMIT`] bytes. A [`Tap`] sees what a
+//! command prints while it runs, unless the command gets a secret.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -36,7 +37,7 @@ use kernel::{Budget, Grant, Turn};
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 use sha2::{Digest, Sha256};
-use types::Claims;
+use types::{CallId, Claims};
 
 /// Why the gateway refused or failed an effect, as `gateway-error` in the WIT.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,6 +112,13 @@ pub trait Secrets: Send + Sync {
     fn resolve(&self, name: &str) -> Option<Secret>;
 }
 
+/// One source shared by several gateways.
+impl<S: Secrets + ?Sized> Secrets for std::sync::Arc<S> {
+    fn resolve(&self, name: &str) -> Option<Secret> {
+        (**self).resolve(name)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
     pub argv: Vec<String>,
@@ -132,19 +140,36 @@ pub struct ExecReport {
 /// Asked while a command runs: why to kill it now, if it should be.
 pub type Stop<'a> = &'a dyn Fn() -> Option<String>;
 
+/// A command's stdout or stderr.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pipe {
+    Stdout,
+    Stderr,
+}
+
+/// Given each piece of a command's output as it is read.
+pub type Out<'a> = &'a dyn Fn(Pipe, &[u8]);
+
+/// Given each piece of a command's output as it is read, with the call that
+/// runs it. What it sees is not masked, so a command that gets a secret
+/// is not tapped.
+pub type Tap = Box<dyn Fn(&CallId, Pipe, &[u8]) + Send + Sync>;
+
 /// Runs the gateway's commands. A kernel-tier slot that only you fill
 /// (docs/14).
 pub trait SandboxBackend: Send + Sync {
     /// Runs `cmd` with `env` set, confined to `claims` as far as the
     /// backend can. Kills it, and everything it started, as soon as `stop`
     /// gives a reason. Keeps at most [`OUTPUT_LIMIT`] bytes of its stdout
-    /// and of its stderr, each followed by [`CUT`] if there was more.
+    /// and of its stderr, each followed by [`CUT`] if there was more, and
+    /// gives `out` each piece it keeps as it reads it.
     fn exec(
         &self,
         cmd: &Command,
         claims: &Claims,
         env: &[(String, Secret)],
         stop: Stop,
+        out: Out,
     ) -> Result<ExecReport>;
 }
 
@@ -186,6 +211,7 @@ impl SandboxBackend for NoneBackend {
         _claims: &Claims,
         env: &[(String, Secret)],
         stop: Stop,
+        out: Out,
     ) -> Result<ExecReport> {
         let (program, args) = cmd
             .argv
@@ -216,7 +242,10 @@ impl SandboxBackend for NoneBackend {
         thread::spawn(move || stdin.write_all(&input));
         let stdout = drain(child.stdout.take().expect("stdout is piped"));
         let stderr = drain(child.stderr.take().expect("stderr is piped"));
+        let (mut stdout_kept, mut stderr_kept) = (Vec::new(), Vec::new());
         let status = loop {
+            pump(&stdout, &mut stdout_kept, Pipe::Stdout, out, None);
+            pump(&stderr, &mut stderr_kept, Pipe::Stderr, out, None);
             if let Some(status) = child.try_wait().map_err(failed)? {
                 break Ok(status);
             }
@@ -236,11 +265,13 @@ impl SandboxBackend for NoneBackend {
                 return Err(failed(format!("{program} was killed: {why}")));
             }
         };
-        let deadline = Instant::now() + GRACE;
+        let deadline = Some(Instant::now() + GRACE);
+        pump(&stdout, &mut stdout_kept, Pipe::Stdout, out, deadline);
+        pump(&stderr, &mut stderr_kept, Pipe::Stderr, out, deadline);
         Ok(ExecReport {
             exit_code: status.code().unwrap_or(-1),
-            stdout: collect(&stdout, deadline),
-            stderr: collect(&stderr, deadline),
+            stdout: stdout_kept,
+            stderr: stderr_kept,
         })
     }
 }
@@ -274,13 +305,27 @@ fn drain(mut r: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
     rx
 }
 
-/// What `drain` sent before it finished or `deadline` passed.
-fn collect(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8> {
-    let mut out = Vec::new();
-    while let Ok(chunk) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        out.extend(chunk);
+/// Moves what `drain` sent into `kept`, giving each piece to `out`: what
+/// it sent so far, or with a `deadline`, all it sends until it finishes or
+/// the deadline passes.
+fn pump(
+    rx: &mpsc::Receiver<Vec<u8>>,
+    kept: &mut Vec<u8>,
+    pipe: Pipe,
+    out: Out,
+    deadline: Option<Instant>,
+) {
+    loop {
+        let chunk = match deadline {
+            None => rx.try_recv().ok(),
+            Some(d) => rx
+                .recv_timeout(d.saturating_duration_since(Instant::now()))
+                .ok(),
+        };
+        let Some(chunk) = chunk else { return };
+        out(pipe, &chunk);
+        kept.extend(chunk);
     }
-    out
 }
 
 /// Kills the command and every process in its group.
@@ -330,6 +375,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(600);
 pub struct Gateway {
     sandbox: Box<dyn SandboxBackend>,
     secrets: Box<dyn Secrets>,
+    tap: Option<Tap>,
     /// Follows no redirect and uses no proxy, so a request reaches only
     /// the host its URL names.
     http: Client,
@@ -347,6 +393,7 @@ impl Gateway {
         Ok(Gateway {
             sandbox,
             secrets,
+            tap: None,
             http,
             exec_timeout: EXEC_TIMEOUT,
             http_timeout: HTTP_TIMEOUT,
@@ -356,6 +403,12 @@ impl Gateway {
     /// The same gateway, killing a command after `timeout`.
     pub fn with_exec_timeout(mut self, timeout: Duration) -> Gateway {
         self.exec_timeout = timeout;
+        self
+    }
+
+    /// The same gateway, giving `tap` what its commands print as they run.
+    pub fn with_tap(mut self, tap: Tap) -> Gateway {
+        self.tap = Some(tap);
         self
     }
 
@@ -443,7 +496,13 @@ impl Gateway {
                 None
             }
         };
-        let mut report = self.sandbox.exec(cmd, g.claims(), &env, &stop)?;
+        // The tap sees output before it is masked: none if there is a secret.
+        let out = |pipe: Pipe, bytes: &[u8]| {
+            if let (Some(tap), true) = (&self.tap, env.is_empty()) {
+                tap(g.call(), pipe, bytes);
+            }
+        };
+        let mut report = self.sandbox.exec(cmd, g.claims(), &env, &stop, &out)?;
         let values: Vec<&str> = env.iter().map(|(_, s)| s.expose()).collect();
         // A secret the cut split leaves its start just before `CUT`.
         let masked = |out: &[u8]| match out.strip_suffix(CUT.as_bytes()) {

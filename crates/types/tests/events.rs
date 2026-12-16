@@ -163,6 +163,14 @@ fn examples() -> Vec<Event> {
                 reason: "contains a name".into(),
             }),
         ),
+        event(
+            13,
+            None,
+            By::Kernel,
+            Body::ConversationStarted(ConversationStarted {
+                workspace: "/home/me/repo".into(),
+            }),
+        ),
     ]
 }
 

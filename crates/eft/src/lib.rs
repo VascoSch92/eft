@@ -1,0 +1,142 @@
+//! Host API (Harness, Conversation) and the CLI.
+//!
+//! A [`Harness`] is one version of the agent: the plugins and settings that
+//! its source, a git repo, holds at one commit. [`Harness::start`] and
+//! [`Harness::resume`] give a [`Conversation`], a handle on one log: you
+//! send it messages, answer its asks, stop it and watch it, and a worker
+//! thread runs its turns with the built-in loop.
+//!
+//! # The source
+//!
+//! The source is `~/.eft/source/` by default ([`default_source`]). Its
+//! plugins are WebAssembly components, built beforehand (as by
+//! `plugins/build.sh`) and committed as `plugins/<name>.wasm`. `eft.toml`,
+//! at its root, names them and holds the settings:
+//!
+//! ```toml
+//! ask_ms = 300000                # how long an ask waits for you; 5 minutes if left out
+//! store = "/home/me/.eft/store"  # the log store; ~/.eft/store if left out,
+//!                                # and relative to the source if relative
+//!
+//! [plugins]                      # each name is the file plugins/<name>.wasm
+//! context = ["context-basic"]
+//! policies = ["policy-base"]
+//! tools = ["tool-fs", "tool-shell"]
+//! models = ["model-http"]
+//!
+//! [model]
+//! adapter = "model-http"         # one of plugins.models
+//! name = "gpt-4o-mini"           # the model's name at the provider
+//! url = "http://localhost:11434/v1/chat/completions"  # optional: a server with the same API
+//! max_tokens = 4096
+//! context_tokens = 32000         # the token budget of the assembled context
+//! key = { secret = "openai", header = "authorization", prefix = "Bearer " }
+//!
+//! [budget]                       # what one turn may spend
+//! model_calls = 50
+//! tokens = 200000                # optional, unlimited if left out
+//! wall_ms = 600000               # optional, unlimited if left out
+//! ```
+//!
+//! The model's key names a secret, never its value: the gateway resolves it
+//! from the [`Secrets`](gateway::Secrets) given to [`Harness::load`].
+//! Everything is read from the source's `HEAD` commit with the `git`
+//! command, so [`Harness::version`] names exactly what runs; a source that
+//! is not a git repo is refused.
+
+mod conversation;
+mod harness;
+
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+
+use types::{CallId, Commit, ConversationId};
+
+pub use conversation::{Chunk, Conversation, Watch};
+pub use eft_loop::Reply;
+pub use gateway::Pipe;
+pub use harness::{ConversationSpec, Harness, default_source};
+
+#[derive(Debug)]
+pub enum Error {
+    /// The source can't be read: it is not a git repo, or git failed.
+    Source(String),
+    /// `eft.toml` is not valid.
+    Manifest(String),
+    /// Loading a commit other than `HEAD` comes later.
+    NotHead(Commit),
+    /// The engine plugins run on could not start.
+    Host(String),
+    /// The plugin with this name failed to load.
+    Plugin(String, host::LoadError),
+    Log(log::Error),
+    Loop(eft_loop::Error),
+    Gateway(gateway::GatewayError),
+    /// Another writer holds the conversation's lease.
+    Leased,
+    /// No conversation has this id.
+    NotFound(ConversationId),
+    /// Only a call that is asking takes an answer (V1).
+    NotAsking(CallId),
+    /// The workspace is not a directory.
+    Workspace(PathBuf, io::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Source(why) => write!(f, "the source: {why}"),
+            Error::Manifest(why) => write!(f, "eft.toml: {why}"),
+            Error::NotHead(c) => {
+                write!(f, "commit {} is not HEAD; only HEAD can be loaded yet", c.0)
+            }
+            Error::Host(why) => write!(f, "the plugin host: {why}"),
+            Error::Plugin(name, e) => write!(f, "plugin `{name}`: {e}"),
+            Error::Log(e) => write!(f, "log: {e}"),
+            Error::Loop(e) => write!(f, "the loop: {e}"),
+            Error::Gateway(e) => write!(f, "the gateway: {e}"),
+            Error::Leased => f.write_str("the conversation is leased by another writer"),
+            Error::NotFound(id) => write!(f, "no conversation `{}`", id.0),
+            Error::NotAsking(call) => write!(f, "call `{}` is not asking", call.0),
+            Error::Workspace(path, e) => write!(f, "workspace {}: {e}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Plugin(_, e) => Some(e),
+            Error::Log(e) => Some(e),
+            Error::Loop(e) => Some(e),
+            Error::Gateway(e) => Some(e),
+            Error::Workspace(_, e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<log::Error> for Error {
+    fn from(e: log::Error) -> Self {
+        match e {
+            log::Error::Leased => Error::Leased,
+            e => Error::Log(e),
+        }
+    }
+}
+
+impl From<eft_loop::Error> for Error {
+    fn from(e: eft_loop::Error) -> Self {
+        match e {
+            eft_loop::Error::Log(e) => e.into(),
+            e => Error::Loop(e),
+        }
+    }
+}
+
+impl From<gateway::GatewayError> for Error {
+    fn from(e: gateway::GatewayError) -> Self {
+        Error::Gateway(e)
+    }
+}
