@@ -206,6 +206,10 @@ impl BlobStore for Refusing {
         self.inner.get(blob)
     }
 
+    fn get_prefix(&self, blob: &Digest, max: usize) -> log::Result<Content> {
+        self.inner.get_prefix(blob, max)
+    }
+
     fn redact(
         &self,
         log: &dyn LogStore,
