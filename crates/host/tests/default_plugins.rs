@@ -9,7 +9,8 @@ use host::{Host, HttpResponse, Limits, ModelRequest};
 use log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
 use types::{
     BlobRef, Body, By, CallDeclared, CallId, CallProposed, CallResult, CallState, Claims,
-    ConversationId, ConversationState, Digest, Input, ModelResponse, Retention, Risk, Tokens, Vote,
+    ConversationId, ConversationStarted, ConversationState, Digest, Input, ModelResponse,
+    Retention, Risk, Timestamp, Tokens, Vote,
 };
 
 fn wasm(name: &str) -> Vec<u8> {
@@ -47,16 +48,32 @@ fn claims(reads: &[&str], writes: &[&str], risk: Risk) -> Claims {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn policy_base_allows_only_a_call_that_touches_nothing() {
-    let (_d, _s, host) = host();
+fn policy_base_allows_reads_inside_the_workspace_and_asks_about_the_rest() {
+    let (_d, store, host) = host();
     let p = host.policy(&wasm("policy_base")).unwrap();
     let vote = |c: Claims| p.vote(&conv(), &CallId("1".into()), "t", "{}", &c).vote;
     let read_only = Risk::ReadOnly;
     assert_eq!(vote(claims(&[], &[], read_only)), Vote::Allow);
-    // No plugin knows the workspace's root, so every read asks: a private
-    // key, the whole disk, a secret.
+    // The log doesn't name a workspace, so every read asks (P1).
+    assert_eq!(vote(claims(&["file:/w/a"], &[], read_only)), Vote::Ask);
+
+    let fence = store.acquire(&conv()).unwrap();
+    let started = EventDraft {
+        ts: Timestamp::from_ms(1),
+        call: None,
+        cand: None,
+        by: By::Kernel,
+        body: Body::ConversationStarted(ConversationStarted {
+            workspace: "/w".into(),
+        }),
+    };
+    store.append(&conv(), started, fence).unwrap();
+    let reads = |keys: &[&str]| vote(claims(keys, &[], read_only));
+    assert_eq!(reads(&["file:/w/a", "file:/w/src/b"]), Vote::Allow);
+    // Each file must be inside: one that is not makes the call ask.
+    assert_eq!(reads(&["file:/w/a", "file:/etc/passwd"]), Vote::Ask);
     for key in [
-        "file:/w/a",
+        "file:/w/.env",
         "file:/home/u/.ssh/id_rsa",
         "dir:/",
         "secret:api",
