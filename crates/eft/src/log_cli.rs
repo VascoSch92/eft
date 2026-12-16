@@ -353,7 +353,7 @@ fn text_line(event: &Event, inliner: Option<&Inliner>) -> Result<String, Failure
     Ok(format!(
         "{:>6}  {}  {:<18}{call}  {body}",
         event.seq,
-        clean(&event.ts),
+        event.ts,
         clean(event.kind())
     ))
 }

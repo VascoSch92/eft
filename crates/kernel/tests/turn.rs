@@ -469,10 +469,13 @@ fn an_expired_ask_is_refused() {
         }
     );
     let deadline = l.log.iter().find_map(|(_, b)| match b {
-        Body::CallState(s) => s.deadline.clone(),
+        Body::CallState(s) => s.deadline,
         _ => None,
     });
-    assert_eq!(deadline.as_deref(), Some("2026-11-30T00:53:20.010Z"));
+    assert_eq!(
+        deadline.map(|d| d.to_string()).as_deref(),
+        Some("2026-11-30T00:53:20.010Z")
+    );
     l.feed(Input::Tick { now_ms: START + 9 }).unwrap();
     assert!(matches!(l.state(&id(0)), State::Asking { .. }));
     l.feed(Input::Tick { now_ms: START + 10 }).unwrap();

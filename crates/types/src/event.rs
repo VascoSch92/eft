@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::{Body, By, CallId, CandId, ConversationId, Digest, Seq};
+use crate::{Body, By, CallId, CandId, ConversationId, Digest, Seq, Timestamp};
 
 /// One event, as written on one line of the log.
 ///
@@ -15,8 +15,7 @@ pub struct Event {
     /// Envelope version.
     pub v: u32,
     pub seq: Seq,
-    /// UTC time, RFC 3339, milliseconds: `2026-12-03T10:15:02.123Z`.
-    pub ts: String,
+    pub ts: Timestamp,
     pub conversation: ConversationId,
     /// The call this event belongs to, if any.
     pub call: Option<CallId>,
@@ -39,7 +38,7 @@ impl Event {
 struct WireOut<'a> {
     v: u32,
     seq: Seq,
-    ts: &'a str,
+    ts: Timestamp,
     conversation: &'a ConversationId,
     kind: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,7 +61,7 @@ impl Serialize for Event {
         WireOut {
             v: self.v,
             seq: self.seq,
-            ts: &self.ts,
+            ts: self.ts,
             conversation: &self.conversation,
             kind: self.body.kind(),
             call: self.call.as_ref(),
@@ -79,7 +78,7 @@ impl Serialize for Event {
 struct WireIn {
     v: u32,
     seq: Seq,
-    ts: String,
+    ts: Timestamp,
     conversation: ConversationId,
     kind: String,
     #[serde(default)]

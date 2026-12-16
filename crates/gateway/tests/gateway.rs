@@ -690,7 +690,7 @@ fn no_secret_value_appears_in_any_event_or_blob() {
     let mut append = |a: Action| match a {
         Action::Append { call, body } => {
             let draft = EventDraft {
-                ts: TS.into(),
+                ts: TS.parse().unwrap(),
                 call: Some(call),
                 cand: None,
                 by: By::Kernel,

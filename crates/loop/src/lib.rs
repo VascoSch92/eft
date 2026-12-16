@@ -39,7 +39,8 @@ use log::{BlobStore, EventDraft, Fence, LogStore};
 use serde_json::{Value, json};
 use types::{
     Body, By, CallId, CallState, CallStateChange, Claims, Commit, ConversationId,
-    ConversationState, Digest, EndReason, Event, Retention, Risk, Seq, Tokens, TurnEnded, Vote,
+    ConversationState, Digest, EndReason, Event, Retention, Risk, Seq, Timestamp, Tokens,
+    TurnEnded, Vote,
 };
 
 use check::Checks;
@@ -115,8 +116,7 @@ impl Open {
     fn new(e: &Event) -> Open {
         Open {
             start: e.seq,
-            // An unreadable time starts the clock now.
-            started_ms: kernel::epoch_ms(&e.ts).unwrap_or_else(now_ms),
+            started_ms: e.ts.as_ms(),
             step: 0,
             used: NOTHING,
         }
@@ -876,7 +876,7 @@ impl AgentLoop {
         body: Body,
     ) -> Result<Event, Error> {
         let draft = EventDraft {
-            ts: kernel::rfc3339(now_ms()),
+            ts: Timestamp::from_ms(now_ms()),
             call,
             cand: None,
             by,

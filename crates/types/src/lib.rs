@@ -10,8 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod event;
+mod timestamp;
 
 pub use event::Event;
+pub use timestamp::Timestamp;
 
 /// The envelope version written by this crate (`v`).
 pub const ENVELOPE_VERSION: u32 = 1;
@@ -269,9 +271,9 @@ pub struct CallStateChange {
     /// Why a call was refused or failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// When an ask expires (V2); RFC 3339 UTC with milliseconds.
+    /// When an ask expires (V2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deadline: Option<String>,
+    pub deadline: Option<Timestamp>,
 }
 
 /// Body of `call.result`: the call's final state and its output.

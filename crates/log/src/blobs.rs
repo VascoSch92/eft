@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use types::{BlobRef, Body, By, ConversationId, Digest, Event, Redacted, Seq};
+use types::{BlobRef, Body, By, ConversationId, Digest, Event, Redacted, Seq, Timestamp};
 
 use crate::jsonl::sync_dir;
 use crate::{Error, EventDraft, Fence, LogStore, Result, line_digest};
@@ -48,7 +48,7 @@ pub trait BlobStore {
         log: &dyn LogStore,
         conversation: &ConversationId,
         fence: Fence,
-        ts: String,
+        ts: Timestamp,
         blob: &Digest,
         reason: &str,
     ) -> Result<Seq>;
@@ -150,7 +150,7 @@ impl BlobStore for LocalBlobStore {
         log: &dyn LogStore,
         conversation: &ConversationId,
         fence: Fence,
-        ts: String,
+        ts: Timestamp,
         blob: &Digest,
         reason: &str,
     ) -> Result<Seq> {
@@ -350,7 +350,7 @@ mod tests {
             let log = JsonlStore::new(&root);
             let conv = ConversationId("c".into());
             let fence = log.acquire(&conv).unwrap();
-            let ts = "2026-12-03T10:15:02.123Z".to_owned();
+            let ts = "2026-12-03T10:15:02.123Z".parse().unwrap();
             LocalBlobStore::new(&root)
                 .redact(&log, &conv, fence, ts, &target, "leaked")
                 .unwrap();

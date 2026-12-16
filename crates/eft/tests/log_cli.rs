@@ -25,7 +25,7 @@ fn conv() -> ConversationId {
 
 fn draft(call: Option<&str>, body: Body) -> EventDraft {
     EventDraft {
-        ts: "2026-12-03T10:15:02.123Z".into(),
+        ts: "2026-12-03T10:15:02.123Z".parse().unwrap(),
         call: call.map(|c| CallId(c.into())),
         cand: None,
         by: By::Kernel,
@@ -89,7 +89,7 @@ fn build() -> (TempDir, JsonlStore, Fence) {
             &store,
             &conv(),
             fence,
-            "2026-12-03T10:15:02.123Z".into(),
+            "2026-12-03T10:15:02.123Z".parse().unwrap(),
             &response.blob,
             "leaked a key",
         )
