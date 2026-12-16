@@ -444,6 +444,8 @@ pub fn rfc3339(ms: u64) -> String {
 }
 
 /// Milliseconds since 1970 of a log timestamp, `2026-12-03T10:15:02.123Z`.
+/// `None` unless `ts` is exactly what [`rfc3339`] writes for that instant,
+/// so no out-of-range field rolls over into the next day or month.
 pub fn epoch_ms(ts: &str) -> Option<u64> {
     let b = ts.as_bytes();
     if !ts.is_ascii() || b.len() != 24 || &ts[4..5] != "-" || &ts[7..8] != "-" || &ts[10..11] != "T"
@@ -460,6 +462,7 @@ pub fn epoch_ms(ts: &str) -> Option<u64> {
             .then(|| s.parse().ok())?
     };
     let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    // Keeps the arithmetic below from underflowing; the round trip checks the rest.
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || y < 1970 {
         return None;
     }
@@ -470,7 +473,7 @@ pub fn epoch_ms(ts: &str) -> Option<u64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     let secs = n(11..13)? * 3_600 + n(14..16)? * 60 + n(17..19)?;
-    Some((days * 86_400 + secs) * 1_000 + n(20..23)?)
+    Some((days * 86_400 + secs) * 1_000 + n(20..23)?).filter(|&ms| rfc3339(ms) == ts)
 }
 
 #[cfg(kani)]
@@ -595,5 +598,69 @@ mod tests {
         assert_eq!(rfc3339(951_782_400_000), "2000-02-29T00:00:00.000Z");
         assert_eq!(rfc3339(1_796_000_102_123), "2026-11-30T00:55:02.123Z");
         assert_eq!(rfc3339(super::LAST_MS), "9999-12-31T23:59:59.999Z");
+    }
+
+    #[test]
+    fn epoch_ms_reads_known_instants() {
+        assert_eq!(epoch_ms("1970-01-01T00:00:00.000Z"), Some(0));
+        assert_eq!(epoch_ms("2000-02-29T00:00:00.000Z"), Some(951_782_400_000));
+        assert_eq!(
+            epoch_ms("2024-02-29T23:59:59.999Z"),
+            Some(1_709_251_199_999)
+        );
+        assert_eq!(
+            epoch_ms("2026-11-30T00:55:02.123Z"),
+            Some(1_796_000_102_123)
+        );
+        assert_eq!(epoch_ms("9999-12-31T23:59:59.999Z"), Some(super::LAST_MS));
+    }
+
+    /// A field out of its range is refused, not rolled over into the next
+    /// minute, hour, day or month.
+    #[test]
+    fn epoch_ms_refuses_out_of_range_fields() {
+        for ts in [
+            "2026-02-31T99:99:99.999Z",
+            "2026-02-29T00:00:00.000Z",
+            "1900-02-29T00:00:00.000Z",
+            "2026-04-31T00:00:00.000Z",
+            "2026-00-10T00:00:00.000Z",
+            "2026-13-10T00:00:00.000Z",
+            "2026-01-00T00:00:00.000Z",
+            "2026-01-32T00:00:00.000Z",
+            "2026-01-01T24:00:00.000Z",
+            "2026-01-01T00:60:00.000Z",
+            "2026-01-01T00:00:60.000Z",
+            "1969-12-31T23:59:59.999Z",
+        ] {
+            assert_eq!(epoch_ms(ts), None, "{ts}");
+        }
+    }
+
+    #[test]
+    fn epoch_ms_refuses_other_formats() {
+        for ts in [
+            "",
+            "2026-11-30 00:55:02.123Z",
+            "2026-11-30T00:55:02.123",
+            "2026-11-30T00:55:02.123+00:00",
+            "2026-11-30T00:55:02.12Z",
+            "2026-11-30T00:55:02Z",
+            "2026-11-30t00:55:02.123Z",
+            "+026-11-30T00:55:02.123Z",
+            "2026-1a-30T00:55:02.123Z",
+            "2026-11-30T00:55:02.1 3Z",
+            "2026é12-03T10:15:02.12Z",
+        ] {
+            assert_eq!(epoch_ms(ts), None, "{ts:?}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Every instant RFC 3339 can write reads back as itself.
+        #[test]
+        fn epoch_ms_reads_what_rfc3339_writes(ms in 0..=super::LAST_MS) {
+            proptest::prop_assert_eq!(epoch_ms(&rfc3339(ms)), Some(ms));
+        }
     }
 }
