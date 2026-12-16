@@ -59,15 +59,23 @@ struct Inbox {
     queue: VecDeque<Event>,
     /// The last seq published, or the head when the subscription started.
     head: Seq,
-    /// Behind: publishing skips this queue, and the reader catches up from storage.
-    detached: bool,
-    /// The queue overflowed and the reader hasn't been told yet.
-    lagged: bool,
+    mode: Mode,
     /// The `Log` is gone: once caught up, the subscription ends.
     closed: bool,
     /// The subscription was dropped: publishing forgets this inbox.
     gone: bool,
     waker: Option<Waker>,
+}
+
+/// Whether publishing fills an inbox's queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Caught up: publishing pushes to the queue.
+    Live,
+    /// Behind: publishing skips the queue, and the reader catches up from storage.
+    Behind,
+    /// Behind because the queue overflowed, and the reader hasn't been told yet.
+    Lagged,
 }
 
 /// What a subscription yields.
@@ -129,8 +137,7 @@ impl Log {
             queue: VecDeque::new(),
             head,
             // Live events are of no use until the reader has caught up.
-            detached: true,
-            lagged: false,
+            mode: Mode::Behind,
             closed: false,
             gone: false,
             waker: None,
@@ -173,13 +180,12 @@ impl LogStore for Log {
                 return false;
             }
             inbox.head = event.seq;
-            if !inbox.detached {
+            if inbox.mode == Mode::Live {
                 if inbox.queue.len() < self.buffer {
                     inbox.queue.push_back(event.clone());
                 } else {
                     inbox.queue.clear();
-                    inbox.detached = true;
-                    inbox.lagged = true;
+                    inbox.mode = Mode::Lagged;
                 }
             }
             let waker = inbox.waker.take();
@@ -241,8 +247,8 @@ impl Subscription {
                 return Poll::Ready(Some(Ok(Item::Event(event))));
             }
             let mut inbox = lock(&self.inbox);
-            if inbox.lagged {
-                inbox.lagged = false;
+            if inbox.mode == Mode::Lagged {
+                inbox.mode = Mode::Behind;
                 return Poll::Ready(Some(Ok(Item::Lagged {
                     resume_from: self.next,
                 })));
@@ -256,7 +262,7 @@ impl Subscription {
             if self.next <= inbox.head {
                 // Behind: what `next` needs is only in storage.
                 let head = inbox.head;
-                inbox.detached = true;
+                inbox.mode = Mode::Behind;
                 inbox.queue.clear();
                 drop(inbox);
                 if let Err(e) = self.fill(head) {
@@ -267,7 +273,7 @@ impl Subscription {
             // Caught up. Take live events once the next one published is
             // ours; a reader that asked for a later seq waits without a queue.
             if self.next == inbox.head + 1 {
-                inbox.detached = false;
+                inbox.mode = Mode::Live;
             }
             if inbox.closed {
                 return Poll::Ready(None);
