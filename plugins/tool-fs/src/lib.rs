@@ -116,3 +116,32 @@ impl Guest for ToolFs {
 }
 
 export!(ToolFs);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bad_arguments_get_serdes_message() {
+        for (args, problem) in [
+            (
+                r#"{"op":"delete","path":"/w/a"}"#,
+                "unknown variant `delete`",
+            ),
+            (r#"{"op":"read_file"}"#, "missing field `path`"),
+            (
+                r#"{"op":"write_file","path":"/w/a","content":"x","version":"7"}"#,
+                "invalid type: string \"7\", expected u64",
+            ),
+            ("not json", "expected ident"),
+        ] {
+            let e = parse(args).err().expect(args);
+            assert!(e.starts_with("arguments don't match the schema: "), "{e}");
+            assert!(e.contains(problem), "{args}: {e}");
+        }
+        assert!(matches!(
+            parse(r#"{"op":"read_file","path":"/w/a"}"#),
+            Ok(Op::ReadFile { path }) if path == "/w/a"
+        ));
+    }
+}
