@@ -443,6 +443,36 @@ pub fn rfc3339(ms: u64) -> String {
     )
 }
 
+/// Milliseconds since 1970 of a log timestamp, `2026-12-03T10:15:02.123Z`.
+pub fn epoch_ms(ts: &str) -> Option<u64> {
+    let b = ts.as_bytes();
+    if !ts.is_ascii() || b.len() != 24 || &ts[4..5] != "-" || &ts[7..8] != "-" || &ts[10..11] != "T"
+    {
+        return None;
+    }
+    if &ts[13..14] != ":" || &ts[16..17] != ":" || &ts[19..20] != "." || &ts[23..] != "Z" {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| -> Option<u64> {
+        let s = &ts[r];
+        s.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| s.parse().ok())?
+    };
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || y < 1970 {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil.
+    let y = if m <= 2 { y - 1 } else { y };
+    let (era, yoe) = (y / 400, y % 400);
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = n(11..13)? * 3_600 + n(14..16)? * 60 + n(17..19)?;
+    Some((days * 86_400 + secs) * 1_000 + n(20..23)?)
+}
+
 #[cfg(kani)]
 mod proofs {
     use super::*;

@@ -23,7 +23,7 @@
 
 mod check;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -144,6 +144,14 @@ impl Inbox {
         taken
     }
 
+    /// Puts `items` back at the front of the queue, in order.
+    fn put_back(&self, items: Vec<Item>) {
+        let mut q = lock(&self.0.0);
+        for item in items.into_iter().rev() {
+            q.push_front(item);
+        }
+    }
+
     /// Takes the first item that `pick` matches, waiting for one until `until`.
     fn wait(&self, pick: impl Fn(&Item) -> bool, until: Instant) -> Option<Item> {
         let mut q = lock(&self.0.0);
@@ -179,6 +187,9 @@ pub enum Error {
     Violation(Violation),
     /// No adapter is loaded under this key.
     NoAdapter(String),
+    /// A finite cost budget: nothing meters cost yet, so it could not be
+    /// kept. Set `cost_micro_usd` to `u64::MAX`.
+    CostNotMetered,
 }
 
 impl fmt::Display for Error {
@@ -188,6 +199,9 @@ impl fmt::Display for Error {
             Error::Kernel(r) => write!(f, "the kernel refused an input: {r:?}"),
             Error::Violation(v) => v.fmt(f),
             Error::NoAdapter(key) => write!(f, "no model adapter `{key}`"),
+            Error::CostNotMetered => {
+                write!(f, "a cost budget can't be kept yet: nothing meters cost")
+            }
         }
     }
 }
@@ -212,12 +226,25 @@ impl From<Violation> for Error {
     }
 }
 
-/// A turn in progress: the seq of its first event, its last step, and
-/// what it spent.
+/// A turn in progress: the seq and time of its first event, its last
+/// step, and what it spent apart from time.
 struct Open {
     start: Seq,
+    started_ms: u64,
     step: u32,
     used: Budget,
+}
+
+impl Open {
+    fn new(e: &Event) -> Open {
+        Open {
+            start: e.seq,
+            // An unreadable time starts the clock now.
+            started_ms: kernel::epoch_ms(&e.ts).unwrap_or_else(now_ms),
+            step: 0,
+            used: NOTHING,
+        }
+    }
 }
 
 const NOTHING: Budget = Budget {
@@ -250,7 +277,6 @@ struct Run<'a> {
     calls: HashMap<CallId, Call>,
     checks: Checks,
     open: Open,
-    started: Instant,
     stopped: bool,
     /// The model's reply in this step and its blob, once its call is done.
     reply: Option<(ModelResponse, BlobRef)>,
@@ -267,6 +293,9 @@ pub struct AgentLoop {
     fences: HashMap<ConversationId, Fence>,
     /// Turns that recovery found open, resumed by the next `turn`.
     open: HashMap<ConversationId, Open>,
+    /// The tools as the model sees them, and each tool's index by name.
+    tool_list: String,
+    tool_index: HashMap<String, usize>,
 }
 
 impl Drop for AgentLoop {
@@ -278,14 +307,27 @@ impl Drop for AgentLoop {
 }
 
 impl AgentLoop {
+    /// Fails with [`Error::CostNotMetered`] for a finite cost budget.
     pub fn new(
         plugins: Plugins,
         log: Arc<dyn LogStore + Send + Sync>,
         blobs: Arc<dyn BlobStore + Send + Sync>,
         gateway: Arc<Gateway>,
         config: Config,
-    ) -> AgentLoop {
-        AgentLoop {
+    ) -> Result<AgentLoop, Error> {
+        if config.budget.cost_micro_usd != u64::MAX {
+            return Err(Error::CostNotMetered);
+        }
+        let mut tools = Vec::new();
+        let mut tool_index = HashMap::new();
+        for (i, t) in plugins.tools.iter().enumerate() {
+            let s = t.plugin.spec();
+            tools.push(
+                json!({"name": s.name, "description": s.description, "parameters": s.parameters}),
+            );
+            tool_index.entry(s.name.clone()).or_insert(i);
+        }
+        Ok(AgentLoop {
             plugins,
             log,
             blobs,
@@ -293,51 +335,66 @@ impl AgentLoop {
             config,
             fences: HashMap::new(),
             open: HashMap::new(),
-        }
+            tool_list: Value::from(tools).to_string(),
+            tool_index,
+        })
     }
 
     /// Runs one turn of `c`: the one recovery found open, or else a new one
     /// on the messages in `inbox`. Returns how it ended, or `None` if there
     /// was nothing to do. Takes the conversation's lease, and recovers it
     /// first, on first use.
+    ///
+    /// It blocks until the turn ends: the gateway's HTTP client is blocking
+    /// and an ask waits for your answer. From async code, call it on a
+    /// blocking thread (`tokio::task::spawn_blocking`), never in a task.
+    ///
+    /// On an error the lease is dropped, as in a crash, and the next call
+    /// recovers the conversation from its log.
     pub fn turn(&mut self, c: &ConversationId, inbox: &Inbox) -> Result<Option<EndReason>, Error> {
+        let result = self.turn_inner(c, inbox);
+        if result.is_err() {
+            self.release(c);
+        }
+        result
+    }
+
+    fn turn_inner(
+        &mut self,
+        c: &ConversationId,
+        inbox: &Inbox,
+    ) -> Result<Option<EndReason>, Error> {
         if !self.fences.contains_key(c) {
             self.recover(c)?;
         }
         let open = match self.open.remove(c) {
             Some(open) => open,
             None => {
-                // Wake: the queued messages open the turn.
-                let mut start = None;
-                for m in inbox.take(|i| matches!(i, Item::Message(_))) {
+                // Wake: the queued messages open the turn. A message not
+                // logged goes back to the inbox.
+                let messages = inbox.take(|i| matches!(i, Item::Message(_)));
+                let mut open = None;
+                for (k, m) in messages.iter().enumerate() {
                     let Item::Message(text) = m else {
                         unreachable!("only messages are taken")
                     };
-                    let message = self.blobs.put(text.as_bytes())?;
-                    let body = Body::InputUser(types::Input { message });
-                    let seq = self.append(c, None, By::Kernel, body)?.seq;
-                    start.get_or_insert(seq);
+                    match self.wake(c, text) {
+                        Ok(e) => {
+                            open.get_or_insert_with(|| Open::new(&e));
+                        }
+                        Err(e) => {
+                            inbox.put_back(messages[k..].to_vec());
+                            return Err(e);
+                        }
+                    }
                 }
-                let Some(start) = start else {
+                let Some(open) = open else {
                     return Ok(None);
                 };
-                Open {
-                    start,
-                    step: 0,
-                    used: NOTHING,
-                }
+                open
             }
         };
-        let reason = match self.steps(c, inbox, open) {
-            Ok(reason) => reason,
-            Err(e) => {
-                // Like a crash: the next turn recovers from the log.
-                if let Some(fence) = self.fences.remove(c) {
-                    let _ = self.log.release(c, fence);
-                }
-                return Err(e);
-            }
-        };
+        let reason = self.steps(c, inbox, open)?;
         let commit = self.config.commit.clone();
         self.append(
             c,
@@ -351,19 +408,47 @@ impl AgentLoop {
         Ok(Some(reason))
     }
 
+    fn wake(&self, c: &ConversationId, text: &str) -> Result<Event, Error> {
+        let message = self.blobs.put(text.as_bytes())?;
+        self.append(
+            c,
+            None,
+            By::Kernel,
+            Body::InputUser(types::Input { message }),
+        )
+    }
+
+    fn release(&mut self, c: &ConversationId) {
+        if let Some(fence) = self.fences.remove(c) {
+            let _ = self.log.release(c, fence);
+        }
+    }
+
     /// Rebuilds the state of `c` from its log after a crash: takes the
     /// lease, logs every call left without a final state as Cancelled
     /// (V4), and keeps the open turn, if any, for the next [`turn`] to
     /// resume at a new step. Returns whether a turn was open.
     ///
+    /// The resumed turn keeps what it spent: every model call that started,
+    /// even one a crash cut off, and the time since its first event.
+    ///
     /// [`turn`]: AgentLoop::turn
     pub fn recover(&mut self, c: &ConversationId) -> Result<bool, Error> {
+        let result = self.recover_inner(c);
+        if result.is_err() {
+            self.release(c);
+        }
+        result
+    }
+
+    fn recover_inner(&mut self, c: &ConversationId) -> Result<bool, Error> {
         if !self.fences.contains_key(c) {
             let fence = self.log.acquire(c)?;
             self.fences.insert(c.clone(), fence);
         }
         let mut open: Option<Open> = None;
         let mut unfinished: Vec<CallId> = Vec::new();
+        let mut model_calls: HashSet<CallId> = HashSet::new();
         let mut next = 1;
         loop {
             let events = self.log.read(c, next, 1024)?;
@@ -371,22 +456,26 @@ impl AgentLoop {
             next = last.seq + 1;
             for e in &events {
                 match (&e.body, &e.call, &mut open) {
-                    (Body::InputUser(_), _, None) => {
-                        open = Some(Open {
-                            start: e.seq,
-                            step: 0,
-                            used: NOTHING,
-                        })
-                    }
+                    (Body::InputUser(_), _, None) => open = Some(Open::new(e)),
                     (Body::TurnEnded(_), _, _) => open = None,
                     (Body::ConversationState(ConversationState::Running { step }), _, Some(o)) => {
                         o.step = *step
                     }
                     (Body::ModelResponse(r), _, Some(o)) => {
-                        o.used.model_calls += 1;
                         o.used.tokens += r.tokens.input + r.tokens.output;
                     }
-                    (Body::CallProposed(_), Some(call), _) => unfinished.push(call.clone()),
+                    // A model call is spent once it may run, as in `execute`.
+                    (Body::CallState(s), Some(call), Some(o))
+                        if s.state == CallState::Enforcing && model_calls.contains(call) =>
+                    {
+                        o.used.model_calls += 1
+                    }
+                    (Body::CallProposed(p), Some(call), _) => {
+                        if p.tool == MODEL_TOOL {
+                            model_calls.insert(call.clone());
+                        }
+                        unfinished.push(call.clone())
+                    }
                     (Body::CallResult(_), Some(call), _) => unfinished.retain(|u| u != call),
                     (Body::CallState(s), Some(call), _) if is_final(s.state) => {
                         unfinished.retain(|u| u != call)
@@ -426,7 +515,6 @@ impl AgentLoop {
             calls: HashMap::new(),
             checks: Checks::default(),
             open,
-            started: Instant::now(),
             stopped: false,
             reply: None,
         };
@@ -496,19 +584,10 @@ impl AgentLoop {
                 Err(_) => return Ok(None),
             }
         }
-        let tools: Vec<Value> = self
-            .plugins
-            .tools
-            .iter()
-            .map(|t| {
-                let s = t.plugin.spec();
-                json!({"name": s.name, "description": s.description, "parameters": s.parameters})
-            })
-            .collect();
         let req = ModelRequest {
             model: m.name.clone(),
             messages: json!([{"role": "user", "content": views.join("\n\n")}]).to_string(),
-            tools: Value::from(tools).to_string(),
+            tools: self.tool_list.clone(),
             max_tokens: m.max_tokens,
         };
         let Ok(Ok(http)) = adapter.plugin.encode(&req) else {
@@ -576,11 +655,9 @@ impl AgentLoop {
             };
             let id = CallId(format!("{}.{}.{}", run.open.start, run.open.step, k + 1));
             let target = self
-                .plugins
-                .tools
-                .iter()
-                .position(|t| t.plugin.spec().name == tool)
-                .map_or(Target::Unknown, Target::Tool);
+                .tool_index
+                .get(tool)
+                .map_or(Target::Unknown, |&i| Target::Tool(i));
             let claims = self.declare(c, &target, args);
             proposals.push(Proposal {
                 call: id.clone(),
@@ -619,8 +696,9 @@ impl AgentLoop {
                         (Body::CallResult(_), Some(Target::Model(_))) => self.adapter()?.by(),
                         _ => By::Kernel,
                     };
-                    let e = self.append(run.c, Some(call), by, body)?;
-                    run.checks.logged(&e)?;
+                    run.checks.may_log(&call, &body)?;
+                    let e = self.append(run.c, Some(call.clone()), by, body)?;
+                    run.checks.logged(&call, &e.body);
                     self.on(run, Input::Durable(e.seq))?
                 }
                 Action::CollectVotes(id) => {
@@ -646,11 +724,22 @@ impl AgentLoop {
     }
 
     /// Every policy's vote on a call, each one logged. The model call goes
-    /// to the host you configured, so only the kernel's base decides it.
+    /// to the host you configured, so only the kernel's base decides it. A
+    /// tool that is not loaded is denied by the kernel, so you are never
+    /// asked about it.
     fn votes(&self, run: &Run, id: &CallId) -> Result<Vec<Vote>, Error> {
         let call = &run.calls[id];
-        if matches!(call.target, Target::Model(_)) {
-            return Ok(Vec::new());
+        match call.target {
+            Target::Model(_) => return Ok(Vec::new()),
+            Target::Unknown => {
+                let vote = types::CallVote {
+                    vote: Vote::Deny,
+                    reason: Some(format!("no tool is named `{}`", call.tool)),
+                };
+                self.append(run.c, Some(id.clone()), By::Kernel, Body::CallVote(vote))?;
+                return Ok(vec![Vote::Deny]);
+            }
+            Target::Tool(_) => {}
         }
         let mut votes = Vec::new();
         for p in &self.plugins.policies {
@@ -683,25 +772,30 @@ impl AgentLoop {
                 self.on(run, Input::Stop)?
             }
             Some(Item::Answer(_, reply)) => {
-                let answer = match reply {
-                    Reply::Allow => Answer::Allow,
-                    Reply::Deny => Answer::Deny,
-                    Reply::Edit(args) => {
-                        let call = run.calls.get_mut(&id).expect("an asking call is known");
-                        let claims = self.declare(run.c, &call.target, &args);
-                        call.claims = claims.clone().unwrap_or_else(kernel::undeclared);
-                        call.args = args;
-                        let args = self.blobs.put(call.args.as_bytes())?;
-                        Answer::Edit { args, claims }
-                    }
-                };
-                match self.on(run, Input::Answered(id, answer)) {
-                    // Too late: the ask expires instead.
-                    Err(Error::Kernel(Rejected::NotAccepted { .. })) => {
-                        self.on(run, Input::Tick { now_ms: now_ms() })?
-                    }
-                    other => other?,
+                // The time first: an answer taken after the deadline is too
+                // late, and the ask expires instead (V2).
+                let mut out = self.on(run, Input::Tick { now_ms: now_ms() })?;
+                if matches!(lock(&run.turn).state(&id), Some(State::Asking { .. })) {
+                    let answer = match reply {
+                        Reply::Allow => Answer::Allow,
+                        Reply::Deny => Answer::Deny,
+                        // The request was encoded before the ask, so an
+                        // edit could not change what is sent: deny it.
+                        Reply::Edit(_) if matches!(run.calls[&id].target, Target::Model(_)) => {
+                            Answer::Deny
+                        }
+                        Reply::Edit(args) => {
+                            let call = run.calls.get_mut(&id).expect("an asking call is known");
+                            let claims = self.declare(run.c, &call.target, &args);
+                            call.claims = claims.clone().unwrap_or_else(kernel::undeclared);
+                            call.args = args;
+                            let args = self.blobs.put(call.args.as_bytes())?;
+                            Answer::Edit { args, claims }
+                        }
+                    };
+                    out.extend(self.on(run, Input::Answered(id, answer))?);
                 }
+                out
             }
             // No answer by the deadline: the ask expires (V2).
             _ => self.on(
@@ -783,10 +877,11 @@ impl AgentLoop {
             .ok_or_else(|| Error::NoAdapter(key.clone()))
     }
 
-    /// What is left of the turn's budget.
+    /// What is left of the turn's budget. Its time counts from its first
+    /// event, so a turn resumed after a crash keeps the time it spent.
     fn left(&self, run: &Run) -> Budget {
         let mut used = run.open.used;
-        used.wall_ms = u64::try_from(run.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        used.wall_ms = now_ms().saturating_sub(run.open.started_ms);
         self.config.budget.left(&used)
     }
 

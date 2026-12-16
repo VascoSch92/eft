@@ -8,7 +8,8 @@ use std::sync::Arc;
 use host::{Host, HttpResponse, Limits, ModelRequest};
 use log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
 use types::{
-    BlobRef, Body, By, CallId, Claims, ConversationId, ConversationState, Digest, Input, Risk, Vote,
+    BlobRef, Body, By, CallDeclared, CallId, CallProposed, CallResult, CallState, Claims,
+    ConversationId, ConversationState, Digest, Input, ModelResponse, Retention, Risk, Tokens, Vote,
 };
 
 fn wasm(name: &str) -> Vec<u8> {
@@ -158,6 +159,87 @@ fn context_basic_shows_the_text_of_the_payloads() {
         format!(r#"2 input.user {{"message":"{}"}}"#, &long[..4096])
     );
     assert_eq!(lines[2], r#"3 input.user {"message":null}"#);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn context_basic_leaves_out_the_model_calls_own_request_and_reply() {
+    let (d, store, host) = host();
+    let p = host.projection(&wasm("context_basic")).unwrap();
+    let blobs = LocalBlobStore::new(d.path());
+    let fence = store.acquire(&conv()).unwrap();
+    let request = blobs.put(b"AN EARLIER VIEW").unwrap();
+    let reply = blobs.put(b"THE REPLY").unwrap();
+    let args = blobs.put(b"ls").unwrap();
+    let claims = Claims {
+        reads: vec![],
+        writes: vec![],
+        risk: Risk::ReadOnly,
+    };
+    let model = Some(CallId("1.1.model".into()));
+    let tool = Some(CallId("1.1.1".into()));
+    let events = [
+        (
+            model.clone(),
+            Body::CallProposed(CallProposed {
+                tool: "model".into(),
+                args: request.clone(),
+            }),
+        ),
+        (
+            model.clone(),
+            Body::CallDeclared(CallDeclared {
+                tool: "model".into(),
+                claims: claims.clone(),
+                args: request,
+            }),
+        ),
+        (
+            model,
+            Body::CallResult(CallResult {
+                state: CallState::Done,
+                output: reply.clone(),
+                retention: Retention::Summarizable,
+            }),
+        ),
+        (
+            None,
+            Body::ModelResponse(ModelResponse {
+                model: "m".into(),
+                response: reply,
+                tokens: Tokens {
+                    input: 1,
+                    output: 1,
+                },
+            }),
+        ),
+        (
+            tool,
+            Body::CallProposed(CallProposed {
+                tool: "shell".into(),
+                args,
+            }),
+        ),
+    ];
+    for (call, body) in events {
+        let draft = EventDraft {
+            ts: "2026-12-03T10:15:02.123Z".into(),
+            call,
+            cand: None,
+            by: By::Kernel,
+            body,
+        };
+        store.append(&conv(), draft, fence).unwrap();
+    }
+    let view = p.view(&conv(), 5, 100_000).unwrap();
+    let lines: Vec<&str> = view.lines().skip(1).collect();
+    assert_eq!(
+        lines,
+        [
+            r#"4 model.response {"model":"m","response":"THE REPLY","tokens":{"in":1,"out":1}}"#,
+            r#"5 call.proposed call=1.1.1 {"args":"ls","tool":"shell"}"#,
+        ]
+    );
 }
 
 #[test]

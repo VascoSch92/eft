@@ -11,5 +11,5 @@ pub use call::State;
 pub use decide::{admits, counts_as, decide, meet};
 pub use schedule::{Schedule, conflict, schedule, undeclared, within};
 pub use turn::{
-    Action, Answer, Grant, Input, Limits, Proposal, Rejected, ToolOutput, Turn, rfc3339,
+    Action, Answer, Grant, Input, Limits, Proposal, Rejected, ToolOutput, Turn, epoch_ms, rfc3339,
 };

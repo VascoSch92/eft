@@ -2,12 +2,13 @@
 //!
 //! The kernel already orders its actions this way; these checks catch a
 //! loop that carries them out in the wrong order. A violation stops the
-//! turn before the effect.
+//! turn before the effect, or before the event that would break L2 is
+//! logged.
 
 use std::collections::HashSet;
 use std::fmt;
 
-use types::{Body, CallId, CallState, Event};
+use types::{Body, CallId, CallState};
 
 /// A loop invariant the loop was about to break.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,16 +42,9 @@ pub(crate) struct Checks {
 }
 
 impl Checks {
-    /// Called with each event once it is durable.
-    pub(crate) fn logged(&mut self, e: &Event) -> Result<(), Violation> {
-        let Some(call) = &e.call else {
-            return Ok(());
-        };
-        let ran = match &e.body {
-            Body::CallState(s) if s.state == CallState::Granted => {
-                self.granted.insert(call.clone());
-                return Ok(());
-            }
+    /// Called with each call event before it is appended.
+    pub(crate) fn may_log(&self, call: &CallId, body: &Body) -> Result<(), Violation> {
+        let ran = match body {
             Body::CallState(s) => s.state == CallState::Failed,
             Body::CallResult(_) => true,
             _ => false,
@@ -59,6 +53,13 @@ impl Checks {
             return Err(Violation::ResultBeforeRun(call.clone()));
         }
         Ok(())
+    }
+
+    /// Called with each call event once it is durable.
+    pub(crate) fn logged(&mut self, call: &CallId, body: &Body) {
+        if matches!(body, Body::CallState(s) if s.state == CallState::Granted) {
+            self.granted.insert(call.clone());
+        }
     }
 
     /// Called just before a call's effect.
@@ -78,57 +79,50 @@ impl Checks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use types::{BlobRef, By, CallResult, CallStateChange, ConversationId, Digest, Retention};
+    use types::{BlobRef, CallResult, CallStateChange, Digest, Retention};
 
     fn id() -> CallId {
         CallId("1.1.1".into())
     }
 
-    fn event(body: Body) -> Event {
-        Event {
-            v: 1,
-            seq: 1,
-            ts: "2026-12-03T10:15:02.123Z".into(),
-            conversation: ConversationId("c".into()),
-            call: Some(id()),
-            cand: None,
-            by: By::Kernel,
-            body,
-            prev: None,
-        }
-    }
-
-    fn state(state: CallState) -> Event {
-        event(Body::CallState(CallStateChange {
+    fn state(state: CallState) -> Body {
+        Body::CallState(CallStateChange {
             state,
             verdict: None,
             reason: None,
             deadline: None,
-        }))
+        })
     }
 
-    fn done() -> Event {
-        event(Body::CallResult(CallResult {
+    fn done() -> Body {
+        Body::CallResult(CallResult {
             state: CallState::Done,
             output: BlobRef {
                 blob: Digest(format!("sha256:{}", "0".repeat(64))),
                 size: 0,
             },
             retention: Retention::Ephemeral,
-        }))
+        })
+    }
+
+    /// Checks `body`, then logs it, as the loop does.
+    fn log(c: &mut Checks, body: Body) -> Result<(), Violation> {
+        c.may_log(&id(), &body)?;
+        c.logged(&id(), &body);
+        Ok(())
     }
 
     #[test]
     fn l1_an_effect_without_a_durable_grant_is_refused() {
         let mut c = Checks::default();
-        c.logged(&state(CallState::Deciding)).unwrap();
+        log(&mut c, state(CallState::Deciding)).unwrap();
         assert_eq!(c.may_run(&id()), Err(Violation::NotGranted(id())));
     }
 
     #[test]
     fn l1_a_grant_runs_its_call_once() {
         let mut c = Checks::default();
-        c.logged(&state(CallState::Granted)).unwrap();
+        log(&mut c, state(CallState::Granted)).unwrap();
         c.may_run(&id()).unwrap();
         c.ran(&id());
         assert_eq!(c.may_run(&id()), Err(Violation::NotGranted(id())));
@@ -137,23 +131,23 @@ mod tests {
     #[test]
     fn l2_a_result_before_the_effect_is_refused() {
         let mut c = Checks::default();
-        c.logged(&state(CallState::Granted)).unwrap();
-        assert_eq!(c.logged(&done()), Err(Violation::ResultBeforeRun(id())));
+        log(&mut c, state(CallState::Granted)).unwrap();
+        assert_eq!(log(&mut c, done()), Err(Violation::ResultBeforeRun(id())));
         c.may_run(&id()).unwrap();
         // Started but not returned yet.
         assert_eq!(
-            c.logged(&state(CallState::Failed)),
+            log(&mut c, state(CallState::Failed)),
             Err(Violation::ResultBeforeRun(id()))
         );
         c.ran(&id());
-        c.logged(&done()).unwrap();
+        log(&mut c, done()).unwrap();
     }
 
     #[test]
     fn a_call_that_never_ran_may_end_without_a_result() {
         let mut c = Checks::default();
         for s in [CallState::Refused, CallState::Cancelled] {
-            c.logged(&state(s)).unwrap();
+            log(&mut c, state(s)).unwrap();
         }
     }
 }

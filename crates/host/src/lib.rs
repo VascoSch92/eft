@@ -642,7 +642,7 @@ impl log_read::Host for Ctx {
         events
             .into_iter()
             .map(|e| {
-                let at_ms = epoch_ms(&e.ts)
+                let at_ms = kernel::epoch_ms(&e.ts)
                     .ok_or_else(|| wasmtime::format_err!("bad timestamp `{}`", e.ts))?;
                 let mut json = serde_json::to_value(&e)?;
                 Ok(wit::Event {
@@ -660,13 +660,18 @@ impl log_read::Host for Ctx {
     /// function of the log.
     fn blob(&mut self, digest: String, max_bytes: u32) -> wasmtime::Result<Option<String>> {
         self.reads()?;
-        let bytes = match self.blobs.get(&Digest(digest)) {
+        let bytes = match self.blobs.get_prefix(&Digest(digest), max_bytes as usize) {
             Ok(Content::Present(bytes)) => bytes,
             Ok(Content::Redacted { .. } | Content::Missing) => return Ok(None),
             Err(log::Error::InvalidDigest(_)) => return Ok(None),
             Err(e) => wasmtime::bail!("{e}"),
         };
-        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        // A character the cut split in two is left out, not shown as U+FFFD.
+        let bytes = match std::str::from_utf8(&bytes) {
+            Err(e) if e.error_len().is_none() => &bytes[..e.valid_up_to()],
+            _ => &bytes[..],
+        };
+        let mut text = String::from_utf8_lossy(bytes).into_owned();
         let mut end = text.len().min(max_bytes as usize);
         while !text.is_char_boundary(end) {
             end -= 1;
@@ -801,39 +806,9 @@ fn wit_error(e: GatewayError) -> wit_gateway::GatewayError {
     }
 }
 
-/// Milliseconds since 1970 of a log timestamp, `2026-12-03T10:15:02.123Z`.
-fn epoch_ms(ts: &str) -> Option<u64> {
-    let b = ts.as_bytes();
-    if !ts.is_ascii() || b.len() != 24 || &ts[4..5] != "-" || &ts[7..8] != "-" || &ts[10..11] != "T"
-    {
-        return None;
-    }
-    if &ts[13..14] != ":" || &ts[16..17] != ":" || &ts[19..20] != "." || &ts[23..] != "Z" {
-        return None;
-    }
-    let n = |r: std::ops::Range<usize>| -> Option<u64> {
-        let s = &ts[r];
-        s.bytes()
-            .all(|c| c.is_ascii_digit())
-            .then(|| s.parse().ok())?
-    };
-    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || y < 1970 {
-        return None;
-    }
-    // Howard Hinnant's days_from_civil.
-    let y = if m <= 2 { y - 1 } else { y };
-    let (era, yoe) = (y / 400, y % 400);
-    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let secs = n(11..13)? * 3_600 + n(14..16)? * 60 + n(17..19)?;
-    Some((days * 86_400 + secs) * 1_000 + n(20..23)?)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::epoch_ms;
+    use kernel::epoch_ms;
 
     #[test]
     fn epoch_ms_reads_known_instants() {

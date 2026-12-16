@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use eft_loop::{AgentLoop, Config, Inbox, Item, Model, Named, Plugins, Reply};
+use std::time::{Duration, Instant};
+
+use eft_loop::{AgentLoop, Config, Error, Inbox, Item, Model, Named, Plugins, Reply};
 use gateway::{Gateway, ModelKey, NoneBackend, Secret, Secrets};
 use host::{Host, Limits};
 use kernel::Budget;
@@ -64,12 +66,17 @@ struct Server {
 
 type Hook = Box<dyn FnMut(usize, &str) + Send>;
 
-fn serve(replies: Vec<String>, mut hook: Hook) -> Server {
+fn serve(replies: Vec<String>, hook: Hook) -> Server {
+    serve_with(replies.into_iter().map(|r| (200, r)).collect(), hook)
+}
+
+/// Like [`serve`], with each reply's HTTP status.
+fn serve_with(replies: Vec<(u16, String)>, mut hook: Hook) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let bodies = thread::spawn(move || {
         let mut bodies = Vec::new();
-        for (k, reply) in replies.iter().enumerate() {
+        for (k, (status, reply)) in replies.iter().enumerate() {
             let (mut stream, _) = listener.accept().unwrap();
             let mut head = Vec::new();
             let mut byte = [0u8; 1];
@@ -91,7 +98,7 @@ fn serve(replies: Vec<String>, mut hook: Hook) -> Server {
             assert!(head.contains("authorization: bearer test-key"), "{head}");
             hook(k, &body);
             let out = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
                 reply.len()
             );
             stream.write_all(out.as_bytes()).unwrap();
@@ -147,7 +154,10 @@ struct Setup {
     /// counts as deny (A2).
     policy_fuel: u64,
     ask_ms: u64,
+    base: Decision,
     model_calls: u64,
+    wall_ms: u64,
+    cost_micro_usd: u64,
 }
 
 impl Default for Setup {
@@ -155,12 +165,21 @@ impl Default for Setup {
         Setup {
             policy_fuel: 1_000_000_000,
             ask_ms: 10_000,
+            base: Decision::Allow,
             model_calls: 10,
+            wall_ms: u64::MAX,
+            cost_micro_usd: u64::MAX,
         }
     }
 }
 
-fn agent(root: &Path, port: u16, s: Setup) -> (AgentLoop, Arc<JsonlStore>, Arc<LocalBlobStore>) {
+type Agent = (AgentLoop, Arc<JsonlStore>, Arc<LocalBlobStore>);
+
+fn agent(root: &Path, port: u16, s: Setup) -> Agent {
+    try_agent(root, port, s).unwrap()
+}
+
+fn try_agent(root: &Path, port: u16, s: Setup) -> Result<Agent, Error> {
     let store = Arc::new(JsonlStore::new(root));
     let blobs = Arc::new(LocalBlobStore::new(root));
     let limits = Limits {
@@ -190,14 +209,14 @@ fn agent(root: &Path, port: u16, s: Setup) -> (AgentLoop, Arc<JsonlStore>, Arc<L
     let gateway = Arc::new(Gateway::new(Box::new(NoneBackend), Box::new(Vault)).unwrap());
     let config = Config {
         limits: kernel::Limits {
-            base: Decision::Allow,
+            base: s.base,
             ask_ms: s.ask_ms,
         },
         budget: Budget {
             tokens: u64::MAX,
-            cost_micro_usd: u64::MAX,
+            cost_micro_usd: s.cost_micro_usd,
             model_calls: s.model_calls,
-            wall_ms: u64::MAX,
+            wall_ms: s.wall_ms,
         },
         context_tokens: 32_000,
         model: Model {
@@ -213,8 +232,8 @@ fn agent(root: &Path, port: u16, s: Setup) -> (AgentLoop, Arc<JsonlStore>, Arc<L
         },
         commit: Commit("test".into()),
     };
-    let agent = AgentLoop::new(plugins, store.clone(), blobs.clone(), gateway, config);
-    (agent, store, blobs)
+    let agent = AgentLoop::new(plugins, store.clone(), blobs.clone(), gateway, config)?;
+    Ok((agent, store, blobs))
 }
 
 fn events(store: &dyn LogStore) -> Vec<Event> {
@@ -412,9 +431,12 @@ fn every_effect_follows_its_granted_event_and_every_call_ends_once() {
     assert_eq!(written, "hello from the model");
     assert!(granted_and_open(log_text, "1.1.3"));
 
-    // The second request shows the model your message and the outputs.
+    // The second request shows the model your message and the outputs,
+    // each with its call, but not the first request again.
     assert!(bodies[1].contains("Write a.txt, then show me the log."));
     assert!(bodies[1].contains("hello from the model"));
+    assert!(bodies[1].contains("call.result call=1.1.3 "));
+    assert_eq!(bodies[1].matches("You are eft").count(), 1, "{}", bodies[1]);
 }
 
 /// Copies a directory tree.
@@ -431,13 +453,10 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-#[test]
-#[ignore = "needs the components from plugins/build.sh"]
-fn recovery_cancels_what_a_crash_left_open_and_resumes_the_turn() {
-    let d = dirs();
+/// A store as a crash during the second model call of a turn leaves it:
+/// that call is Enforcing. Returns its root.
+fn crash_in_the_second_model_call(d: &Dirs) -> PathBuf {
     let a = d.work.join("a.txt");
-    // The store as a crash during the second model call leaves it: the
-    // model call is Enforcing.
     let crashed = d.root.with_file_name("crashed");
     let replies = vec![
         reply(
@@ -471,6 +490,15 @@ fn recovery_cancels_what_a_crash_left_open_and_resumes_the_turn() {
         &id("1.2.model"),
         CallState::Enforcing
     ));
+    crashed
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn recovery_cancels_what_a_crash_left_open_and_resumes_the_turn() {
+    let d = dirs();
+    let crashed = crash_in_the_second_model_call(&d);
+    let at_crash = events(&JsonlStore::new(&crashed));
 
     let server = serve(
         vec![reply("done after the crash", &[])],
@@ -693,4 +721,341 @@ fn a_zero_budget_ends_the_turn_before_any_model_call() {
     let log = events(&*store);
     assert!(!log.iter().any(|e| matches!(e.body, Body::CallProposed(_))));
     assert_eq!(ended(&log), [EndReason::BudgetExhausted]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_resumed_turn_keeps_the_model_calls_and_time_it_spent() {
+    // Two model calls started before the crash, the second cut off: a
+    // budget of two is spent, and no request is sent.
+    let d = dirs();
+    let crashed = crash_in_the_second_model_call(&d);
+    let server = serve(vec![], Box::new(|_, _| {}));
+    let setup = Setup {
+        model_calls: 2,
+        ..Setup::default()
+    };
+    let (mut spent, store, _) = agent(&crashed, server.port, setup);
+    assert_eq!(
+        spent.turn(&conv(), &Inbox::default()).unwrap(),
+        Some(EndReason::BudgetExhausted)
+    );
+    assert!(server.bodies.join().unwrap().is_empty());
+    let log = events(&*store);
+    assert!(!log.iter().any(|e| e.call == Some(id("1.3.model"))));
+    final_states(&log);
+
+    // The time counts from the turn's first event, not from the restart.
+    let d = dirs();
+    let crashed = crash_in_the_second_model_call(&d);
+    thread::sleep(Duration::from_millis(50));
+    let server = serve(vec![], Box::new(|_, _| {}));
+    let setup = Setup {
+        wall_ms: 50,
+        ..Setup::default()
+    };
+    let (mut late, _, _) = agent(&crashed, server.port, setup);
+    assert_eq!(
+        late.turn(&conv(), &Inbox::default()).unwrap(),
+        Some(EndReason::BudgetExhausted)
+    );
+    assert!(server.bodies.join().unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_finite_cost_budget_is_refused() {
+    let d = dirs();
+    let setup = Setup {
+        cost_micro_usd: 1_000,
+        ..Setup::default()
+    };
+    assert!(matches!(
+        try_agent(&d.root, 1, setup),
+        Err(Error::CostNotMetered)
+    ));
+}
+
+/// A reply that writes `content` to `path`.
+fn write_reply(path: &Path, content: &str) -> String {
+    reply(
+        "",
+        &[(
+            "fs",
+            json!({"op": "write_file", "path": path.to_str().unwrap(), "content": content}),
+        )],
+    )
+}
+
+/// The verdict and reason logged when a call was refused.
+fn refused(log: &[Event], call: &str) -> (Option<Decision>, Option<String>) {
+    let e = &log[position(log, |e| is_state(e, &id(call), CallState::Refused))];
+    let Body::CallState(s) = &e.body else {
+        unreachable!()
+    };
+    (s.verdict, s.reason.clone())
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_call_you_deny_never_runs() {
+    let d = dirs();
+    let path = d.work.join("e.txt");
+    let server = serve(
+        vec![write_reply(&path, "x"), reply("ok", &[])],
+        Box::new(|_, _| {}),
+    );
+    let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
+    let inbox = Inbox::default();
+    inbox.send(Item::Message("Write e.txt.".into()));
+    inbox.send(Item::Answer(id("1.1.1"), Reply::Deny));
+    assert_eq!(
+        agent.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::Completed)
+    );
+    server.bodies.join().unwrap();
+    assert!(!path.exists());
+    let log = events(&*store);
+    assert_eq!(refused(&log, "1.1.1"), (None, Some("denied by you".into())));
+    assert_eq!(final_states(&log)[&id("1.1.1")], CallState::Refused);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn an_edited_call_runs_with_your_args_and_their_claims() {
+    let d = dirs();
+    let (asked, edited) = (d.work.join("f.txt"), d.work.join("g.txt"));
+    let server = serve(
+        vec![write_reply(&asked, "x"), reply("ok", &[])],
+        Box::new(|_, _| {}),
+    );
+    let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
+    let inbox = Inbox::default();
+    inbox.send(Item::Message("Write f.txt.".into()));
+    let args = json!({"op": "write_file", "path": edited.to_str().unwrap(), "content": "yours"});
+    inbox.send(Item::Answer(id("1.1.1"), Reply::Edit(args.to_string())));
+    // The edit is decided again, and asks again.
+    inbox.send(Item::Answer(id("1.1.1"), Reply::Allow));
+    assert_eq!(
+        agent.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::Completed)
+    );
+    server.bodies.join().unwrap();
+    assert!(!asked.exists());
+    assert_eq!(fs::read_to_string(&edited).unwrap(), "yours");
+    let log = events(&*store);
+    let declared: Vec<&types::Claims> = log
+        .iter()
+        .filter_map(|e| match &e.body {
+            Body::CallDeclared(d) if e.call == Some(id("1.1.1")) => Some(&d.claims),
+            _ => None,
+        })
+        .collect();
+    let file = |p: &Path| format!("file:{}", p.to_str().unwrap());
+    assert_eq!(declared.len(), 2);
+    assert_eq!(declared[0].writes, [file(&asked)]);
+    assert_eq!(declared[1].writes, [file(&edited)]);
+    assert_eq!(final_states(&log)[&id("1.1.1")], CallState::Done);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn an_edit_of_the_model_call_is_a_deny() {
+    let d = dirs();
+    let server = serve(vec![], Box::new(|_, _| {}));
+    let setup = Setup {
+        base: Decision::Ask,
+        ..Setup::default()
+    };
+    let (mut agent, store, _) = agent(&d.root, server.port, setup);
+    let inbox = Inbox::default();
+    inbox.send(Item::Message("Anything.".into()));
+    inbox.send(Item::Answer(id("1.1.model"), Reply::Edit("{}".into())));
+    assert_eq!(
+        agent.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::Failed)
+    );
+    assert!(server.bodies.join().unwrap().is_empty());
+    let log = events(&*store);
+    assert_eq!(
+        refused(&log, "1.1.model"),
+        (None, Some("denied by you".into()))
+    );
+    final_states(&log);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_command_runs_once() {
+    let d = dirs();
+    let n = d.work.join("n.txt");
+    let call = (
+        "shell",
+        json!({"command": "echo x >> n.txt", "cwd": d.work.to_str().unwrap()}),
+    );
+    let server = serve(
+        vec![reply("", &[call]), reply("ok", &[])],
+        Box::new(|_, _| {}),
+    );
+    let (mut agent, _, _) = agent(&d.root, server.port, Setup::default());
+    let inbox = Inbox::default();
+    inbox.send(Item::Message("Append x.".into()));
+    inbox.send(Item::Answer(id("1.1.1"), Reply::Allow));
+    assert_eq!(
+        agent.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::Completed)
+    );
+    server.bodies.join().unwrap();
+    assert_eq!(fs::read_to_string(&n).unwrap(), "x\n");
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_tool_that_is_not_loaded_is_denied_without_asking() {
+    let d = dirs();
+    let server = serve(
+        vec![reply("", &[("nope", json!({}))]), reply("ok", &[])],
+        Box::new(|_, _| {}),
+    );
+    let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
+    let inbox = Inbox::default();
+    inbox.send(Item::Message("Use nope.".into()));
+    assert_eq!(
+        agent.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::Completed)
+    );
+    server.bodies.join().unwrap();
+    let log = events(&*store);
+    let votes: Vec<(&types::By, Vote)> = log
+        .iter()
+        .filter_map(|e| match &e.body {
+            Body::CallVote(v) if e.call == Some(id("1.1.1")) => Some((&e.by, v.vote)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(votes, [(&types::By::Kernel, Vote::Deny)]);
+    assert_eq!(refused(&log, "1.1.1").0, Some(Decision::Deny));
+    assert!(!log.iter().any(|e| matches!(
+        e.body,
+        Body::ConversationState(ConversationState::AwaitingAnswer)
+    )));
+    final_states(&log);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_stop_ends_the_turn_at_the_next_step_boundary() {
+    let d = dirs();
+    let inbox = Inbox::default();
+    let sender = inbox.clone();
+    // The step's calls end without asking, then the stop is taken before
+    // the next model call.
+    let server = serve(
+        vec![reply("", &[("nope", json!({}))])],
+        Box::new(move |_, _| sender.send(Item::Stop)),
+    );
+    let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
+    inbox.send(Item::Message("Go.".into()));
+    assert_eq!(
+        agent.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::StoppedByYou)
+    );
+    assert_eq!(server.bodies.join().unwrap().len(), 1);
+    let log = events(&*store);
+    assert!(!log.iter().any(|e| e.call == Some(id("1.2.model"))));
+    assert_eq!(ended(&log), [EndReason::StoppedByYou]);
+    final_states(&log);
+}
+
+/// Sends `item` once the log shows the conversation waiting for you.
+fn send_when_asked(root: &Path, inbox: &Inbox, item: Item) -> JoinHandle<()> {
+    let (root, inbox) = (root.to_path_buf(), inbox.clone());
+    thread::spawn(move || {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(20) {
+            let asked = snapshot(&root).iter().any(|e| {
+                matches!(
+                    e.body,
+                    Body::ConversationState(ConversationState::AwaitingAnswer)
+                )
+            });
+            if asked {
+                inbox.send(item);
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("never asked");
+    })
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn an_answer_sent_while_the_ask_waits_is_taken() {
+    let d = dirs();
+    let path = d.work.join("h.txt");
+    let server = serve(
+        vec![write_reply(&path, "x"), reply("ok", &[])],
+        Box::new(|_, _| {}),
+    );
+    let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
+    let inbox = Inbox::default();
+    inbox.send(Item::Message("Write h.txt.".into()));
+    let sender = send_when_asked(&d.root, &inbox, Item::Answer(id("1.1.1"), Reply::Allow));
+    assert_eq!(
+        agent.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::Completed)
+    );
+    sender.join().unwrap();
+    server.bodies.join().unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "x");
+    assert_eq!(
+        final_states(&events(&*store))[&id("1.1.1")],
+        CallState::Done
+    );
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_stop_during_an_ask_cancels_the_call() {
+    let d = dirs();
+    let path = d.work.join("i.txt");
+    let server = serve(vec![write_reply(&path, "x")], Box::new(|_, _| {}));
+    let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
+    let inbox = Inbox::default();
+    inbox.send(Item::Message("Write i.txt.".into()));
+    let sender = send_when_asked(&d.root, &inbox, Item::Stop);
+    assert_eq!(
+        agent.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::StoppedByYou)
+    );
+    sender.join().unwrap();
+    assert_eq!(server.bodies.join().unwrap().len(), 1);
+    assert!(!path.exists());
+    let log = events(&*store);
+    assert_eq!(final_states(&log)[&id("1.1.1")], CallState::Cancelled);
+    assert_eq!(ended(&log), [EndReason::StoppedByYou]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_model_error_or_a_malformed_reply_fails_the_turn() {
+    let bad_call = json!({"choices": [{"message": {"content": "", "tool_calls": [{"function": {"name": 5}}]}}],
+                          "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+    .to_string();
+    for reply in [(429, "{}".to_string()), (200, bad_call)] {
+        let d = dirs();
+        let server = serve_with(vec![reply], Box::new(|_, _| {}));
+        let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
+        let inbox = Inbox::default();
+        inbox.send(Item::Message("Anything.".into()));
+        assert_eq!(
+            agent.turn(&conv(), &inbox).unwrap(),
+            Some(EndReason::Failed)
+        );
+        server.bodies.join().unwrap();
+        let log = events(&*store);
+        assert_eq!(final_states(&log)[&id("1.1.model")], CallState::Failed);
+        assert_eq!(ended(&log), [EndReason::Failed]);
+    }
 }
