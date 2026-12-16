@@ -712,17 +712,14 @@ impl AgentLoop {
             max_tokens: m.max_tokens,
         };
         let name = &adapter.name;
-        let http = match adapter.plugin.encode(&req) {
-            Ok(Ok(http)) => http,
+        let mut http: HttpRequest = match adapter.plugin.encode(&req) {
+            Ok(Ok(http)) => http.into(),
             Ok(Err(e)) => return Ok(Err(format!("the model adapter `{name}` failed: {e}"))),
             Err(crash) => return Ok(Err(format!("the model adapter `{name}` crashed: {crash}"))),
         };
-        let http = HttpRequest {
-            method: http.method,
-            url: m.url.clone().unwrap_or(http.url),
-            headers: http.headers,
-            body: http.body,
-        };
+        if let Some(url) = &m.url {
+            http.url.clone_from(url);
+        }
         Ok(Ok((req, http)))
     }
 
@@ -981,12 +978,7 @@ impl AgentLoop {
                     Ok(resp) => resp,
                     Err(e) => return Ok(Err(e.to_string())),
                 };
-                let resp = host::HttpResponse {
-                    status: resp.status,
-                    headers: resp.headers,
-                    body: resp.body,
-                };
-                let reply = match self.adapter().plugin.decode(&resp) {
+                let reply = match self.adapter().plugin.decode(&resp.into()) {
                     Ok(Ok(reply)) => reply,
                     Ok(Err(e)) => return Ok(Err(e)),
                     Err(crash) => return Ok(Err(format!("the model adapter crashed: {crash}"))),
