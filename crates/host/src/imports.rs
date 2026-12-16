@@ -10,7 +10,7 @@ use wasmtime::component::{Resource, ResourceTable};
 
 use crate::bindings::tool::harness::api::gateway as wit_gateway;
 use crate::bindings::tool::harness::api::{log_read, plugin_types, types as wit, wire_types};
-use crate::{Clock, Grant, HttpRequest, HttpResponse, Memory, ModelRequest, ModelResponse};
+use crate::{Clock, Grant, HttpRequest, HttpResponse, Memory};
 
 /// The state of one call: what its `log-read` import may see, for `invoke`
 /// where its `gateway` import goes, and what it has used.
@@ -221,16 +221,6 @@ impl wit_gateway::Host for Ctx {
                 body: r.body,
             })
             .map_err(wit_error))
-    }
-
-    /// Refused: a tool has no model adapter or budget to call a model with.
-    fn model(
-        &mut self,
-        _g: Resource<Grant>,
-        _req: ModelRequest,
-    ) -> wasmtime::Result<Result<ModelResponse, wit_gateway::GatewayError>> {
-        let why = "a tool can't call a model yet".into();
-        Ok(Err(wit_gateway::GatewayError::NotGranted(why)))
     }
 }
 

@@ -38,7 +38,7 @@ interface wire-types {
 /// against the call's claims: this is where wrong declarations get caught (ENFORCE).
 interface gateway {
   use types.{grant};
-  use wire-types.{http-request, http-response, model-request, model-response};
+  use wire-types.{http-request, http-response};
 
   variant gateway-error {
     /// The path, host or command is outside the grant's claims.
@@ -62,8 +62,6 @@ interface gateway {
   /// resolves them inside the sandbox, so a value never reaches the plugin or the log.
   exec: func(g: borrow<grant>, argv: list<string>, cwd: string, stdin: list<u8>, secrets: list<tuple<string, string>>) -> result<exec-report, gateway-error>;
   fetch: func(g: borrow<grant>, req: http-request) -> result<http-response, gateway-error>;
-  /// Model calls are metered against the conversation budget (C3, L4).
-  model: func(g: borrow<grant>, req: model-request) -> result<model-response, gateway-error>;
 }
 
 /// Types used by the plugin worlds below.
@@ -89,10 +87,17 @@ interface plugin-types {
     summary: string,
   }
 
+  enum call-status {
+    done,
+    refused,
+    failed,
+    cancelled,
+  }
+
   record call-result {
     call: string,
-    /// done | refused | failed | cancelled, with the content the model sees.
-    status: string,
+    status: call-status,
+    /// The content the model sees.
     content: string,
   }
 
