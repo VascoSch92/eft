@@ -9,6 +9,7 @@
 //! ```
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -140,8 +141,9 @@ impl JsonlStore {
         &self.root
     }
 
-    /// The stored lines with `seq >= start`, at most `limit`, byte for
-    /// byte without their newline.
+    /// The stored lines from the first with `seq >= start` on, at most
+    /// `limit`, byte for byte without their newline. Only the lines up to
+    /// that first one are parsed.
     pub fn read_raw(
         &self,
         conversation: &ConversationId,
@@ -156,8 +158,8 @@ impl JsonlStore {
         Ok(out)
     }
 
-    /// Calls `f` on each complete line with `seq >= start`, at most `limit`
-    /// of them, with the segment it is in.
+    /// Calls `f` on each complete line from the first with `seq >= start`
+    /// on, at most `limit` of them, with the segment it is in.
     fn scan(
         &self,
         conversation: &ConversationId,
@@ -167,45 +169,33 @@ impl JsonlStore {
     ) -> Result<()> {
         let log_dir = self.conversation_dir(conversation)?.join("log");
         let start = start.max(1);
-        let limit = limit as usize;
         let segments = segments(&log_dir)?;
         // Reading past the end is what a tail does all the time: answer it
-        // from the last line instead of scanning the segment.
-        if limit == 0 || last_seq(&segments)?.is_none_or(|last| start > last) {
+        // from the last line instead of scanning the segment. If the last
+        // line can't be read, the lines before it still can: scan.
+        let past_end =
+            matches!(last_seq(&segments), Ok(last) if last.is_none_or(|last| start > last));
+        if limit == 0 || past_end {
             return Ok(());
         }
-        let from = segments
-            .partition_point(|(first, _)| *first <= start)
-            .saturating_sub(1);
         let mut n = 0;
-        let mut buf = Vec::new();
-        for (i, (first, path)) in segments.iter().enumerate().skip(from) {
-            if n >= limit {
-                break;
-            }
-            let mut file = File::open(path)?;
-            let offset = if i == from && start > *first {
-                index_lookup(&log_dir, *first, start, &mut file).unwrap_or(0)
-            } else {
-                0
-            };
-            file.seek(SeekFrom::Start(offset))?;
-            let mut reader = BufReader::new(file);
-            while n < limit && read_line(&mut reader, &mut buf)? == Line::Complete {
-                let link: Link = serde_json::from_slice(&buf).map_err(|e| corrupt(path, e))?;
-                if link.seq < start {
-                    continue;
-                }
-                f(&buf, path)?;
-                n += 1;
-            }
-        }
-        Ok(())
+        walk(&log_dir, &segments, start, |line, path| {
+            f(line, path)?;
+            n += 1;
+            Ok(n < limit)
+        })
     }
 
     /// Whether the store has a directory for this conversation, even an empty one.
     pub fn exists(&self, conversation: &ConversationId) -> Result<bool> {
         Ok(self.conversation_dir(conversation)?.is_dir())
+    }
+
+    /// The seq the head file names, or 0 if it can't be read. An append
+    /// writes the head file only once its line is durable, so a reader that
+    /// stops there never sees a line that a failed append takes back.
+    pub fn anchored(&self, conversation: &ConversationId) -> Result<Seq> {
+        Ok(read_head(&self.conversation_dir(conversation)?).map_or(0, |h| h.seq))
     }
 
     /// Re-hash the chain and check every seq, from the first line to the head file.
@@ -448,17 +438,12 @@ impl LogStore for JsonlStore {
     }
 
     fn release(&self, conversation: &ConversationId, fence: Fence) -> Result<()> {
-        let slot = {
-            let mut slots = self.slots();
-            match slots.get(conversation) {
-                Some(s) if s.fence == fence => slots.remove(conversation),
-                _ => return Err(Error::StaleFence),
-            }
+        let slot = match self.slots().entry(conversation.clone()) {
+            Entry::Occupied(e) if e.get().fence == fence => e.remove(),
+            _ => return Err(Error::StaleFence),
         };
-        if let Some(slot) = slot {
-            // Waits for an append in progress, then stops the ones queued behind it.
-            lock(&slot.writer).live = false;
-        }
+        // Waits for an append in progress, then stops the ones queued behind it.
+        lock(&slot.writer).live = false;
         Ok(())
     }
 
@@ -501,19 +486,7 @@ impl LogStore for JsonlStore {
 /// file, and open the last segment for appending.
 fn recover(lease: File, dir: PathBuf, log_dir: &Path) -> Result<Writer> {
     let mut segments = segments(log_dir)?;
-    for pair in segments.windows(2) {
-        let (first, next) = (pair[0].0, pair[1].0);
-        if next <= first {
-            return Err(Error::Corrupt(format!("segment {next} after {first}")));
-        }
-        let index = index_path(log_dir, first);
-        let ok = fs::metadata(&index).is_ok_and(|m| m.len() == (next - first) * 8);
-        if !ok {
-            let scan = scan(&pair[0].1, first)?;
-            write_index(&index, &scan.offsets)?;
-        }
-    }
-
+    rebuild_indexes(log_dir, &segments)?;
     let (first, path, scan) = loop {
         let Some((first, path)) = segments.pop() else {
             let path = segment_path(log_dir, 1);
@@ -521,7 +494,7 @@ fn recover(lease: File, dir: PathBuf, log_dir: &Path) -> Result<Writer> {
             sync_dir(log_dir)?;
             break (1, path, Scan::default());
         };
-        let scan = scan(&path, first)?;
+        let scan = scan_segment(&path, first)?;
         if scan.valid_len < fs::metadata(&path)?.len() {
             let file = OpenOptions::new().write(true).open(&path)?;
             file.set_len(scan.valid_len)?;
@@ -559,6 +532,19 @@ fn recover(lease: File, dir: PathBuf, log_dir: &Path) -> Result<Writer> {
         last_seq,
         last_hash: scan.last_hash,
     })
+}
+
+/// Rebuild the `.idx` of each segment but the last whose length doesn't
+/// match its number of lines. `recover` rewrites the last one's anyway.
+fn rebuild_indexes(log_dir: &Path, segments: &[(Seq, PathBuf)]) -> Result<()> {
+    for pair in segments.windows(2) {
+        let ((first, path), (next, _)) = (&pair[0], &pair[1]);
+        let index = index_path(log_dir, *first);
+        if !fs::metadata(&index).is_ok_and(|m| m.len() == (next - first) * 8) {
+            write_index(&index, &scan_segment(path, *first)?.offsets)?;
+        }
+    }
+    Ok(())
 }
 
 /// Refuse to recover a log that `verify` would call broken through its head
@@ -606,26 +592,54 @@ fn last_seq(segments: &[(Seq, PathBuf)]) -> Result<Option<Seq>> {
 
 /// The raw bytes of the line with `seq`, without its newline.
 fn line_at(log_dir: &Path, seq: Seq) -> Result<Option<Vec<u8>>> {
-    let segments = segments(log_dir)?;
-    let i = segments.partition_point(|(first, _)| *first <= seq);
-    let Some((first, path)) = i.checked_sub(1).map(|i| &segments[i]) else {
-        return Ok(None);
-    };
-    let mut file = File::open(path)?;
-    let offset = index_lookup(log_dir, *first, seq, &mut file).unwrap_or(0);
-    file.seek(SeekFrom::Start(offset))?;
-    let mut reader = BufReader::new(file);
+    let mut out = None;
+    walk(log_dir, &segments(log_dir)?, seq, |line, path| {
+        let link: Link = serde_json::from_slice(line).map_err(|e| corrupt(path, e))?;
+        out = (link.seq == seq).then(|| line.to_vec());
+        Ok(false)
+    })?;
+    Ok(out)
+}
+
+/// Calls `f` on each complete line from the first with `seq >= start` to
+/// the end of the log, with the segment it is in, until `f` returns false.
+/// Only the lines up to that first one are parsed, and the `.idx` usually
+/// finds it without reading the ones before it.
+fn walk(
+    log_dir: &Path,
+    segments: &[(Seq, PathBuf)],
+    start: Seq,
+    mut f: impl FnMut(&[u8], &Path) -> Result<bool>,
+) -> Result<()> {
+    let from = segments
+        .partition_point(|(first, _)| *first <= start)
+        .saturating_sub(1);
+    let mut found = false;
     let mut buf = Vec::new();
-    while read_line(&mut reader, &mut buf)? == Line::Complete {
-        let link: Link = serde_json::from_slice(&buf).map_err(|e| corrupt(path, e))?;
-        if link.seq == seq {
-            return Ok(Some(buf));
-        }
-        if link.seq > seq {
-            break;
+    for (first, path) in &segments[from..] {
+        let mut reader = BufReader::new(File::open(path)?);
+        let mut line = if !found
+            && start > *first
+            && index_lookup(log_dir, *first, start, &mut reader, &mut buf).is_some()
+        {
+            found = true;
+            Line::Complete
+        } else {
+            reader.rewind()?;
+            read_line(&mut reader, &mut buf)?
+        };
+        while line == Line::Complete {
+            if !found {
+                let link: Link = serde_json::from_slice(&buf).map_err(|e| corrupt(path, e))?;
+                found = link.seq >= start;
+            }
+            if found && !f(&buf, path)? {
+                return Ok(());
+            }
+            line = read_line(&mut reader, &mut buf)?;
         }
     }
-    Ok(None)
+    Ok(())
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -642,7 +656,7 @@ struct Scan {
 }
 
 /// Read a segment's complete lines and check that they are numbered from `first`.
-fn scan(path: &Path, first: Seq) -> Result<Scan> {
+fn scan_segment(path: &Path, first: Seq) -> Result<Scan> {
     let mut reader = BufReader::new(File::open(path)?);
     let mut buf = Vec::new();
     let mut scan = Scan::default();
@@ -713,22 +727,28 @@ fn last_line(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-/// The byte offset of `seq` in the segment starting at `first`, if its
-/// `.idx` has it and the line there really is `seq`. Any doubt gives `None`.
-fn index_lookup(log_dir: &Path, first: Seq, seq: Seq, segment: &mut File) -> Option<u64> {
+/// Read the line with `seq` into `buf`, from the offset that the `.idx` of
+/// the segment starting at `first` gives, if the line there really is
+/// `seq`. Any doubt gives `None`.
+fn index_lookup(
+    log_dir: &Path,
+    first: Seq,
+    seq: Seq,
+    segment: &mut BufReader<File>,
+    buf: &mut Vec<u8>,
+) -> Option<()> {
     let mut index = File::open(index_path(log_dir, first)).ok()?;
     index.seek(SeekFrom::Start((seq - first) * 8)).ok()?;
     let mut bytes = [0; 8];
     index.read_exact(&mut bytes).ok()?;
-    let offset = u64::from_le_bytes(bytes);
-    segment.seek(SeekFrom::Start(offset)).ok()?;
-    let mut buf = Vec::new();
-    let mut reader = BufReader::new(&mut *segment);
-    if read_line(&mut reader, &mut buf).ok()? != Line::Complete {
+    segment
+        .seek(SeekFrom::Start(u64::from_le_bytes(bytes)))
+        .ok()?;
+    if read_line(segment, buf).ok()? != Line::Complete {
         return None;
     }
-    let link: Link = serde_json::from_slice(&buf).ok()?;
-    (link.seq == seq).then_some(offset)
+    let link: Link = serde_json::from_slice(buf).ok()?;
+    (link.seq == seq).then_some(())
 }
 
 fn write_index(path: &Path, offsets: &[u64]) -> io::Result<()> {
@@ -829,11 +849,15 @@ mod tests {
             store.append(&conv, ev(step), fence).unwrap();
         }
         let log_dir = dir.path().join("conversations/c/log");
-        let mut segment = File::open(segment_path(&log_dir, 1)).unwrap();
+        let mut segment = BufReader::new(File::open(segment_path(&log_dir, 1)).unwrap());
         let text = fs::read_to_string(segment_path(&log_dir, 1)).unwrap();
-        let offset = text.match_indices('\n').nth(2).unwrap().0 as u64 + 1;
-        assert_eq!(index_lookup(&log_dir, 1, 4, &mut segment), Some(offset));
-        assert_eq!(index_lookup(&log_dir, 1, 6, &mut segment), None);
+        let mut buf = Vec::new();
+        assert_eq!(
+            index_lookup(&log_dir, 1, 4, &mut segment, &mut buf),
+            Some(())
+        );
+        assert_eq!(buf, text.lines().nth(3).unwrap().as_bytes());
+        assert_eq!(index_lookup(&log_dir, 1, 6, &mut segment, &mut buf), None);
     }
 
     #[test]

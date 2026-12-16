@@ -195,6 +195,22 @@ fn show_filters_by_kind() {
 }
 
 #[test]
+fn show_warns_about_a_kind_it_does_not_know() {
+    let (dir, _store, _) = build();
+    let out = run(
+        dir.path(),
+        &["log", "show", CONV, "--kind", "input.user,inptu.user"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout(&out).len(), 2);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        err,
+        "eft: `inptu.user` is not a kind this version of eft knows\n"
+    );
+}
+
+#[test]
 fn show_json_prints_the_events_as_stored() {
     let (dir, _store, _) = build();
     let out = run(dir.path(), &["log", "show", CONV, "--json"]);
@@ -451,6 +467,55 @@ fn tail_prints_the_log_then_follows_it() {
 }
 
 #[test]
+fn tail_waits_for_the_head_file_to_name_a_line() {
+    let (dir, _store, _) = build();
+    // Line 8 is in the file, but its append has not acknowledged it yet:
+    // a failed fsync could still take it back.
+    let path = segment(dir.path());
+    let text = fs::read_to_string(&path).unwrap();
+    let mut event: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    event["seq"] = 8.into();
+    event["prev"] = line_digest(text.lines().last().unwrap().as_bytes())
+        .0
+        .into();
+    let line = event.to_string();
+    fs::write(&path, format!("{text}{line}\n")).unwrap();
+
+    let mut child = eft(dir.path(), &["log", "tail", CONV])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = BufReader::new(child.stdout.take().unwrap());
+    thread::spawn(move || {
+        for line in reader.lines() {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let seq = |line: String| line.split_whitespace().next().unwrap().to_owned();
+    for want in 1..=7 {
+        let line = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(seq(line), want.to_string());
+    }
+    let early = rx.recv_timeout(Duration::from_secs(1));
+    assert!(
+        early.is_err(),
+        "tail printed an unacknowledged line: {early:?}"
+    );
+
+    // The append succeeds: it writes the head file.
+    let head = serde_json::json!({"seq": 8, "hash": line_digest(line.as_bytes()).0});
+    let head_path = dir.path().join("conversations").join(CONV).join("head");
+    fs::write(head_path, format!("{head}\n")).unwrap();
+    let line = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(seq(line), "8");
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
 fn help_and_version() {
     let dir = TempDir::new().unwrap();
     let out = run(dir.path(), &["--version"]);
@@ -598,6 +663,32 @@ fn show_prints_the_lines_before_one_it_cannot_read_and_names_its_seq() {
     assert_eq!(seqs, ["1", "2"]);
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.contains("seq 3 can't be read"), "{err}");
+}
+
+#[test]
+fn show_prints_the_lines_before_a_bad_last_line() {
+    let (dir, store, _) = build();
+    drop(store);
+    let path = segment(dir.path());
+    let text = fs::read_to_string(&path).unwrap();
+    let last = text.lines().last().unwrap();
+    fs::write(&path, text.replacen(last, "not json", 1)).unwrap();
+
+    let out = run(dir.path(), &["log", "show", CONV]);
+    assert_eq!(out.status.code(), Some(1));
+    let seqs: Vec<String> = stdout(&out)
+        .iter()
+        .map(|l| l.split_whitespace().next().unwrap().to_owned())
+        .collect();
+    assert_eq!(seqs, ["1", "2", "3", "4", "5", "6"]);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("seq 7 can't be read"), "{err}");
+
+    let out = run(dir.path(), &["log", "verify", CONV, "--json"]);
+    assert_eq!(out.status.code(), Some(4));
+    let verdict = &json_lines(&out)[0];
+    assert_eq!(verdict["seq"], 7);
+    assert_eq!(verdict["problem"], "unreadable");
 }
 
 #[test]
