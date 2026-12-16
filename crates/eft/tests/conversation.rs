@@ -419,6 +419,41 @@ fn stop_cancels_an_asking_call_and_a_stop_while_idle_stops_nothing() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn a_read_inside_the_workspace_does_not_ask() {
+    let d = dirs();
+    let read = |path: &Path| ("fs", json!({"op": "read_file", "path": path}));
+    let (a, env) = (d.work.join("a.txt"), d.work.join(".env"));
+    for path in [&a, &env] {
+        fs::write(path, "x").unwrap();
+    }
+    let (port, server) = serve(vec![reply("", &[read(&a), read(&env)]), reply("done", &[])]);
+    let h = harness(&d, port);
+    let c = h.start(ConversationSpec::new(&d.work)).unwrap();
+    let mut sub = c.subscribe(1).unwrap();
+    c.send("Read both.").unwrap();
+    let mut asked = Vec::new();
+    let events = until_ended(&mut sub, |e| {
+        let call = e.call.clone().unwrap();
+        c.answer(&call, Reply::Deny).unwrap();
+        asked.push(call);
+    });
+    // Only `.env` asked, and the answer was no.
+    let [env_call] = &asked[..] else {
+        panic!("{asked:?}");
+    };
+    let states = final_states(&events);
+    assert!(
+        states.contains(&(env_call.clone(), CallState::Refused)),
+        "{states:?}"
+    );
+    let done = |(call, state): &&(CallId, CallState)| *state == CallState::Done && call != env_call;
+    // The two model calls and the read of `a.txt`.
+    assert_eq!(states.iter().filter(done).count(), 3, "{states:?}");
+    assert_eq!(server.join().unwrap(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn a_subscription_resumes_from_a_seq() {
     let d = dirs();
     let (port, server) = serve(vec![reply("one", &[]), reply("two", &[])]);
