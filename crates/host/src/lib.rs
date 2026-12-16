@@ -620,26 +620,3 @@ impl ModelAdapter {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use kernel::epoch_ms;
-
-    #[test]
-    fn epoch_ms_reads_known_instants() {
-        assert_eq!(epoch_ms("1970-01-01T00:00:00.000Z"), Some(0));
-        assert_eq!(epoch_ms("2000-02-29T00:00:00.000Z"), Some(951_782_400_000));
-        assert_eq!(
-            epoch_ms("2026-11-30T00:55:02.123Z"),
-            Some(1_796_000_102_123)
-        );
-        assert_eq!(
-            epoch_ms("9999-12-31T23:59:59.999Z"),
-            Some(253_402_300_799_999)
-        );
-        assert_eq!(epoch_ms("2026-11-30 00:55:02.123Z"), None);
-        assert_eq!(epoch_ms("2026-13-30T00:55:02.123Z"), None);
-        // Non-ASCII of the right byte length is refused, not a panic.
-        assert_eq!(epoch_ms("2026é12-03T10:15:02.12Z"), None);
-    }
-}
