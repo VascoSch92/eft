@@ -483,8 +483,10 @@ fn every_effect_follows_its_granted_event_and_every_call_ends_once() {
             .collect();
         assert!(granted_and_open(&log, call), "{call}");
     }
-    let read: Value = serde_json::from_str(&blob_text(&blobs, result_of(&log, "1.1.2"))).unwrap();
-    assert!(granted_and_open(read["content"].as_str().unwrap(), "1.1.2"));
+    let read = blob_text(&blobs, result_of(&log, "1.1.2"));
+    let (notes, text) = read.split_once("\n-----\n").unwrap();
+    assert!(notes.contains(", the whole file, version "), "{notes}");
+    assert!(granted_and_open(text, "1.1.2"));
     let shell: Value = serde_json::from_str(&blob_text(&blobs, result_of(&log, "1.1.3"))).unwrap();
     let stdout = shell["stdout"].as_str().unwrap();
     let (written, log_text) = stdout.split_once('\n').unwrap();
@@ -508,6 +510,68 @@ fn every_effect_follows_its_granted_event_and_every_call_ends_once() {
     let output = messages[5]["content"].as_str().unwrap();
     assert!(output.contains("hello from the model"), "{output}");
     assert_eq!(bodies[1].matches("You are eft").count(), 1, "{}", bodies[1]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_model_reads_a_50_kb_file_in_parts_and_changes_one_line() {
+    let d = dirs();
+    let path = d.work.join("big.txt");
+    let lines: Vec<String> = (1..=1000)
+        .map(|k| format!("line {k:04}: {}\n", "x".repeat(39)))
+        .collect();
+    let before = lines.concat();
+    assert_eq!(before.len(), 51_000);
+    fs::write(&path, &before).unwrap();
+    let p = path.to_str().unwrap();
+    let call = |args: Value| reply("", &[("fs", args)]);
+    let read = |first: u64| call(json!({"op": "read_file", "path": p, "first_line": first}));
+    let old = format!("line 0500: {}", "x".repeat(39));
+    let replies = vec![
+        read(1),
+        read(322),
+        read(643),
+        read(964),
+        call(
+            json!({"op": "edit_file", "path": p, "old_text": old, "new_text": "line 0500: changed"}),
+        ),
+        reply("Changed line 500.", &[]),
+    ];
+    let server = serve(replies, Box::new(|_, _| {}));
+    let (mut agent, store, blobs) = agent(&d.root, server.port, Setup::default());
+    let inbox = Inbox::default();
+    inbox.send(Item::Message("Change line 500 of big.txt.".into()));
+    for step in 1..=5 {
+        inbox.send(Item::Answer(id(&format!("1.{step}.1")), Reply::Allow));
+    }
+    assert_eq!(
+        agent.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::Completed)
+    );
+    assert_eq!(server.bodies.join().unwrap().len(), 6);
+
+    let log = events(&*store);
+    let mut shown = String::new();
+    for (step, next) in [(1, Some(322)), (2, Some(643)), (3, Some(964)), (4, None)] {
+        let out = blob_text(&blobs, result_of(&log, &format!("1.{step}.1")));
+        let (notes, text) = out.split_once("\n-----\n").unwrap();
+        let read_on = next.map_or("To read on".into(), |n| {
+            format!("To read on, use first_line {n}.")
+        });
+        assert_eq!(notes.contains(&read_on), next.is_some(), "{notes}");
+        assert!(!notes.contains("version "), "{notes}");
+        shown.push_str(text);
+    }
+    // Every line was shown once, in order.
+    assert_eq!(shown, before);
+    assert_eq!(
+        blob_text(&blobs, result_of(&log, "1.5.1")),
+        format!("Replaced the text at line 500 of {p}.")
+    );
+    let mut after = lines.clone();
+    after[499] = "line 0500: changed\n".into();
+    assert_eq!(fs::read_to_string(&path).unwrap(), after.concat());
+    verifies(&store);
 }
 
 /// Copies a directory tree.

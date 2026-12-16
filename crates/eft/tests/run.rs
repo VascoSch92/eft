@@ -1,6 +1,7 @@
 //! `eft run`, the real binary, against the issue's "done when": read a
-//! file, propose a write, ask, and write it once you allow it. Also: deny,
-//! text typed before an ask, no terminal, Ctrl-C, escaping, and resuming.
+//! file, propose a write, ask, and write it once you allow it. Also: an
+//! edit, deny, text typed before an ask, no terminal, Ctrl-C, escaping,
+//! and resuming.
 //!
 //! The binary gets its own `HOME`, holding `~/.eft/source` with the default
 //! plugins, built by `plugins/build.sh`, and `~/.eft/secrets.toml`. The
@@ -122,6 +123,13 @@ fn write(path: &Path, content: &str) -> (&'static str, Value) {
     (
         "fs",
         json!({"op": "write_file", "path": path, "content": content}),
+    )
+}
+
+fn edit(path: &Path, old: &str, new: &str) -> (&'static str, Value) {
+    (
+        "fs",
+        json!({"op": "edit_file", "path": path, "old_text": old, "new_text": new}),
     )
 }
 
@@ -428,6 +436,51 @@ fn a_file_is_read_then_written_after_you_allow_it() {
     let bodies = server.join().unwrap();
     // The model saw what the read returned.
     assert!(bodies[1].contains("hello"), "{}", bodies[1]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn an_edit_shows_the_old_and_the_new_text_and_waits_for_you() {
+    let h = home();
+    let a = h.work.join("a.txt");
+    fs::write(&a, "one\ntwo\nthree\n").unwrap();
+    let (port, _, server) = serve(vec![
+        now(reply("", &[edit(&a, "two\n", "2\x1b[2J\nand a half\n")])),
+        now(reply("Edited.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::start(&h, &[]);
+    s.expect("> ");
+    s.send("Change two to 2.\n");
+    s.expect(&format!("- fs edit {}\n", a.display()));
+    s.expect(&format!(
+        "ask: fs would edit {}, replacing:\n    two\n  with:\n    2\\x1b[2J\n    and a half\n",
+        a.display()
+    ));
+    s.expect(&format!(
+        "  claims: writes file:{}; reversible\n",
+        a.display()
+    ));
+    s.expect(CHOOSE);
+    s.send("allow\n");
+    s.expect("Edited.\n");
+    s.expect("> ");
+    s.send("\x04");
+    let (code, screen) = s.end();
+    assert_eq!(code, 0, "{screen}");
+    assert!(!screen.contains('\x1b'), "{screen}");
+    assert_eq!(
+        fs::read_to_string(&a).unwrap(),
+        "one\n2\x1b[2J\nand a half\nthree\n"
+    );
+    let bodies = server.join().unwrap();
+    // The model saw where the edit was.
+    assert!(
+        bodies[1].contains("Replaced the text at line 2 of "),
+        "{}",
+        bodies[1]
+    );
 }
 
 #[test]

@@ -476,9 +476,9 @@ fn a_reply_with_a_read_and_a_refused_call_then_a_reply_is_a_chat() {
         ]})
     );
     assert_eq!(ms[3]["tool_call_id"], "call_2_1_1");
-    let read: Value = serde_json::from_str(ms[3]["content"].as_str().unwrap()).unwrap();
-    assert_eq!(read["content"], "hello\n");
-    assert!(read["version"].is_u64());
+    let read = ms[3]["content"].as_str().unwrap();
+    assert!(read.contains(": lines 1-1 of 1, the whole file, version "));
+    assert!(read.ends_with("\n-----\nhello\n"), "{read}");
     assert_eq!(
         ms[4],
         json!({"role": "tool", "tool_call_id": "call_2_1_2",
@@ -614,7 +614,7 @@ fn a_turn_resumed_after_a_crash_in_a_batch_answers_every_call() {
         ["system", "user", "assistant", "tool", "tool", "tool"]
     );
     let a = answers(&ms);
-    assert!(a["call_2_1_1"].contains(r#""content":"a""#), "{a:?}");
+    assert!(a["call_2_1_1"].ends_with("\n-----\na"), "{a:?}");
     assert_eq!(
         a["call_2_1_2"],
         "[eft stopped while this call ran. It may have done part or all of its work.]"
