@@ -552,7 +552,7 @@ impl AgentLoop {
                 match (&e.body, &e.call) {
                     (Body::CallProposed(_), Some(call)) => unfinished.push(call.clone()),
                     (Body::CallResult(_), Some(call)) => unfinished.retain(|u| u != call),
-                    (Body::CallState(s), Some(call)) if is_final(s.state) => {
+                    (Body::CallState(s), Some(call)) if s.state.is_final() => {
                         unfinished.retain(|u| u != call)
                     }
                     _ => {}
@@ -1059,13 +1059,6 @@ impl AgentLoop {
     fn state(&self, c: &ConversationId, state: ConversationState) -> Result<Event, Error> {
         self.append(c, None, By::Kernel, Body::ConversationState(state))
     }
-}
-
-fn is_final(s: CallState) -> bool {
-    matches!(
-        s,
-        CallState::Done | CallState::Refused | CallState::Failed | CallState::Cancelled
-    )
 }
 
 fn now_ms() -> u64 {
