@@ -70,9 +70,15 @@ struct Writer {
 /// The result of [`JsonlStore::verify`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// Every line chains to the one before it, and the head file matches.
+    /// Every line chains to the one before it, and the head file matches
+    /// the line it names. `head` is the last seq, `anchored` the one the
+    /// head file names (0 if there is none). Lines after `anchored` chain
+    /// correctly, but nothing outside them vouches for them: they come from
+    /// a crash between an append and its head write, or from lines added
+    /// by hand.
     Intact {
         head: Seq,
+        anchored: Seq,
     },
     Broken(Break),
 }
@@ -134,6 +140,74 @@ impl JsonlStore {
         &self.root
     }
 
+    /// The stored lines with `seq >= start`, at most `limit`, byte for
+    /// byte without their newline.
+    pub fn read_raw(
+        &self,
+        conversation: &ConversationId,
+        start: Seq,
+        limit: u32,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        self.scan(conversation, start, limit, |line, _| {
+            out.push(line.to_vec());
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Calls `f` on each complete line with `seq >= start`, at most `limit`
+    /// of them, with the segment it is in.
+    fn scan(
+        &self,
+        conversation: &ConversationId,
+        start: Seq,
+        limit: u32,
+        mut f: impl FnMut(&[u8], &Path) -> Result<()>,
+    ) -> Result<()> {
+        let log_dir = self.conversation_dir(conversation)?.join("log");
+        let start = start.max(1);
+        let limit = limit as usize;
+        let segments = segments(&log_dir)?;
+        // Reading past the end is what a tail does all the time: answer it
+        // from the last line instead of scanning the segment.
+        if limit == 0 || last_seq(&segments)?.is_none_or(|last| start > last) {
+            return Ok(());
+        }
+        let from = segments
+            .partition_point(|(first, _)| *first <= start)
+            .saturating_sub(1);
+        let mut n = 0;
+        let mut buf = Vec::new();
+        for (i, (first, path)) in segments.iter().enumerate().skip(from) {
+            if n >= limit {
+                break;
+            }
+            let mut file = File::open(path)?;
+            let offset = if i == from && start > *first {
+                index_lookup(&log_dir, *first, start, &mut file).unwrap_or(0)
+            } else {
+                0
+            };
+            file.seek(SeekFrom::Start(offset))?;
+            let mut reader = BufReader::new(file);
+            while n < limit && read_line(&mut reader, &mut buf)? == Line::Complete {
+                let link: Link = serde_json::from_slice(&buf).map_err(|e| corrupt(path, e))?;
+                if link.seq < start {
+                    continue;
+                }
+                f(&buf, path)?;
+                n += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the store has a directory for this conversation, even an empty one.
+    pub fn exists(&self, conversation: &ConversationId) -> Result<bool> {
+        Ok(self.conversation_dir(conversation)?.is_dir())
+    }
+
     /// Re-hash the chain and check every seq, from the first line to the head file.
     ///
     /// Returns the first seq where the log breaks. An incomplete last line
@@ -146,6 +220,10 @@ impl JsonlStore {
 
         let mut expected: Seq = 1;
         let mut prev: Option<Digest> = None;
+        // A line whose `prev` doesn't match the line before it: either that
+        // line or this one changed. The next line, or the head file, says
+        // whether this one is as written.
+        let mut suspect: Option<Seq> = None;
         let mut buf = Vec::new();
         for (i, (first, path)) in segments.iter().enumerate() {
             if *first != expected {
@@ -165,27 +243,46 @@ impl JsonlStore {
                 if link.seq != expected {
                     return broken(expected, Problem::WrongSeq { found: link.seq });
                 }
-                if link.prev != prev {
-                    // This line recorded a different hash for the one before it.
-                    return broken(expected.saturating_sub(1).max(1), Problem::Edited);
+                if let Some(k) = suspect {
+                    // Line k is as written only if this line still chains to it.
+                    let edited = if link.prev == prev { k - 1 } else { k };
+                    return broken(edited, Problem::Edited);
                 }
                 let hash = line_digest(&buf);
-                if let Some(h) = &head
-                    && h.seq == expected
-                    && h.hash != hash
-                {
+                let anchor = head.as_ref().filter(|h| h.seq == expected);
+                if link.prev != prev {
+                    if expected == 1 {
+                        return broken(1, Problem::Edited);
+                    }
+                    match anchor {
+                        Some(h) if h.hash == hash => return broken(expected - 1, Problem::Edited),
+                        Some(_) => return broken(expected, Problem::Edited),
+                        None => suspect = Some(expected),
+                    }
+                }
+                if anchor.is_some_and(|h| h.hash != hash) {
                     return broken(expected, Problem::Edited);
                 }
                 prev = Some(hash);
                 expected += 1;
             }
         }
+        if let Some(k) = suspect {
+            // Nothing after line k vouches for it.
+            return broken(k, Problem::Edited);
+        }
         let last = expected - 1;
         match head {
-            None if last == 0 => Ok(Verdict::Intact { head: 0 }),
+            None if last == 0 => Ok(Verdict::Intact {
+                head: 0,
+                anchored: 0,
+            }),
             None => broken(last, Problem::NoHead),
             Some(h) if h.seq > last => broken(last + 1, Problem::Missing),
-            Some(_) => Ok(Verdict::Intact { head: last }),
+            Some(h) => Ok(Verdict::Intact {
+                head: last,
+                anchored: h.seq,
+            }),
         }
     }
 
@@ -386,40 +483,11 @@ impl LogStore for JsonlStore {
     }
 
     fn read(&self, conversation: &ConversationId, start: Seq, limit: u32) -> Result<Vec<Event>> {
-        let log_dir = self.conversation_dir(conversation)?.join("log");
-        let start = start.max(1);
-        let limit = limit as usize;
-        let segments = segments(&log_dir)?;
-        // Reading past the end is what a tail does all the time: answer it
-        // from the last line instead of scanning the segment.
-        if limit == 0 || last_seq(&segments)?.is_none_or(|last| start > last) {
-            return Ok(Vec::new());
-        }
-        let from = segments
-            .partition_point(|(first, _)| *first <= start)
-            .saturating_sub(1);
         let mut out = Vec::new();
-        let mut buf = Vec::new();
-        for (i, (first, path)) in segments.iter().enumerate().skip(from) {
-            if out.len() >= limit {
-                break;
-            }
-            let mut file = File::open(path)?;
-            let offset = if i == from && start > *first {
-                index_lookup(&log_dir, *first, start, &mut file).unwrap_or(0)
-            } else {
-                0
-            };
-            file.seek(SeekFrom::Start(offset))?;
-            let mut reader = BufReader::new(file);
-            while out.len() < limit && read_line(&mut reader, &mut buf)? == Line::Complete {
-                let link: Link = serde_json::from_slice(&buf).map_err(|e| corrupt(path, e))?;
-                if link.seq < start {
-                    continue;
-                }
-                out.push(serde_json::from_slice(&buf).map_err(|e| corrupt(path, e))?);
-            }
-        }
+        self.scan(conversation, start, limit, |line, path| {
+            out.push(serde_json::from_slice(line).map_err(|e| corrupt(path, e))?);
+            Ok(())
+        })?;
         Ok(out)
     }
 
@@ -794,7 +862,13 @@ mod tests {
         ));
         let fence = store.acquire(&conv).unwrap();
         assert_eq!(store.append(&conv, ev(2), fence).unwrap().seq, 3);
-        assert_eq!(store.verify(&conv).unwrap(), Verdict::Intact { head: 3 });
+        assert_eq!(
+            store.verify(&conv).unwrap(),
+            Verdict::Intact {
+                head: 3,
+                anchored: 3
+            }
+        );
     }
 
     #[test]

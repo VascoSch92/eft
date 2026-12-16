@@ -128,7 +128,13 @@ fn seq_is_gapless_across_rotations_and_restarts() {
         assert_eq!(event.conversation, conv());
     }
     assert_eq!(store.head(&conv()).unwrap(), 40);
-    assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 40 });
+    assert_eq!(
+        store.verify(&conv()).unwrap(),
+        Verdict::Intact {
+            head: 40,
+            anchored: 40
+        }
+    );
 
     let head: serde_json::Value = serde_json::from_slice(
         &fs::read(dir.path().join("conversations/conv_01JE7Q/head")).unwrap(),
@@ -146,7 +152,13 @@ fn an_empty_conversation_has_head_zero() {
     assert!(read_all(&store).is_empty());
     store.acquire(&conv()).unwrap();
     assert_eq!(store.head(&conv()).unwrap(), 0);
-    assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 0 });
+    assert_eq!(
+        store.verify(&conv()).unwrap(),
+        Verdict::Intact {
+            head: 0,
+            anchored: 0
+        }
+    );
 }
 
 #[test]
@@ -165,13 +177,25 @@ fn a_crash_mid_write_loses_only_the_unacknowledged_line() {
     let store = store(&dir);
     assert_eq!(store.head(&conv()).unwrap(), 12);
     assert_eq!(seqs(&read_all(&store)), acked);
-    assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 12 });
+    assert_eq!(
+        store.verify(&conv()).unwrap(),
+        Verdict::Intact {
+            head: 12,
+            anchored: 12
+        }
+    );
 
     let fence = store.acquire(&conv()).unwrap();
     assert_eq!(fs::metadata(&last).unwrap().len(), durable_len);
     assert_eq!(store.append(&conv(), draft(99), fence).unwrap().seq, 13);
     assert_eq!(seqs(&read_all(&store)), (1..=13).collect::<Vec<_>>());
-    assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 13 });
+    assert_eq!(
+        store.verify(&conv()).unwrap(),
+        Verdict::Intact {
+            head: 13,
+            anchored: 13
+        }
+    );
 }
 
 #[test]
@@ -191,7 +215,13 @@ fn a_crash_right_after_rotation_reopens_cleanly() {
     assert!(!next.exists());
     assert_eq!(append_n(&store, fence, 10), (11..=20).collect::<Vec<_>>());
     assert_eq!(seqs(&read_all(&store)), (1..=20).collect::<Vec<_>>());
-    assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 20 });
+    assert_eq!(
+        store.verify(&conv()).unwrap(),
+        Verdict::Intact {
+            head: 20,
+            anchored: 20
+        }
+    );
 }
 
 #[test]
@@ -213,6 +243,69 @@ fn verify_names_the_seq_of_any_edited_line() {
             "edited seq {edited}"
         );
     }
+}
+
+#[test]
+fn verify_names_the_seq_of_an_edited_prev() {
+    for edited in 2..=12 {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir);
+        let fence = store.acquire(&conv()).unwrap();
+        append_n(&store, fence, 12);
+
+        // Flip one hex digit of the line's own `prev`: the line before it
+        // is untouched.
+        rewrite_line(&dir, edited, |l| {
+            let i = l.find("\"prev\":\"sha256:").unwrap() + 15;
+            let mut b = l.as_bytes().to_vec();
+            b[i] = if b[i] == b'0' { b'1' } else { b'0' };
+            String::from_utf8(b).unwrap()
+        });
+        assert_eq!(
+            store.verify(&conv()).unwrap(),
+            Verdict::Broken(Break {
+                seq: edited,
+                problem: Problem::Edited
+            }),
+            "edited the prev of seq {edited}"
+        );
+    }
+}
+
+#[test]
+fn verify_says_how_far_the_head_file_anchors() {
+    let dir = TempDir::new().unwrap();
+    let store = store(&dir);
+    let fence = store.acquire(&conv()).unwrap();
+    append_n(&store, fence, 5);
+    let head = log_dir(&dir).parent().unwrap().join("head");
+    let at_5 = fs::read(&head).unwrap();
+    append_n(&store, fence, 2);
+    // As after a crash between an append and its head write, or two lines
+    // added by hand.
+    fs::write(&head, at_5).unwrap();
+    assert_eq!(
+        store.verify(&conv()).unwrap(),
+        Verdict::Intact {
+            head: 7,
+            anchored: 5
+        }
+    );
+    // An edited `prev` on a line past the head file: nothing after it
+    // vouches for it, so it is the one named.
+    rewrite_line(&dir, 7, |l| {
+        let i = l.find("\"prev\":\"sha256:").unwrap() + 15;
+        let mut b = l.as_bytes().to_vec();
+        b[i] = if b[i] == b'0' { b'1' } else { b'0' };
+        String::from_utf8(b).unwrap()
+    });
+    assert_eq!(
+        store.verify(&conv()).unwrap(),
+        Verdict::Broken(Break {
+            seq: 7,
+            problem: Problem::Edited
+        })
+    );
 }
 
 #[test]
@@ -431,7 +524,13 @@ fn a_stale_or_unreadable_head_file_still_reopens() {
     let store = store(&dir);
     let fence = store.acquire(&conv()).unwrap();
     assert_eq!(store.append(&conv(), draft(0), fence).unwrap().seq, 14);
-    assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 14 });
+    assert_eq!(
+        store.verify(&conv()).unwrap(),
+        Verdict::Intact {
+            head: 14,
+            anchored: 14
+        }
+    );
 }
 
 #[test]
@@ -466,7 +565,13 @@ fn every_cut_of_the_last_line_recovers() {
         assert_eq!(store.head(&conv()).unwrap(), 5, "cut at byte {cut}");
         assert_eq!(store.append(&conv(), draft(5), fence).unwrap().seq, 6);
         assert_eq!(lines(&dir).pop().unwrap().1, sixth, "cut at byte {cut}");
-        assert_eq!(store.verify(&conv()).unwrap(), Verdict::Intact { head: 6 });
+        assert_eq!(
+            store.verify(&conv()).unwrap(),
+            Verdict::Intact {
+                head: 6,
+                anchored: 6
+            }
+        );
     }
 }
 
@@ -494,7 +599,13 @@ fn concurrent_appends_keep_every_log_gapless() {
     for c in &ids {
         let events = store.read(c, 1, u32::MAX).unwrap();
         assert_eq!(seqs(&events), (1..=30).collect::<Vec<_>>());
-        assert_eq!(store.verify(c).unwrap(), Verdict::Intact { head: 30 });
+        assert_eq!(
+            store.verify(c).unwrap(),
+            Verdict::Intact {
+                head: 30,
+                anchored: 30
+            }
+        );
     }
 }
 
