@@ -601,6 +601,32 @@ fn show_prints_the_lines_before_one_it_cannot_read_and_names_its_seq() {
 }
 
 #[test]
+fn show_prints_the_lines_before_a_bad_last_line() {
+    let (dir, store, _) = build();
+    drop(store);
+    let path = segment(dir.path());
+    let text = fs::read_to_string(&path).unwrap();
+    let last = text.lines().last().unwrap();
+    fs::write(&path, text.replacen(last, "not json", 1)).unwrap();
+
+    let out = run(dir.path(), &["log", "show", CONV]);
+    assert_eq!(out.status.code(), Some(1));
+    let seqs: Vec<String> = stdout(&out)
+        .iter()
+        .map(|l| l.split_whitespace().next().unwrap().to_owned())
+        .collect();
+    assert_eq!(seqs, ["1", "2", "3", "4", "5", "6"]);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("seq 7 can't be read"), "{err}");
+
+    let out = run(dir.path(), &["log", "verify", CONV, "--json"]);
+    assert_eq!(out.status.code(), Some(4));
+    let verdict = &json_lines(&out)[0];
+    assert_eq!(verdict["seq"], 7);
+    assert_eq!(verdict["problem"], "unreadable");
+}
+
+#[test]
 fn tail_stops_when_its_reader_goes_away_while_the_log_is_idle() {
     let (dir, _store, _) = build();
     let mut child = eft(dir.path(), &["log", "tail", CONV])

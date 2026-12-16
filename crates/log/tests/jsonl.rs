@@ -628,3 +628,22 @@ fn reading_past_the_end_does_not_scan() {
     assert!(store.read(&conv(), 6, 10).unwrap().is_empty());
     assert!(store.read(&conv(), 1, 10).is_err());
 }
+
+#[test]
+fn a_bad_last_line_does_not_hide_the_lines_before_it() {
+    let dir = TempDir::new().unwrap();
+    let store = store(&dir);
+    let fence = store.acquire(&conv()).unwrap();
+    append_n(&store, fence, 10);
+    assert!(files(&dir, "jsonl").len() > 1);
+    rewrite_line(&dir, 10, |_| "not json".into());
+
+    assert_eq!(
+        seqs(&store.read(&conv(), 1, 9).unwrap()),
+        (1..=9).collect::<Vec<_>>()
+    );
+    assert_eq!(store.read_raw(&conv(), 4, 3).unwrap().len(), 3);
+    assert!(store.read(&conv(), 1, 10).is_err());
+    // Nothing says where the log ends.
+    assert!(matches!(store.head(&conv()), Err(Error::Corrupt(_))));
+}

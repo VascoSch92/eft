@@ -170,8 +170,11 @@ impl JsonlStore {
         let limit = limit as usize;
         let segments = segments(&log_dir)?;
         // Reading past the end is what a tail does all the time: answer it
-        // from the last line instead of scanning the segment.
-        if limit == 0 || last_seq(&segments)?.is_none_or(|last| start > last) {
+        // from the last line instead of scanning the segment. If the last
+        // line can't be read, the lines before it still can: scan.
+        let past_end =
+            matches!(last_seq(&segments), Ok(last) if last.is_none_or(|last| start > last));
+        if limit == 0 || past_end {
             return Ok(());
         }
         let from = segments
