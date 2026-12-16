@@ -106,7 +106,8 @@ pub enum Item {
     Steer(String),
     /// Taken only by the call it names, while that call is asking (V1).
     Answer(CallId, Reply),
-    /// Taken at the next step boundary or ask.
+    /// Kills a running command, and is taken at the next step boundary,
+    /// ask, or end of a tool call.
     Stop,
 }
 
@@ -142,6 +143,11 @@ impl Inbox {
         let (taken, kept): (Vec<Item>, Vec<Item>) = q.drain(..).partition(|i| pick(i));
         *q = kept.into();
         taken
+    }
+
+    /// Whether a stop is waiting.
+    fn stopping(&self) -> bool {
+        lock(&self.0.0).contains(&Item::Stop)
     }
 
     /// Puts `items` back at the front of the queue, in order.
@@ -267,6 +273,20 @@ struct Call {
     tool: String,
     args: String,
     claims: Claims,
+}
+
+/// What a running tool's effects check: its grant is live in the turn,
+/// and no stop is waiting. So a stop kills a running command, which the
+/// gateway checks while it runs.
+struct Running {
+    turn: Arc<Mutex<Turn>>,
+    inbox: Inbox,
+}
+
+impl Live for Running {
+    fn live(&self, g: &Grant) -> bool {
+        !self.inbox.stopping() && Live::live(&*self.turn, g)
+    }
 }
 
 /// The loop's side of one kernel turn.
@@ -715,7 +735,16 @@ impl AgentLoop {
                     run.checks.may_run(&id)?;
                     let result = self.execute(run, grant)?;
                     run.checks.ran(&id);
-                    self.on(run, Input::Finished(id, result))?
+                    // A stop that came while a tool ran killed what it ran:
+                    // take it, so the call ends Cancelled, not Failed.
+                    let mut out = Vec::new();
+                    let tool = matches!(run.calls[&id].target, Target::Tool(_));
+                    if tool && !run.inbox.take(|i| *i == Item::Stop).is_empty() {
+                        run.stopped = true;
+                        out = self.on(run, Input::Stop)?;
+                    }
+                    out.extend(self.on(run, Input::Finished(id, result))?);
+                    out
                 }
             };
             queue.extend(more);
@@ -818,7 +847,10 @@ impl AgentLoop {
         match &call.target {
             Target::Tool(i) => {
                 let tool = &self.plugins.tools[*i];
-                let live: Arc<dyn Live> = run.turn.clone();
+                let live: Arc<dyn Live> = Arc::new(Running {
+                    turn: run.turn.clone(),
+                    inbox: run.inbox.clone(),
+                });
                 let args = call.args.clone();
                 Ok(
                     match tool.plugin.invoke(run.c, &args, &self.gateway, live, grant) {
