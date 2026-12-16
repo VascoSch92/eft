@@ -6,8 +6,11 @@ use std::fs;
 use std::sync::Arc;
 
 use host::{Host, HttpResponse, Limits, ModelRequest};
-use log::{EventDraft, JsonlStore, LogStore};
-use types::{Body, By, CallId, Claims, ConversationId, ConversationState, Risk, Vote};
+use log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
+use types::{
+    BlobRef, Body, By, CallDeclared, CallId, CallProposed, CallResult, CallState, Claims,
+    ConversationId, ConversationState, Digest, Input, ModelResponse, Retention, Risk, Tokens, Vote,
+};
 
 fn wasm(name: &str) -> Vec<u8> {
     let dir = concat!(
@@ -25,7 +28,8 @@ fn host() -> (tempfile::TempDir, Arc<JsonlStore>, Host) {
         time_ms: 5_000,
         memory_bytes: 16 << 20,
     };
-    let host = Host::new(store.clone(), limits).unwrap();
+    let blobs = Arc::new(LocalBlobStore::new(dir.path()));
+    let host = Host::new(store.clone(), blobs, limits).unwrap();
     (dir, store, host)
 }
 
@@ -118,6 +122,124 @@ fn context_basic_fits_the_prompt_and_recent_events_in_the_budget() {
     // 2^30 tokens are 2^32 bytes, which a 32-bit `usize` can't hold: still
     // a large budget, not an empty one.
     assert_eq!(p.view(&conv(), 0, 1 << 30).unwrap(), prompt);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn context_basic_shows_the_text_of_the_payloads() {
+    let (d, store, host) = host();
+    let p = host.projection(&wasm("context_basic")).unwrap();
+    let blobs = LocalBlobStore::new(d.path());
+    let fence = store.acquire(&conv()).unwrap();
+    let long = "y".repeat(5_000);
+    let gone = BlobRef {
+        blob: Digest(format!("sha256:{}", "0".repeat(64))),
+        size: 3,
+    };
+    for message in [
+        blobs.put(b"hello \"there\"").unwrap(),
+        blobs.put(long.as_bytes()).unwrap(),
+        gone,
+    ] {
+        let draft = EventDraft {
+            ts: "2026-12-03T10:15:02.123Z".into(),
+            call: None,
+            cand: None,
+            by: By::Kernel,
+            body: Body::InputUser(Input { message }),
+        };
+        store.append(&conv(), draft, fence).unwrap();
+    }
+    let view = p.view(&conv(), 3, 100_000).unwrap();
+    let lines: Vec<&str> = view.lines().skip(1).collect();
+    assert_eq!(lines[0], r#"1 input.user {"message":"hello \"there\""}"#);
+    // A payload is cut to 4096 bytes, and a missing one is null.
+    assert_eq!(
+        lines[1],
+        format!(r#"2 input.user {{"message":"{}"}}"#, &long[..4096])
+    );
+    assert_eq!(lines[2], r#"3 input.user {"message":null}"#);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn context_basic_leaves_out_the_model_calls_own_request_and_reply() {
+    let (d, store, host) = host();
+    let p = host.projection(&wasm("context_basic")).unwrap();
+    let blobs = LocalBlobStore::new(d.path());
+    let fence = store.acquire(&conv()).unwrap();
+    let request = blobs.put(b"AN EARLIER VIEW").unwrap();
+    let reply = blobs.put(b"THE REPLY").unwrap();
+    let args = blobs.put(b"ls").unwrap();
+    let claims = Claims {
+        reads: vec![],
+        writes: vec![],
+        risk: Risk::ReadOnly,
+    };
+    let model = Some(CallId("1.1.model".into()));
+    let tool = Some(CallId("1.1.1".into()));
+    let events = [
+        (
+            model.clone(),
+            Body::CallProposed(CallProposed {
+                tool: "model".into(),
+                args: request.clone(),
+            }),
+        ),
+        (
+            model.clone(),
+            Body::CallDeclared(CallDeclared {
+                tool: "model".into(),
+                claims: claims.clone(),
+                args: request,
+            }),
+        ),
+        (
+            model,
+            Body::CallResult(CallResult {
+                state: CallState::Done,
+                output: reply.clone(),
+                retention: Retention::Summarizable,
+            }),
+        ),
+        (
+            None,
+            Body::ModelResponse(ModelResponse {
+                model: "m".into(),
+                response: reply,
+                tokens: Tokens {
+                    input: 1,
+                    output: 1,
+                },
+            }),
+        ),
+        (
+            tool,
+            Body::CallProposed(CallProposed {
+                tool: "shell".into(),
+                args,
+            }),
+        ),
+    ];
+    for (call, body) in events {
+        let draft = EventDraft {
+            ts: "2026-12-03T10:15:02.123Z".into(),
+            call,
+            cand: None,
+            by: By::Kernel,
+            body,
+        };
+        store.append(&conv(), draft, fence).unwrap();
+    }
+    let view = p.view(&conv(), 5, 100_000).unwrap();
+    let lines: Vec<&str> = view.lines().skip(1).collect();
+    assert_eq!(
+        lines,
+        [
+            r#"4 model.response {"model":"m","response":"THE REPLY","tokens":{"in":1,"out":1}}"#,
+            r#"5 call.proposed call=1.1.1 {"args":"ls","tool":"shell"}"#,
+        ]
+    );
 }
 
 #[test]

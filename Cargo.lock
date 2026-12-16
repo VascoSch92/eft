@@ -1366,6 +1366,15 @@ dependencies = [
 [[package]]
 name = "loop"
 version = "0.1.0"
+dependencies = [
+ "gateway",
+ "host",
+ "kernel",
+ "log 0.1.0",
+ "serde_json",
+ "tempfile",
+ "types",
+]
 
 [[package]]
 name = "lru-slab"

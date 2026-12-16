@@ -86,6 +86,23 @@ fn an_unknown_blob_is_gone_and_a_malformed_digest_is_an_error() {
 }
 
 #[test]
+fn a_prefix_reads_at_most_its_bytes() {
+    let dir = TempDir::new().unwrap();
+    let blobs = LocalBlobStore::new(dir.path());
+    let blob = blobs.put(b"hello world").unwrap().blob;
+    assert_eq!(
+        blobs.get_prefix(&blob, 5).unwrap(),
+        Content::Present(b"hello".to_vec())
+    );
+    assert_eq!(
+        blobs.get_prefix(&blob, 100).unwrap(),
+        Content::Present(b"hello world".to_vec())
+    );
+    let unknown = Digest(format!("sha256:{}", "a".repeat(64)));
+    assert_eq!(blobs.get_prefix(&unknown, 5).unwrap(), Content::Missing);
+}
+
+#[test]
 fn a_redacted_conversation_verifies_and_replay_reports_what_is_gone() {
     let dir = TempDir::new().unwrap();
     let log = JsonlStore::new(dir.path());

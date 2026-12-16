@@ -10,7 +10,7 @@ use std::time::Duration;
 use gateway::{Gateway, NoneBackend, Secret, Secrets};
 use host::{Crash, Grant, Host, Limits, LoadError, ModelRequest, Tool, ToolOutput};
 use kernel::{Action, Input, Proposal, Turn};
-use log::{EventDraft, Fence, JsonlStore, LogStore};
+use log::{EventDraft, Fence, JsonlStore, LocalBlobStore, LogStore};
 use types::{
     BlobRef, Body, By, CallId, Claims, ConversationId, ConversationState, Decision, Digest,
     Retention, Risk, Vote,
@@ -197,7 +197,8 @@ const MIB: usize = 1 << 20;
 fn host(fuel: u64, time_ms: u64) -> (tempfile::TempDir, Arc<JsonlStore>, Host) {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(JsonlStore::new(dir.path()));
-    let host = Host::new(store.clone(), limits(fuel, time_ms)).unwrap();
+    let blobs = Arc::new(LocalBlobStore::new(dir.path()));
+    let host = Host::new(store.clone(), blobs, limits(fuel, time_ms)).unwrap();
     (dir, store, host)
 }
 
@@ -653,7 +654,8 @@ impl LogStore for SlowLog {
 fn time_in_host_calls_does_not_count_against_the_time_limit() {
     let dir = tempfile::tempdir().unwrap();
     let slow = Arc::new(SlowLog(JsonlStore::new(dir.path())));
-    let host = Host::new(slow, limits(10_000_000_000, 100)).unwrap();
+    let blobs = Arc::new(LocalBlobStore::new(dir.path()));
+    let host = Host::new(slow, blobs, limits(10_000_000_000, 100)).unwrap();
     // The projection's own code is quick: one `head` call, which takes
     // 300 ms, then a short loop, where the time limit is checked.
     let imports = r#"(import "harness:api/log-read@0.1.0" "head" (func $head (result i64)))

@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,6 +32,18 @@ pub trait BlobStore {
     /// A blob's bytes, or why they are gone: redacted (through any
     /// conversation), or missing.
     fn get(&self, blob: &Digest) -> Result<Content>;
+
+    /// Like [`get`](BlobStore::get), but at most the first `max` bytes, for a
+    /// reader that needs no more.
+    fn get_prefix(&self, blob: &Digest, max: usize) -> Result<Content> {
+        Ok(match self.get(blob)? {
+            Content::Present(mut bytes) => {
+                bytes.truncate(max);
+                Content::Present(bytes)
+            }
+            other => other,
+        })
+    }
 
     /// Delete a blob and record why (F4): appends a `redacted` event to
     /// `conversation` with `fence`, marks the blob redacted for every
@@ -106,6 +118,23 @@ impl BlobStore for LocalBlobStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Content::Missing),
             Err(e) => Err(e.into()),
         }
+    }
+
+    fn get_prefix(&self, blob: &Digest, max: usize) -> Result<Content> {
+        let path = self.path(blob)?;
+        if let Some(marker) = read_marker(&path)? {
+            return Ok(Content::Redacted {
+                reason: marker.reason,
+            });
+        }
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Content::Missing),
+            Err(e) => return Err(e.into()),
+        };
+        let mut bytes = Vec::new();
+        file.take(max as u64).read_to_end(&mut bytes)?;
+        Ok(Content::Present(bytes))
     }
 
     fn redact(

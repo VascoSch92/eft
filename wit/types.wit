@@ -62,4 +62,8 @@ interface log-read {
   use types.{seqno, event};
   head: func() -> seqno;
   read: func(start: seqno, limit: u32) -> list<event>;
+  /// The text of a blob an event refers to (F1), as lossy UTF-8 cut to at
+  /// most `max-bytes`. None if it is missing, was redacted, or `digest` is
+  /// not a blob digest.
+  blob: func(digest: string, max-bytes: u32) -> option<string>;
 }
