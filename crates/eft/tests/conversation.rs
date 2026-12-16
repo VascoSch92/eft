@@ -1,0 +1,507 @@
+//! The host API against the issue's "done when": a conversation driven
+//! only through `Harness` and `Conversation`, with an ask that is answered
+//! and one that expires. Also: watching without the lease, taking it on
+//! send, stop, resuming a subscription from a seq, and streaming a
+//! command's output.
+//!
+//! The source is a git repo made for each test, holding `eft.toml` and the
+//! default plugins, built by `plugins/build.sh`, which the plugins CI job
+//! runs before these tests. The model is a local HTTP server that replays
+//! chat completions, which `model-http` decodes.
+
+use std::fs;
+use std::future::Future;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::process::Command;
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::{Duration, Instant};
+
+use eft::{Chunk, ConversationSpec, Error, Harness, Pipe, Reply};
+use gateway::{Secret, Secrets};
+use log::{Item, Subscription};
+use serde_json::{Value, json};
+use types::{Body, CallId, CallState, Commit, ConversationId, ConversationState, EndReason, Event};
+
+/// How long an ask waits.
+const ASK_MS: u64 = 2_000;
+
+struct Vault;
+
+impl Secrets for Vault {
+    fn resolve(&self, name: &str) -> Option<Secret> {
+        (name == "model").then(|| Secret::new("test-key"))
+    }
+}
+
+/// Runs a future on this thread, parking it until the future is woken.
+/// Panics after 30 s, so a test that waits for an event it never gets
+/// fails instead of hanging.
+fn block_on<F: Future>(future: F) -> F::Output {
+    struct Unpark(Thread);
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+            return out;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "waited 30 s");
+        thread::park_timeout(left);
+    }
+}
+
+/// A scripted model: serves one chat completion per request, in order.
+/// Returns its port, and how many requests it answered.
+fn serve(replies: Vec<String>) -> (u16, JoinHandle<usize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        for reply in &replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8(head).unwrap().to_lowercase();
+            assert!(head.contains("authorization: bearer test-key"), "{head}");
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: "))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut body = vec![0; len];
+            stream.read_exact(&mut body).unwrap();
+            let out = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            stream.write_all(out.as_bytes()).unwrap();
+        }
+        replies.len()
+    });
+    (port, server)
+}
+
+/// A chat completion with `content` and these tool calls.
+fn reply(content: &str, calls: &[(&str, Value)]) -> String {
+    let calls: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (tool, args))| {
+            json!({"id": format!("x{i}"), "type": "function",
+                   "function": {"name": tool, "arguments": args.to_string()}})
+        })
+        .collect();
+    let mut message = json!({"content": content});
+    if !calls.is_empty() {
+        message["tool_calls"] = Value::from(calls);
+    }
+    json!({"choices": [{"message": message}],
+           "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
+    .to_string()
+}
+
+/// A source repo and a workspace, both canonical paths.
+struct Dirs {
+    _tmp: tempfile::TempDir,
+    source: PathBuf,
+    work: PathBuf,
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c"])
+        .arg("commit.gpgsign=false")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// A workspace, and a source with the default plugins.
+fn dirs() -> Dirs {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let (source, work) = (base.join("source"), base.join("work"));
+    fs::create_dir_all(source.join("plugins")).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    let built = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../plugins/target/components"
+    );
+    for name in [
+        "context-basic",
+        "policy-base",
+        "tool-fs",
+        "tool-shell",
+        "model-http",
+    ] {
+        let from = format!("{built}/{}.wasm", name.replace('-', "_"));
+        fs::copy(&from, source.join(format!("plugins/{name}.wasm")))
+            .expect("run plugins/build.sh first");
+    }
+    git(&source, &["init", "-q"]);
+    Dirs {
+        _tmp: tmp,
+        source,
+        work,
+    }
+}
+
+/// Commits an `eft.toml` whose model is served on `port`, and loads it.
+fn harness(d: &Dirs, port: u16) -> Harness {
+    let manifest = format!(
+        r#"ask_ms = {ASK_MS}
+store = "../store"
+
+[plugins]
+context = ["context-basic"]
+policies = ["policy-base"]
+tools = ["tool-fs", "tool-shell"]
+models = ["model-http"]
+
+[model]
+adapter = "model-http"
+name = "scripted"
+url = "http://127.0.0.1:{port}/v1/chat/completions"
+max_tokens = 256
+context_tokens = 32000
+key = {{ secret = "model", header = "authorization", prefix = "Bearer " }}
+
+[budget]
+model_calls = 10
+"#
+    );
+    fs::write(d.source.join("eft.toml"), manifest).unwrap();
+    git(&d.source, &["add", "."]);
+    git(&d.source, &["commit", "-q", "-m", "source"]);
+    let h = Harness::load(&d.source, None, Arc::new(Vault)).unwrap();
+    assert_eq!(*h.version(), Commit(git(&d.source, &["rev-parse", "HEAD"])));
+    h
+}
+
+fn fs_write(path: &Path, content: &str) -> (&'static str, Value) {
+    let path = path.to_str().unwrap();
+    (
+        "fs",
+        json!({"op": "write_file", "path": path, "content": content}),
+    )
+}
+
+fn shell(work: &Path, command: &str) -> (&'static str, Value) {
+    let cwd = work.to_str().unwrap();
+    ("shell", json!({"command": command, "cwd": cwd}))
+}
+
+fn is_ask(e: &Event) -> bool {
+    matches!(&e.body, Body::CallState(s) if s.state == CallState::Asking)
+}
+
+/// Reads `sub` until a turn ends, calling `on_ask` with each event that
+/// asks. Returns what it read.
+fn until_ended(sub: &mut Subscription, mut on_ask: impl FnMut(&Event)) -> Vec<Event> {
+    let mut events = Vec::new();
+    loop {
+        match block_on(sub.next()) {
+            Some(Ok(Item::Event(e))) => {
+                if is_ask(&e) {
+                    on_ask(&e);
+                }
+                let ended = matches!(e.body, Body::TurnEnded(_));
+                events.push(e);
+                if ended {
+                    return events;
+                }
+            }
+            Some(Ok(Item::Lagged { .. })) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+/// Reads `sub` until the first ask, and returns its call.
+fn until_ask(sub: &mut Subscription) -> CallId {
+    loop {
+        match block_on(sub.next()) {
+            Some(Ok(Item::Event(e))) if is_ask(&e) => return e.call.unwrap(),
+            Some(Ok(Item::Event(e))) => assert!(!matches!(e.body, Body::TurnEnded(_))),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+/// Each call's final state, in order.
+fn final_states(events: &[Event]) -> Vec<(CallId, CallState)> {
+    events
+        .iter()
+        .filter_map(|e| match &e.body {
+            Body::CallResult(r) => Some((e.call.clone()?, r.state)),
+            Body::CallState(s) if s.state.is_final() => Some((e.call.clone()?, s.state)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ended(events: &[Event]) -> Vec<EndReason> {
+    events
+        .iter()
+        .filter_map(|e| match &e.body {
+            Body::TurnEnded(t) => Some(t.reason),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ended_with(reason: EndReason) -> ConversationState {
+    ConversationState::Ended { reason }
+}
+
+/// Reads `watch` until it shows `state`.
+fn watch_until(watch: &mut eft::Watch, state: &ConversationState) {
+    while block_on(watch.next()).unwrap().unwrap() != *state {}
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_conversation_runs_through_the_api_with_an_answered_and_an_expired_ask() {
+    let d = dirs();
+    let a = d.work.join("a.txt");
+    let (port, server) = serve(vec![
+        reply("", &[fs_write(&a, "hello")]),
+        reply("", &[shell(&d.work, "touch never.txt")]),
+        reply("done", &[]),
+    ]);
+    let h = harness(&d, port);
+
+    let c = h.start(ConversationSpec::new(&d.work)).unwrap();
+    assert_eq!(c.state().unwrap(), ConversationState::Idle);
+    let mut sub = c.subscribe(1).unwrap();
+    c.send("Write a.txt, then touch never.txt.").unwrap();
+    let mut asked = Vec::new();
+    let events = until_ended(&mut sub, |e| {
+        let call = e.call.clone().unwrap();
+        // The first ask is answered; the second waits until it expires.
+        if asked.is_empty() {
+            c.answer(&call, Reply::Allow).unwrap();
+        }
+        asked.push(call);
+    });
+    assert_eq!(server.join().unwrap(), 3);
+
+    let Body::ConversationStarted(started) = &events[0].body else {
+        panic!("{:?}", events[0]);
+    };
+    assert_eq!(started.workspace, d.work.to_str().unwrap());
+    let calls: Vec<_> = final_states(&events)
+        .into_iter()
+        .filter(|(call, _)| asked.contains(call))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (asked[0].clone(), CallState::Done),
+            (asked[1].clone(), CallState::Refused)
+        ]
+    );
+    assert_eq!(fs::read_to_string(&a).unwrap(), "hello");
+    assert!(!d.work.join("never.txt").exists());
+    assert_eq!(ended(&events), [EndReason::Completed]);
+    assert_eq!(c.state().unwrap(), ended_with(EndReason::Completed));
+
+    // Only a call that is asking takes an answer (V1).
+    for call in &asked {
+        assert!(matches!(
+            c.answer(call, Reply::Allow),
+            Err(Error::NotAsking(_))
+        ));
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_resumed_conversation_is_watched_without_the_lease_and_sending_takes_it() {
+    let d = dirs();
+    let a = d.work.join("a.txt");
+    let (port, server) = serve(vec![
+        reply("", &[fs_write(&a, "x")]),
+        reply("first done", &[]),
+        reply("second done", &[]),
+    ]);
+    let h = harness(&d, port);
+    let running = h.start(ConversationSpec::new(&d.work)).unwrap();
+    let mut sub = running.subscribe(1).unwrap();
+    running.send("Write a.txt.").unwrap();
+    let call = until_ask(&mut sub);
+
+    // Another handle on it watches, and can't act while the first holds
+    // the lease.
+    let watcher = h.resume(running.id()).unwrap();
+    let mut watch = watcher.watch().unwrap();
+    assert_eq!(
+        block_on(watch.next()).unwrap().unwrap(),
+        ConversationState::AwaitingAnswer
+    );
+    assert!(matches!(watcher.send("me too"), Err(Error::Leased)));
+    assert!(matches!(watcher.steer("this way"), Err(Error::Leased)));
+    assert!(matches!(
+        watcher.answer(&call, Reply::Allow),
+        Err(Error::Leased)
+    ));
+
+    // The watcher sees the turn go on and end.
+    running.answer(&call, Reply::Allow).unwrap();
+    watch_until(&mut watch, &ended_with(EndReason::Completed));
+    let events = until_ended(&mut sub, |e| panic!("asked {e:?}"));
+    assert_eq!(ended(&events), [EndReason::Completed]);
+
+    // Once the first handle is gone, sending takes the lease.
+    drop(running);
+    watcher.send("And now?").unwrap();
+    let events = until_ended(&mut sub, |e| panic!("asked {e:?}"));
+    assert_eq!(ended(&events), [EndReason::Completed]);
+    watch_until(&mut watch, &ended_with(EndReason::Completed));
+    assert_eq!(server.join().unwrap(), 3);
+
+    let missing = ConversationId("conv_missing".into());
+    assert!(matches!(h.resume(&missing), Err(Error::NotFound(_))));
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn stop_cancels_an_asking_call_and_a_stop_while_idle_stops_nothing() {
+    let d = dirs();
+    let (port, server) = serve(vec![
+        reply("", &[shell(&d.work, "true")]),
+        reply("done", &[]),
+    ]);
+    let h = harness(&d, port);
+    let c = h.start(ConversationSpec::new(&d.work)).unwrap();
+    let mut sub = c.subscribe(1).unwrap();
+    c.send("Run true.").unwrap();
+    let call = until_ask(&mut sub);
+    c.stop().unwrap();
+    let events = until_ended(&mut sub, |e| panic!("asked {e:?}"));
+    assert_eq!(final_states(&events), [(call, CallState::Cancelled)]);
+    assert_eq!(ended(&events), [EndReason::StoppedByYou]);
+    assert_eq!(c.state().unwrap(), ended_with(EndReason::StoppedByYou));
+
+    // A stop with no turn running is for none: the next turn runs.
+    c.stop().unwrap();
+    c.send("Again.").unwrap();
+    let events = until_ended(&mut sub, |e| panic!("asked {e:?}"));
+    assert_eq!(ended(&events), [EndReason::Completed]);
+    assert_eq!(server.join().unwrap(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_subscription_resumes_from_a_seq() {
+    let d = dirs();
+    let (port, server) = serve(vec![reply("one", &[]), reply("two", &[])]);
+    let h = harness(&d, port);
+    let c = h.start(ConversationSpec::new(&d.work)).unwrap();
+    let mut first = c.subscribe(1).unwrap();
+    c.send("One.").unwrap();
+    let before = until_ended(&mut first, |e| panic!("asked {e:?}"));
+
+    // A reader that saw up to some seq goes on from the next one: the
+    // stored events, then the live ones, with no gap.
+    let k = before.len() / 2;
+    let mut again = c.subscribe(before[k].seq + 1).unwrap();
+    let stored = until_ended(&mut again, |e| panic!("asked {e:?}"));
+    assert_eq!(stored, before[k + 1..]);
+    c.send("Two.").unwrap();
+    let live = until_ended(&mut again, |e| panic!("asked {e:?}"));
+    let seqs: Vec<u64> = live.iter().map(|e| e.seq).collect();
+    let next = stored.last().unwrap().seq + 1;
+    assert_eq!(seqs, (next..next + live.len() as u64).collect::<Vec<_>>());
+    assert_eq!(ended(&live), [EndReason::Completed]);
+    assert_eq!(server.join().unwrap(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn stream_carries_a_commands_output_as_it_runs() {
+    let d = dirs();
+    let script = "echo one; echo err >&2; sleep 0.2; echo two";
+    let (port, server) = serve(vec![
+        reply("", &[shell(&d.work, script)]),
+        reply("done", &[]),
+    ]);
+    let h = harness(&d, port);
+    let c = h.start(ConversationSpec::new(&d.work)).unwrap();
+    let mut sub = c.subscribe(1).unwrap();
+    c.send("Print.").unwrap();
+    let call = until_ask(&mut sub);
+    let stream = c.stream(&call);
+    c.answer(&call, Reply::Allow).unwrap();
+    // The stream ends with the turn.
+    let chunks: Vec<Chunk> = stream.iter().collect();
+    let joined = |pipe| -> Vec<u8> {
+        chunks
+            .iter()
+            .filter(|c| c.pipe == pipe)
+            .flat_map(|c| c.bytes.clone())
+            .collect()
+    };
+    assert_eq!(joined(Pipe::Stdout), b"one\ntwo\n");
+    assert_eq!(joined(Pipe::Stderr), b"err\n");
+    let events = until_ended(&mut sub, |e| panic!("asked {e:?}"));
+    assert_eq!(final_states(&events)[0].1, CallState::Done);
+    assert_eq!(server.join().unwrap(), 2);
+
+    // With no turn running, a stream ends at once.
+    assert_eq!(c.stream(&call).iter().count(), 0);
+}
+
+#[test]
+fn only_head_of_a_git_source_loads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("source");
+    fs::create_dir_all(&source).unwrap();
+    let load = |v: Option<&Commit>| Harness::load(&source, v, Arc::new(Vault));
+    assert!(matches!(load(None), Err(Error::Source(_))));
+
+    fs::write(source.join("eft.toml"), "nonsense = 1\n").unwrap();
+    git(&source, &["init", "-q"]);
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-q", "-m", "one"]);
+    let first = Commit(git(&source, &["rev-parse", "HEAD"]));
+    git(&source, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    assert!(matches!(load(Some(&first)), Err(Error::NotHead(_))));
+    assert!(matches!(
+        load(Some(&Commit("-h".into()))),
+        Err(Error::NotHead(_))
+    ));
+    // HEAD, by any name, gets as far as reading eft.toml.
+    for head in ["HEAD", &git(&source, &["rev-parse", "HEAD"])] {
+        let e = load(Some(&Commit(head.into()))).err().unwrap();
+        assert!(matches!(e, Error::Manifest(_)), "{e}");
+    }
+}
+
+#[test]
+fn handles_can_be_shared_between_threads() {
+    fn shared<T: Send + Sync>() {}
+    shared::<Harness>();
+    shared::<eft::Conversation>();
+}

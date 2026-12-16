@@ -597,10 +597,16 @@ name = "eft"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "gateway",
+ "host",
+ "kernel",
  "libc",
  "log 0.1.0",
+ "loop",
+ "serde",
  "serde_json",
  "tempfile",
+ "toml",
  "types",
 ]
 
