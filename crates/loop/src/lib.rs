@@ -22,16 +22,18 @@
 //! resumes the turn.
 
 mod check;
+mod error;
+mod inbox;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gateway::{Gateway, HttpRequest, Live, ModelKey};
 use host::{ModelAdapter, ModelRequest, Policy, Projection, Tool};
 use kernel::{
-    Action, Answer, Budget, Grant, Input, Next, Proposal, Rejected, State, ToolOutput, Turn, Vetoes,
+    Action, Answer, Budget, Grant, Input, Next, Proposal, State, ToolOutput, Turn, Vetoes,
 };
 use log::{BlobStore, EventDraft, Fence, LogStore};
 use serde_json::{Value, json};
@@ -42,6 +44,9 @@ use types::{
 
 use check::Checks;
 pub use check::Violation;
+pub use error::Error;
+use inbox::lock;
+pub use inbox::{Inbox, Item, Reply};
 
 /// The tool name a model call is logged under.
 pub const MODEL_TOOL: &str = "model";
@@ -95,169 +100,6 @@ pub struct Config {
     pub model: Model,
     /// The harness commit the turns run (I6).
     pub commit: Commit,
-}
-
-/// Something you send a conversation.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Item {
-    /// Waits for the current turn to end, then opens the next.
-    Message(String),
-    /// Lands at the next step boundary (L5).
-    Steer(String),
-    /// Taken only by the call it names, while that call is asking (V1).
-    Answer(CallId, Reply),
-    /// Kills a running command, and is taken at the next step boundary,
-    /// ask, or end of a tool call.
-    Stop,
-}
-
-/// Your answer to an ask.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Reply {
-    Allow,
-    Deny,
-    /// Run the call with these arguments instead. It is declared and
-    /// decided again (V3).
-    Edit(String),
-}
-
-/// What you sent that the loop has not taken yet. Clones share the queue,
-/// so another thread can send while a turn runs.
-#[derive(Clone, Default)]
-pub struct Inbox(Arc<(Mutex<VecDeque<Item>>, Condvar)>);
-
-impl Inbox {
-    pub fn send(&self, item: Item) {
-        lock(&self.0.0).push_back(item);
-        self.0.1.notify_all();
-    }
-
-    /// What is still waiting, in order.
-    pub fn pending(&self) -> Vec<Item> {
-        lock(&self.0.0).iter().cloned().collect()
-    }
-
-    /// Takes every item that `pick` matches, in order.
-    fn take(&self, pick: impl Fn(&Item) -> bool) -> Vec<Item> {
-        let mut q = lock(&self.0.0);
-        let (taken, kept): (Vec<Item>, Vec<Item>) = q.drain(..).partition(|i| pick(i));
-        *q = kept.into();
-        taken
-    }
-
-    /// Takes every item that `pick` maps to a value, in order.
-    fn take_map<T>(&self, pick: impl Fn(&Item) -> Option<T>) -> Vec<T> {
-        let mut taken = Vec::new();
-        lock(&self.0.0).retain(|i| match pick(i) {
-            Some(t) => {
-                taken.push(t);
-                false
-            }
-            None => true,
-        });
-        taken
-    }
-
-    /// Whether a stop is waiting.
-    fn stopping(&self) -> bool {
-        lock(&self.0.0).contains(&Item::Stop)
-    }
-
-    /// Puts `items` back at the front of the queue, in order.
-    fn put_back(&self, items: Vec<Item>) {
-        let mut q = lock(&self.0.0);
-        for item in items.into_iter().rev() {
-            q.push_front(item);
-        }
-    }
-
-    /// Takes the first item that `pick` matches, waiting for one until `until`.
-    fn wait(&self, pick: impl Fn(&Item) -> bool, until: Instant) -> Option<Item> {
-        let mut q = lock(&self.0.0);
-        loop {
-            if let Some(i) = q.iter().position(&pick) {
-                return q.remove(i);
-            }
-            let now = Instant::now();
-            if now >= until {
-                return None;
-            }
-            q = self
-                .0
-                .1
-                .wait_timeout(q, until - now)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-    }
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Why a turn stopped without ending: the loop can't go on safely. The
-/// next [`AgentLoop::turn`] recovers the conversation from its log first.
-#[derive(Debug)]
-pub enum Error {
-    Log(log::Error),
-    /// The kernel refused an input: a bug in the loop.
-    Kernel(Rejected),
-    Violation(Violation),
-    /// No adapter is loaded under the model's key.
-    NoAdapter(String),
-    /// Two tools have this name.
-    DuplicateTool(String),
-    /// A finite cost budget: nothing meters cost yet, so it could not be
-    /// kept. Set `cost_micro_usd` to [`Budget::UNLIMITED`].
-    CostNotMetered,
-    /// An unlimited `model_calls` budget: it is what bounds every turn, so
-    /// it must be a real limit.
-    UnlimitedModelCalls,
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Log(e) => write!(f, "log: {e}"),
-            Error::Kernel(r) => write!(f, "the kernel refused an input: {r:?}"),
-            Error::Violation(v) => v.fmt(f),
-            Error::NoAdapter(key) => write!(f, "no model adapter `{key}`"),
-            Error::DuplicateTool(name) => write!(f, "two tools are named `{name}`"),
-            Error::CostNotMetered => {
-                write!(f, "a cost budget can't be kept yet: nothing meters cost")
-            }
-            Error::UnlimitedModelCalls => write!(f, "the model_calls budget must be a real limit"),
-        }
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Log(e) => Some(e),
-            Error::Violation(v) => Some(v),
-            _ => None,
-        }
-    }
-}
-
-impl From<log::Error> for Error {
-    fn from(e: log::Error) -> Self {
-        Error::Log(e)
-    }
-}
-
-impl From<Rejected> for Error {
-    fn from(r: Rejected) -> Self {
-        Error::Kernel(r)
-    }
-}
-
-impl From<Violation> for Error {
-    fn from(v: Violation) -> Self {
-        Error::Violation(v)
-    }
 }
 
 /// A turn in progress: the seq and time of its first event, its last

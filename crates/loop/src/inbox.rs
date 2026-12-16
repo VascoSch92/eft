@@ -1,0 +1,106 @@
+//! What you send a conversation, and the queue it waits in.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Instant;
+
+use types::CallId;
+
+/// Something you send a conversation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    /// Waits for the current turn to end, then opens the next.
+    Message(String),
+    /// Lands at the next step boundary (L5).
+    Steer(String),
+    /// Taken only by the call it names, while that call is asking (V1).
+    Answer(CallId, Reply),
+    /// Kills a running command, and is taken at the next step boundary,
+    /// ask, or end of a tool call.
+    Stop,
+}
+
+/// Your answer to an ask.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reply {
+    Allow,
+    Deny,
+    /// Run the call with these arguments instead. It is declared and
+    /// decided again (V3).
+    Edit(String),
+}
+
+/// What you sent that the loop has not taken yet. Clones share the queue,
+/// so another thread can send while a turn runs.
+#[derive(Clone, Default)]
+pub struct Inbox(Arc<(Mutex<VecDeque<Item>>, Condvar)>);
+
+impl Inbox {
+    pub fn send(&self, item: Item) {
+        lock(&self.0.0).push_back(item);
+        self.0.1.notify_all();
+    }
+
+    /// What is still waiting, in order.
+    pub fn pending(&self) -> Vec<Item> {
+        lock(&self.0.0).iter().cloned().collect()
+    }
+
+    /// Takes every item that `pick` matches, in order.
+    pub(crate) fn take(&self, pick: impl Fn(&Item) -> bool) -> Vec<Item> {
+        let mut q = lock(&self.0.0);
+        let (taken, kept): (Vec<Item>, Vec<Item>) = q.drain(..).partition(|i| pick(i));
+        *q = kept.into();
+        taken
+    }
+
+    /// Takes every item that `pick` maps to a value, in order.
+    pub(crate) fn take_map<T>(&self, pick: impl Fn(&Item) -> Option<T>) -> Vec<T> {
+        let mut taken = Vec::new();
+        lock(&self.0.0).retain(|i| match pick(i) {
+            Some(t) => {
+                taken.push(t);
+                false
+            }
+            None => true,
+        });
+        taken
+    }
+
+    /// Whether a stop is waiting.
+    pub(crate) fn stopping(&self) -> bool {
+        lock(&self.0.0).contains(&Item::Stop)
+    }
+
+    /// Puts `items` back at the front of the queue, in order.
+    pub(crate) fn put_back(&self, items: Vec<Item>) {
+        let mut q = lock(&self.0.0);
+        for item in items.into_iter().rev() {
+            q.push_front(item);
+        }
+    }
+
+    /// Takes the first item that `pick` matches, waiting for one until `until`.
+    pub(crate) fn wait(&self, pick: impl Fn(&Item) -> bool, until: Instant) -> Option<Item> {
+        let mut q = lock(&self.0.0);
+        loop {
+            if let Some(i) = q.iter().position(&pick) {
+                return q.remove(i);
+            }
+            let now = Instant::now();
+            if now >= until {
+                return None;
+            }
+            q = self
+                .0
+                .1
+                .wait_timeout(q, until - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
