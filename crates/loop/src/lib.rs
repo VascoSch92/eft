@@ -657,7 +657,15 @@ impl AgentLoop {
             Ok(assembled) => assembled,
             Err(error) => return Ok(StepStart::End(EndReason::Failed, Some(error))),
         };
-        if self.call_model(run, &req, http)? {
+        // The call claims its URL's host as the gateway reads it.
+        let host = match gateway::host_key(&http.url) {
+            Ok(host) => host,
+            Err(e) => {
+                let error = format!("the model's URL can't be used: {e}");
+                return Ok(StepStart::End(EndReason::Failed, Some(error)));
+            }
+        };
+        if self.call_model(run, &req, http, host)? {
             return Ok(StepStart::End(EndReason::StoppedByYou, None));
         }
         // The model call's final state says why it did not end Done.
@@ -710,13 +718,14 @@ impl AgentLoop {
         Ok(Ok((req, http)))
     }
 
-    /// Proposes the model call that sends `http`, and drives it through
-    /// the gate. Returns whether you stopped the turn.
+    /// Proposes the model call that sends `http`, claiming to read `host`,
+    /// and drives it through the gate. Returns whether you stopped the turn.
     fn call_model(
         &self,
         run: &mut Run,
         req: &ModelRequest,
         http: HttpRequest,
+        host: String,
     ) -> Result<bool, Error> {
         // The model call is a call like any other: logged, gated, then run.
         let args = json!({
@@ -727,7 +736,7 @@ impl AgentLoop {
         })
         .to_string();
         let claims = Claims {
-            reads: vec![format!("host:{}", host_of(&http.url))],
+            reads: vec![host],
             writes: vec![],
             risk: Risk::ReadOnly,
         };
@@ -1084,20 +1093,9 @@ fn parse_calls(tool_calls: &str) -> Result<(Value, Vec<(String, String)>), Strin
     Ok((v, calls))
 }
 
-/// The host of a URL, as the gateway writes it in a `host:` key.
-fn host_of(url: &str) -> &str {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    match host.find(']') {
-        Some(end) if host.starts_with('[') => &host[..=end],
-        _ => host.split(':').next().unwrap_or_default(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{host_of, parse_calls};
+    use super::parse_calls;
 
     #[test]
     fn parse_calls_reads_each_call_or_says_why_it_cant() {
@@ -1112,13 +1110,5 @@ mod tests {
             let e = parse_calls(bad).unwrap_err();
             assert!(e.starts_with("the model adapter's tool_calls "), "{e}");
         }
-    }
-
-    #[test]
-    fn host_of_reads_the_host_of_a_url() {
-        assert_eq!(host_of("https://api.openai.com/v1/chat"), "api.openai.com");
-        assert_eq!(host_of("http://127.0.0.1:8080/v1"), "127.0.0.1");
-        assert_eq!(host_of("http://u:p@example.com:1?q#f"), "example.com");
-        assert_eq!(host_of("http://[::1]:80/"), "[::1]");
     }
 }
