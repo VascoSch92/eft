@@ -17,7 +17,8 @@
 //! gets only the secrets its call claims. Their values are also masked in
 //! what the effect returns, against an accidental echo. A command runs
 //! until it exits, its call stops or it times out, and then nothing it
-//! started is left running.
+//! started is left running. What a command prints, and the body of an HTTP
+//! response, is cut at [`OUTPUT_LIMIT`] bytes.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -26,8 +27,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{self, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -136,7 +137,8 @@ pub type Stop<'a> = &'a dyn Fn() -> Option<String>;
 pub trait SandboxBackend: Send + Sync {
     /// Runs `cmd` with `env` set, confined to `claims` as far as the
     /// backend can. Kills it, and everything it started, as soon as `stop`
-    /// gives a reason.
+    /// gives a reason. Keeps at most [`OUTPUT_LIMIT`] bytes of its stdout
+    /// and of its stderr, each followed by [`CUT`] if there was more.
     fn exec(
         &self,
         cmd: &Command,
@@ -149,13 +151,32 @@ pub trait SandboxBackend: Send + Sync {
 /// How often a running command is checked for a stop.
 const POLL: Duration = Duration::from_millis(10);
 
+/// How long to wait for the rest of a command's output once it exits.
+/// Only a process that left its group can hold the pipes open longer.
+const GRACE: Duration = Duration::from_secs(1);
+
+/// How many bytes of a command's stdout, of its stderr, or of an HTTP
+/// response body the gateway keeps. Enough for any model response or a
+/// large page; past it, a runaway command or server would only fill memory.
+pub const OUTPUT_LIMIT: usize = 8 << 20;
+
+/// Follows a command's stdout or stderr that was cut at [`OUTPUT_LIMIT`].
+pub const CUT: &str = "\n[eft cut the output here]\n";
+
+/// A header added to an HTTP response whose body was cut at
+/// [`OUTPUT_LIMIT`], set to the limit. Nothing is added to the body, which
+/// may be JSON or binary.
+pub const CUT_HEADER: &str = "eft-cut";
+
 /// The `none` backend, for development: it confines nothing. So the
 /// gateway lets a command run only on a grant that writes `workspace:*`,
 /// and that claim makes the policy ask you first (docs/14).
 ///
 /// The command gets no environment but `PATH`, `HOME` and its secrets. It
 /// runs in its own process group, which is killed when it exits or stops,
-/// so nothing it started in the background outlives it.
+/// so nothing it started in the background outlives it. A process that
+/// leaves the group, with `setsid`, escapes: the backend stops waiting for
+/// its output [`GRACE`] after the command exits.
 pub struct NoneBackend;
 
 impl SandboxBackend for NoneBackend {
@@ -190,8 +211,9 @@ impl SandboxBackend for NoneBackend {
         let mut child = c.spawn().map_err(|e| failed(format!("{program}: {e}")))?;
         let mut stdin = child.stdin.take().expect("stdin is piped");
         let input = cmd.stdin.clone();
-        // A command may exit without reading its input.
-        let writer = thread::spawn(move || stdin.write_all(&input));
+        // A command may exit without reading its input, and a process that
+        // left its group may keep the pipe open: never waited for.
+        thread::spawn(move || stdin.write_all(&input));
         let stdout = drain(child.stdout.take().expect("stdout is piped"));
         let stderr = drain(child.stderr.take().expect("stderr is piped"));
         let status = loop {
@@ -203,7 +225,10 @@ impl SandboxBackend for NoneBackend {
             }
             thread::sleep(POLL);
         };
-        kill_group(&mut child);
+        #[cfg(unix)]
+        kill_group(&child);
+        #[cfg(not(unix))]
+        let _ = child.kill();
         let status = match status {
             Ok(status) => status,
             Err(why) => {
@@ -211,38 +236,62 @@ impl SandboxBackend for NoneBackend {
                 return Err(failed(format!("{program} was killed: {why}")));
             }
         };
-        let _ = writer.join();
+        let deadline = Instant::now() + GRACE;
         Ok(ExecReport {
             exit_code: status.code().unwrap_or(-1),
-            stdout: stdout.join().unwrap_or_default(),
-            stderr: stderr.join().unwrap_or_default(),
+            stdout: collect(&stdout, deadline),
+            stderr: collect(&stderr, deadline),
         })
     }
 }
 
-/// Reads all of `r` on another thread.
-fn drain(mut r: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+/// Reads `r` on another thread, sending on what it reads up to
+/// [`OUTPUT_LIMIT`] bytes, then [`CUT`] as soon as there is more. The rest
+/// is read and dropped, so the command never blocks on a full pipe.
+fn drain(mut r: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = r.read_to_end(&mut out);
-        out
-    })
+        let mut buf = [0; 8192];
+        let mut left = OUTPUT_LIMIT;
+        let mut cut = false;
+        loop {
+            let n = match r.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            };
+            if n <= left {
+                left -= n;
+                let _ = tx.send(buf[..n].to_vec());
+            } else if !cut {
+                cut = true;
+                let _ = tx.send([&buf[..left], CUT.as_bytes()].concat());
+                left = 0;
+            }
+        }
+    });
+    rx
+}
+
+/// What `drain` sent before it finished or `deadline` passed.
+fn collect(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Ok(chunk) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        out.extend(chunk);
+    }
+    out
 }
 
 /// Kills the command and every process in its group.
 #[cfg(unix)]
-fn kill_group(child: &mut process::Child) {
+fn kill_group(child: &process::Child) {
     let group = libc::pid_t::try_from(child.id()).expect("a pid fits pid_t");
     // SAFETY: killpg takes no pointers. The group is the command's own:
     // `process_group(0)` made its pid the group id.
     unsafe {
         libc::killpg(group, libc::SIGKILL);
     }
-}
-
-#[cfg(not(unix))]
-fn kill_group(child: &mut process::Child) {
-    let _ = child.kill();
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,7 +319,12 @@ pub struct ModelKey {
 }
 
 /// How long a command may run, unless the gateway is given another limit.
-pub const EXEC_TIMEOUT: Duration = Duration::from_secs(600);
+const EXEC_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long an HTTP request may wait for its response, and then for each
+/// read of its body, unless the gateway is given another limit. Long, so
+/// a slow model completion is not cut short.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Makes every effect, each one checked against its grant.
 pub struct Gateway {
@@ -280,6 +334,7 @@ pub struct Gateway {
     /// the host its URL names.
     http: Client,
     exec_timeout: Duration,
+    http_timeout: Duration,
 }
 
 impl Gateway {
@@ -294,12 +349,20 @@ impl Gateway {
             secrets,
             http,
             exec_timeout: EXEC_TIMEOUT,
+            http_timeout: HTTP_TIMEOUT,
         })
     }
 
     /// The same gateway, killing a command after `timeout`.
     pub fn with_exec_timeout(mut self, timeout: Duration) -> Gateway {
         self.exec_timeout = timeout;
+        self
+    }
+
+    /// The same gateway, failing an HTTP request that waits longer than
+    /// `timeout` for its response, or then for any read of its body.
+    pub fn with_http_timeout(mut self, timeout: Duration) -> Gateway {
+        self.http_timeout = timeout;
         self
     }
 
@@ -382,8 +445,13 @@ impl Gateway {
         };
         let mut report = self.sandbox.exec(cmd, g.claims(), &env, &stop)?;
         let values: Vec<&str> = env.iter().map(|(_, s)| s.expose()).collect();
-        report.stdout = mask(&report.stdout, &values);
-        report.stderr = mask(&report.stderr, &values);
+        // A secret the cut split leaves its start just before `CUT`.
+        let masked = |out: &[u8]| match out.strip_suffix(CUT.as_bytes()) {
+            Some(kept) => [mask(kept, &values, true), CUT.into()].concat(),
+            None => mask(out, &values, false),
+        };
+        report.stdout = masked(&report.stdout);
+        report.stderr = masked(&report.stderr);
         Ok(report)
     }
 
@@ -424,9 +492,10 @@ impl Gateway {
         req.headers.push((key.header.clone(), value));
         let mut resp = self.send(req)?;
         let values = [secret.expose()];
-        resp.body = mask(&resp.body, &values);
+        let cut = resp.headers.iter().any(|(n, _)| n == CUT_HEADER);
+        resp.body = mask(&resp.body, &values, cut);
         for (_, v) in &mut resp.headers {
-            *v = String::from_utf8_lossy(&mask(v.as_bytes(), &values)).into_owned();
+            *v = String::from_utf8_lossy(&mask(v.as_bytes(), &values, false)).into_owned();
         }
         Ok(resp)
     }
@@ -438,7 +507,8 @@ impl Gateway {
     }
 
     /// Sends `req`. A `Host` header is refused: the host is the URL's, the
-    /// one the grant was checked against.
+    /// one the grant was checked against. A body over [`OUTPUT_LIMIT`]
+    /// bytes is cut there, and [`CUT_HEADER`] added.
     fn send(&self, req: HttpRequest) -> Result<HttpResponse> {
         if req
             .headers
@@ -450,13 +520,17 @@ impl Gateway {
             ));
         }
         let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(failed)?;
-        let mut b = self.http.request(method, &req.url).body(req.body);
+        let mut b = self
+            .http
+            .request(method, &req.url)
+            .timeout(self.http_timeout)
+            .body(req.body);
         for (name, value) in &req.headers {
             b = b.header(name, value);
         }
         let r = b.send().map_err(failed)?;
         let status = r.status().as_u16();
-        let headers = r
+        let mut headers: Vec<(String, String)> = r
             .headers()
             .iter()
             .map(|(n, v)| {
@@ -466,7 +540,14 @@ impl Gateway {
                 )
             })
             .collect();
-        let body = r.bytes().map_err(failed)?.to_vec();
+        let mut body = Vec::new();
+        r.take(OUTPUT_LIMIT as u64 + 1)
+            .read_to_end(&mut body)
+            .map_err(failed)?;
+        if body.len() > OUTPUT_LIMIT {
+            body.truncate(OUTPUT_LIMIT);
+            headers.push((CUT_HEADER.into(), OUTPUT_LIMIT.to_string()));
+        }
         Ok(HttpResponse {
             status,
             headers,
@@ -593,32 +674,33 @@ fn version(data: &[u8]) -> u64 {
     u64::from_be_bytes(hash[..8].try_into().expect("8 bytes"))
 }
 
-/// `bytes` with each secret value replaced by `***`, the longest first, so
-/// a value that contains another is masked whole.
-fn mask(bytes: &[u8], values: &[&str]) -> Vec<u8> {
+/// `bytes` with each secret value replaced by `***`, in one pass. Where
+/// values overlap, every byte of each is masked. If `bytes` was `cut`, the
+/// start of a value at its end is masked too.
+fn mask(bytes: &[u8], values: &[&str], cut: bool) -> Vec<u8> {
     let mut values: Vec<&[u8]> = values
         .iter()
         .map(|v| v.as_bytes())
         .filter(|v| !v.is_empty())
         .collect();
-    let mut out = bytes.to_vec();
-    if values.is_empty() {
-        return out;
-    }
     values.sort_by_key(|v| std::cmp::Reverse(v.len()));
-    for v in values {
-        let mut next = Vec::with_capacity(out.len());
-        let mut i = 0;
-        while i < out.len() {
-            if out[i..].starts_with(v) {
-                next.extend_from_slice(b"***");
-                i += v.len();
-            } else {
-                next.push(out[i]);
-                i += 1;
+    let mut out = Vec::with_capacity(bytes.len());
+    // Bytes before this one are masked.
+    let mut masked = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let rest = &bytes[i..];
+        if let Some(v) = values
+            .iter()
+            .find(|v| rest.starts_with(v) || (cut && v.starts_with(rest)))
+        {
+            if i >= masked {
+                out.extend_from_slice(b"***");
             }
+            masked = masked.max(i + v.len());
         }
-        out = next;
+        if i >= masked {
+            out.push(b);
+        }
     }
     out
 }
@@ -629,8 +711,17 @@ mod tests {
 
     #[test]
     fn mask_replaces_every_occurrence() {
-        assert_eq!(mask(b"a s3 b s3s3", &["s3"]), b"a *** b ******");
-        assert_eq!(mask(b"abc", &["", "x"]), b"abc");
-        assert_eq!(mask(b"abcdef", &["abc", "abcdef"]), b"***");
+        assert_eq!(mask(b"a s3 b s3s3", &["s3"], false), b"a *** b ******");
+        assert_eq!(mask(b"abc", &["", "x"], false), b"abc");
+        assert_eq!(mask(b"abcdef", &["abc", "abcdef"], false), b"***");
+        // Overlapping values leave nothing of either.
+        assert_eq!(mask(b"abcdefg", &["abc", "bcdef"], false), b"***g");
+    }
+
+    #[test]
+    fn mask_hides_the_start_of_a_value_a_cut_split() {
+        assert_eq!(mask(b"x s3cr", &["s3cr3t"], true), b"x ***");
+        assert_eq!(mask(b"x s3cr", &["s3cr3t"], false), b"x s3cr");
+        assert_eq!(mask(b"x", &["s3cr3t"], true), b"x");
     }
 }

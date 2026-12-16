@@ -7,12 +7,14 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::process;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use gateway::{
-    Command, Gateway, GatewayError, HttpRequest, ModelKey, NoneBackend, Secret, Secrets,
+    CUT, CUT_HEADER, Command, Gateway, GatewayError, HttpRequest, ModelKey, NoneBackend,
+    OUTPUT_LIMIT, Secret, Secrets,
 };
 use kernel::{Action, Budget, Grant, Input, Proposal, ToolOutput, Turn};
 use log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
@@ -421,6 +423,74 @@ fn nothing_a_command_starts_outlives_it() {
     assert!(!late.exists());
 }
 
+/// A process that leaves the command's group escapes the kill and keeps
+/// its stdin, stdout and stderr open. Exec still returns soon after the
+/// command exits, with what the command printed.
+#[test]
+fn a_process_that_leaves_the_group_does_not_hold_exec() {
+    if process::Command::new("perl")
+        .args(["-MPOSIX", "-e", "1"])
+        .status()
+        .map_or(true, |s| !s.success())
+    {
+        eprintln!("skipped: no perl with POSIX");
+        return;
+    }
+    let (_d, dir) = dir();
+    // The child forks a grandchild that calls setsid and sleeps, and exits
+    // without reading its input, more than a pipe holds.
+    let script = "$| = 1; print qq(hi\\n); if (!fork) { POSIX::setsid(); sleep 5; exit }";
+    let cmd = Command {
+        argv: ["perl", "-MPOSIX", "-e", script].map(String::from).to_vec(),
+        cwd: s(&dir).into(),
+        stdin: vec![b'x'; 1 << 20],
+        secrets: vec![],
+    };
+    let (turn, g) = grant(claims(&[], &["workspace:*"]));
+    let start = Instant::now();
+    let report = gateway().exec(&turn, &g, &cmd).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(report.exit_code, 0);
+    assert_eq!(report.stdout, b"hi\n");
+}
+
+/// Prints `n` bytes of `x` with `sh`.
+fn xs(n: usize) -> String {
+    format!("head -c {n} /dev/zero | tr '\\0' x")
+}
+
+#[test]
+fn command_output_is_cut_at_the_limit() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let (turn, g) = grant(claims(&["secret:api"], &["workspace:*"]));
+
+    let exact = gw
+        .exec(&turn, &g, &sh(&dir, &xs(OUTPUT_LIMIT), &[]))
+        .unwrap();
+    assert_eq!(exact.stdout.len(), OUTPUT_LIMIT);
+
+    let script = format!("{}; echo err >&2", xs(OUTPUT_LIMIT + 1000));
+    let over = gw.exec(&turn, &g, &sh(&dir, &script, &[])).unwrap();
+    assert_eq!(over.exit_code, 0);
+    assert_eq!(over.stdout.len(), OUTPUT_LIMIT + CUT.len());
+    assert!(over.stdout.ends_with(CUT.as_bytes()));
+    assert_eq!(over.stderr, b"err\n");
+
+    // A secret cut in two is masked too.
+    let script = format!("{}; printf %s \"$K\"; {}", xs(OUTPUT_LIMIT - 5), xs(9));
+    let split = gw
+        .exec(&turn, &g, &sh(&dir, &script, &[("K", "api")]))
+        .unwrap();
+    let kept = split.stdout.strip_suffix(CUT.as_bytes()).unwrap();
+    assert!(kept.ends_with(b"x***"));
+    assert!(!kept.windows(5).any(|w| w == b"s3cr3"));
+}
+
 /// Serves `n` HTTP requests on 127.0.0.1, answering each with `status` and
 /// the request's head as the body. Returns the port, and the heads.
 fn serve(n: usize, status: &'static str) -> (u16, JoinHandle<Vec<String>>) {
@@ -484,6 +554,58 @@ fn fetch_reaches_only_claimed_hosts() {
     let heads = server.join().unwrap();
     assert!(heads[0].starts_with("GET /one "), "{heads:?}");
     assert!(heads[1].starts_with("GET /two "), "{heads:?}");
+}
+
+#[test]
+fn an_http_body_is_cut_at_the_limit() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        for len in [OUTPUT_LIMIT, OUTPUT_LIMIT + 1000] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let reply =
+                format!("HTTP/1.1 200 OK\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n");
+            // The gateway may hang up before the rest of an overlong body.
+            let _ = stream
+                .write_all(reply.as_bytes())
+                .and_then(|()| stream.write_all(&vec![b'x'; len]));
+        }
+    });
+    let gw = gateway();
+    let (turn, g) = grant(claims(&["host:127.0.0.1"], &[]));
+    let cut = |headers: &[(String, String)]| headers.iter().any(|(n, _)| n == CUT_HEADER);
+
+    let exact = gw.fetch(&turn, &g, get(port, "/exact")).unwrap();
+    assert_eq!(exact.body.len(), OUTPUT_LIMIT);
+    assert!(!cut(&exact.headers));
+    let over = gw.fetch(&turn, &g, get(port, "/over")).unwrap();
+    assert_eq!(over.body.len(), OUTPUT_LIMIT);
+    assert!(cut(&over.headers), "{:?}", over.headers);
+    server.join().unwrap();
+}
+
+#[test]
+fn an_http_request_times_out_after_the_gateways_limit() {
+    // Takes connections, through the backlog, and never answers.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let gw = gateway().with_http_timeout(Duration::from_millis(300));
+    let (turn, g) = grant(claims(&["host:127.0.0.1"], &[]));
+    let start = Instant::now();
+    let r = gw.fetch(&turn, &g, get(port, "/stalls"));
+    assert!(matches!(r, Err(GatewayError::Failed(_))), "{r:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    drop(listener);
 }
 
 fn key() -> ModelKey {
