@@ -95,3 +95,31 @@ impl Guest for ToolShell {
 }
 
 export!(ToolShell);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bad_arguments_get_serdes_message() {
+        for (args, problem) in [
+            (r#"{"command":"ls"}"#, "missing field `cwd`"),
+            (
+                r#"{"command":["ls"],"cwd":"/w"}"#,
+                "invalid type: sequence, expected a string",
+            ),
+            (
+                r#"{"command":"ls","cwd":"/w","secrets":{"TOKEN":1}}"#,
+                "invalid type: integer `1`, expected a string",
+            ),
+            ("not json", "expected ident"),
+        ] {
+            let e = parse(args).err().expect(args);
+            assert!(e.starts_with("arguments don't match the schema: "), "{e}");
+            assert!(e.contains(problem), "{args}: {e}");
+        }
+        let c = parse(r#"{"command":"ls","cwd":"/w"}"#).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((c.command.as_str(), c.cwd.as_str()), ("ls", "/w"));
+        assert!(c.secrets.is_none());
+    }
+}

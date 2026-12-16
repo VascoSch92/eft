@@ -17,9 +17,9 @@ mod blobs;
 mod jsonl;
 mod subscribe;
 
-pub use blobs::{BlobStore, Content, LocalBlobStore, Payload, redactions, replay};
-pub use jsonl::{Break, DEFAULT_SEGMENT_BYTES, JsonlStore, Problem, Verdict, default_root};
-pub use subscribe::{DEFAULT_BUFFER, Item, Log, Subscription};
+pub use blobs::{BlobStore, Content, LocalBlobStore, redactions};
+pub use jsonl::{Break, JsonlStore, Problem, Verdict, default_root};
+pub use subscribe::{Item, Log, Subscription};
 
 /// Storage for conversation logs: append-only, durable, read by seq.
 ///

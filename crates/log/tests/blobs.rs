@@ -4,11 +4,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use log::{
-    BlobStore, Content, Error, EventDraft, JsonlStore, LocalBlobStore, LogStore, Payload, Verdict,
-    replay,
+    BlobStore, Content, Error, EventDraft, JsonlStore, LocalBlobStore, LogStore, Verdict,
+    redactions,
 };
 use tempfile::TempDir;
-use types::{BlobRef, Body, By, ConversationId, Digest, Input, ModelResponse, Redacted, Tokens};
+use types::{
+    BlobRef, Body, By, ConversationId, Digest, Input, ModelResponse, Redacted, Seq, Tokens,
+};
 
 const TS: &str = "2026-12-03T10:15:02.123Z";
 
@@ -40,6 +42,44 @@ fn files(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// A payload of a conversation, as replay finds it.
+#[derive(Debug, PartialEq)]
+struct Payload {
+    /// The event that references it.
+    seq: Seq,
+    blob: BlobRef,
+    content: Content,
+}
+
+/// The payloads of the user inputs and model responses in `conv`, in
+/// order. A blob that a `redacted` event in `conv` names is redacted even
+/// if its bytes are still there.
+fn replay(log: &JsonlStore, blobs: &LocalBlobStore, conv: &ConversationId) -> Vec<Payload> {
+    let events = log.read(conv, 1, u32::MAX).unwrap();
+    let redacted = redactions(&events);
+    events
+        .iter()
+        .filter_map(|e| {
+            let blob = match &e.body {
+                Body::InputUser(b) => b.message.clone(),
+                Body::ModelResponse(b) => b.response.clone(),
+                _ => return None,
+            };
+            let content = match redacted.get(&blob.blob) {
+                Some(reason) => Content::Redacted {
+                    reason: reason.clone(),
+                },
+                None => blobs.get(&blob.blob).unwrap(),
+            };
+            Some(Payload {
+                seq: e.seq,
+                blob,
+                content,
+            })
+        })
+        .collect()
 }
 
 #[test]
@@ -173,7 +213,7 @@ fn a_redacted_conversation_verifies_and_replay_reports_what_is_gone() {
         reason: "leaked a key".into(),
     };
     assert_eq!(
-        replay(&log, &blobs, &conv()).unwrap(),
+        replay(&log, &blobs, &conv()),
         vec![
             Payload {
                 seq: 1,
@@ -264,7 +304,7 @@ fn a_shared_blob_redacted_in_one_conversation_is_redacted_in_all() {
 
     // `b` sees why the payload is gone, not just that it is missing.
     assert_eq!(
-        replay(&log, &blobs, &b).unwrap(),
+        replay(&log, &blobs, &b),
         vec![Payload {
             seq: 1,
             blob: secret.clone(),

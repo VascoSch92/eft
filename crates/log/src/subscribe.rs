@@ -29,7 +29,7 @@ use loom::sync::{Arc, Mutex, MutexGuard};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Events a subscriber can fall behind before it gets [`Item::Lagged`].
-pub const DEFAULT_BUFFER: usize = 1024;
+const DEFAULT_BUFFER: usize = 1024;
 
 /// Events read from storage at a time while a subscriber catches up.
 const PAGE: u32 = 256;
@@ -59,15 +59,23 @@ struct Inbox {
     queue: VecDeque<Event>,
     /// The last seq published, or the head when the subscription started.
     head: Seq,
-    /// Behind: publishing skips this queue, and the reader catches up from storage.
-    detached: bool,
-    /// The queue overflowed and the reader hasn't been told yet.
-    lagged: bool,
+    mode: Mode,
     /// The `Log` is gone: once caught up, the subscription ends.
     closed: bool,
     /// The subscription was dropped: publishing forgets this inbox.
     gone: bool,
     waker: Option<Waker>,
+}
+
+/// Whether publishing fills an inbox's queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Caught up: publishing pushes to the queue.
+    Live,
+    /// Behind: publishing skips the queue, and the reader catches up from storage.
+    Behind,
+    /// Behind because the queue overflowed, and the reader hasn't been told yet.
+    Lagged,
 }
 
 /// What a subscription yields.
@@ -89,6 +97,8 @@ pub enum Item {
 pub struct Subscription {
     store: StoreArc<dyn LogStore + Send + Sync>,
     conversation: ConversationId,
+    /// Keeps the topic in [`Log`]'s map while this subscription lives.
+    _topic: Arc<Mutex<Topic>>,
     inbox: Arc<Mutex<Inbox>>,
     /// The seq this subscription delivers next.
     next: Seq,
@@ -105,7 +115,7 @@ impl Log {
         }
     }
 
-    /// Each subscriber's live buffer, in events (at least 1).
+    /// Each subscriber's live buffer, in events (at least 1; 1024 by default).
     pub fn with_buffer(mut self, events: usize) -> Self {
         self.buffer = events.max(1);
         self
@@ -115,8 +125,8 @@ impl Log {
     /// new one as it is appended. To resume after a disconnect, pass the last
     /// seq you saw plus one.
     pub fn subscribe(&self, conversation: &ConversationId, from: Seq) -> Result<Subscription> {
-        let topic = self.topic(conversation);
-        let mut topic = lock(&topic);
+        let held = self.topic(conversation);
+        let mut topic = lock(&held);
         let head = match topic.head {
             Some(head) => head,
             None => {
@@ -129,24 +139,32 @@ impl Log {
             queue: VecDeque::new(),
             head,
             // Live events are of no use until the reader has caught up.
-            detached: true,
-            lagged: false,
+            mode: Mode::Behind,
             closed: false,
             gone: false,
             waker: None,
         }));
         topic.inboxes.push(Arc::clone(&inbox));
+        drop(topic);
         Ok(Subscription {
             store: StoreArc::clone(&self.store),
             conversation: conversation.clone(),
+            _topic: held,
             inbox,
             next: from.max(1),
             batch: VecDeque::new(),
         })
     }
 
+    /// The conversation's topic. Before adding one, drops the topics that no
+    /// subscription or append holds any more, so the map doesn't keep every
+    /// conversation. A topic is only handed out under the map's lock, so no
+    /// one can take one while it is dropped.
     fn topic(&self, conversation: &ConversationId) -> Arc<Mutex<Topic>> {
         let mut topics = lock(&self.topics);
+        if !topics.contains_key(conversation) {
+            topics.retain(|_, topic| Arc::strong_count(topic) > 1);
+        }
         Arc::clone(topics.entry(conversation.clone()).or_default())
     }
 }
@@ -173,13 +191,12 @@ impl LogStore for Log {
                 return false;
             }
             inbox.head = event.seq;
-            if !inbox.detached {
+            if inbox.mode == Mode::Live {
                 if inbox.queue.len() < self.buffer {
                     inbox.queue.push_back(event.clone());
                 } else {
                     inbox.queue.clear();
-                    inbox.detached = true;
-                    inbox.lagged = true;
+                    inbox.mode = Mode::Lagged;
                 }
             }
             let waker = inbox.waker.take();
@@ -241,8 +258,8 @@ impl Subscription {
                 return Poll::Ready(Some(Ok(Item::Event(event))));
             }
             let mut inbox = lock(&self.inbox);
-            if inbox.lagged {
-                inbox.lagged = false;
+            if inbox.mode == Mode::Lagged {
+                inbox.mode = Mode::Behind;
                 return Poll::Ready(Some(Ok(Item::Lagged {
                     resume_from: self.next,
                 })));
@@ -256,7 +273,7 @@ impl Subscription {
             if self.next <= inbox.head {
                 // Behind: what `next` needs is only in storage.
                 let head = inbox.head;
-                inbox.detached = true;
+                inbox.mode = Mode::Behind;
                 inbox.queue.clear();
                 drop(inbox);
                 if let Err(e) = self.fill(head) {
@@ -267,7 +284,7 @@ impl Subscription {
             // Caught up. Take live events once the next one published is
             // ours; a reader that asked for a later seq waits without a queue.
             if self.next == inbox.head + 1 {
-                inbox.detached = false;
+                inbox.mode = Mode::Live;
             }
             if inbox.closed {
                 return Poll::Ready(None);
