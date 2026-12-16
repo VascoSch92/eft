@@ -30,7 +30,7 @@
 //! url = "http://localhost:11434/v1/chat/completions"  # optional: a server with the same API
 //! max_tokens = 4096
 //! context_tokens = 32000         # the token budget of the assembled context
-//! key = { secret = "openai", header = "authorization", prefix = "Bearer " }
+//! key = { secret = "openai", header = "authorization", prefix = "Bearer " }  # optional
 //!
 //! [budget]                       # what one turn may spend
 //! model_calls = 50
@@ -39,13 +39,17 @@
 //! ```
 //!
 //! The model's key names a secret, never its value: the gateway resolves it
-//! from the [`Secrets`](gateway::Secrets) given to [`Harness::load`].
+//! from the [`Secrets`](gateway::Secrets) given to [`Harness::load`], such
+//! as [`FileSecrets`], which reads `~/.eft/secrets.toml`. With no key, as
+//! for a server on this machine, no header is added and no secret is read.
 //! Everything is read from the source's `HEAD` commit with the `git`
 //! command, so [`Harness::version`] names exactly what runs; a source that
 //! is not a git repo is refused.
 
 mod conversation;
 mod harness;
+#[cfg(unix)]
+mod secrets;
 
 use std::fmt;
 use std::io;
@@ -57,6 +61,8 @@ pub use conversation::{Chunk, Conversation, Watch};
 pub use eft_loop::Reply;
 pub use gateway::Pipe;
 pub use harness::{ConversationSpec, Harness, default_source};
+#[cfg(unix)]
+pub use secrets::{FileSecrets, default_secrets};
 
 #[derive(Debug)]
 pub enum Error {
@@ -81,6 +87,8 @@ pub enum Error {
     NotAsking(CallId),
     /// The workspace is not a directory.
     Workspace(PathBuf, io::Error),
+    /// The secrets file can't be used. Never names a value.
+    Secrets(String),
 }
 
 impl fmt::Display for Error {
@@ -100,6 +108,7 @@ impl fmt::Display for Error {
             Error::NotFound(id) => write!(f, "no conversation `{}`", id.0),
             Error::NotAsking(call) => write!(f, "call `{}` is not asking", call.0),
             Error::Workspace(path, e) => write!(f, "workspace {}: {e}", path.display()),
+            Error::Secrets(why) => write!(f, "secrets: {why}"),
         }
     }
 }

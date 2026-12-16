@@ -6,6 +6,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 mod log_cli;
+#[cfg(unix)]
+mod secret_cli;
 
 /// The exit codes, for `--help`.
 macro_rules! exit_codes {
@@ -30,7 +32,8 @@ pub(crate) use exit_codes;
     )
 )]
 struct Cli {
-    /// The store root [default: ~/.eft/store].
+    /// The store root [default: ~/.eft/store]. Secrets stay in
+    /// ~/.eft/secrets.toml.
     #[arg(long, global = true, value_name = "DIR")]
     root: Option<PathBuf>,
     #[command(subcommand)]
@@ -41,15 +44,22 @@ struct Cli {
 enum Command {
     /// Show, verify and tail conversation logs.
     Log(log_cli::LogArgs),
+    /// Set, list and delete secrets.
+    #[cfg(unix)]
+    Secret(secret_cli::SecretArgs),
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let Some(root) = cli.root.or_else(log::default_root) else {
-        eprintln!("eft: HOME is not set; pass --root DIR");
-        return ExitCode::FAILURE;
-    };
     match cli.command {
-        Command::Log(args) => log_cli::run(&root, args),
+        Command::Log(args) => {
+            let Some(root) = cli.root.or_else(log::default_root) else {
+                eprintln!("eft: HOME is not set; pass --root DIR");
+                return ExitCode::FAILURE;
+            };
+            log_cli::run(&root, args)
+        }
+        #[cfg(unix)]
+        Command::Secret(args) => secret_cli::run(args),
     }
 }
