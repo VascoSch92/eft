@@ -17,6 +17,10 @@ enum Key<'a> {
     /// `host:name`: ASCII, no port, a trailing dot dropped, compared
     /// without case.
     Host(&'a str),
+    /// `secret:name`: the secret of that name, which only a call that
+    /// claims to read it may use. Letters, digits, `-`, `_` and `.`,
+    /// compared exactly.
+    Secret(&'a str),
     /// A malformed key, an unknown kind, or `*`. It fails closed: it
     /// overlaps every key and covers none (P1).
     Unknown,
@@ -38,6 +42,11 @@ impl<'a> Key<'a> {
                 && h.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
             if ok { Key::Host(h) } else { Key::Unknown }
+        } else if let Some(n) = key.strip_prefix("secret:") {
+            let ok = !n.is_empty()
+                && n.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
+            if ok { Key::Secret(n) } else { Key::Unknown }
         } else {
             Key::Unknown
         }
@@ -85,6 +94,8 @@ fn overlaps(a: Key, b: Key) -> bool {
         (File(f), File(g)) => may_be_at_or_below(f, g) && may_be_at_or_below(g, f),
         (Host(h), Host(g)) => h.eq_ignore_ascii_case(g),
         (Host(_), _) | (_, Host(_)) => false,
+        (Secret(s), Secret(t)) => s == t,
+        (Secret(_), _) | (_, Secret(_)) => false,
     }
 }
 
@@ -98,6 +109,7 @@ fn covers(a: Key, b: Key) -> bool {
         (Dir(d), Dir(e) | File(e)) => at_or_below(e, d),
         (File(f), File(g)) => f == g,
         (Host(h), Host(g)) => h.eq_ignore_ascii_case(g),
+        (Secret(s), Secret(t)) => s == t,
         _ => false,
     }
 }
