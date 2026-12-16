@@ -151,13 +151,12 @@ impl log_read::Host for Ctx {
             .map(|e| {
                 let at_ms = kernel::epoch_ms(&e.ts)
                     .ok_or_else(|| wasmtime::format_err!("bad timestamp `{}`", e.ts))?;
-                let mut json = serde_json::to_value(&e)?;
                 Ok(wit::Event {
                     seq: e.seq,
                     at_ms,
                     kind: e.kind().into(),
+                    body: e.body.to_json()?.to_string(),
                     call: e.call.map(|c| c.0),
-                    body: json["body"].take().to_string(),
                 })
             })
             .collect()
