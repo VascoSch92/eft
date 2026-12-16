@@ -134,6 +134,11 @@ impl JsonlStore {
         &self.root
     }
 
+    /// Whether the store has a directory for this conversation, even an empty one.
+    pub fn exists(&self, conversation: &ConversationId) -> Result<bool> {
+        Ok(self.conversation_dir(conversation)?.is_dir())
+    }
+
     /// Re-hash the chain and check every seq, from the first line to the head file.
     ///
     /// Returns the first seq where the log breaks. An incomplete last line
