@@ -14,10 +14,10 @@ const ZERO: Budget = Budget {
 };
 
 const PLENTY: Budget = Budget {
-    tokens: u64::MAX,
-    cost_micro_usd: u64::MAX,
+    tokens: Budget::UNLIMITED,
+    cost_micro_usd: Budget::UNLIMITED,
     model_calls: 1_000_000,
-    wall_ms: u64::MAX,
+    wall_ms: Budget::UNLIMITED,
 };
 
 fn add(a: &Budget, b: &Budget) -> Budget {
@@ -31,7 +31,7 @@ fn add(a: &Budget, b: &Budget) -> Budget {
 
 /// A meter: small, zero, or no limit.
 fn meter(small: u64) -> impl Strategy<Value = u64> {
-    prop_oneof![4 => 0..small, 1 => Just(0), 1 => Just(u64::MAX)]
+    prop_oneof![4 => 0..small, 1 => Just(0), 1 => Just(Budget::UNLIMITED)]
 }
 
 /// A limit. Model calls are always a real limit, as `Budget` requires.
@@ -218,4 +218,11 @@ fn the_continue_rule() {
         // The work is done: the turn completed, on its last allowed call.
         assert_eq!(keep_going(b, false, veto(1, false)), End(Completed));
     }
+}
+
+#[test]
+fn only_unlimited_is_no_limit() {
+    assert!(!Budget::is_limited(Budget::UNLIMITED));
+    assert!(Budget::is_limited(Budget::UNLIMITED - 1));
+    assert!(Budget::is_limited(0));
 }

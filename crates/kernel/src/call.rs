@@ -44,7 +44,7 @@ impl State {
 
 /// Your answer to a call in Asking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reply {
+pub(crate) enum Reply {
     Allow,
     Deny,
     /// Run it with other arguments: it is declared and decided again (V3).
@@ -53,7 +53,7 @@ pub enum Reply {
 
 /// What can happen to a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ev {
+pub(crate) enum Ev {
     Declare,
     Schedule,
     Decide,
@@ -71,7 +71,7 @@ pub enum Ev {
 }
 
 /// The next state, or `None` if the call does not accept `ev` in `state`.
-pub fn next(state: State, ev: Ev) -> Option<State> {
+pub(crate) fn next(state: State, ev: Ev) -> Option<State> {
     use State::*;
     Some(match (state, ev) {
         (s, Ev::Stop) if !s.is_final() => Cancelled,

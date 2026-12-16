@@ -32,6 +32,9 @@ pub fn decide(base: Decision, votes: &[Vote]) -> Decision {
 
 /// Whether a call with this verdict runs: allow runs, ask runs only on a
 /// human yes, deny never runs. So a human answer only matters on ask (A6).
+///
+/// Mirrors the Lean model for the tests and proofs; the harness gates calls
+/// through the call state machine of [`Turn`](crate::Turn) instead.
 pub fn admits(verdict: Decision, human_yes: bool) -> bool {
     match verdict {
         Decision::Allow => true,

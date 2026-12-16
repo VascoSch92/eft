@@ -280,3 +280,13 @@ fn invalid_lines_are_rejected() {
     let err = serde_json::from_value::<Event>(wrong).unwrap_err();
     assert!(err.to_string().contains("call.declared"), "{err}");
 }
+
+#[test]
+fn only_done_refused_failed_and_cancelled_are_final() {
+    use CallState::*;
+    let states = [
+        Scheduled, Deciding, Asking, Granted, Enforcing, Done, Refused, Failed, Cancelled,
+    ];
+    let finals: Vec<CallState> = states.into_iter().filter(|s| s.is_final()).collect();
+    assert_eq!(finals, [Done, Refused, Failed, Cancelled]);
+}

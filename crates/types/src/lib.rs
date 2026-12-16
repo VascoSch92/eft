@@ -177,6 +177,16 @@ pub enum CallState {
     Cancelled,
 }
 
+impl CallState {
+    /// Done, Refused, Failed and Cancelled are final: nothing follows them.
+    pub fn is_final(self) -> bool {
+        matches!(
+            self,
+            CallState::Done | CallState::Refused | CallState::Failed | CallState::Cancelled
+        )
+    }
+}
+
 /// Why a turn, or the conversation, ended (docs/15, level 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EndReason {
@@ -292,7 +302,8 @@ macro_rules! kinds {
         #[derive(Clone, Debug, PartialEq)]
         pub enum Body {
             $($variant($ty),)*
-            /// A kind this reader does not know, kept as it was read.
+            /// A kind this reader does not know, kept as it was read. Also any
+            /// body to write as given, as `eft log` does with inlined blobs.
             Unknown { kind: String, body: Value },
         }
 

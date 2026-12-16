@@ -9,18 +9,28 @@ use types::EndReason;
 /// Only the kernel holds it, so no plugin can raise it (L4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
-    /// `u64::MAX` for no limit.
+    /// [`Budget::UNLIMITED`] for no limit.
     pub tokens: u64,
-    /// `u64::MAX` for no limit.
+    /// [`Budget::UNLIMITED`] for no limit.
     pub cost_micro_usd: u64,
     /// Model calls, the steps of the loop. Every call spends one, so this
     /// meter bounds every turn; it must be a real limit.
     pub model_calls: u64,
-    /// `u64::MAX` for no limit.
+    /// [`Budget::UNLIMITED`] for no limit.
     pub wall_ms: u64,
 }
 
 impl Budget {
+    /// A meter with no limit, `u64::MAX`: no turn spends that much.
+    pub const UNLIMITED: u64 = u64::MAX;
+
+    /// Whether `limit` is a real limit, not [`Budget::UNLIMITED`]. Ask it
+    /// of a limit, not of what is left: what is left of an unlimited meter
+    /// after any spending is below `UNLIMITED`.
+    pub fn is_limited(limit: u64) -> bool {
+        limit != Budget::UNLIMITED
+    }
+
     /// What is left of this budget after `used`. Never more than the budget.
     pub fn left(&self, used: &Budget) -> Budget {
         Budget {

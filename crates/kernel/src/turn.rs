@@ -131,6 +131,9 @@ pub enum Rejected {
         call: CallId,
         state: State,
     },
+    /// An answer at or after the call's deadline: the next Tick refuses
+    /// the call (V2).
+    Expired(CallId),
     /// `Durable` with no `Append` waiting for it.
     NothingToConfirm,
     /// `Durable` with a seq no higher than the one before.
@@ -177,10 +180,10 @@ impl Turn {
         }
     }
 
-    /// Whether `grant` lets `call` act now: this turn made it for `call`,
-    /// and the call is running. False once the call is final.
-    pub fn live(&self, call: &CallId, grant: &Grant) -> bool {
-        grant.turn == self.id && &grant.call == call && self.state(call) == Some(State::Enforcing)
+    /// Whether `grant` lets its call act now: this turn made it, and the
+    /// call is running. False once the call is final.
+    pub fn live(&self, grant: &Grant) -> bool {
+        grant.turn == self.id && self.state(&grant.call) == Some(State::Enforcing)
     }
 
     /// The state of a call, if the turn has it.
@@ -188,143 +191,183 @@ impl Turn {
         self.calls.iter().find(|c| &c.id == call).map(|c| c.state)
     }
 
+    /// Takes one input and returns what to do next. On `Err` nothing
+    /// changed: each input is checked before the turn changes, and a step
+    /// taken after that can't fail.
     pub fn on(&mut self, input: Input) -> Result<Vec<Action>, Rejected> {
         let mut out = Vec::new();
         match input {
-            Input::Propose(proposals) => {
-                if self.stopped {
-                    return Err(Rejected::Stopped);
-                }
-                for (k, p) in proposals.iter().enumerate() {
-                    if self.state(&p.call).is_some()
-                        || proposals[..k].iter().any(|q| q.call == p.call)
-                    {
-                        return Err(Rejected::DuplicateCall(p.call.clone()));
-                    }
-                }
-                for p in proposals {
-                    let i = self.calls.len();
-                    let body = Body::CallProposed(CallProposed {
-                        tool: p.tool.clone(),
-                        args: p.args.clone(),
-                    });
-                    self.calls.push(Call {
-                        id: p.call,
-                        tool: p.tool,
-                        args: p.args,
-                        claims: p.claims.unwrap_or_else(undeclared),
-                        state: State::Proposed,
-                        owes_finish: false,
-                    });
-                    self.append(&mut out, i, body, false);
-                    self.step(i, Ev::Declare)?;
-                    self.declare(&mut out, i)?;
-                }
-            }
-            Input::Voted(id, votes) => {
-                let i = self.index(&id)?;
-                let verdict = decide(self.limits.base, &votes);
-                let deadline_ms = self.now_ms.saturating_add(self.limits.ask_ms).min(LAST_MS);
-                let to = self.step(i, Ev::Verdict(verdict, deadline_ms))?;
-                let deadline = matches!(to, State::Asking { .. }).then(|| rfc3339(deadline_ms));
-                let reason = (to == State::Refused).then(|| "denied by policy".to_string());
-                self.record(&mut out, i, Some(verdict), reason, deadline);
-                if matches!(to, State::Asking { .. }) {
-                    out.push(Action::AskUser(id));
-                }
-            }
-            Input::Answered(id, answer) => {
-                let i = self.index(&id)?;
-                if let State::Asking { deadline_ms } = self.calls[i].state
-                    && self.now_ms >= deadline_ms
-                {
-                    // Too late: the next Tick refuses it (V2).
-                    let state = self.calls[i].state;
-                    return Err(Rejected::NotAccepted { call: id, state });
-                }
-                match answer {
-                    Answer::Allow => {
-                        self.step(i, Ev::Answer(Reply::Allow))?;
-                        self.record(&mut out, i, None, None, None);
-                    }
-                    Answer::Deny => {
-                        self.step(i, Ev::Answer(Reply::Deny))?;
-                        self.record(&mut out, i, None, Some("denied by you".into()), None);
-                    }
-                    Answer::Edit { args, claims } => {
-                        self.step(i, Ev::Answer(Reply::Edit))?;
-                        self.calls[i].args = args;
-                        self.calls[i].claims = claims.unwrap_or_else(undeclared);
-                        self.declare(&mut out, i)?;
-                    }
-                }
-            }
-            Input::Durable(seq) => {
-                if self.confirmed.is_some_and(|last| seq <= last) {
-                    return Err(Rejected::StaleSeq(seq));
-                }
-                let granted = self
-                    .unconfirmed
-                    .pop_front()
-                    .ok_or(Rejected::NothingToConfirm)?;
-                self.confirmed = Some(seq);
-                if let Some(i) = granted.filter(|&i| self.calls[i].state == State::Granted) {
-                    self.step(i, Ev::Durable)?;
-                    self.record(&mut out, i, None, None, None);
-                    let c = &self.calls[i];
-                    out.push(Action::Run(Grant {
-                        turn: self.id.clone(),
-                        call: c.id.clone(),
-                        claims: c.claims.clone(),
-                    }));
-                }
-            }
-            Input::Finished(id, result) => {
-                let i = self.index(&id)?;
-                if self.calls[i].owes_finish {
-                    // Stopped while it ran: its final state is already logged.
-                    self.calls[i].owes_finish = false;
-                    return Ok(out);
-                }
-                match result {
-                    Ok(o) => {
-                        self.step(i, Ev::Finished(true))?;
-                        let body = Body::CallResult(CallResult {
-                            state: CallState::Done,
-                            output: o.output,
-                            retention: o.retention,
-                        });
-                        self.append(&mut out, i, body, false);
-                    }
-                    Err(reason) => {
-                        self.step(i, Ev::Finished(false))?;
-                        self.record(&mut out, i, None, Some(reason), None);
-                    }
-                }
-            }
-            Input::Tick { now_ms } => {
-                self.now_ms = self.now_ms.max(now_ms);
-                for i in 0..self.calls.len() {
-                    let state = self.calls[i].state;
-                    if next(state, Ev::Tick(self.now_ms)) == Some(State::Refused) {
-                        self.step(i, Ev::Tick(self.now_ms))?;
-                        self.record(&mut out, i, None, Some("the ask expired".into()), None);
-                    }
-                }
-            }
-            Input::Stop => {
-                self.stopped = true;
-                for i in 0..self.calls.len() {
-                    if !self.calls[i].state.is_final() {
-                        self.calls[i].owes_finish = self.calls[i].state == State::Enforcing;
-                        self.step(i, Ev::Stop)?;
-                        self.record(&mut out, i, None, None, None);
-                    }
-                }
-            }
+            Input::Propose(proposals) => self.on_propose(&mut out, proposals)?,
+            Input::Voted(id, votes) => self.on_voted(&mut out, id, votes)?,
+            Input::Answered(id, answer) => self.on_answered(&mut out, id, answer)?,
+            Input::Durable(seq) => self.on_durable(&mut out, seq)?,
+            Input::Finished(id, result) => self.on_finished(&mut out, id, result)?,
+            Input::Tick { now_ms } => self.on_tick(&mut out, now_ms),
+            Input::Stop => self.on_stop(&mut out),
         }
         self.advance(&mut out);
         Ok(out)
+    }
+
+    fn on_propose(
+        &mut self,
+        out: &mut Vec<Action>,
+        proposals: Vec<Proposal>,
+    ) -> Result<(), Rejected> {
+        if self.stopped {
+            return Err(Rejected::Stopped);
+        }
+        for (k, p) in proposals.iter().enumerate() {
+            if self.state(&p.call).is_some() || proposals[..k].iter().any(|q| q.call == p.call) {
+                return Err(Rejected::DuplicateCall(p.call.clone()));
+            }
+        }
+        for p in proposals {
+            let i = self.calls.len();
+            let body = Body::CallProposed(CallProposed {
+                tool: p.tool.clone(),
+                args: p.args.clone(),
+            });
+            self.calls.push(Call {
+                id: p.call,
+                tool: p.tool,
+                args: p.args,
+                claims: p.claims.unwrap_or_else(undeclared),
+                state: State::Proposed,
+                owes_finish: false,
+            });
+            self.append(out, i, body, false);
+            self.step(i, Ev::Declare)
+                .expect("a proposed call can be declared");
+            self.declare(out, i);
+        }
+        Ok(())
+    }
+
+    fn on_voted(
+        &mut self,
+        out: &mut Vec<Action>,
+        id: CallId,
+        votes: Vec<Vote>,
+    ) -> Result<(), Rejected> {
+        let i = self.index(&id)?;
+        let verdict = decide(self.limits.base, &votes);
+        let deadline_ms = self.now_ms.saturating_add(self.limits.ask_ms).min(LAST_MS);
+        let to = self.step(i, Ev::Verdict(verdict, deadline_ms))?;
+        let deadline = matches!(to, State::Asking { .. }).then(|| rfc3339(deadline_ms));
+        let reason = (to == State::Refused).then(|| "denied by policy".to_string());
+        self.record(out, i, Some(verdict), reason, deadline);
+        if matches!(to, State::Asking { .. }) {
+            out.push(Action::AskUser(id));
+        }
+        Ok(())
+    }
+
+    fn on_answered(
+        &mut self,
+        out: &mut Vec<Action>,
+        id: CallId,
+        answer: Answer,
+    ) -> Result<(), Rejected> {
+        let i = self.index(&id)?;
+        if let State::Asking { deadline_ms } = self.calls[i].state
+            && self.now_ms >= deadline_ms
+        {
+            return Err(Rejected::Expired(id));
+        }
+        match answer {
+            Answer::Allow => {
+                self.step(i, Ev::Answer(Reply::Allow))?;
+                self.record(out, i, None, None, None);
+            }
+            Answer::Deny => {
+                self.step(i, Ev::Answer(Reply::Deny))?;
+                self.record(out, i, None, Some("denied by you".into()), None);
+            }
+            Answer::Edit { args, claims } => {
+                self.step(i, Ev::Answer(Reply::Edit))?;
+                self.calls[i].args = args;
+                self.calls[i].claims = claims.unwrap_or_else(undeclared);
+                self.declare(out, i);
+            }
+        }
+        Ok(())
+    }
+
+    fn on_durable(&mut self, out: &mut Vec<Action>, seq: Seq) -> Result<(), Rejected> {
+        if self.confirmed.is_some_and(|last| seq <= last) {
+            return Err(Rejected::StaleSeq(seq));
+        }
+        let granted = self
+            .unconfirmed
+            .pop_front()
+            .ok_or(Rejected::NothingToConfirm)?;
+        self.confirmed = Some(seq);
+        if let Some(i) = granted.filter(|&i| self.calls[i].state == State::Granted) {
+            self.step(i, Ev::Durable)
+                .expect("a granted call can be made durable");
+            self.record(out, i, None, None, None);
+            let c = &self.calls[i];
+            out.push(Action::Run(Grant {
+                turn: self.id.clone(),
+                call: c.id.clone(),
+                claims: c.claims.clone(),
+            }));
+        }
+        Ok(())
+    }
+
+    fn on_finished(
+        &mut self,
+        out: &mut Vec<Action>,
+        id: CallId,
+        result: Result<ToolOutput, String>,
+    ) -> Result<(), Rejected> {
+        let i = self.index(&id)?;
+        if self.calls[i].owes_finish {
+            // Stopped while it ran: its final state is already logged.
+            self.calls[i].owes_finish = false;
+            return Ok(());
+        }
+        match result {
+            Ok(o) => {
+                self.step(i, Ev::Finished(true))?;
+                let body = Body::CallResult(CallResult {
+                    state: CallState::Done,
+                    output: o.output,
+                    retention: o.retention,
+                });
+                self.append(out, i, body, false);
+            }
+            Err(reason) => {
+                self.step(i, Ev::Finished(false))?;
+                self.record(out, i, None, Some(reason), None);
+            }
+        }
+        Ok(())
+    }
+
+    fn on_tick(&mut self, out: &mut Vec<Action>, now_ms: u64) {
+        self.now_ms = self.now_ms.max(now_ms);
+        for i in 0..self.calls.len() {
+            let tick = Ev::Tick(self.now_ms);
+            if next(self.calls[i].state, tick) == Some(State::Refused) {
+                self.step(i, tick).expect("checked just above");
+                self.record(out, i, None, Some("the ask expired".into()), None);
+            }
+        }
+    }
+
+    fn on_stop(&mut self, out: &mut Vec<Action>) {
+        self.stopped = true;
+        for i in 0..self.calls.len() {
+            if !self.calls[i].state.is_final() {
+                self.calls[i].owes_finish = self.calls[i].state == State::Enforcing;
+                self.step(i, Ev::Stop)
+                    .expect("stop cancels every call that is not final");
+                self.record(out, i, None, None, None);
+            }
+        }
     }
 
     fn index(&self, call: &CallId) -> Result<usize, Rejected> {
@@ -354,7 +397,7 @@ impl Turn {
     }
 
     /// Logs the claims of call `i`, just Declared, and schedules it.
-    fn declare(&mut self, out: &mut Vec<Action>, i: usize) -> Result<(), Rejected> {
+    fn declare(&mut self, out: &mut Vec<Action>, i: usize) {
         let c = &self.calls[i];
         let body = Body::CallDeclared(CallDeclared {
             tool: c.tool.clone(),
@@ -362,9 +405,9 @@ impl Turn {
             args: c.args.clone(),
         });
         self.append(out, i, body, false);
-        self.step(i, Ev::Schedule)?;
+        self.step(i, Ev::Schedule)
+            .expect("a declared call can be scheduled");
         self.record(out, i, None, None, None);
-        Ok(())
     }
 
     /// Logs the state call `i` just entered as a `call.state` event.
@@ -444,6 +487,8 @@ pub fn rfc3339(ms: u64) -> String {
 }
 
 /// Milliseconds since 1970 of a log timestamp, `2026-12-03T10:15:02.123Z`.
+/// `None` unless `ts` is exactly what [`rfc3339`] writes for that instant,
+/// so no out-of-range field rolls over into the next day or month.
 pub fn epoch_ms(ts: &str) -> Option<u64> {
     let b = ts.as_bytes();
     if !ts.is_ascii() || b.len() != 24 || &ts[4..5] != "-" || &ts[7..8] != "-" || &ts[10..11] != "T"
@@ -460,6 +505,7 @@ pub fn epoch_ms(ts: &str) -> Option<u64> {
             .then(|| s.parse().ok())?
     };
     let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    // Keeps the arithmetic below from underflowing; the round trip checks the rest.
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || y < 1970 {
         return None;
     }
@@ -470,7 +516,7 @@ pub fn epoch_ms(ts: &str) -> Option<u64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     let secs = n(11..13)? * 3_600 + n(14..16)? * 60 + n(17..19)?;
-    Some((days * 86_400 + secs) * 1_000 + n(20..23)?)
+    Some((days * 86_400 + secs) * 1_000 + n(20..23)?).filter(|&ms| rfc3339(ms) == ts)
 }
 
 #[cfg(kani)]
@@ -493,10 +539,10 @@ mod proofs {
     }
 
     /// In a turn with two calls in any states, a grant made by this turn
-    /// or another, for either call, lets a call act only if this turn made
-    /// it for that call and the call is Enforcing. Final states never
-    /// change (`final_states_are_absorbing`), so a grant is dead once its
-    /// call is final.
+    /// or another, for either call, lets its call act only if this turn
+    /// made it and the call is Enforcing. Final states never change
+    /// (`final_states_are_absorbing`), so a grant is dead once its call is
+    /// final.
     #[kani::proof]
     #[kani::unwind(4)]
     fn a_grant_acts_only_in_its_turn_for_its_call_while_it_runs() {
@@ -511,10 +557,9 @@ mod proofs {
             call: CallId(if kani::any() { "a" } else { "b" }.into()),
             claims: undeclared(),
         };
-        for c in &t.calls {
-            if t.live(&c.id, &g) {
-                assert!(g.turn.1 == 1 && g.call == c.id && c.state == State::Enforcing);
-            }
+        if t.live(&g) {
+            let c = t.calls.iter().find(|c| c.id == g.call).unwrap();
+            assert!(g.turn.1 == 1 && c.state == State::Enforcing);
         }
     }
 }
@@ -595,5 +640,69 @@ mod tests {
         assert_eq!(rfc3339(951_782_400_000), "2000-02-29T00:00:00.000Z");
         assert_eq!(rfc3339(1_796_000_102_123), "2026-11-30T00:55:02.123Z");
         assert_eq!(rfc3339(super::LAST_MS), "9999-12-31T23:59:59.999Z");
+    }
+
+    #[test]
+    fn epoch_ms_reads_known_instants() {
+        assert_eq!(epoch_ms("1970-01-01T00:00:00.000Z"), Some(0));
+        assert_eq!(epoch_ms("2000-02-29T00:00:00.000Z"), Some(951_782_400_000));
+        assert_eq!(
+            epoch_ms("2024-02-29T23:59:59.999Z"),
+            Some(1_709_251_199_999)
+        );
+        assert_eq!(
+            epoch_ms("2026-11-30T00:55:02.123Z"),
+            Some(1_796_000_102_123)
+        );
+        assert_eq!(epoch_ms("9999-12-31T23:59:59.999Z"), Some(super::LAST_MS));
+    }
+
+    /// A field out of its range is refused, not rolled over into the next
+    /// minute, hour, day or month.
+    #[test]
+    fn epoch_ms_refuses_out_of_range_fields() {
+        for ts in [
+            "2026-02-31T99:99:99.999Z",
+            "2026-02-29T00:00:00.000Z",
+            "1900-02-29T00:00:00.000Z",
+            "2026-04-31T00:00:00.000Z",
+            "2026-00-10T00:00:00.000Z",
+            "2026-13-10T00:00:00.000Z",
+            "2026-01-00T00:00:00.000Z",
+            "2026-01-32T00:00:00.000Z",
+            "2026-01-01T24:00:00.000Z",
+            "2026-01-01T00:60:00.000Z",
+            "2026-01-01T00:00:60.000Z",
+            "1969-12-31T23:59:59.999Z",
+        ] {
+            assert_eq!(epoch_ms(ts), None, "{ts}");
+        }
+    }
+
+    #[test]
+    fn epoch_ms_refuses_other_formats() {
+        for ts in [
+            "",
+            "2026-11-30 00:55:02.123Z",
+            "2026-11-30T00:55:02.123",
+            "2026-11-30T00:55:02.123+00:00",
+            "2026-11-30T00:55:02.12Z",
+            "2026-11-30T00:55:02Z",
+            "2026-11-30t00:55:02.123Z",
+            "+026-11-30T00:55:02.123Z",
+            "2026-1a-30T00:55:02.123Z",
+            "2026-11-30T00:55:02.1 3Z",
+            "2026é12-03T10:15:02.12Z",
+        ] {
+            assert_eq!(epoch_ms(ts), None, "{ts:?}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Every instant RFC 3339 can write reads back as itself.
+        #[test]
+        fn epoch_ms_reads_what_rfc3339_writes(ms in 0..=super::LAST_MS) {
+            proptest::prop_assert_eq!(epoch_ms(&rfc3339(ms)), Some(ms));
+        }
     }
 }
