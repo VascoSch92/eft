@@ -1,20 +1,26 @@
 //! `eft run`: chat with the agent in the terminal.
 //!
-//! The model's text is the output, on stdout. Everything else goes to
-//! stderr: what the agent does, its asks, the prompts and the errors. Text
-//! from the model, tools and files is escaped before it is shown, so it
-//! can't move the cursor, hide text or draw an ask of its own.
+//! It is shown in one of two ways. In a terminal, the conversation is
+//! printed above an input box, drawn by the `tui` crate, with a status line
+//! under it. Otherwise, and with `--plain`, it is lines: the model's text
+//! is the output, on stdout, and everything else goes to stderr: what the
+//! agent does, its asks, the prompts and the errors. The conversation is
+//! the same either way; only [`Screen`] differs.
 //!
-//! eft never changes the terminal's mode: it reads whole lines, as the
-//! terminal gives them. So there is nothing to restore when it ends.
+//! Text from the model, tools and files is escaped before it is shown, so
+//! it can't move the cursor, hide text or draw an ask of its own.
+//!
+//! With lines, eft never changes the terminal's mode: it reads whole lines,
+//! as the terminal gives them. The box changes it, and gives it back
+//! however eft ends.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::SeqCst};
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
@@ -24,6 +30,7 @@ use eft::{Chunk, Conversation, ConversationSpec, FileSecrets, Harness, Reply};
 use gateway::Secrets;
 use log::{Content, Item, Subscription};
 use serde_json::Value;
+use tui::{Colors, Style, Tui};
 use types::{
     BlobRef, Body, CallId, CallState, Claims, ConversationId, ConversationState, EndReason, Event,
     Risk, Timestamp,
@@ -48,13 +55,26 @@ const PROMPT: &str = "> ";
 const CHOOSE: &str = "allow, deny or edit? ";
 const EDIT: &str = "new arguments, as JSON on one line (empty to go back): ";
 
+/// What `/help` says, in the box.
+const HELP: &str = "\
+Enter sends. A paste with several lines is one message.
+Left, Right, Home, End, Ctrl-A and Ctrl-E move; Backspace, Delete,
+Ctrl-U and Ctrl-W delete.
+What you send while a turn runs is sent when it ends.
+At an ask, type allow, deny or edit; edit takes new arguments as JSON.
+Ctrl-C stops a turn, and a second one leaves at once.
+Ctrl-D on an empty box, or /quit, leaves.
+";
+
 #[derive(Args)]
 #[command(after_help = concat!(
     "Examples:\n",
     "  eft run\n",
     "  eft run --workspace ~/code/app\n",
     "  eft run --resume conv_01JE7Q\n\n",
-    "The model's text goes to stdout; the rest goes to stderr.\n",
+    "In a terminal, you type in a box under the conversation; /help lists\n",
+    "the keys. With --plain, or without a terminal, it reads whole lines:\n",
+    "the model's text goes to stdout, and the rest goes to stderr.\n",
     "Ctrl-D leaves. Ctrl-C stops a turn, and a second one exits at once.\n\n",
     exit_codes!()
 ))]
@@ -65,6 +85,9 @@ pub struct RunArgs {
     /// Go on with a conversation, in the workspace it started in.
     #[arg(long, value_name = "ID", conflicts_with = "workspace")]
     resume: Option<String>,
+    /// Read whole lines, as the terminal gives them, without the box.
+    #[arg(long)]
+    plain: bool,
 }
 
 pub fn run(args: RunArgs) -> ExitCode {
@@ -127,20 +150,39 @@ fn chat(args: RunArgs) -> Result<(), String> {
 
     let mut chat = Chat::new(conv)?;
     let workspace = chat.catch_up()?;
-    say(&format!(
-        "conversation  {id} ({how})\nworkspace     {}\nmodel         {}\n",
-        clean(&workspace),
-        clean(&model.name)
-    ));
-    if uncommitted(&source) {
-        say(&format!(
+    let warning = uncommitted(&source).then(|| {
+        format!(
             "warning: {} has changes that are not committed; they are not used until you commit them\n",
             source.display()
+        )
+    });
+    if !args.plain && chat.tty && boxable() {
+        let tui = Tui::start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
+        BOXED.store(true, SeqCst);
+        chat.screen = Screen::Boxed(tui);
+        if let Screen::Boxed(tui) = &mut chat.screen {
+            tui.title("eft");
+        }
+        let about = format!("model: {} · /help for help\n", clean(&model.name));
+        chat.screen.say(Kind::Doing, &about);
+        if let Some(warning) = warning {
+            chat.screen.say(Kind::Error, &warning);
+        }
+        chat.place = format!("{} · {id}", clean(&home_short(&workspace)));
+        chat.status();
+    } else {
+        say(&format!(
+            "conversation  {id} ({how})\nworkspace     {}\nmodel         {}\n",
+            clean(&workspace),
+            clean(&model.name)
         ));
+        if let Some(warning) = warning {
+            say(&warning);
+        }
+        say("Ctrl-D leaves. Ctrl-C stops a turn.\n");
     }
-    say("Ctrl-D leaves. Ctrl-C stops a turn.\n");
     loop {
-        if chat.tty {
+        if chat.tty && matches!(chat.screen, Screen::Lines) {
             say(PROMPT);
         }
         let Some(line) = chat.read_line()? else {
@@ -148,6 +190,93 @@ fn chat(args: RunArgs) -> Result<(), String> {
         };
         if !line.trim().is_empty() {
             chat.turn(&line)?;
+        }
+    }
+}
+
+/// Whether stdout is a terminal that can draw the box.
+fn boxable() -> bool {
+    // SAFETY: isatty only reads its argument.
+    let tty = unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
+    let term = std::env::var_os("TERM");
+    tty && term.is_some_and(|t| !t.is_empty() && t != "dumb")
+}
+
+/// `path` with `~` for the home directory.
+fn home_short(path: &str) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match home
+        .as_deref()
+        .and_then(|h| Path::new(path).strip_prefix(h).ok())
+    {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.to_string(),
+    }
+}
+
+/// How the chat is shown.
+enum Screen {
+    /// Lines, as the terminal shows them: the model's text on stdout, the
+    /// rest on stderr, and what you type echoed by the terminal.
+    Lines,
+    /// The box, under the conversation.
+    Boxed(Tui),
+}
+
+/// What a piece of text is: in the box, each looks its own way.
+#[derive(Clone, Copy)]
+enum Kind {
+    /// The model's text, and yours.
+    Plain,
+    /// What the agent does.
+    Doing,
+    Ask,
+    Error,
+}
+
+impl Screen {
+    /// Shows `text`: on stderr, or above the box.
+    fn say(&mut self, kind: Kind, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match self {
+            Screen::Lines => say(text),
+            Screen::Boxed(tui) => {
+                let style = match kind {
+                    Kind::Plain => Style::Plain,
+                    Kind::Doing => Style::Dim,
+                    Kind::Ask => Style::Ask,
+                    Kind::Error => Style::Error,
+                };
+                tui.print(style, text);
+            }
+        }
+    }
+
+    /// Shows `text` on a line of its own.
+    fn say_line(&mut self, kind: Kind, text: &str) {
+        if !self.fresh() {
+            self.say(kind, "\n");
+        }
+        self.say(kind, text);
+        self.say(kind, "\n");
+    }
+
+    /// Whether what is shown is at the start of a line.
+    fn fresh(&self) -> bool {
+        match self {
+            Screen::Lines => FRESH.load(SeqCst),
+            Screen::Boxed(tui) => tui.at_line_start(),
+        }
+    }
+
+    /// Asks for an answer: after what is shown, or at the start of the box.
+    fn prompt(&mut self, text: &str) {
+        match self {
+            Screen::Lines => say(text),
+            Screen::Boxed(tui) => tui.set_prompt(text, Style::Ask),
         }
     }
 }
@@ -193,11 +322,24 @@ struct Chat {
     asking: Option<Ask>,
     /// Why the last call failed, for a turn that fails without saying why.
     failure: Option<String>,
+    screen: Screen,
+    // What only the box uses.
+    /// Messages you sent during a turn, to send after it.
+    queued: VecDeque<String>,
+    /// Lines you sent while an ask waited.
+    answers: VecDeque<String>,
+    /// What was in the box when an ask came, given back after it.
+    draft: Option<String>,
+    /// The workspace and the conversation, for the status line.
+    place: String,
+    /// What the conversation does, for the status line.
+    state: String,
 }
 
 impl Chat {
     fn new(conv: Arc<Conversation>) -> Result<Chat, String> {
         let (woken, wake) = pipe().map_err(|e| format!("a pipe: {e}"))?;
+        WAKE.store(wake, SeqCst);
         // Subscribed before the first send, so no event is missed.
         let events = conv.subscribe(1).map_err(|e| e.to_string())?;
         Ok(Chat {
@@ -213,6 +355,12 @@ impl Chat {
             streams: HashMap::new(),
             asking: None,
             failure: None,
+            screen: Screen::Lines,
+            queued: VecDeque::new(),
+            answers: VecDeque::new(),
+            draft: None,
+            place: String::new(),
+            state: "idle".into(),
         })
     }
 
@@ -244,6 +392,12 @@ impl Chat {
 
     /// Sends `text` and shows the turn it opens, until it ends.
     fn turn(&mut self, text: &str) -> Result<(), String> {
+        if let Screen::Boxed(_) = self.screen {
+            // What you sent, above the box, as a terminal would echo it.
+            let shown = clean(text).replace('\n', "\n  ");
+            self.screen
+                .say_line(Kind::Plain, &format!("{PROMPT}{shown}"));
+        }
         INTERRUPTS.store(0, SeqCst);
         TURN.store(true, SeqCst);
         self.conv.send(text).map_err(|e| e.to_string())?;
@@ -262,7 +416,9 @@ impl Chat {
                     TURN.store(false, SeqCst);
                     self.calls.clear();
                     self.streams.clear();
-                    self.asking = None;
+                    self.end_ask();
+                    self.state = "idle".into();
+                    self.status();
                     return Ok(());
                 }
             }
@@ -278,29 +434,28 @@ impl Chat {
     }
 
     /// Waits for an event, for what you type while an ask waits, or for the
-    /// next refresh of a running command's output.
+    /// next refresh of a running command's output. In the box, you may type
+    /// at any time, and a resize or a return from Ctrl-Z draws it again.
     fn wait(&mut self) -> Result<(), String> {
-        let typing = self.asking.is_some() && self.tty && !self.eof;
-        let mut fds = [
-            libc::pollfd {
-                fd: self.woken,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: libc::STDIN_FILENO,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let n = if typing { 2 } else { 1 };
+        let (typing, signals) = match &self.screen {
+            Screen::Lines => (self.asking.is_some() && self.tty && !self.eof, -1),
+            Screen::Boxed(tui) => (!self.eof, tui.signal_fd()),
+        };
+        let pollfd = |fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // A negative fd is not polled.
+        let stdin = if typing { libc::STDIN_FILENO } else { -1 };
+        let mut fds = [pollfd(self.woken), pollfd(stdin), pollfd(signals)];
         let timeout = if self.calls.values().any(|c| c.running) {
             REFRESH_MS
         } else {
             -1
         };
-        // SAFETY: `n` valid pollfds.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), n, timeout) };
+        // SAFETY: three valid pollfds.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout) };
         if ready < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -311,10 +466,22 @@ impl Chat {
         let mut byte = [0u8; 64];
         // SAFETY: reads into a valid buffer; the pipe doesn't block.
         while unsafe { libc::read(self.woken, byte.as_mut_ptr().cast(), byte.len()) } > 0 {}
+        if STOPPING.swap(false, SeqCst) {
+            let text = "stopping... (Ctrl-C again leaves at once)";
+            self.screen.say_line(Kind::Doing, text);
+        }
+        if let Screen::Boxed(tui) = &mut self.screen
+            && fds[2].revents != 0
+        {
+            tui.signaled();
+        }
         if typing && fds[1].revents != 0 {
             self.fill()?;
             if self.eof && self.asking.is_some() {
-                say("\nno more input: the ask will expire\n");
+                match &mut self.screen {
+                    Screen::Lines => say("\nno more input: the ask will expire\n"),
+                    s => s.say_line(Kind::Ask, "no more input: the ask will expire"),
+                }
             }
         }
         Ok(())
@@ -322,6 +489,17 @@ impl Chat {
 
     /// A line you typed, or `None` at the end of input.
     fn read_line(&mut self) -> Result<Option<String>, String> {
+        if let Screen::Boxed(_) = self.screen {
+            loop {
+                if let Some(line) = self.queued.pop_front() {
+                    return Ok(Some(line));
+                }
+                if self.eof {
+                    return Ok(None);
+                }
+                self.wait()?;
+            }
+        }
         loop {
             if let Some(line) = self.take_line() {
                 return Ok(Some(line));
@@ -334,6 +512,9 @@ impl Chat {
     }
 
     fn take_line(&mut self) -> Option<String> {
+        if let Screen::Boxed(_) = self.screen {
+            return self.answers.pop_front();
+        }
         let end = match self.typed.iter().position(|&b| b == b'\n') {
             Some(k) => k + 1,
             None if self.eof && !self.typed.is_empty() => self.typed.len(),
@@ -350,6 +531,17 @@ impl Chat {
 
     /// Reads what stdin has, waiting for it.
     fn fill(&mut self) -> Result<(), String> {
+        if let Screen::Boxed(tui) = &mut self.screen {
+            for event in tui.read().map_err(|e| format!("stdin: {e}"))? {
+                match event {
+                    tui::Event::Line(line) => self.entered(line),
+                    tui::Event::Leave => self.eof = true,
+                    tui::Event::Resize => {}
+                }
+            }
+            self.status();
+            return Ok(());
+        }
         let mut buf = [0u8; 4096];
         // SAFETY: reads into a valid buffer.
         let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
@@ -366,26 +558,93 @@ impl Chat {
         Ok(())
     }
 
+    /// Takes a line you sent in the box: a command, an answer, or a
+    /// message to send.
+    fn entered(&mut self, line: String) {
+        let command = line.trim();
+        if command == "/help" {
+            self.screen.say(Kind::Plain, HELP);
+            return;
+        }
+        if command == "/quit" {
+            self.eof = true;
+            return;
+        }
+        if command.starts_with('/') {
+            let name = clean(command.split_whitespace().next().unwrap_or(command));
+            let text = format!("{name} is not a command, so it was not sent; /help lists them");
+            self.screen.say_line(Kind::Error, &text);
+            return;
+        }
+        if self.asking.is_some() {
+            self.answers.push_back(line);
+        } else if !command.is_empty() {
+            self.queued.push_back(line);
+        }
+    }
+
+    /// Shows in the status line what the conversation does, and what waits.
+    fn status(&mut self) {
+        let Screen::Boxed(tui) = &mut self.screen else {
+            return;
+        };
+        let mut status = format!("{} · {}", self.place, self.state);
+        match self.queued.len() {
+            0 => {}
+            1 => status.push_str(" · 1 message waits"),
+            n => status.push_str(&format!(" · {n} messages wait")),
+        }
+        if self.eof && TURN.load(SeqCst) {
+            status.push_str(" · eft leaves after this turn");
+        }
+        tui.set_status(&status);
+    }
+
+    /// The ask is over: the box asks for messages again, with what you
+    /// were typing when it came.
+    fn end_ask(&mut self) {
+        self.asking = None;
+        self.answers.clear();
+        if let Screen::Boxed(tui) = &mut self.screen {
+            tui.set_prompt(PROMPT, Style::Plain);
+            if let Some(draft) = self.draft.take() {
+                tui.set_text(&draft);
+            }
+        }
+    }
+
     fn show(&mut self, e: Event) {
         let Some(id) = e.call else {
             match e.body {
                 Body::ModelResponse(r) => self.model_text(&r.response),
                 Body::TurnEnded(t) => {
                     let failure = self.failure.take();
+                    let s = &mut self.screen;
                     match t.reason {
                         EndReason::Completed => {}
-                        EndReason::StoppedByYou => say_line("stopped"),
+                        EndReason::StoppedByYou => s.say_line(Kind::Doing, "stopped"),
                         EndReason::BudgetExhausted => {
-                            say_line("the turn ended: its budget is spent")
+                            s.say_line(Kind::Doing, "the turn ended: its budget is spent")
                         }
                         EndReason::Failed => {
                             let why = t
                                 .error
                                 .or(failure)
                                 .unwrap_or_else(|| "no reason given".into());
-                            say_line(&format!("the turn failed: {}", clean(&why)));
+                            let text = format!("the turn failed: {}", clean(&why));
+                            s.say_line(Kind::Error, &text);
                         }
                     }
+                }
+                Body::ConversationState(state) => {
+                    self.state = match state {
+                        ConversationState::Running { step } => {
+                            format!("running, step {step} · Ctrl-C stops")
+                        }
+                        ConversationState::AwaitingAnswer => "waiting for your answer".into(),
+                        _ => "idle".into(),
+                    };
+                    self.status();
                 }
                 _ => {}
             }
@@ -395,7 +654,8 @@ impl Chat {
             Body::CallProposed(p) => {
                 let args = self.text(&p.args);
                 if p.tool != eft_loop::MODEL_TOOL {
-                    say_line(&format!("- {}", summary(&p.tool, &args)));
+                    let text = format!("- {}", summary(&p.tool, &args));
+                    self.screen.say_line(Kind::Doing, &text);
                 }
                 let call = Call {
                     tool: p.tool,
@@ -440,7 +700,8 @@ impl Chat {
                     let out: Option<Value> = serde_json::from_str(&self.text(&r.output)).ok();
                     let code = out.as_ref().and_then(|v| v["exit_code"].as_i64());
                     if let Some(code) = code.filter(|&c| c != 0) {
-                        say_line(&format!("  exit code {code}"));
+                        let text = format!("  exit code {code}");
+                        self.screen.say_line(Kind::Doing, &text);
                     }
                 }
             }
@@ -451,15 +712,14 @@ impl Chat {
     /// A call reached its final state.
     fn finished(&mut self, id: &CallId, state: CallState, reason: Option<String>) {
         if let Some(mut s) = self.streams.remove(id) {
-            print_stream(&mut s);
-            if !s.cut.is_empty() {
-                say(&clean(&String::from_utf8_lossy(&s.cut)));
-            }
+            print_stream(&mut self.screen, &mut s);
+            let rest = clean(&String::from_utf8_lossy(&s.cut));
+            self.screen.say(Kind::Doing, &rest);
         }
         if self.asking.as_ref().is_some_and(|a| a.call == *id) {
-            self.asking = None;
-            if !FRESH.load(SeqCst) {
-                say("\n");
+            self.end_ask();
+            if !self.screen.fresh() {
+                self.screen.say(Kind::Doing, "\n");
             }
         }
         let model = match self.calls.get_mut(id) {
@@ -482,7 +742,7 @@ impl Chat {
             let why = reason
                 .map(|r| format!(": {}", clean(&r)))
                 .unwrap_or_default();
-            say_line(&format!("  {word}{why}"));
+            self.screen.say_line(Kind::Doing, &format!("  {word}{why}"));
         }
     }
 
@@ -494,6 +754,10 @@ impl Chat {
             .unwrap_or("");
         let text = text.trim_end();
         if text.is_empty() {
+            return;
+        }
+        if let Screen::Boxed(_) = self.screen {
+            self.screen.say_line(Kind::Plain, &clean(text));
             return;
         }
         if !FRESH.load(SeqCst) {
@@ -516,9 +780,20 @@ impl Chat {
     fn ask(&mut self, id: CallId, deadline: Option<Timestamp>) {
         if self.tty {
             // Nothing typed before the ask was shown may answer it.
-            // SAFETY: tcflush takes no pointers.
-            unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
-            self.typed.clear();
+            match &mut self.screen {
+                Screen::Lines => {
+                    // SAFETY: tcflush takes no pointers.
+                    unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+                    self.typed.clear();
+                }
+                // What is in the box waits for the ask to be over.
+                Screen::Boxed(tui) => {
+                    tui.flush_input();
+                    let draft = tui.take_text();
+                    self.draft.get_or_insert(draft);
+                    self.answers.clear();
+                }
+            }
         }
         let mut text = match self.calls.get(&id) {
             Some(call) => describe(call),
@@ -543,16 +818,18 @@ impl Chat {
         } else if self.eof {
             text.push_str("  no more input: the ask will expire, and the call be refused\n");
         } else {
-            text.push_str(CHOOSE);
             self.asking = Some(Ask {
                 call: id,
                 editing: false,
             });
         }
-        if !FRESH.load(SeqCst) {
-            say("\n");
+        if !self.screen.fresh() {
+            self.screen.say(Kind::Ask, "\n");
         }
-        say(&text);
+        self.screen.say(Kind::Ask, &text);
+        if self.asking.is_some() {
+            self.screen.prompt(CHOOSE);
+        }
     }
 
     /// Takes a line you typed at an ask. Only an explicit allow allows.
@@ -560,17 +837,24 @@ impl Chat {
         let Some(ask) = &mut self.asking else {
             return;
         };
+        let screen = &mut self.screen;
+        if let Screen::Boxed(_) = screen {
+            // The question and your answer, above the box.
+            screen.say(Kind::Ask, if ask.editing { EDIT } else { CHOOSE });
+            screen.say(Kind::Plain, &format!("{}\n", clean(line)));
+        }
         let line = line.trim();
         let reply = if ask.editing {
             if line.is_empty() {
                 ask.editing = false;
-                say(CHOOSE);
+                screen.prompt(CHOOSE);
                 return;
             }
             match serde_json::from_str::<Value>(line) {
                 Ok(args) => Reply::Edit(args.to_string()),
                 Err(e) => {
-                    say(&format!("not JSON: {e}\n{EDIT}"));
+                    screen.say(Kind::Ask, &format!("not JSON: {e}\n"));
+                    screen.prompt(EDIT);
                     return;
                 }
             }
@@ -584,27 +868,29 @@ impl Chat {
                     // On one line, to copy and change.
                     let args = serde_json::from_str::<Value>(args)
                         .map_or_else(|_| args.to_string(), |v| v.to_string());
-                    say(&format!("the arguments now:\n    {}\n{EDIT}", clean(&args)));
+                    let text = format!("the arguments now:\n    {}\n", clean(&args));
+                    screen.say(Kind::Ask, &text);
+                    screen.prompt(EDIT);
                     return;
                 }
                 _ => {
-                    say(CHOOSE);
+                    screen.prompt(CHOOSE);
                     return;
                 }
             }
         };
         let call = ask.call.clone();
-        self.asking = None;
+        self.end_ask();
         match self.conv.answer(&call, reply) {
             Ok(()) => {}
-            Err(eft::Error::NotAsking(_)) => say("the ask is over\n"),
-            Err(e) => say(&format!("eft: {e}\n")),
+            Err(eft::Error::NotAsking(_)) => self.screen.say(Kind::Ask, "the ask is over\n"),
+            Err(e) => self.screen.say(Kind::Error, &format!("eft: {e}\n")),
         }
     }
 
     fn print_streams(&mut self) {
         for s in self.streams.values_mut() {
-            print_stream(s);
+            print_stream(&mut self.screen, s);
         }
     }
 
@@ -620,13 +906,12 @@ impl Chat {
 }
 
 /// Shows what the command printed since last time, stdout and stderr alike.
-fn print_stream(s: &mut Stream) {
-    loop {
-        match s.rx.try_recv() {
-            Ok(chunk) => say(&clean(&decode(&mut s.cut, &chunk.bytes))),
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
-        }
+fn print_stream(screen: &mut Screen, s: &mut Stream) {
+    let mut text = String::new();
+    while let Ok(chunk) = s.rx.try_recv() {
+        text.push_str(&decode(&mut s.cut, &chunk.bytes));
     }
+    screen.say(Kind::Doing, &clean(&text));
 }
 
 /// One line about a call: the tool and what it touches.
@@ -849,6 +1134,13 @@ fn now_ms() -> u64 {
 
 /// A turn runs: Ctrl-C stops it instead of leaving.
 static TURN: AtomicBool = AtomicBool::new(false);
+/// The box is drawn: the main thread says that a turn stops, not the
+/// thread Ctrl-C wakes, which would draw over the box.
+static BOXED: AtomicBool = AtomicBool::new(false);
+/// A Ctrl-C stops the turn, and the main thread has not said so yet.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+/// The write end of the pipe that wakes [`Chat::wait`].
+static WAKE: AtomicI32 = AtomicI32::new(-1);
 /// How many times Ctrl-C was pressed during this turn.
 static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
 /// The write end of the pipe the handler writes to.
@@ -899,7 +1191,13 @@ fn on_ctrl_c() -> io::Result<()> {
             if n <= 0 || !TURN.load(SeqCst) || INTERRUPTS.fetch_add(1, SeqCst) > 0 {
                 leave();
             }
-            raw_say("\nstopping... (Ctrl-C again leaves at once)\n");
+            if BOXED.load(SeqCst) {
+                STOPPING.store(true, SeqCst);
+                // SAFETY: writes one byte; the pipe doesn't block.
+                unsafe { libc::write(WAKE.load(SeqCst), [1u8].as_ptr().cast(), 1) };
+            } else {
+                raw_say("\nstopping... (Ctrl-C again leaves at once)\n");
+            }
             // Stopping takes a lock the turn's start may hold: not here,
             // so a second Ctrl-C is never kept waiting.
             if let Some(conv) = CONVERSATION.get() {
@@ -912,8 +1210,12 @@ fn on_ctrl_c() -> io::Result<()> {
 }
 
 /// Leaves at once, with the exit code for Ctrl-C: no turn is waited for.
+/// Async-signal-safe: no lock, no allocation.
 fn leave() -> ! {
-    raw_say("\n");
+    // The box, if it is there, is erased, and leaves a fresh line.
+    if !tui::restore() {
+        raw_say("\n");
+    }
     if let Some(hint) = HINT.get() {
         raw_say(hint);
     }
@@ -942,15 +1244,6 @@ fn say(text: &str) {
     }
     let _ = io::stderr().write_all(text.as_bytes());
     FRESH.store(text.ends_with('\n'), SeqCst);
-}
-
-/// Writes a line to stderr, on a line of its own.
-fn say_line(text: &str) {
-    if !FRESH.load(SeqCst) {
-        say("\n");
-    }
-    say(text);
-    say("\n");
 }
 
 /// Wakes [`Chat::wait`] by writing to its pipe.

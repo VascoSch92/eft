@@ -1,19 +1,21 @@
 //! `eft run`, the real binary, against the issue's "done when": read a
 //! file, propose a write, ask, and write it once you allow it. Also: an
 //! edit, deny, text typed before an ask, no terminal, Ctrl-C, escaping,
-//! and resuming.
+//! and resuming. Then the same with the box, and what only the box does.
 //!
 //! The binary gets its own `HOME`, holding `~/.eft/source` with the default
 //! plugins, built by `plugins/build.sh`, and `~/.eft/secrets.toml`. The
 //! model is a local HTTP server that replays chat completions. Where asks
-//! matter, it runs in a pseudo-terminal, and the tests type into it.
+//! matter, it runs in a pseudo-terminal, and the tests type into it: with
+//! `--plain` for lines, and without for the box, whose screen a terminal
+//! emulator reads.
 
 #![cfg(unix)]
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -260,8 +262,22 @@ fn piped(mut cmd: Command, input: &str) -> Output {
     })
 }
 
-/// What a pseudo-terminal shows, and whether the program has closed it.
-type Screen = Arc<(Mutex<(Vec<u8>, bool)>, Condvar)>;
+/// What a pseudo-terminal shows: the bytes, and the screen they draw.
+struct Shown {
+    bytes: Vec<u8>,
+    /// The program has closed the terminal.
+    closed: bool,
+    term: vt100::Parser,
+}
+
+type Screen = Arc<(Mutex<Shown>, Condvar)>;
+
+/// The terminal's mode, as tcgetattr gives it.
+#[derive(Debug, PartialEq, Eq)]
+struct Mode {
+    flags: [u64; 4],
+    chars: Vec<u8>,
+}
 
 /// `eft run` in a pseudo-terminal, as you would use it. Dropping it kills
 /// the program if it still runs, as after a failed test.
@@ -269,30 +285,54 @@ struct Session {
     child: Child,
     master: File,
     screen: Screen,
+    /// The terminal's mode before the program started.
+    before: Mode,
     /// Where the next `expect` starts to look.
     from: usize,
 }
 
 impl Session {
+    /// `eft run` with `args` in a terminal with no size, as for lines.
     fn start(h: &Home, args: &[&str]) -> Session {
+        Session::spawn(eft(h, args), None, false)
+    }
+
+    /// `cmd` in a terminal of `size`, rows by columns; with none, it says
+    /// 0 by 0, as openpty gives. With `piped`, stdout is a pipe instead,
+    /// in `child.stdout`.
+    fn spawn(mut cmd: Command, size: Option<(u16, u16)>, piped: bool) -> Session {
+        let (rows, cols) = size.unwrap_or((24, 80));
         let (mut master, mut slave) = (0, 0);
-        // SAFETY: openpty fills two fds; no name, settings or size.
+        let mut win = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let win = match size {
+            Some(_) => &mut win as *mut libc::winsize,
+            None => std::ptr::null_mut(),
+        };
+        // SAFETY: openpty fills two fds; no name or settings.
         let made = unsafe {
             libc::openpty(
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                win,
             )
         };
         assert_eq!(made, 0, "openpty: {}", std::io::Error::last_os_error());
         // SAFETY: both fds were just opened and are owned here.
         let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
-        let mut cmd = eft(h, args);
+        let before = mode(&master);
         cmd.stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave);
+        if piped {
+            cmd.stdout(Stdio::piped());
+        }
         // SAFETY: setsid and ioctl are async-signal-safe. The terminal
         // becomes the child's, so Ctrl-C typed into it is SIGINT.
         unsafe {
@@ -307,7 +347,12 @@ impl Session {
         // The child's copies of the terminal are the only ones left, so it
         // reads as closed once the child is gone.
         drop(cmd);
-        let screen: Screen = Arc::default();
+        let shown = Shown {
+            bytes: Vec::new(),
+            closed: false,
+            term: vt100::Parser::new(nonzero(rows), nonzero(cols), 10_000),
+        };
+        let screen: Screen = Arc::new((Mutex::new(shown), Condvar::new()));
         let (shown, mut reader) = (screen.clone(), master.try_clone().unwrap());
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -315,9 +360,10 @@ impl Session {
                 let n = reader.read(&mut buf).unwrap_or(0);
                 let mut s = shown.0.lock().unwrap();
                 if n == 0 {
-                    s.1 = true;
+                    s.closed = true;
                 } else {
-                    s.0.extend_from_slice(&buf[..n]);
+                    s.bytes.extend_from_slice(&buf[..n]);
+                    s.term.process(&buf[..n]);
                 }
                 shown.1.notify_all();
                 if n == 0 {
@@ -329,6 +375,7 @@ impl Session {
             child,
             master,
             screen,
+            before,
             from: 0,
         }
     }
@@ -336,7 +383,7 @@ impl Session {
     /// Everything shown so far, with the terminal's line ends as `\n`.
     fn shown(&self) -> String {
         let s = self.screen.0.lock().unwrap();
-        String::from_utf8_lossy(&s.0).replace("\r\n", "\n")
+        String::from_utf8_lossy(&s.bytes).replace("\r\n", "\n")
     }
 
     /// Waits until `text` is shown after what earlier expects found.
@@ -344,14 +391,14 @@ impl Session {
         let deadline = Instant::now() + WAIT;
         let mut s = self.screen.0.lock().unwrap();
         loop {
-            let shown = String::from_utf8_lossy(&s.0).replace("\r\n", "\n");
+            let shown = String::from_utf8_lossy(&s.bytes).replace("\r\n", "\n");
             if let Some(k) = shown.get(self.from..).and_then(|rest| rest.find(text)) {
                 self.from += k + text.len();
                 return;
             }
             let left = deadline.saturating_duration_since(Instant::now());
             assert!(
-                !left.is_zero() && !s.1,
+                !left.is_zero() && !s.closed,
                 "never shown: {text:?}\n--- the screen ---\n{shown}"
             );
             s = self.screen.1.wait_timeout(s, left).unwrap().0;
@@ -367,7 +414,7 @@ impl Session {
     fn end(&mut self) -> (i32, String) {
         let deadline = Instant::now() + WAIT;
         let mut s = self.screen.0.lock().unwrap();
-        while !s.1 {
+        while !s.closed {
             let left = deadline.saturating_duration_since(Instant::now());
             assert!(!left.is_zero(), "eft run did not end");
             s = self.screen.1.wait_timeout(s, left).unwrap().0;
@@ -375,6 +422,108 @@ impl Session {
         drop(s);
         let status = self.child.wait().unwrap();
         (status.code().unwrap_or(-1), self.shown())
+    }
+
+    /// Waits until the screen is as `ready` wants, and returns its rows.
+    fn until(&self, what: &str, ready: impl Fn(&vt100::Screen) -> bool) -> Vec<String> {
+        let deadline = Instant::now() + WAIT;
+        let mut s = self.screen.0.lock().unwrap();
+        loop {
+            if ready(s.term.screen()) {
+                return rows(s.term.screen());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            let shown = rows(s.term.screen()).join("\n");
+            assert!(
+                !left.is_zero() && !s.closed,
+                "never shown: {what}\n--- the screen ---\n{shown}"
+            );
+            s = self.screen.1.wait_timeout(s, left).unwrap().0;
+        }
+    }
+
+    /// Waits until a row of the screen holds `text`, and returns the rows.
+    fn shows(&self, text: &str) -> Vec<String> {
+        self.until(text, |screen| rows(screen).iter().any(|r| r.contains(text)))
+    }
+
+    /// Every row the terminal has had, the scrolled-off ones first.
+    fn history(&self) -> Vec<String> {
+        let mut s = self.screen.0.lock().unwrap();
+        let screen = s.term.screen_mut();
+        let (height, _) = screen.size();
+        let height = usize::from(height.get());
+        screen.set_scrollback(usize::MAX);
+        let mut back = screen.scrollback();
+        let mut all = Vec::new();
+        while back > 0 {
+            screen.set_scrollback(back);
+            let n = back.min(height);
+            all.extend(rows(screen).into_iter().take(n));
+            back -= n;
+        }
+        screen.set_scrollback(0);
+        all.extend(rows(screen));
+        while all.last().is_some_and(String::is_empty) {
+            all.pop();
+        }
+        all
+    }
+
+    /// Makes the window `rows` high and `cols` wide, as dragging it does.
+    fn resize(&self, rows: u16, cols: u16) {
+        let mut s = self.screen.0.lock().unwrap();
+        let size = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: TIOCSWINSZ reads a valid winsize; the program gets
+        // SIGWINCH.
+        let set = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+        s.term.screen_mut().set_size(nonzero(rows), nonzero(cols));
+    }
+
+    /// The terminal's mode now.
+    fn mode(&self) -> Mode {
+        mode(&self.master)
+    }
+}
+
+fn nonzero(n: u16) -> std::num::NonZeroU16 {
+    std::num::NonZeroU16::new(n).unwrap()
+}
+
+/// The rows of `screen`, without the blanks at their ends.
+fn rows(screen: &vt100::Screen) -> Vec<String> {
+    let (_, width) = screen.size();
+    screen
+        .rows(0, width.get())
+        .map(|r| r.trim_end().to_string())
+        .collect()
+}
+
+/// The mode of the terminal whose master end is `master`.
+// Its flags are a u64 on macOS, a u32 on Linux.
+#[allow(clippy::unnecessary_cast)]
+fn mode(master: &File) -> Mode {
+    let mut t = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: tcgetattr fills `t` when it returns 0; on the master end, it
+    // gives the terminal's mode.
+    let got = unsafe { libc::tcgetattr(master.as_raw_fd(), t.as_mut_ptr()) };
+    assert_eq!(got, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: filled just above.
+    let t = unsafe { t.assume_init() };
+    Mode {
+        flags: [
+            t.c_iflag as u64,
+            t.c_oflag as u64,
+            t.c_cflag as u64,
+            t.c_lflag as u64,
+        ],
+        chars: t.c_cc.to_vec(),
     }
 }
 
@@ -406,7 +555,7 @@ fn a_file_is_read_then_written_after_you_allow_it() {
     ]);
     source(&h, port, 60_000);
 
-    let mut s = Session::start(&h, &[]);
+    let mut s = Session::start(&h, &["--plain"]);
     s.expect("conversation  conv_");
     s.expect(&format!("workspace     {}\n", h.work.display()));
     s.expect("model         scripted\n");
@@ -450,7 +599,7 @@ fn an_edit_shows_the_old_and_the_new_text_and_waits_for_you() {
     ]);
     source(&h, port, 60_000);
 
-    let mut s = Session::start(&h, &[]);
+    let mut s = Session::start(&h, &["--plain"]);
     s.expect("> ");
     s.send("Change two to 2.\n");
     s.expect(&format!("- fs edit {}\n", a.display()));
@@ -494,7 +643,7 @@ fn only_an_explicit_allow_allows_and_deny_refuses() {
     ]);
     source(&h, port, 60_000);
 
-    let mut s = Session::start(&h, &[]);
+    let mut s = Session::start(&h, &["--plain"]);
     s.expect("> ");
     s.send("Write b.txt.\n");
     s.expect(CHOOSE);
@@ -526,7 +675,7 @@ fn edit_runs_the_call_with_the_arguments_you_type() {
     ]);
     source(&h, port, 60_000);
 
-    let mut s = Session::start(&h, &[]);
+    let mut s = Session::start(&h, &["--plain"]);
     s.expect("> ");
     s.send("Write b.txt.\n");
     s.expect(CHOOSE);
@@ -575,7 +724,7 @@ fn text_typed_before_an_ask_does_not_answer_it() {
     let (port, arrivals, server) = serve(vec![first, now(reply("Not written.", &[]))]);
     source(&h, port, 60_000);
 
-    let mut s = Session::start(&h, &[]);
+    let mut s = Session::start(&h, &["--plain"]);
     s.expect("> ");
     s.send("Write b.txt.\n");
     arrivals.recv_timeout(WAIT).unwrap();
@@ -637,7 +786,7 @@ fn ctrl_c_at_an_ask_stops_the_turn_and_at_the_prompt_leaves() {
     let (port, _, server) = serve(vec![now(reply("", &[shell(&h.work, "touch never.txt")]))]);
     source(&h, port, 60_000);
 
-    let mut s = Session::start(&h, &[]);
+    let mut s = Session::start(&h, &["--plain"]);
     s.expect("> ");
     s.send("Touch never.txt.\n");
     s.expect(&format!(
@@ -666,7 +815,7 @@ fn ctrl_c_in_a_slow_model_reply_stops_and_a_second_leaves_at_once() {
     let (port, arrivals, server) = serve(vec![late]);
     source(&h, port, 60_000);
 
-    let mut s = Session::start(&h, &[]);
+    let mut s = Session::start(&h, &["--plain"]);
     s.expect("> ");
     s.send("Take your time.\n");
     arrivals.recv_timeout(WAIT).unwrap();
@@ -700,7 +849,7 @@ fn escape_sequences_from_the_model_and_a_command_come_out_escaped() {
     ]);
     source(&h, port, 60_000);
 
-    let mut s = Session::start(&h, &[]);
+    let mut s = Session::start(&h, &["--plain"]);
     s.expect("> ");
     s.send("Print something red.\n");
     s.expect(CHOOSE);
@@ -785,4 +934,619 @@ fn a_workspace_and_resume_do_not_go_together() {
     let h = home();
     let out = piped(eft(&h, &["--workspace", ".", "--resume", "conv_x"]), "");
     assert_eq!(out.status.code(), Some(2));
+}
+
+// The box: `eft run` in a terminal, without `--plain`.
+
+/// The box's rows, `cols` wide.
+fn top(cols: usize) -> String {
+    format!("╭{}╮", "─".repeat(cols - 2))
+}
+
+fn bottom(cols: usize) -> String {
+    format!("╰{}╯", "─".repeat(cols - 2))
+}
+
+/// A row in the box that shows `text`; the cursor, at its end, is a blank.
+fn inside(cols: usize, text: &str) -> String {
+    let width = text.chars().count();
+    format!("│ {text}{} │", " ".repeat(cols - 4 - width))
+}
+
+/// `eft run` as a terminal starts it: `TERM` says what the terminal is, and
+/// `COLORTERM` that it has 24-bit colour.
+fn boxed(h: &Home, args: &[&str]) -> Command {
+    let mut cmd = eft(h, args);
+    cmd.env("TERM", "xterm-256color")
+        .env("COLORTERM", "truecolor")
+        .env_remove("NO_COLOR");
+    cmd
+}
+
+/// Checks that the terminal is as it was: the box and the status line
+/// gone from the bottom, the cursor shown, paste plain, and the mode as
+/// before.
+fn given_back(s: &Session) {
+    let s_ = s.screen.0.lock().unwrap();
+    let screen = s_.term.screen();
+    assert!(!screen.hide_cursor(), "the cursor is hidden");
+    assert!(!screen.bracketed_paste(), "bracketed paste is on");
+    let shown = rows(screen);
+    let last = shown.last_non_empty();
+    assert!(
+        !last.starts_with(['╭', '│', '╰']) && !last.contains(" · conv_"),
+        "the box is still there:\n{}",
+        shown.join("\n")
+    );
+    drop(s_);
+    assert_eq!(s.mode(), s.before, "the terminal's mode");
+}
+
+/// The id in the status line.
+fn status_id(rows: &[String]) -> String {
+    let status = rows.iter().rev().find(|r| r.contains(" · conv_")).unwrap();
+    status.split(" · ").nth(1).unwrap().to_string()
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn the_box_at_start_and_ctrl_d_gives_the_terminal_back() {
+    let h = home();
+    let app = h.home.join("code/app");
+    fs::create_dir_all(&app).unwrap();
+    let (port, _, _) = serve(vec![]);
+    source(&h, port, 60_000);
+
+    let app = app.display().to_string();
+    let mut s = Session::spawn(boxed(&h, &["--workspace", &app]), Some((20, 64)), false);
+    let shown = s.shows("· idle");
+    println!("{}", shown.join("\n"));
+    let id = status_id(&shown);
+    assert!(id.starts_with("conv_"), "{id}");
+    assert_eq!(
+        shown[..6],
+        [
+            "eft".to_string(),
+            "model: scripted · /help for help".into(),
+            top(64),
+            inside(64, ">  "),
+            bottom(64),
+            format!("~/code/app · {id} · idle"),
+        ]
+    );
+    assert!(shown[6..].iter().all(String::is_empty), "{shown:?}");
+    {
+        let s_ = s.screen.0.lock().unwrap();
+        let screen = s_.term.screen();
+        let fg = |row, col| screen.cell(row, col).unwrap().fgcolor();
+        use vt100::Color::Rgb;
+        // The title's gradient: green, teal, blue.
+        assert_eq!(fg(0, 0), Rgb(152, 230, 140));
+        assert_eq!(fg(0, 1), Rgb(64, 200, 180));
+        assert_eq!(fg(0, 2), Rgb(90, 150, 245));
+        // Grey for the model line, the border and the status line.
+        assert_eq!(fg(1, 0), Rgb(138, 138, 138));
+        assert_eq!(fg(2, 0), Rgb(98, 98, 98));
+        assert_eq!(fg(5, 0), Rgb(138, 138, 138));
+        // What you type, and the cursor: a block after `> `.
+        assert_eq!(fg(3, 2), vt100::Color::Default);
+        assert!(screen.cell(3, 4).unwrap().inverse());
+        assert!(!screen.cell(3, 5).unwrap().inverse());
+        assert!(screen.hide_cursor());
+        assert!(screen.bracketed_paste());
+    }
+    assert_ne!(s.mode(), s.before, "the box changes the mode");
+
+    s.send("\x04");
+    let (code, _) = s.end();
+    assert_eq!(code, 0);
+    assert_eq!(
+        s.history(),
+        [
+            "eft".to_string(),
+            "model: scripted · /help for help".into(),
+            format!("to go on: eft run --resume {id}"),
+        ]
+    );
+    given_back(&s);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn the_colours_follow_colorterm_and_no_color() {
+    let h = home();
+    let (port, _, _) = serve(vec![]);
+    source(&h, port, 60_000);
+    use vt100::Color::{Default, Idx};
+
+    // 256 colours when the terminal doesn't say it has more.
+    let mut cmd = boxed(&h, &[]);
+    cmd.env_remove("COLORTERM");
+    let mut s = Session::spawn(cmd, Some((20, 64)), false);
+    let shown = s.shows("· idle");
+    println!("{}", shown.join("\n"));
+    {
+        let s_ = s.screen.0.lock().unwrap();
+        let fg = |row, col| s_.term.screen().cell(row, col).unwrap().fgcolor();
+        assert_eq!([fg(0, 0), fg(0, 1), fg(0, 2)], [Idx(114), Idx(79), Idx(69)]);
+        assert_eq!(
+            [fg(1, 0), fg(2, 0), fg(5, 0)],
+            [Idx(245), Idx(241), Idx(245)]
+        );
+    }
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+
+    // None at all with NO_COLOR, but the cursor.
+    let mut cmd = boxed(&h, &[]);
+    cmd.env("NO_COLOR", "1");
+    let mut s = Session::spawn(cmd, Some((20, 64)), false);
+    s.shows("· idle");
+    {
+        let s_ = s.screen.0.lock().unwrap();
+        let screen = s_.term.screen();
+        for row in 0..20 {
+            for col in 0..64 {
+                let cell = screen.cell(row, col).unwrap();
+                assert_eq!(cell.fgcolor(), Default, "at {row}, {col}");
+                assert_eq!(cell.inverse(), (row, col) == (3, 4), "at {row}, {col}");
+            }
+        }
+    }
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    let bytes = s.shown();
+    assert!(!bytes.contains("\x1b[38;"), "{bytes:?}");
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_turn_with_a_read_and_an_ask_in_the_box() {
+    let h = home();
+    let (a, b) = (h.work.join("a.txt"), h.work.join("b.txt"));
+    fs::write(&a, "hello\n").unwrap();
+    let (port, _, server) = serve(vec![
+        now(reply("", &[read(&a)])),
+        now(reply("", &[write(&b, "HELLO\n")])),
+        now(reply("I wrote b.txt.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let cols = 120;
+    let mut s = Session::spawn(boxed(&h, &[]), Some((36, cols as u16)), false);
+    s.shows("· idle");
+    s.send("Copy a.txt to b.txt, in capitals.\r");
+    let shown = s.until("the ask", |screen| {
+        rows(screen)
+            .iter()
+            .any(|r| r.contains("waiting for your answer"))
+            && rows(screen).iter().any(|r| r.contains(CHOOSE.trim_end()))
+    });
+    println!("{}", shown.join("\n"));
+    let at = shown.iter().position(|r| r.starts_with('╭')).unwrap();
+    let ask = shown.iter().position(|r| r.starts_with("ask: ")).unwrap();
+    assert_eq!(
+        shown[..at - 1],
+        [
+            "eft".to_string(),
+            "model: scripted · /help for help".into(),
+            "> Copy a.txt to b.txt, in capitals.".into(),
+            format!("- fs read {}", a.display()),
+            format!("- fs write {}", b.display()),
+            format!("ask: fs would write {}, a new file, 6 bytes:", b.display()),
+            "    HELLO".into(),
+            format!("  claims: writes file:{}; reversible", b.display()),
+        ]
+    );
+    assert!(
+        shown[at - 1].starts_with("  expires in "),
+        "{}",
+        shown[at - 1]
+    );
+    assert_eq!(shown[at + 1], inside(cols, &format!("{CHOOSE} ")));
+    assert_eq!(shown[at + 2], bottom(cols));
+    assert!(shown[at + 3].ends_with(" · waiting for your answer"));
+    {
+        let s_ = s.screen.0.lock().unwrap();
+        let fg = |row: usize| s_.term.screen().cell(row as u16, 0).unwrap().fgcolor();
+        // What the agent does is grey; the ask has its own colour.
+        assert_eq!(fg(3), vt100::Color::Rgb(138, 138, 138));
+        assert_eq!(fg(ask), vt100::Color::Rgb(229, 192, 123));
+        assert_eq!(fg(2), vt100::Color::Default);
+    }
+
+    s.send("allow\r");
+    let shown = s.until("the reply, and the box under it", |screen| {
+        let r = rows(screen);
+        r.iter().any(|r| r == "I wrote b.txt.") && r.iter().any(|r| r.ends_with(" · idle"))
+    });
+    println!("{}", shown.join("\n"));
+    let k = shown.iter().position(|r| r == "I wrote b.txt.").unwrap();
+    assert_eq!(shown[k - 1], format!("{CHOOSE}allow"));
+    assert_eq!(shown[k + 1], top(cols));
+    assert_eq!(shown[k + 2], inside(cols, ">  "));
+    assert_eq!(shown[k + 3], bottom(cols));
+    assert!(shown[k + 4].ends_with(" · idle"), "{}", shown[k + 4]);
+    s.send("\x04");
+    let (code, _) = s.end();
+    assert_eq!(code, 0);
+    given_back(&s);
+    assert_eq!(fs::read_to_string(&b).unwrap(), "HELLO\n");
+    assert_eq!(server.join().unwrap().len(), 3);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_paste_of_three_lines_is_one_message() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("Got it.", &[]))]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((20, 64)), false);
+    s.shows("· idle");
+    s.send("\x1b[200~one\rtwo\r\nthree\x1b[201~");
+    let shown = s.shows("three");
+    let at = shown.iter().position(|r| r.starts_with('╭')).unwrap();
+    assert_eq!(
+        shown[at + 1..at + 4],
+        [
+            inside(64, "> one"),
+            inside(64, "  two"),
+            inside(64, "  three ")
+        ]
+    );
+    s.send("\r");
+    s.shows("Got it.");
+    s.shows("· idle");
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    let history = s.history();
+    let k = history.iter().position(|r| r == "> one").unwrap();
+    assert_eq!(history[k..k + 4], ["> one", "  two", "  three", "Got it."]);
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains(r#""one\ntwo\nthree""#), "{}", bodies[0]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_line_of_1500_characters_is_sent_whole() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("Long.", &[]))]);
+    source(&h, port, 60_000);
+
+    let long: String = (0..150).map(|k| format!("word{:05} ", k)).collect();
+    let long = long.trim_end().to_string() + "!";
+    assert_eq!(long.len(), 1500);
+    let mut s = Session::spawn(boxed(&h, &[]), Some((30, 100)), false);
+    s.shows("· idle");
+    s.send(&long);
+    // It wraps in the box, which grows.
+    let shown = s.shows("word00149!");
+    let inner = shown.iter().filter(|r| r.starts_with('│')).count();
+    // `> ` and 94 characters, then 94 a row under them, and the cursor.
+    assert_eq!(
+        inner,
+        1 + (1501 - 94usize).div_ceil(94),
+        "{}",
+        shown.join("\n")
+    );
+    s.send("\r");
+    s.shows("Long.");
+    s.shows("· idle");
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    let bodies = server.join().unwrap();
+    assert!(bodies[0].contains(&format!("\"{long}\"")), "{}", bodies[0]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_message_typed_during_a_turn_is_sent_after_it() {
+    let h = home();
+    let (first, release) = held(reply("First.", &[]));
+    let (port, arrivals, server) = serve(vec![first, now(reply("Second.", &[]))]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((20, 80)), false);
+    s.shows("· idle");
+    s.send("one\r");
+    arrivals.recv_timeout(WAIT).unwrap();
+    s.shows("running, step 1 · Ctrl-C stops");
+    s.send("two\r");
+    let shown = s.shows("1 message waits");
+    println!("{}", shown.join("\n"));
+    assert!(
+        shown
+            .last_non_empty()
+            .ends_with("· running, step 1 · Ctrl-C stops · 1 message waits"),
+        "{shown:?}"
+    );
+    drop(release);
+    s.shows("Second.");
+    s.shows("· idle");
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    let history = s.history();
+    let k = history.iter().position(|r| r == "> one").unwrap();
+    assert_eq!(history[k..k + 4], ["> one", "First.", "> two", "Second."]);
+    let bodies = server.join().unwrap();
+    assert!(bodies[1].contains("\"two\""), "{}", bodies[1]);
+}
+
+/// The last row that is not empty.
+trait LastNonEmpty {
+    fn last_non_empty(&self) -> &str;
+}
+
+impl LastNonEmpty for Vec<String> {
+    fn last_non_empty(&self) -> &str {
+        self.iter().rev().find(|r| !r.is_empty()).map_or("", |r| r)
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn help_lists_the_keys_and_other_commands_are_not_sent() {
+    let h = home();
+    let (port, _, server) = serve(vec![]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((24, 80)), false);
+    s.shows("· idle");
+    s.send("/help\r");
+    let shown = s.shows("Ctrl-D on an empty box, or /quit, leaves.");
+    println!("{}", shown.join("\n"));
+    for line in [
+        "Enter sends. A paste with several lines is one message.",
+        "Left, Right, Home, End, Ctrl-A and Ctrl-E move; Backspace, Delete,",
+        "At an ask, type allow, deny or edit; edit takes new arguments as JSON.",
+        "Ctrl-C stops a turn, and a second one leaves at once.",
+    ] {
+        assert!(shown.iter().any(|r| r == line), "{line:?} in {shown:?}");
+    }
+    s.send("/nope and more\r");
+    s.shows("/nope is not a command, so it was not sent; /help lists them");
+    s.send("/quit\r");
+    let (code, _) = s.end();
+    assert_eq!(code, 0);
+    given_back(&s);
+    assert!(server.join().unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_resize_draws_the_box_at_the_new_width() {
+    let h = home();
+    let (port, _, _) = serve(vec![]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((20, 64)), false);
+    s.shows("· idle");
+    // Wide characters and a combining mark: the cursor is after them.
+    s.send("中文e\u{301}");
+    let shown = s.shows("中文");
+    let at = shown.iter().position(|r| r.starts_with('╭')).unwrap();
+    {
+        let s_ = s.screen.0.lock().unwrap();
+        let cell = |col| s_.term.screen().cell(at as u16 + 1, col).unwrap();
+        assert_eq!(cell(8).contents(), "e\u{301}");
+        assert!(cell(9).inverse());
+        assert!(!cell(8).inverse());
+    }
+    for (high, cols) in [(20, 40), (20, 90), (2, 3), (1, 1), (12, 50)] {
+        s.resize(high, cols);
+        if cols >= 5 && high >= 4 {
+            let want = top(usize::from(cols));
+            s.until(&want, |screen| rows(screen).contains(&want));
+        }
+    }
+    let shown = s.shows("· idle");
+    println!("{}", shown.join("\n"));
+    // The last box: a window shorter than the box leaves bits of the old
+    // one above, in a terminal that doesn't reflow.
+    let at = shown.iter().rposition(|r| r.starts_with('╭')).unwrap();
+    // `> `, two wide characters, e and its accent, the cursor: 8 columns.
+    let typed = format!("│ > 中文e\u{301} {} │", " ".repeat(46 - 8));
+    assert_eq!(shown[at..at + 3], [top(50), typed, bottom(50)]);
+    s.send("\x15\x04");
+    assert_eq!(s.end().0, 0);
+    given_back(&s);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn ctrl_c_in_the_box_stops_the_turn_then_leaves() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("", &[shell(&h.work, "touch never.txt")]))]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((24, 100)), false);
+    s.shows("· idle");
+    s.send("Touch never.txt.\r");
+    s.shows("waiting for your answer");
+    s.send("\x03");
+    s.shows("stopping... (Ctrl-C again leaves at once)");
+    let shown = s.until("the turn stopped", |screen| {
+        let r = rows(screen);
+        r.iter().any(|r| r == "stopped") && r.iter().any(|r| r.ends_with(" · idle"))
+    });
+    println!("{}", shown.join("\n"));
+    assert!(shown.iter().any(|r| r == "  cancelled"), "{shown:?}");
+    let at = shown.iter().position(|r| r.starts_with('╭')).unwrap();
+    assert_eq!(shown[at + 1], inside(100, ">  "));
+    // Between turns, Ctrl-C leaves.
+    s.send("\x03");
+    let (code, _) = s.end();
+    assert_eq!(code, 3);
+    let history = s.history();
+    assert!(
+        history
+            .last_non_empty()
+            .starts_with("to go on: eft run --resume conv_"),
+        "{history:?}"
+    );
+    given_back(&s);
+    assert!(!h.work.join("never.txt").exists());
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_second_ctrl_c_in_the_box_leaves_at_once() {
+    let h = home();
+    let (late, release) = held(reply("Too late.", &[]));
+    let (port, arrivals, server) = serve(vec![late]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((20, 80)), false);
+    s.shows("· idle");
+    s.send("Take your time.\r");
+    arrivals.recv_timeout(WAIT).unwrap();
+    s.send("\x03");
+    let shown = s.shows("stopping... (Ctrl-C again leaves at once)");
+    assert!(shown.contains(&top(80)), "{shown:?}");
+    s.send("\x03");
+    let (code, _) = s.end();
+    assert_eq!(code, 3);
+    let history = s.history();
+    assert!(
+        history
+            .last_non_empty()
+            .starts_with("to go on: eft run --resume conv_"),
+        "{history:?}"
+    );
+    assert!(!history.iter().any(|r| r.contains("Too late.")));
+    given_back(&s);
+    drop(release);
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn sigterm_and_sighup_give_the_terminal_back() {
+    let h = home();
+    let (port, _, _) = serve(vec![]);
+    source(&h, port, 60_000);
+
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let mut s = Session::spawn(boxed(&h, &[]), Some((20, 64)), false);
+        s.shows("· idle");
+        s.send("half typed");
+        s.shows("half typed");
+        // SAFETY: kill takes no pointers; the child is not reaped yet.
+        unsafe { libc::kill(s.child.id() as libc::pid_t, signal) };
+        let (code, _) = s.end();
+        // It dies of the signal, as without the box.
+        assert_eq!(code, -1, "signal {signal}");
+        given_back(&s);
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn ctrl_z_gives_the_terminal_back_and_fg_takes_it_again() {
+    let h = home();
+    let (port, _, _) = serve(vec![]);
+    source(&h, port, 60_000);
+
+    // A shell with job control, as you would run eft from.
+    let cmd = boxed(&h, &[]);
+    let eft = cmd.get_program().to_owned();
+    let script = r#"set -m
+"$EFT" run
+echo "eft is stopped"
+read -r line
+fg
+echo "eft ended: $?""#;
+    let mut sh = Command::new("bash");
+    // Interactive, for job control; no rc files, and no prompt with -c.
+    sh.args(["--noprofile", "--norc", "-i", "-c", script])
+        .env("EFT", eft)
+        .current_dir(&h.work);
+    for (k, v) in cmd.get_envs() {
+        match v {
+            Some(v) => sh.env(k, v),
+            None => sh.env_remove(k),
+        };
+    }
+    let mut s = Session::spawn(sh, Some((20, 64)), false);
+    s.shows("· idle");
+    s.send("half typed");
+    s.shows("half typed");
+    s.send("\x1a");
+    s.shows("eft is stopped");
+    given_back(&s);
+    s.send("\r");
+    let shown = s.shows("half typed");
+    assert!(shown.contains(&top(64)), "{shown:?}");
+    assert_ne!(s.mode(), s.before, "the box's mode again");
+    s.send("\x15\x04");
+    s.shows("eft ended: 0");
+    let (code, _) = s.end();
+    assert_eq!(code, 0);
+    assert_eq!(s.mode(), s.before);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn escape_sequences_in_the_box_come_out_escaped() {
+    let h = home();
+    let evil = "\x1b[2J\x1b]0;pwned\x07 hi \u{202e}txt\rX";
+    let (port, _, server) = serve(vec![
+        now(reply(
+            evil,
+            &[shell(&h.work, r"printf '\033[31mred\033[0m\n'")],
+        )),
+        now(reply("Done.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((24, 100)), false);
+    s.shows("· idle");
+    s.send("Print something red.\r");
+    s.shows("waiting for your answer");
+    s.send("allow\r");
+    s.shows("Done.");
+    let shown = s.shows("· idle");
+    println!("{}", shown.join("\n"));
+    assert_eq!(shown[0], "eft", "the screen was not cleared");
+    for text in [
+        r"\x1b[2J\x1b]0;pwned\x07 hi \u{202e}txt\x0dX",
+        r"\x1b[31mred\x1b[0m",
+    ] {
+        assert!(shown.iter().any(|r| r == text), "{text} in {shown:?}");
+    }
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    let bytes = s.shown();
+    for raw in ["\x1b[2J", "\x1b]", "\x07", "\u{202e}", "\x1b[31m", "\r X"] {
+        assert!(!bytes.contains(raw), "{raw:?} reached the terminal");
+    }
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn without_a_terminal_on_stdout_it_is_lines() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("Hello there.", &[]))]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((20, 64)), true);
+    let mut stdout = s.child.stdout.take().unwrap();
+    s.expect("conversation  conv_");
+    s.expect("Ctrl-D leaves. Ctrl-C stops a turn.\n");
+    s.expect("> ");
+    s.send("Hi.\n");
+    s.expect("> ");
+    s.send("\x04");
+    let (code, screen) = s.end();
+    assert_eq!(code, 0, "{screen}");
+    assert!(!screen.contains('╭'), "{screen}");
+    let mut out = String::new();
+    stdout.read_to_string(&mut out).unwrap();
+    assert_eq!(out, "Hello there.\n");
+    assert_eq!(s.mode(), s.before);
+    assert_eq!(server.join().unwrap().len(), 1);
 }
