@@ -334,7 +334,8 @@ fn model_http_translates_chat_completions() {
     assert!(!http.headers.iter().any(|(n, _)| n == "authorization"));
     let body: serde_json::Value = serde_json::from_slice(&http.body).unwrap();
     assert_eq!(body["model"], "gpt-x");
-    assert_eq!(body["max_tokens"], 64);
+    assert_eq!(body["max_completion_tokens"], 64);
+    assert!(body.get("max_tokens").is_none());
     assert_eq!(body["messages"][0]["content"], "hi");
     assert_eq!(body["tools"][0]["function"]["name"], "fs");
     assert_eq!(body["tools"][0]["function"]["parameters"]["type"], "object");
