@@ -317,19 +317,6 @@ impl JsonlStore {
         Ok(self.root.join("conversations").join(id))
     }
 
-    fn rotate(&self, w: &mut Writer, first: Seq) -> Result<()> {
-        let log_dir = w.dir.join("log");
-        let segment = OpenOptions::new()
-            .append(true)
-            .create_new(true)
-            .open(segment_path(&log_dir, first))?;
-        sync_dir(&log_dir)?;
-        w.segment = segment;
-        w.segment_len = 0;
-        w.index = File::create(index_path(&log_dir, first)).ok();
-        Ok(())
-    }
-
     fn write(
         &self,
         w: &mut Writer,
@@ -353,7 +340,7 @@ impl JsonlStore {
         line.push(b'\n');
 
         if w.segment_len > 0 && w.segment_len + line.len() as u64 > self.segment_bytes {
-            self.rotate(w, seq)?;
+            rotate(w, seq)?;
         }
         let before = w.segment_len;
         let written = w
@@ -480,6 +467,20 @@ impl LogStore for JsonlStore {
         let log_dir = self.conversation_dir(conversation)?.join("log");
         Ok(last_seq(&segments(&log_dir)?)?.unwrap_or(0))
     }
+}
+
+/// Start a new segment for `w`, whose first line is `first`.
+fn rotate(w: &mut Writer, first: Seq) -> Result<()> {
+    let log_dir = w.dir.join("log");
+    let segment = OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .open(segment_path(&log_dir, first))?;
+    sync_dir(&log_dir)?;
+    w.segment = segment;
+    w.segment_len = 0;
+    w.index = File::create(index_path(&log_dir, first)).ok();
+    Ok(())
 }
 
 /// Cut off an incomplete last line, rebuild `.idx` files, rewrite the head

@@ -108,8 +108,11 @@ impl LocalBlobStore {
     /// Where tests make a redaction race a `put`.
     fn race_point(&self) {
         #[cfg(test)]
-        if let Some(f) = self.before_write.lock().unwrap().take() {
-            f();
+        {
+            let f = self.before_write.lock().unwrap().take();
+            if let Some(f) = f {
+                f();
+            }
         }
     }
 }
