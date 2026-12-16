@@ -228,7 +228,15 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Log(e) => Some(e),
+            Error::Violation(v) => Some(v),
+            _ => None,
+        }
+    }
+}
 
 impl From<log::Error> for Error {
     fn from(e: log::Error) -> Self {
@@ -934,17 +942,17 @@ impl AgentLoop {
                     turn: run.turn.clone(),
                     inbox: run.inbox.clone(),
                 });
-                let args = call.args.clone();
-                Ok(
-                    match tool.plugin.invoke(run.c, &args, &self.gateway, live, grant) {
-                        Ok(Ok(out)) => Ok(ToolOutput {
-                            output: self.blobs.put(out.content.as_bytes())?,
-                            retention: out.retention,
-                        }),
-                        Ok(Err(e)) => Err(e),
-                        Err(crash) => Err(format!("the tool crashed: {crash}")),
-                    },
-                )
+                let ran = tool
+                    .plugin
+                    .invoke(run.c, &call.args, &self.gateway, live, grant);
+                Ok(match ran {
+                    Ok(Ok(out)) => Ok(ToolOutput {
+                        output: self.blobs.put(out.content.as_bytes())?,
+                        retention: out.retention,
+                    }),
+                    Ok(Err(e)) => Err(e),
+                    Err(crash) => Err(format!("the tool crashed: {crash}")),
+                })
             }
             Target::Model(req) => {
                 let req = req.clone();
