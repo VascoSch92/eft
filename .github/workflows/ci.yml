@@ -69,6 +69,9 @@ jobs:
       - name: Drive conversations through the host API
         working-directory: .
         run: cargo test -p eft --test conversation --locked -- --ignored
+      - name: Make a source with eft init and load it
+        working-directory: .
+        run: cargo test -p eft --test init --locked -- --ignored
       - name: Chat in a terminal with eft run
         working-directory: .
         run: cargo test -p eft --test run --locked -- --ignored
