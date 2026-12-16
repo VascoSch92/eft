@@ -21,11 +21,11 @@ use eft_loop::{AgentLoop, Config, Error, Inbox, Item, Model, Named, Plugins, Rep
 use gateway::{Gateway, ModelKey, NoneBackend, Secret, Secrets};
 use host::{Host, Limits};
 use kernel::Budget;
-use log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore, Verdict};
+use log::{BlobStore, Content, Fence, JsonlStore, LocalBlobStore, LogStore, Verdict};
 use serde_json::{Value, json};
 use types::{
-    Body, CallId, CallState, Commit, ConversationId, ConversationState, Decision, EndReason, Event,
-    Vote,
+    BlobRef, Body, CallId, CallState, Commit, ConversationId, ConversationState, Decision, Digest,
+    EndReason, Event, Seq, Vote,
 };
 
 fn wasm(name: &str) -> Vec<u8> {
@@ -153,23 +153,74 @@ struct Setup {
     /// Fuel for the policy; too little makes every vote a crash, which
     /// counts as deny (A2).
     policy_fuel: u64,
+    /// Fuel for the context plugin and the model adapter.
+    context_fuel: u64,
+    adapter_fuel: u64,
     ask_ms: u64,
     base: Decision,
+    tokens: u64,
     model_calls: u64,
     wall_ms: u64,
     cost_micro_usd: u64,
+    /// The adapter the model names.
+    adapter: &'static str,
+    tools: Vec<&'static str>,
+    /// Bytes the loop's blob store refuses to keep.
+    refused_blob: Option<&'static str>,
 }
 
 impl Default for Setup {
     fn default() -> Self {
         Setup {
             policy_fuel: 1_000_000_000,
+            context_fuel: 1_000_000_000,
+            adapter_fuel: 1_000_000_000,
             ask_ms: 10_000,
             base: Decision::Allow,
+            tokens: u64::MAX,
             model_calls: 10,
             wall_ms: u64::MAX,
             cost_micro_usd: u64::MAX,
+            adapter: "model-http",
+            tools: vec!["tool-fs", "tool-shell"],
+            refused_blob: None,
         }
+    }
+}
+
+/// A blob store that refuses to keep one text, as a full disk would.
+struct Refusing {
+    inner: Arc<LocalBlobStore>,
+    refused: Option<&'static str>,
+}
+
+impl BlobStore for Refusing {
+    fn put(&self, bytes: &[u8]) -> log::Result<BlobRef> {
+        if self.refused.is_some_and(|r| r.as_bytes() == bytes) {
+            return Err(log::Error::Io(std::io::Error::other("refused")));
+        }
+        self.inner.put(bytes)
+    }
+
+    fn get(&self, blob: &Digest) -> log::Result<Content> {
+        self.inner.get(blob)
+    }
+
+    fn get_prefix(&self, blob: &Digest, max: usize) -> log::Result<Content> {
+        self.inner.get_prefix(blob, max)
+    }
+
+    fn redact(
+        &self,
+        log: &dyn LogStore,
+        conversation: &ConversationId,
+        fence: Fence,
+        ts: String,
+        blob: &Digest,
+        reason: &str,
+    ) -> log::Result<Seq> {
+        self.inner
+            .redact(log, conversation, fence, ts, blob, reason)
     }
 }
 
@@ -188,22 +239,28 @@ fn try_agent(root: &Path, port: u16, s: Setup) -> Result<Agent, Error> {
         memory_bytes: 64 << 20,
     };
     let host = Host::new(store.clone(), blobs.clone(), limits).unwrap();
-    let policy_limits = Limits {
-        fuel: s.policy_fuel,
-        ..limits
-    };
+    let fuel = |fuel| Limits { fuel, ..limits };
     let plugins = Plugins {
-        context: vec![named("context-basic", |b| host.projection(b).unwrap())],
+        context: vec![named("context-basic", |b| {
+            host.projection(b)
+                .unwrap()
+                .with_limits(fuel(s.context_fuel))
+        })],
         models: HashMap::from([(
             "model-http".to_string(),
-            named("model-http", |b| host.model_adapter(b).unwrap()),
+            named("model-http", |b| {
+                host.model_adapter(b)
+                    .unwrap()
+                    .with_limits(fuel(s.adapter_fuel))
+            }),
         )]),
-        tools: vec![
-            named("tool-fs", |b| host.tool(b).unwrap()),
-            named("tool-shell", |b| host.tool(b).unwrap()),
-        ],
+        tools: s
+            .tools
+            .iter()
+            .map(|t| named(t, |b| host.tool(b).unwrap()))
+            .collect(),
         policies: vec![named("policy-base", |b| {
-            host.policy(b).unwrap().with_limits(policy_limits)
+            host.policy(b).unwrap().with_limits(fuel(s.policy_fuel))
         })],
     };
     let gateway = Arc::new(Gateway::new(Box::new(NoneBackend), Box::new(Vault)).unwrap());
@@ -213,14 +270,14 @@ fn try_agent(root: &Path, port: u16, s: Setup) -> Result<Agent, Error> {
             ask_ms: s.ask_ms,
         },
         budget: Budget {
-            tokens: u64::MAX,
+            tokens: s.tokens,
             cost_micro_usd: s.cost_micro_usd,
             model_calls: s.model_calls,
             wall_ms: s.wall_ms,
         },
         context_tokens: 32_000,
         model: Model {
-            adapter: "model-http".into(),
+            adapter: s.adapter.into(),
             name: "scripted".into(),
             max_tokens: 256,
             key: ModelKey {
@@ -232,7 +289,11 @@ fn try_agent(root: &Path, port: u16, s: Setup) -> Result<Agent, Error> {
         },
         commit: Commit("test".into()),
     };
-    let agent = AgentLoop::new(plugins, store.clone(), blobs.clone(), gateway, config)?;
+    let refusing = Arc::new(Refusing {
+        inner: blobs.clone(),
+        refused: s.refused_blob,
+    });
+    let agent = AgentLoop::new(plugins, store.clone(), refusing, gateway, config)?;
     Ok((agent, store, blobs))
 }
 
@@ -969,23 +1030,32 @@ fn a_stop_ends_the_turn_at_the_next_step_boundary() {
 
 /// Sends `item` once the log shows the conversation waiting for you.
 fn send_when_asked(root: &Path, inbox: &Inbox, item: Item) -> JoinHandle<()> {
+    send_when(root, inbox, item, |e| {
+        matches!(
+            e.body,
+            Body::ConversationState(ConversationState::AwaitingAnswer)
+        )
+    })
+}
+
+/// Sends `item` once the log holds an event that `pred` matches.
+fn send_when(
+    root: &Path,
+    inbox: &Inbox,
+    item: Item,
+    pred: impl Fn(&Event) -> bool + Send + 'static,
+) -> JoinHandle<()> {
     let (root, inbox) = (root.to_path_buf(), inbox.clone());
     thread::spawn(move || {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(20) {
-            let asked = snapshot(&root).iter().any(|e| {
-                matches!(
-                    e.body,
-                    Body::ConversationState(ConversationState::AwaitingAnswer)
-                )
-            });
-            if asked {
+            if snapshot(&root).iter().any(&pred) {
                 inbox.send(item);
                 return;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("never asked");
+        panic!("never seen");
     })
 }
 
@@ -1056,6 +1126,185 @@ fn a_model_error_or_a_malformed_reply_fails_the_turn() {
         server.bodies.join().unwrap();
         let log = events(&*store);
         assert_eq!(final_states(&log)[&id("1.1.model")], CallState::Failed);
+        // The model call's state says why, and no reply was logged.
+        let failed = position(&log, |e| is_state(e, &id("1.1.model"), CallState::Failed));
+        let Body::CallState(s) = &log[failed].body else {
+            unreachable!()
+        };
+        assert!(s.reason.is_some());
+        assert!(!log.iter().any(|e| matches!(e.body, Body::ModelResponse(_))));
         assert_eq!(ended(&log), [EndReason::Failed]);
     }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_stop_kills_a_running_command() {
+    let d = dirs();
+    let call = (
+        "shell",
+        json!({"command": "sleep 30", "cwd": d.work.to_str().unwrap()}),
+    );
+    let server = serve(vec![reply("", &[call])], Box::new(|_, _| {}));
+    let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
+    let inbox = Inbox::default();
+    inbox.send(Item::Message("Sleep.".into()));
+    inbox.send(Item::Answer(id("1.1.1"), Reply::Allow));
+    let sender = send_when(&d.root, &inbox, Item::Stop, |e| {
+        is_state(e, &id("1.1.1"), CallState::Enforcing)
+    });
+    let start = Instant::now();
+    assert_eq!(
+        agent.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::StoppedByYou)
+    );
+    // Long before the command ends, or the gateway's timeout.
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    sender.join().unwrap();
+    assert_eq!(server.bodies.join().unwrap().len(), 1);
+    let log = events(&*store);
+    assert_eq!(final_states(&log)[&id("1.1.1")], CallState::Cancelled);
+    assert_eq!(ended(&log), [EndReason::StoppedByYou]);
+    assert!(inbox.pending().is_empty());
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_plugin_that_fails_before_the_model_call_logs_why_the_turn_failed() {
+    let crash = [
+        Setup {
+            context_fuel: 1,
+            ..Setup::default()
+        },
+        Setup {
+            adapter_fuel: 1,
+            ..Setup::default()
+        },
+    ];
+    for (setup, plugin) in crash.into_iter().zip(["context-basic", "model-http"]) {
+        let d = dirs();
+        let server = serve(vec![], Box::new(|_, _| {}));
+        let (mut agent, store, _) = agent(&d.root, server.port, setup);
+        let inbox = Inbox::default();
+        inbox.send(Item::Message("Anything.".into()));
+        assert_eq!(
+            agent.turn(&conv(), &inbox).unwrap(),
+            Some(EndReason::Failed)
+        );
+        assert!(server.bodies.join().unwrap().is_empty());
+        let log = events(&*store);
+        assert!(!log.iter().any(|e| matches!(e.body, Body::CallProposed(_))));
+        let error = log
+            .iter()
+            .find_map(|e| match &e.body {
+                Body::TurnEnded(t) => t.error.clone(),
+                _ => None,
+            })
+            .unwrap();
+        assert!(error.contains(plugin), "{error}");
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_resumed_turn_counts_the_tokens_the_live_turn_counted() {
+    // Each reply spends 15 tokens. Live, a budget of 15 ends the turn
+    // before its second model call.
+    let d = dirs();
+    let server = serve(vec![reply("", &[("nope", json!({}))])], Box::new(|_, _| {}));
+    let setup = Setup {
+        tokens: 15,
+        ..Setup::default()
+    };
+    let (mut live, _, _) = agent(&d.root, server.port, setup);
+    let inbox = Inbox::default();
+    inbox.send(Item::Message("Go.".into()));
+    assert_eq!(
+        live.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::BudgetExhausted)
+    );
+    assert_eq!(server.bodies.join().unwrap().len(), 1);
+
+    // Resumed after a crash in its second model call, the turn has spent
+    // the same 15 tokens: so 15 is spent, and 16 is not.
+    for (tokens, requests) in [(15, 0), (16, 1)] {
+        let d = dirs();
+        let crashed = crash_in_the_second_model_call(&d);
+        let server = serve(
+            (0..requests).map(|_| reply("done", &[])).collect(),
+            Box::new(|_, _| {}),
+        );
+        let setup = Setup {
+            tokens,
+            ..Setup::default()
+        };
+        let (mut resumed, _, _) = agent(&crashed, server.port, setup);
+        let end = resumed.turn(&conv(), &Inbox::default()).unwrap();
+        assert_eq!(server.bodies.join().unwrap().len(), requests, "{tokens}");
+        let want = if requests == 0 {
+            EndReason::BudgetExhausted
+        } else {
+            EndReason::Completed
+        };
+        assert_eq!(end, Some(want), "{tokens}");
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_steer_that_was_not_logged_goes_back_to_the_inbox() {
+    let d = dirs();
+    let inbox = Inbox::default();
+    let sender = inbox.clone();
+    let server = serve(
+        vec![reply("", &[("nope", json!({}))])],
+        Box::new(move |_, _| {
+            sender.send(Item::Steer("first".into()));
+            sender.send(Item::Steer("second".into()));
+            sender.send(Item::Steer("third".into()));
+        }),
+    );
+    let setup = Setup {
+        refused_blob: Some("second"),
+        ..Setup::default()
+    };
+    let (mut agent, store, _) = agent(&d.root, server.port, setup);
+    inbox.send(Item::Message("Go.".into()));
+    assert!(matches!(agent.turn(&conv(), &inbox), Err(Error::Log(_))));
+    server.bodies.join().unwrap();
+    assert_eq!(
+        inbox.pending(),
+        [Item::Steer("second".into()), Item::Steer("third".into())]
+    );
+    let steers = events(&*store)
+        .iter()
+        .filter(|e| matches!(e.body, Body::InputSteer(_)))
+        .count();
+    assert_eq!(steers, 1);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_missing_adapter_or_two_tools_of_one_name_are_refused() {
+    let d = dirs();
+    let setup = Setup {
+        adapter: "nope",
+        ..Setup::default()
+    };
+    assert!(matches!(
+        try_agent(&d.root, 1, setup),
+        Err(Error::NoAdapter(key)) if key == "nope"
+    ));
+    let setup = Setup {
+        tools: vec!["tool-fs", "tool-shell", "tool-fs"],
+        ..Setup::default()
+    };
+    assert!(matches!(
+        try_agent(&d.root, 1, setup),
+        Err(Error::DuplicateTool(name)) if name == "fs"
+    ));
 }

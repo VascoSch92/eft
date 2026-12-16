@@ -287,6 +287,9 @@ pub struct CallResult {
 pub struct TurnEnded {
     pub reason: EndReason,
     pub commit: Commit,
+    /// Why the turn failed, when no call's final state says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Body of `redacted`: a blob was deleted (F4).
