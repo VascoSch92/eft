@@ -29,14 +29,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gateway::{Gateway, HttpRequest, Live, ModelKey};
-use host::{ModelAdapter, ModelRequest, ModelResponse, Policy, Projection, Tool};
+use host::{ModelAdapter, ModelRequest, Policy, Projection, Tool};
 use kernel::{
     Action, Answer, Budget, Grant, Input, Next, Proposal, Rejected, State, ToolOutput, Turn, Vetoes,
 };
 use log::{BlobStore, EventDraft, Fence, LogStore};
 use serde_json::{Value, json};
 use types::{
-    BlobRef, Body, By, CallId, CallState, CallStateChange, Claims, Commit, ConversationId,
+    Body, By, CallId, CallState, CallStateChange, Claims, Commit, ConversationId,
     ConversationState, Digest, EndReason, Event, Retention, Risk, Seq, Tokens, TurnEnded, Vote,
 };
 
@@ -297,9 +297,17 @@ struct Run<'a> {
     calls: HashMap<CallId, Call>,
     checks: Checks,
     open: Open,
-    stopped: bool,
-    /// The model's reply in this step and its blob, once its call is done.
-    reply: Option<(ModelResponse, BlobRef)>,
+    /// The model's reply in this step, once its call is done: its
+    /// `model.response` body, and each call's tool and arguments.
+    reply: Option<(types::ModelResponse, Vec<(String, String)>)>,
+}
+
+/// How a step starts.
+enum StepStart {
+    /// The calls the model proposed, in its order.
+    Calls(Vec<Proposal>),
+    /// The turn ends, with why it failed if no call's final state says it.
+    End(EndReason, Option<String>),
 }
 
 /// The built-in loop: runs the turns of conversations with the plugins of
@@ -414,13 +422,17 @@ impl AgentLoop {
                 open
             }
         };
-        let reason = self.steps(c, inbox, open)?;
+        let (reason, error) = self.steps(c, inbox, open)?;
         let commit = self.config.commit.clone();
         self.append(
             c,
             None,
             By::Kernel,
-            Body::TurnEnded(TurnEnded { reason, commit }),
+            Body::TurnEnded(TurnEnded {
+                reason,
+                commit,
+                error,
+            }),
         )?;
         self.state(c, ConversationState::Ended { reason })?;
         // Every call of the turn is final, so an answer left is for none.
@@ -524,8 +536,14 @@ impl AgentLoop {
         Ok(was_open)
     }
 
-    /// The steps of a turn, until the continue rule ends it.
-    fn steps(&self, c: &ConversationId, inbox: &Inbox, open: Open) -> Result<EndReason, Error> {
+    /// The steps of a turn, until the continue rule ends it. Returns how
+    /// it ended, and why it failed if no call's final state says it.
+    fn steps(
+        &self,
+        c: &ConversationId,
+        inbox: &Inbox,
+        open: Open,
+    ) -> Result<(EndReason, Option<String>), Error> {
         let start = self.log.head(c)?;
         let turn = Turn::new(c.clone(), start, self.config.limits, now_ms());
         let mut run = Run {
@@ -535,13 +553,12 @@ impl AgentLoop {
             calls: HashMap::new(),
             checks: Checks::default(),
             open,
-            stopped: false,
             reply: None,
         };
         loop {
             // A step boundary: a stop ends the turn, and steers land (L5).
             if !inbox.take(|i| *i == Item::Stop).is_empty() {
-                return Ok(EndReason::StoppedByYou);
+                return Ok((EndReason::StoppedByYou, None));
             }
             for steer in inbox.take(|i| matches!(i, Item::Steer(_))) {
                 let Item::Steer(text) = steer else {
@@ -557,27 +574,22 @@ impl AgentLoop {
             }
             // Budget: checked before every model call (L4).
             if self.left(&run).is_spent() {
-                return Ok(EndReason::BudgetExhausted);
+                return Ok((EndReason::BudgetExhausted, None));
             }
             run.open.step += 1;
             let step = run.open.step;
             self.state(c, ConversationState::Running { step })?;
-            // Assemble, call the model, parse its calls.
-            let Some(proposals) = self.call_model(&mut run)? else {
-                return Ok(if run.stopped {
-                    EndReason::StoppedByYou
-                } else {
-                    EndReason::Failed
-                });
+            let proposals = match self.start_step(&mut run)? {
+                StepStart::Calls(proposals) => proposals,
+                StepStart::End(reason, error) => return Ok((reason, error)),
             };
             // Schedule, gate, execute, commit: the kernel says what to do.
             let made_calls = !proposals.is_empty();
             if made_calls {
                 let actions = self.on(&run, Input::Propose(proposals))?;
-                self.drive(&mut run, actions)?;
-            }
-            if run.stopped {
-                return Ok(EndReason::StoppedByYou);
+                if self.drive(&mut run, actions)? {
+                    return Ok((EndReason::StoppedByYou, None));
+                }
             }
             // Continue (L6). There are no stop voters yet, so no vetoes.
             let vetoes = Vetoes {
@@ -585,23 +597,47 @@ impl AgentLoop {
                 vetoed: false,
             };
             if let Next::End(reason) = kernel::keep_going(&self.left(&run), made_calls, vetoes) {
-                return Ok(reason);
+                return Ok((reason, None));
             }
         }
     }
 
-    /// Assembles the context, runs the model call through the gate, and
-    /// parses the reply into proposals. `None` if the turn can't go on: a
-    /// plugin failed, or the model call did not end Done.
-    fn call_model(&self, run: &mut Run) -> Result<Option<Vec<Proposal>>, Error> {
-        let (c, m) = (run.c, &self.config.model);
+    /// Starts a step: assembles the context, runs the model call through
+    /// the gate, and proposes the calls it parsed.
+    fn start_step(&self, run: &mut Run) -> Result<StepStart, Error> {
+        let (req, http) = match self.assemble(run.c)? {
+            Ok(assembled) => assembled,
+            Err(error) => return Ok(StepStart::End(EndReason::Failed, Some(error))),
+        };
+        if self.call_model(run, &req, http)? {
+            return Ok(StepStart::End(EndReason::StoppedByYou, None));
+        }
+        // The model call's final state says why it did not end Done.
+        let Some((response, calls)) = run.reply.take() else {
+            return Ok(StepStart::End(EndReason::Failed, None));
+        };
+        let by = self.adapter()?.by();
+        self.append(run.c, None, by, Body::ModelResponse(response))?;
+        Ok(StepStart::Calls(self.propose(run, calls)?))
+    }
+
+    /// Assembles the context plugins' views into a model request, and
+    /// encodes it with the adapter. `Err` says why a plugin failed.
+    fn assemble(
+        &self,
+        c: &ConversationId,
+    ) -> Result<Result<(ModelRequest, HttpRequest), String>, Error> {
+        let m = &self.config.model;
         let adapter = self.adapter()?;
         let at = self.log.head(c)?;
         let mut views = Vec::new();
         for p in &self.plugins.context {
             match p.plugin.view(c, at, self.config.context_tokens) {
                 Ok(view) => views.push(view),
-                Err(_) => return Ok(None),
+                Err(crash) => {
+                    let name = &p.name;
+                    return Ok(Err(format!("the context plugin `{name}` crashed: {crash}")));
+                }
             }
         }
         let req = ModelRequest {
@@ -610,8 +646,11 @@ impl AgentLoop {
             tools: self.tool_list.clone(),
             max_tokens: m.max_tokens,
         };
-        let Ok(Ok(http)) = adapter.plugin.encode(&req) else {
-            return Ok(None);
+        let name = &adapter.name;
+        let http = match adapter.plugin.encode(&req) {
+            Ok(Ok(http)) => http,
+            Ok(Err(e)) => return Ok(Err(format!("the model adapter `{name}` failed: {e}"))),
+            Err(crash) => return Ok(Err(format!("the model adapter `{name}` crashed: {crash}"))),
         };
         let http = HttpRequest {
             method: http.method,
@@ -619,6 +658,17 @@ impl AgentLoop {
             headers: http.headers,
             body: http.body,
         };
+        Ok(Ok((req, http)))
+    }
+
+    /// Proposes the model call that sends `http`, and drives it through
+    /// the gate. Returns whether you stopped the turn.
+    fn call_model(
+        &self,
+        run: &mut Run,
+        req: &ModelRequest,
+        http: HttpRequest,
+    ) -> Result<bool, Error> {
         // The model call is a call like any other: logged, gated, then run.
         let args = json!({
             "model": req.model,
@@ -649,51 +699,34 @@ impl AgentLoop {
             },
         );
         let actions = self.on(run, Input::Propose(vec![proposal]))?;
-        self.drive(run, actions)?;
-        let Some((reply, response)) = run.reply.take() else {
-            return Ok(None);
-        };
-        let tokens = Tokens {
-            input: reply.input_tokens.into(),
-            output: reply.output_tokens.into(),
-        };
-        let body = Body::ModelResponse(types::ModelResponse {
-            model: m.name.clone(),
-            response,
-            tokens,
-        });
-        self.append(c, None, adapter.by(), body)?;
+        self.drive(run, actions)
+    }
 
-        // Parse: each call the model proposed, with its tool's claims.
-        let Ok(Value::Array(calls)) = serde_json::from_str(&reply.tool_calls) else {
-            return Ok(None);
-        };
+    /// The model's calls, as proposals with the claims each tool declares.
+    fn propose(&self, run: &mut Run, calls: Vec<(String, String)>) -> Result<Vec<Proposal>, Error> {
         let mut proposals = Vec::new();
-        for (k, call) in calls.iter().enumerate() {
-            let (Some(tool), Some(args)) = (call["tool"].as_str(), call["args"].as_str()) else {
-                return Ok(None);
-            };
+        for (k, (tool, args)) in calls.into_iter().enumerate() {
             let id = CallId(format!("{}.{}.{}", run.open.start, run.open.step, k + 1));
             let target = self
                 .tool_index
-                .get(tool)
+                .get(&tool)
                 .map_or(Target::Unknown, |&i| Target::Tool(i));
-            let claims = self.declare(c, &target, args);
+            let claims = self.declare(run.c, &target, &args);
             proposals.push(Proposal {
                 call: id.clone(),
-                tool: tool.into(),
+                tool: tool.clone(),
                 args: self.blobs.put(args.as_bytes())?,
                 claims: claims.clone(),
             });
             let call = Call {
                 target,
-                tool: tool.into(),
-                args: args.into(),
+                tool,
+                args,
                 claims: claims.unwrap_or_else(kernel::undeclared),
             };
             run.calls.insert(id, call);
         }
-        Ok(Some(proposals))
+        Ok(proposals)
     }
 
     /// The claims a call's tool declares; `None` for a crash or a tool
@@ -706,7 +739,9 @@ impl AgentLoop {
     }
 
     /// Carries out the kernel's actions, and those they lead to, in order.
-    fn drive(&self, run: &mut Run, actions: Vec<Action>) -> Result<(), Error> {
+    /// Returns whether you stopped the turn.
+    fn drive(&self, run: &mut Run, actions: Vec<Action>) -> Result<bool, Error> {
+        let mut stopped = false;
         let mut queue = VecDeque::from(actions);
         while let Some(action) = queue.pop_front() {
             let more = match action {
@@ -729,7 +764,13 @@ impl AgentLoop {
                     out.extend(t.on(Input::Voted(id, votes))?);
                     out
                 }
-                Action::AskUser(id) => self.ask(run, id)?,
+                Action::AskUser(id) => match self.ask(run, id)? {
+                    Some(out) => out,
+                    None => {
+                        stopped = true;
+                        self.on(run, Input::Stop)?
+                    }
+                },
                 Action::Run(grant) => {
                     let id = grant.call().clone();
                     run.checks.may_run(&id)?;
@@ -740,7 +781,7 @@ impl AgentLoop {
                     let mut out = Vec::new();
                     let tool = matches!(run.calls[&id].target, Target::Tool(_));
                     if tool && !run.inbox.take(|i| *i == Item::Stop).is_empty() {
-                        run.stopped = true;
+                        stopped = true;
                         out = self.on(run, Input::Stop)?;
                     }
                     out.extend(self.on(run, Input::Finished(id, result))?);
@@ -749,7 +790,7 @@ impl AgentLoop {
             };
             queue.extend(more);
         }
-        Ok(())
+        Ok(stopped)
     }
 
     /// Every policy's vote on a call, each one logged. The model call goes
@@ -782,8 +823,9 @@ impl AgentLoop {
     }
 
     /// Waits for your answer to a call until its deadline. Only an answer
-    /// to this call or a stop is taken; a steer waits (L5).
-    fn ask(&self, run: &mut Run, id: CallId) -> Result<Vec<Action>, Error> {
+    /// to this call or a stop is taken; a steer waits (L5). `None` if you
+    /// stopped the turn.
+    fn ask(&self, run: &mut Run, id: CallId) -> Result<Option<Vec<Action>>, Error> {
         self.state(run.c, ConversationState::AwaitingAnswer)?;
         let deadline_ms = match lock(&run.turn).state(&id) {
             Some(State::Asking { deadline_ms }) => deadline_ms,
@@ -796,10 +838,7 @@ impl AgentLoop {
             _ => false,
         };
         let actions = match run.inbox.wait(pick, until) {
-            Some(Item::Stop) => {
-                run.stopped = true;
-                self.on(run, Input::Stop)?
-            }
+            Some(Item::Stop) => return Ok(None),
             Some(Item::Answer(_, reply)) => {
                 // The time first: an answer taken after the deadline is too
                 // late, and the ask expires instead (V2).
@@ -834,11 +873,9 @@ impl AgentLoop {
                 },
             )?,
         };
-        if !run.stopped {
-            let step = run.open.step;
-            self.state(run.c, ConversationState::Running { step })?;
-        }
-        Ok(actions)
+        let step = run.open.step;
+        self.state(run.c, ConversationState::Running { step })?;
+        Ok(Some(actions))
     }
 
     /// Runs a granted call: a tool through the gateway, or the model call.
@@ -884,10 +921,22 @@ impl AgentLoop {
                 };
                 run.open.used.tokens +=
                     u64::from(reply.input_tokens) + u64::from(reply.output_tokens);
-                let calls: Value = serde_json::from_str(&reply.tool_calls).unwrap_or(Value::Null);
+                // Parse: a reply whose calls can't be read fails the call.
+                let (calls, parsed) = match parse_calls(&reply.tool_calls) {
+                    Ok(calls) => calls,
+                    Err(e) => return Ok(Err(e)),
+                };
                 let text = json!({"content": reply.content, "tool_calls": calls}).to_string();
                 let output = self.blobs.put(text.as_bytes())?;
-                run.reply = Some((reply, output.clone()));
+                let response = types::ModelResponse {
+                    model: self.config.model.name.clone(),
+                    response: output.clone(),
+                    tokens: Tokens {
+                        input: reply.input_tokens.into(),
+                        output: reply.output_tokens.into(),
+                    },
+                };
+                run.reply = Some((response, parsed));
                 Ok(Ok(ToolOutput {
                     output,
                     retention: Retention::Summarizable,
@@ -953,6 +1002,24 @@ fn now_ms() -> u64 {
     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// An adapter's `tool_calls`, `[{"tool", "args"}, ..]` with the arguments
+/// as a string: the JSON as it came, and each call's tool and arguments.
+fn parse_calls(tool_calls: &str) -> Result<(Value, Vec<(String, String)>), String> {
+    let bad = |why: String| format!("the model adapter's tool_calls {why}");
+    let v: Value =
+        serde_json::from_str(tool_calls).map_err(|e| bad(format!("are not JSON: {e}")))?;
+    let calls = v
+        .as_array()
+        .ok_or_else(|| bad("are not an array".into()))?
+        .iter()
+        .map(|c| match (c["tool"].as_str(), c["args"].as_str()) {
+            (Some(tool), Some(args)) => Ok((tool.to_string(), args.to_string())),
+            _ => Err(bad(format!("hold {c}, without a string tool and args"))),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((v, calls))
+}
+
 /// The host of a URL, as the gateway writes it in a `host:` key.
 fn host_of(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
@@ -966,7 +1033,22 @@ fn host_of(url: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::host_of;
+    use super::{host_of, parse_calls};
+
+    #[test]
+    fn parse_calls_reads_each_call_or_says_why_it_cant() {
+        let (_, calls) = parse_calls(r#"[{"id": "x", "tool": "fs", "args": "{}"}]"#).unwrap();
+        assert_eq!(calls, [("fs".to_string(), "{}".to_string())]);
+        for bad in [
+            "nope",
+            "{}",
+            r#"[{"tool": "fs"}]"#,
+            r#"[{"tool": 5, "args": "{}"}]"#,
+        ] {
+            let e = parse_calls(bad).unwrap_err();
+            assert!(e.starts_with("the model adapter's tool_calls "), "{e}");
+        }
+    }
 
     #[test]
     fn host_of_reads_the_host_of_a_url() {

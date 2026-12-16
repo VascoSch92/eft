@@ -1122,6 +1122,13 @@ fn a_model_error_or_a_malformed_reply_fails_the_turn() {
         server.bodies.join().unwrap();
         let log = events(&*store);
         assert_eq!(final_states(&log)[&id("1.1.model")], CallState::Failed);
+        // The model call's state says why, and no reply was logged.
+        let failed = position(&log, |e| is_state(e, &id("1.1.model"), CallState::Failed));
+        let Body::CallState(s) = &log[failed].body else {
+            unreachable!()
+        };
+        assert!(s.reason.is_some());
+        assert!(!log.iter().any(|e| matches!(e.body, Body::ModelResponse(_))));
         assert_eq!(ended(&log), [EndReason::Failed]);
     }
 }
@@ -1159,4 +1166,41 @@ fn a_stop_kills_a_running_command() {
     assert_eq!(final_states(&log)[&id("1.1.1")], CallState::Cancelled);
     assert_eq!(ended(&log), [EndReason::StoppedByYou]);
     assert!(inbox.pending().is_empty());
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_plugin_that_fails_before_the_model_call_logs_why_the_turn_failed() {
+    let crash = [
+        Setup {
+            context_fuel: 1,
+            ..Setup::default()
+        },
+        Setup {
+            adapter_fuel: 1,
+            ..Setup::default()
+        },
+    ];
+    for (setup, plugin) in crash.into_iter().zip(["context-basic", "model-http"]) {
+        let d = dirs();
+        let server = serve(vec![], Box::new(|_, _| {}));
+        let (mut agent, store, _) = agent(&d.root, server.port, setup);
+        let inbox = Inbox::default();
+        inbox.send(Item::Message("Anything.".into()));
+        assert_eq!(
+            agent.turn(&conv(), &inbox).unwrap(),
+            Some(EndReason::Failed)
+        );
+        assert!(server.bodies.join().unwrap().is_empty());
+        let log = events(&*store);
+        assert!(!log.iter().any(|e| matches!(e.body, Body::CallProposed(_))));
+        let error = log
+            .iter()
+            .find_map(|e| match &e.body {
+                Body::TurnEnded(t) => t.error.clone(),
+                _ => None,
+            })
+            .unwrap();
+        assert!(error.contains(plugin), "{error}");
+    }
 }
