@@ -177,6 +177,16 @@ pub enum CallState {
     Cancelled,
 }
 
+impl CallState {
+    /// Done, Refused, Failed and Cancelled are final: nothing follows them.
+    pub fn is_final(self) -> bool {
+        matches!(
+            self,
+            CallState::Done | CallState::Refused | CallState::Failed | CallState::Cancelled
+        )
+    }
+}
+
 /// Why a turn, or the conversation, ended (docs/15, level 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EndReason {
