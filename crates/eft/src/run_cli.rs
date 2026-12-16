@@ -77,7 +77,7 @@ pub fn run(args: RunArgs) -> ExitCode {
         say("\n");
     }
     if let Err(e) = &result {
-        say(&format!("eft: {e}\n"));
+        say(&format!("eft: {}\n", clean(e)));
     }
     if let Some(hint) = HINT.get() {
         say(hint);
@@ -436,11 +436,12 @@ impl Chat {
             Body::CallResult(r) => {
                 self.finished(&id, r.state, None);
                 // A command that failed says how.
-                let out: Option<Value> = serde_json::from_str(&self.text(&r.output)).ok();
-                let code = out.as_ref().and_then(|v| v["exit_code"].as_i64());
-                let shell = self.calls.get(&id).is_some_and(|c| c.tool == "shell");
-                if let Some(code) = code.filter(|&c| shell && c != 0) {
-                    say_line(&format!("  exit code {code}"));
+                if self.calls.get(&id).is_some_and(|c| c.tool == "shell") {
+                    let out: Option<Value> = serde_json::from_str(&self.text(&r.output)).ok();
+                    let code = out.as_ref().and_then(|v| v["exit_code"].as_i64());
+                    if let Some(code) = code.filter(|&c| c != 0) {
+                        say_line(&format!("  exit code {code}"));
+                    }
                 }
             }
             _ => {}
