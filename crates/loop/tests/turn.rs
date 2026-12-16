@@ -1204,3 +1204,48 @@ fn a_plugin_that_fails_before_the_model_call_logs_why_the_turn_failed() {
         assert!(error.contains(plugin), "{error}");
     }
 }
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_resumed_turn_counts_the_tokens_the_live_turn_counted() {
+    // Each reply spends 15 tokens. Live, a budget of 15 ends the turn
+    // before its second model call.
+    let d = dirs();
+    let server = serve(vec![reply("", &[("nope", json!({}))])], Box::new(|_, _| {}));
+    let setup = Setup {
+        tokens: 15,
+        ..Setup::default()
+    };
+    let (mut live, _, _) = agent(&d.root, server.port, setup);
+    let inbox = Inbox::default();
+    inbox.send(Item::Message("Go.".into()));
+    assert_eq!(
+        live.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::BudgetExhausted)
+    );
+    assert_eq!(server.bodies.join().unwrap().len(), 1);
+
+    // Resumed after a crash in its second model call, the turn has spent
+    // the same 15 tokens: so 15 is spent, and 16 is not.
+    for (tokens, requests) in [(15, 0), (16, 1)] {
+        let d = dirs();
+        let crashed = crash_in_the_second_model_call(&d);
+        let server = serve(
+            (0..requests).map(|_| reply("done", &[])).collect(),
+            Box::new(|_, _| {}),
+        );
+        let setup = Setup {
+            tokens,
+            ..Setup::default()
+        };
+        let (mut resumed, _, _) = agent(&crashed, server.port, setup);
+        let end = resumed.turn(&conv(), &Inbox::default()).unwrap();
+        assert_eq!(server.bodies.join().unwrap().len(), requests, "{tokens}");
+        let want = if requests == 0 {
+            EndReason::BudgetExhausted
+        } else {
+            EndReason::Completed
+        };
+        assert_eq!(end, Some(want), "{tokens}");
+    }
+}

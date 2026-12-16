@@ -23,7 +23,7 @@
 
 mod check;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -250,6 +250,30 @@ impl Open {
             step: 0,
             used: NOTHING,
         }
+    }
+
+    /// Counts what `e`, an event of this turn, spent, and the step it
+    /// starts. The loop feeds it every event it appends in a turn, and
+    /// recovery every one it reads, so a resumed turn has spent what the
+    /// live one had.
+    fn observe(&mut self, e: &Event) {
+        match (&e.body, &e.call) {
+            (Body::ConversationState(ConversationState::Running { step }), _) => self.step = *step,
+            (Body::ModelResponse(r), _) => self.used.tokens += r.tokens.input + r.tokens.output,
+            // A model call is spent once it may run.
+            (Body::CallState(s), Some(call))
+                if s.state == CallState::Enforcing && *call == self.call_id("model") =>
+            {
+                self.used.model_calls += 1
+            }
+            _ => {}
+        }
+    }
+
+    /// The id of call `k` of this step, from 1 in the model's order, or
+    /// `model` for the model call.
+    fn call_id(&self, k: impl fmt::Display) -> CallId {
+        CallId(format!("{}.{}.{k}", self.start, self.step))
     }
 }
 
@@ -480,36 +504,22 @@ impl AgentLoop {
         }
         let mut open: Option<Open> = None;
         let mut unfinished: Vec<CallId> = Vec::new();
-        let mut model_calls: HashSet<CallId> = HashSet::new();
         let mut next = 1;
         loop {
             let events = self.log.read(c, next, 1024)?;
             let Some(last) = events.last() else { break };
             next = last.seq + 1;
             for e in &events {
-                match (&e.body, &e.call, &mut open) {
-                    (Body::InputUser(_), _, None) => open = Some(Open::new(e)),
-                    (Body::TurnEnded(_), _, _) => open = None,
-                    (Body::ConversationState(ConversationState::Running { step }), _, Some(o)) => {
-                        o.step = *step
-                    }
-                    (Body::ModelResponse(r), _, Some(o)) => {
-                        o.used.tokens += r.tokens.input + r.tokens.output;
-                    }
-                    // A model call is spent once it may run, as in `execute`.
-                    (Body::CallState(s), Some(call), Some(o))
-                        if s.state == CallState::Enforcing && model_calls.contains(call) =>
-                    {
-                        o.used.model_calls += 1
-                    }
-                    (Body::CallProposed(p), Some(call), _) => {
-                        if p.tool == MODEL_TOOL {
-                            model_calls.insert(call.clone());
-                        }
-                        unfinished.push(call.clone())
-                    }
-                    (Body::CallResult(_), Some(call), _) => unfinished.retain(|u| u != call),
-                    (Body::CallState(s), Some(call), _) if is_final(s.state) => {
+                match (&e.body, &mut open) {
+                    (Body::InputUser(_), None) => open = Some(Open::new(e)),
+                    (Body::TurnEnded(_), _) => open = None,
+                    (_, Some(o)) => o.observe(e),
+                    _ => {}
+                }
+                match (&e.body, &e.call) {
+                    (Body::CallProposed(_), Some(call)) => unfinished.push(call.clone()),
+                    (Body::CallResult(_), Some(call)) => unfinished.retain(|u| u != call),
+                    (Body::CallState(s), Some(call)) if is_final(s.state) => {
                         unfinished.retain(|u| u != call)
                     }
                     _ => {}
@@ -565,20 +575,16 @@ impl AgentLoop {
                     unreachable!("only steers are taken")
                 };
                 let message = self.blobs.put(text.as_bytes())?;
-                self.append(
-                    c,
-                    None,
-                    By::Kernel,
-                    Body::InputSteer(types::Input { message }),
-                )?;
+                let body = Body::InputSteer(types::Input { message });
+                self.log(c, &mut run.open, None, By::Kernel, body)?;
             }
             // Budget: checked before every model call (L4).
             if self.left(&run).is_spent() {
                 return Ok((EndReason::BudgetExhausted, None));
             }
-            run.open.step += 1;
-            let step = run.open.step;
-            self.state(c, ConversationState::Running { step })?;
+            let step = run.open.step + 1;
+            let body = Body::ConversationState(ConversationState::Running { step });
+            self.log(c, &mut run.open, None, By::Kernel, body)?;
             let proposals = match self.start_step(&mut run)? {
                 StepStart::Calls(proposals) => proposals,
                 StepStart::End(reason, error) => return Ok((reason, error)),
@@ -617,7 +623,8 @@ impl AgentLoop {
             return Ok(StepStart::End(EndReason::Failed, None));
         };
         let by = self.adapter()?.by();
-        self.append(run.c, None, by, Body::ModelResponse(response))?;
+        let body = Body::ModelResponse(response);
+        self.log(run.c, &mut run.open, None, by, body)?;
         Ok(StepStart::Calls(self.propose(run, calls)?))
     }
 
@@ -682,7 +689,7 @@ impl AgentLoop {
             writes: vec![],
             risk: Risk::ReadOnly,
         };
-        let id = CallId(format!("{}.{}.model", run.open.start, run.open.step));
+        let id = run.open.call_id("model");
         let proposal = Proposal {
             call: id.clone(),
             tool: MODEL_TOOL.into(),
@@ -706,7 +713,7 @@ impl AgentLoop {
     fn propose(&self, run: &mut Run, calls: Vec<(String, String)>) -> Result<Vec<Proposal>, Error> {
         let mut proposals = Vec::new();
         for (k, (tool, args)) in calls.into_iter().enumerate() {
-            let id = CallId(format!("{}.{}.{}", run.open.start, run.open.step, k + 1));
+            let id = run.open.call_id(k + 1);
             let target = self
                 .tool_index
                 .get(&tool)
@@ -752,7 +759,7 @@ impl AgentLoop {
                         _ => By::Kernel,
                     };
                     run.checks.may_log(&call, &body)?;
-                    let e = self.append(run.c, Some(call.clone()), by, body)?;
+                    let e = self.log(run.c, &mut run.open, Some(call.clone()), by, body)?;
                     run.checks.logged(&call, &e.body);
                     self.on(run, Input::Durable(e.seq))?
                 }
@@ -797,7 +804,7 @@ impl AgentLoop {
     /// to the host you configured, so only the kernel's base decides it. A
     /// tool that is not loaded is denied by the kernel, so you are never
     /// asked about it.
-    fn votes(&self, run: &Run, id: &CallId) -> Result<Vec<Vote>, Error> {
+    fn votes(&self, run: &mut Run, id: &CallId) -> Result<Vec<Vote>, Error> {
         let call = &run.calls[id];
         match call.target {
             Target::Model(_) => return Ok(Vec::new()),
@@ -806,7 +813,8 @@ impl AgentLoop {
                     vote: Vote::Deny,
                     reason: Some(format!("no tool is named `{}`", call.tool)),
                 };
-                self.append(run.c, Some(id.clone()), By::Kernel, Body::CallVote(vote))?;
+                let body = Body::CallVote(vote);
+                self.log(run.c, &mut run.open, Some(id.clone()), By::Kernel, body)?;
                 return Ok(vec![Vote::Deny]);
             }
             Target::Tool(_) => {}
@@ -817,7 +825,8 @@ impl AgentLoop {
                 .plugin
                 .vote(run.c, id, &call.tool, &call.args, &call.claims);
             votes.push(v.vote);
-            self.append(run.c, Some(id.clone()), p.by(), Body::CallVote(v))?;
+            let body = Body::CallVote(v);
+            self.log(run.c, &mut run.open, Some(id.clone()), p.by(), body)?;
         }
         Ok(votes)
     }
@@ -826,7 +835,8 @@ impl AgentLoop {
     /// to this call or a stop is taken; a steer waits (L5). `None` if you
     /// stopped the turn.
     fn ask(&self, run: &mut Run, id: CallId) -> Result<Option<Vec<Action>>, Error> {
-        self.state(run.c, ConversationState::AwaitingAnswer)?;
+        let body = Body::ConversationState(ConversationState::AwaitingAnswer);
+        self.log(run.c, &mut run.open, None, By::Kernel, body)?;
         let deadline_ms = match lock(&run.turn).state(&id) {
             Some(State::Asking { deadline_ms }) => deadline_ms,
             _ => 0,
@@ -873,8 +883,10 @@ impl AgentLoop {
                 },
             )?,
         };
-        let step = run.open.step;
-        self.state(run.c, ConversationState::Running { step })?;
+        let body = Body::ConversationState(ConversationState::Running {
+            step: run.open.step,
+        });
+        self.log(run.c, &mut run.open, None, By::Kernel, body)?;
         Ok(Some(actions))
     }
 
@@ -902,8 +914,9 @@ impl AgentLoop {
             }
             Target::Model(req) => {
                 let req = req.clone();
-                let left = self.left(run);
-                run.open.used.model_calls += 1;
+                // Its Enforcing event spent this call: what was left before it.
+                let mut left = self.left(run);
+                left.model_calls = left.model_calls.saturating_add(1);
                 let key = &self.config.model.key;
                 let resp = match self.gateway.model(&*run.turn, &grant, &left, req, key) {
                     Ok(resp) => resp,
@@ -919,8 +932,6 @@ impl AgentLoop {
                     Ok(Err(e)) => return Ok(Err(e)),
                     Err(crash) => return Ok(Err(format!("the model adapter crashed: {crash}"))),
                 };
-                run.open.used.tokens +=
-                    u64::from(reply.input_tokens) + u64::from(reply.output_tokens);
                 // Parse: a reply whose calls can't be read fails the call.
                 let (calls, parsed) = match parse_calls(&reply.tool_calls) {
                     Ok(calls) => calls,
@@ -981,6 +992,20 @@ impl AgentLoop {
             body,
         };
         Ok(self.log.append(c, draft, self.fences[c])?)
+    }
+
+    /// Appends an event of the open turn, and counts what it spent.
+    fn log(
+        &self,
+        c: &ConversationId,
+        open: &mut Open,
+        call: Option<CallId>,
+        by: By,
+        body: Body,
+    ) -> Result<Event, Error> {
+        let e = self.append(c, call, by, body)?;
+        open.observe(&e);
+        Ok(e)
     }
 
     fn state(&self, c: &ConversationId, state: ConversationState) -> Result<Event, Error> {
