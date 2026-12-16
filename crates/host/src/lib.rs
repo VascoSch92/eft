@@ -27,8 +27,8 @@ use bindings::tool::harness::api::gateway as wit_gateway;
 use bindings::tool::harness::api::{log_read, plugin_types, types as wit, wire_types};
 use bindings::tool::{Tool as ToolWorld, ToolPre};
 use gateway::{Gateway, GatewayError, Live};
-use log::LogStore;
-use types::{CallId, CallVote, Claims, ConversationId, Retention, Risk, Seq, Vote};
+use log::{BlobStore, Content, LogStore};
+use types::{CallId, CallVote, Claims, ConversationId, Digest, Retention, Risk, Seq, Vote};
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{Component, HasSelf, InstancePre, Linker, Resource, ResourceTable};
 use wasmtime::{CallHook, Config, Engine, ResourceLimiter, Store, Trap, UpdateDeadline};
@@ -123,6 +123,7 @@ pub struct Host {
 struct Shared {
     engine: Engine,
     log: Arc<dyn LogStore + Send + Sync>,
+    blobs: Arc<dyn BlobStore + Send + Sync>,
     limits: Limits,
     /// Stops the thread that moves the engine's epoch.
     stop: Arc<AtomicBool>,
@@ -138,6 +139,7 @@ impl Drop for Shared {
 /// where its `gateway` import goes, and what it has used.
 struct Ctx {
     log: Arc<dyn LogStore + Send + Sync>,
+    blobs: Arc<dyn BlobStore + Send + Sync>,
     /// The conversation it reads, and the last seq it may see. `None` for a
     /// call with no conversation, which can't read.
     reads: Option<(ConversationId, Seq)>,
@@ -223,8 +225,13 @@ fn ticks(d: Duration) -> u64 {
 }
 
 impl Host {
-    /// A host whose plugins read `log` and run within `limits`.
-    pub fn new(log: Arc<dyn LogStore + Send + Sync>, limits: Limits) -> wasmtime::Result<Host> {
+    /// A host whose plugins read `log` and the payloads in `blobs`, and
+    /// run within `limits`.
+    pub fn new(
+        log: Arc<dyn LogStore + Send + Sync>,
+        blobs: Arc<dyn BlobStore + Send + Sync>,
+        limits: Limits,
+    ) -> wasmtime::Result<Host> {
         let mut config = Config::new();
         config.consume_fuel(true).epoch_interruption(true);
         let engine = Engine::new(&config)?;
@@ -240,6 +247,7 @@ impl Host {
             shared: Arc::new(Shared {
                 engine,
                 log,
+                blobs,
                 limits,
                 stop,
             }),
@@ -354,6 +362,7 @@ impl Shared {
         let limit = Duration::from_millis(limits.time_ms);
         let ctx = Ctx {
             log: self.log.clone(),
+            blobs: self.blobs.clone(),
             reads,
             effects: None,
             memory: Memory {
@@ -645,6 +654,25 @@ impl log_read::Host for Ctx {
                 })
             })
             .collect()
+    }
+
+    /// Blobs are named by their content, so reading one keeps a call a
+    /// function of the log.
+    fn blob(&mut self, digest: String, max_bytes: u32) -> wasmtime::Result<Option<String>> {
+        self.reads()?;
+        let bytes = match self.blobs.get(&Digest(digest)) {
+            Ok(Content::Present(bytes)) => bytes,
+            Ok(Content::Redacted { .. } | Content::Missing) => return Ok(None),
+            Err(log::Error::InvalidDigest(_)) => return Ok(None),
+            Err(e) => wasmtime::bail!("{e}"),
+        };
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        let mut end = text.len().min(max_bytes as usize);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        Ok(Some(text))
     }
 }
 

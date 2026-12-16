@@ -423,7 +423,7 @@ const LAST_MS: u64 = 253_402_300_799_999;
 
 /// Milliseconds since 1970 as RFC 3339 UTC with milliseconds, the format of
 /// timestamps in the log.
-fn rfc3339(ms: u64) -> String {
+pub fn rfc3339(ms: u64) -> String {
     let (days, rem) = (ms / 86_400_000, ms % 86_400_000);
     // Howard Hinnant's civil_from_days.
     let z = days + 719_468;

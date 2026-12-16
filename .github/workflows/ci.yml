@@ -61,3 +61,6 @@ jobs:
       - name: Load the default plugins in the host
         working-directory: .
         run: cargo test -p host --test default_plugins --locked -- --ignored
+      - name: Run turns through the loop with the default plugins
+        working-directory: .
+        run: cargo test -p loop --test turn --locked -- --ignored
