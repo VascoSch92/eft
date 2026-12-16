@@ -1,0 +1,13 @@
+[package]
+name = "context-basic"
+description = "Default context: the system prompt and the recent history within the token budget."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64.1"
