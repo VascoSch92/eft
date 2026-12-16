@@ -145,6 +145,19 @@ impl Inbox {
         taken
     }
 
+    /// Takes every item that `pick` maps to a value, in order.
+    fn take_map<T>(&self, pick: impl Fn(&Item) -> Option<T>) -> Vec<T> {
+        let mut taken = Vec::new();
+        lock(&self.0.0).retain(|i| match pick(i) {
+            Some(t) => {
+                taken.push(t);
+                false
+            }
+            None => true,
+        });
+        taken
+    }
+
     /// Whether a stop is waiting.
     fn stopping(&self) -> bool {
         lock(&self.0.0).contains(&Item::Stop)
@@ -424,18 +437,20 @@ impl AgentLoop {
             None => {
                 // Wake: the queued messages open the turn. A message not
                 // logged goes back to the inbox.
-                let messages = inbox.take(|i| matches!(i, Item::Message(_)));
+                let messages = inbox.take_map(|i| match i {
+                    Item::Message(text) => Some(text.clone()),
+                    _ => None,
+                });
                 let mut open = None;
-                for (k, m) in messages.iter().enumerate() {
-                    let Item::Message(text) = m else {
-                        unreachable!("only messages are taken")
-                    };
+                for (k, text) in messages.iter().enumerate() {
                     match self.wake(c, text) {
                         Ok(e) => {
                             open.get_or_insert_with(|| Open::new(&e));
                         }
                         Err(e) => {
-                            inbox.put_back(messages[k..].to_vec());
+                            inbox.put_back(
+                                messages[k..].iter().cloned().map(Item::Message).collect(),
+                            );
                             return Err(e);
                         }
                     }
@@ -567,16 +582,19 @@ impl AgentLoop {
         };
         loop {
             // A step boundary: a stop ends the turn, and steers land (L5).
+            // A steer not logged goes back to the inbox.
             if !inbox.take(|i| *i == Item::Stop).is_empty() {
                 return Ok((EndReason::StoppedByYou, None));
             }
-            for steer in inbox.take(|i| matches!(i, Item::Steer(_))) {
-                let Item::Steer(text) = steer else {
-                    unreachable!("only steers are taken")
-                };
-                let message = self.blobs.put(text.as_bytes())?;
-                let body = Body::InputSteer(types::Input { message });
-                self.log(c, &mut run.open, None, By::Kernel, body)?;
+            let steers = inbox.take_map(|i| match i {
+                Item::Steer(text) => Some(text.clone()),
+                _ => None,
+            });
+            for (k, text) in steers.iter().enumerate() {
+                if let Err(e) = self.steer(&mut run, text) {
+                    inbox.put_back(steers[k..].iter().cloned().map(Item::Steer).collect());
+                    return Err(e);
+                }
             }
             // Budget: checked before every model call (L4).
             if self.left(&run).is_spent() {
@@ -606,6 +624,12 @@ impl AgentLoop {
                 return Ok((reason, None));
             }
         }
+    }
+
+    fn steer(&self, run: &mut Run, text: &str) -> Result<Event, Error> {
+        let message = self.blobs.put(text.as_bytes())?;
+        let body = Body::InputSteer(types::Input { message });
+        self.log(run.c, &mut run.open, None, By::Kernel, body)
     }
 
     /// Starts a step: assembles the context, runs the model call through

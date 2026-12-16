@@ -1249,3 +1249,36 @@ fn a_resumed_turn_counts_the_tokens_the_live_turn_counted() {
         assert_eq!(end, Some(want), "{tokens}");
     }
 }
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_steer_that_was_not_logged_goes_back_to_the_inbox() {
+    let d = dirs();
+    let inbox = Inbox::default();
+    let sender = inbox.clone();
+    let server = serve(
+        vec![reply("", &[("nope", json!({}))])],
+        Box::new(move |_, _| {
+            sender.send(Item::Steer("first".into()));
+            sender.send(Item::Steer("second".into()));
+            sender.send(Item::Steer("third".into()));
+        }),
+    );
+    let setup = Setup {
+        refused_blob: Some("second"),
+        ..Setup::default()
+    };
+    let (mut agent, store, _) = agent(&d.root, server.port, setup);
+    inbox.send(Item::Message("Go.".into()));
+    assert!(matches!(agent.turn(&conv(), &inbox), Err(Error::Log(_))));
+    server.bodies.join().unwrap();
+    assert_eq!(
+        inbox.pending(),
+        [Item::Steer("second".into()), Item::Steer("third".into())]
+    );
+    let steers = events(&*store)
+        .iter()
+        .filter(|e| matches!(e.body, Body::InputSteer(_)))
+        .count();
+    assert_eq!(steers, 1);
+}
