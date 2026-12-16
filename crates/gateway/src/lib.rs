@@ -609,7 +609,7 @@ fn file_key(path: &str) -> Result<String> {
 }
 
 /// `host:<name>` for an `http` or `https` URL.
-fn host_key(url: &str) -> Result<String> {
+pub fn host_key(url: &str) -> Result<String> {
     let u = reqwest::Url::parse(url).map_err(|e| failed(format!("{url}: {e}")))?;
     match (u.scheme(), u.host_str()) {
         ("http" | "https", Some(host)) => Ok(format!("host:{host}")),

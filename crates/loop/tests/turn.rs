@@ -177,10 +177,10 @@ impl Default for Setup {
             adapter_fuel: 1_000_000_000,
             ask_ms: 10_000,
             base: Decision::Allow,
-            tokens: u64::MAX,
+            tokens: Budget::UNLIMITED,
             model_calls: 10,
-            wall_ms: u64::MAX,
-            cost_micro_usd: u64::MAX,
+            wall_ms: Budget::UNLIMITED,
+            cost_micro_usd: Budget::UNLIMITED,
             adapter: "model-http",
             tools: vec!["tool-fs", "tool-shell"],
             refused_blob: None,
@@ -834,6 +834,20 @@ fn a_finite_cost_budget_is_refused() {
     assert!(matches!(
         try_agent(&d.root, 1, setup),
         Err(Error::CostNotMetered)
+    ));
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn an_unlimited_model_calls_budget_is_refused() {
+    let d = dirs();
+    let setup = Setup {
+        model_calls: Budget::UNLIMITED,
+        ..Setup::default()
+    };
+    assert!(matches!(
+        try_agent(&d.root, 1, setup),
+        Err(Error::UnlimitedModelCalls)
     ));
 }
 
