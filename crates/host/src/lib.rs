@@ -94,20 +94,57 @@ impl std::error::Error for LoadError {}
 /// A plugin call that trapped, ran out of fuel, time or memory, or that the
 /// host could not run.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Crash(pub String);
+pub struct Crash {
+    pub kind: CrashKind,
+    /// The whole error chain.
+    pub msg: String,
+}
+
+/// Why a plugin call crashed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrashKind {
+    OutOfFuel,
+    /// Over its time limit.
+    Timeout,
+    /// Over its memory limit.
+    Memory,
+    /// Any other trap, such as `unreachable`.
+    Trap,
+    /// The host failed, such as reading the log for an import.
+    Host,
+}
 
 impl fmt::Display for Crash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        write!(f, "{}: {}", self.kind, self.msg)
+    }
+}
+
+impl fmt::Display for CrashKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            CrashKind::OutOfFuel => "out of fuel",
+            CrashKind::Timeout => "out of time",
+            CrashKind::Memory => "over the memory limit",
+            CrashKind::Trap => "trapped",
+            CrashKind::Host => "host error",
+        })
     }
 }
 
 impl std::error::Error for Crash {}
 
 fn crash(e: wasmtime::Error) -> Crash {
-    match e.downcast_ref::<Trap>() {
-        Some(trap) => Crash(trap.to_string()),
-        None => Crash(e.root_cause().to_string()),
+    let kind = match e.downcast_ref::<Trap>() {
+        Some(Trap::OutOfFuel) => CrashKind::OutOfFuel,
+        Some(Trap::Interrupt) => CrashKind::Timeout,
+        Some(_) => CrashKind::Trap,
+        None if e.downcast_ref::<OverLimit>().is_some() => CrashKind::Memory,
+        None => CrashKind::Host,
+    };
+    Crash {
+        kind,
+        msg: format!("{e:#}"),
     }
 }
 
@@ -157,6 +194,18 @@ struct Memory {
     limit: usize,
 }
 
+/// The error a call gets when it grows past its memory limit.
+#[derive(Debug)]
+struct OverLimit(String);
+
+impl fmt::Display for OverLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OverLimit {}
+
 impl Memory {
     fn grow(
         &mut self,
@@ -170,10 +219,10 @@ impl Memory {
             .saturating_mul(unit)
             .saturating_add(self.used);
         if total > self.limit {
-            wasmtime::bail!(
+            return Err(wasmtime::Error::new(OverLimit(format!(
                 "growing {what} to {total} bytes in all, over the limit of {} bytes",
                 self.limit
-            );
+            ))));
         }
         self.used = total;
         Ok(true)
@@ -405,7 +454,10 @@ impl Shared {
 
     /// What a call in `c` may read: the log up to its head now.
     fn reads_now(&self, c: &ConversationId) -> Result<Option<(ConversationId, Seq)>, Crash> {
-        let head = self.log.head(c).map_err(|e| Crash(e.to_string()))?;
+        let head = self.log.head(c).map_err(|e| Crash {
+            kind: CrashKind::Host,
+            msg: e.to_string(),
+        })?;
         Ok(Some((c.clone(), head)))
     }
 }
@@ -488,7 +540,7 @@ impl Policy {
             },
             Err(c) => CallVote {
                 vote: Vote::Failed,
-                reason: Some(c.0),
+                reason: Some(c.to_string()),
             },
         }
     }
