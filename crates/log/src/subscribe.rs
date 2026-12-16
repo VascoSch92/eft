@@ -29,7 +29,7 @@ use loom::sync::{Arc, Mutex, MutexGuard};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Events a subscriber can fall behind before it gets [`Item::Lagged`].
-pub const DEFAULT_BUFFER: usize = 1024;
+const DEFAULT_BUFFER: usize = 1024;
 
 /// Events read from storage at a time while a subscriber catches up.
 const PAGE: u32 = 256;
@@ -115,7 +115,7 @@ impl Log {
         }
     }
 
-    /// Each subscriber's live buffer, in events (at least 1).
+    /// Each subscriber's live buffer, in events (at least 1; 1024 by default).
     pub fn with_buffer(mut self, events: usize) -> Self {
         self.buffer = events.max(1);
         self

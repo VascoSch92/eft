@@ -21,7 +21,7 @@ use types::{ConversationId, Digest, ENVELOPE_VERSION, Event, Seq};
 use crate::{Error, EventDraft, Fence, LogStore, Result, line_digest};
 
 /// Rotate a segment once it would grow past this size (~64 MiB, docs/19).
-pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// `~/.eft/store`, or `None` if `HOME` is not set.
 pub fn default_root() -> Option<PathBuf> {
@@ -131,7 +131,7 @@ impl JsonlStore {
         }
     }
 
-    /// Rotate segments at `bytes` instead of [`DEFAULT_SEGMENT_BYTES`].
+    /// Rotate segments at `bytes` instead of ~64 MiB.
     pub fn with_segment_bytes(mut self, bytes: u64) -> Self {
         self.segment_bytes = bytes;
         self
