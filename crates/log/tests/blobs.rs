@@ -18,7 +18,7 @@ fn conv() -> ConversationId {
 
 fn draft(body: Body) -> EventDraft {
     EventDraft {
-        ts: TS.into(),
+        ts: TS.parse().unwrap(),
         call: None,
         cand: None,
         by: By::Kernel,
@@ -139,7 +139,7 @@ fn a_redacted_conversation_verifies_and_replay_reports_what_is_gone() {
             &log,
             &conv(),
             fence,
-            TS.into(),
+            TS.parse().unwrap(),
             &secret.blob,
             "leaked a key",
         )
@@ -209,7 +209,7 @@ fn redaction_needs_the_lease() {
     log.release(&conv(), fence).unwrap();
 
     assert!(matches!(
-        blobs.redact(&log, &conv(), fence, TS.into(), &blob.blob, "r"),
+        blobs.redact(&log, &conv(), fence, TS.parse().unwrap(), &blob.blob, "r"),
         Err(Error::StaleFence)
     ));
     // Nothing was logged, so nothing was deleted.
@@ -241,7 +241,14 @@ fn a_shared_blob_redacted_in_one_conversation_is_redacted_in_all() {
 
     // Only `a` logs the redaction; `b` isn't touched and needs no lease.
     blobs
-        .redact(&log, &a, fence_a, TS.into(), &secret.blob, "leaked a key")
+        .redact(
+            &log,
+            &a,
+            fence_a,
+            TS.parse().unwrap(),
+            &secret.blob,
+            "leaked a key",
+        )
         .unwrap();
     let blob_path = blobs.path(&secret.blob).unwrap();
     assert!(!blob_path.exists());

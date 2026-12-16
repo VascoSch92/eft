@@ -96,7 +96,7 @@ fn context_basic_fits_the_prompt_and_recent_events_in_the_budget() {
     let fence = store.acquire(&conv()).unwrap();
     for _ in 0..100 {
         let draft = EventDraft {
-            ts: "2026-12-03T10:15:02.123Z".into(),
+            ts: "2026-12-03T10:15:02.123Z".parse().unwrap(),
             call: None,
             cand: None,
             by: By::Kernel,
@@ -142,7 +142,7 @@ fn context_basic_shows_the_text_of_the_payloads() {
         gone,
     ] {
         let draft = EventDraft {
-            ts: "2026-12-03T10:15:02.123Z".into(),
+            ts: "2026-12-03T10:15:02.123Z".parse().unwrap(),
             call: None,
             cand: None,
             by: By::Kernel,
@@ -223,7 +223,7 @@ fn context_basic_leaves_out_the_model_calls_own_request_and_reply() {
     ];
     for (call, body) in events {
         let draft = EventDraft {
-            ts: "2026-12-03T10:15:02.123Z".into(),
+            ts: "2026-12-03T10:15:02.123Z".parse().unwrap(),
             call,
             cand: None,
             by: By::Kernel,
@@ -258,7 +258,7 @@ fn context_basic_stops_at_the_first_event_that_does_not_fit() {
     ];
     for state in states {
         let draft = EventDraft {
-            ts: "2026-12-03T10:15:02.123Z".into(),
+            ts: "2026-12-03T10:15:02.123Z".parse().unwrap(),
             call: None,
             cand: None,
             by: By::Kernel,

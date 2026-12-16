@@ -11,7 +11,7 @@ use std::fmt::{self, Write as _};
 use std::io;
 
 use sha2::{Digest as _, Sha256};
-use types::{Body, By, CallId, CandId, ConversationId, Digest, Event, Seq};
+use types::{Body, By, CallId, CandId, ConversationId, Digest, Event, Seq, Timestamp};
 
 mod blobs;
 mod jsonl;
@@ -52,8 +52,7 @@ pub trait LogStore {
 /// An event before the store numbers and chains it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EventDraft {
-    /// UTC time, RFC 3339, milliseconds: `2026-12-03T10:15:02.123Z`.
-    pub ts: String,
+    pub ts: Timestamp,
     pub call: Option<CallId>,
     pub cand: Option<CandId>,
     pub by: By,

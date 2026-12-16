@@ -12,3 +12,4 @@ serde_json = "1.0.157"
 
 [dev-dependencies]
 jsonschema = { version = "0.66.1", default-features = false, features = ["resolve-file"] }
+proptest = "1.12.0"

@@ -831,7 +831,7 @@ mod tests {
 
     fn ev(step: u32) -> EventDraft {
         EventDraft {
-            ts: "2026-12-03T10:15:02.123Z".into(),
+            ts: "2026-12-03T10:15:02.123Z".parse().unwrap(),
             call: None,
             cand: None,
             by: By::Kernel,

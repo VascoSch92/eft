@@ -25,7 +25,7 @@ use log::{BlobStore, Content, Fence, JsonlStore, LocalBlobStore, LogStore, Verdi
 use serde_json::{Value, json};
 use types::{
     BlobRef, Body, CallId, CallState, Commit, ConversationId, ConversationState, Decision, Digest,
-    EndReason, Event, Seq, Vote,
+    EndReason, Event, Seq, Timestamp, Vote,
 };
 
 fn wasm(name: &str) -> Vec<u8> {
@@ -215,7 +215,7 @@ impl BlobStore for Refusing {
         log: &dyn LogStore,
         conversation: &ConversationId,
         fence: Fence,
-        ts: String,
+        ts: Timestamp,
         blob: &Digest,
         reason: &str,
     ) -> log::Result<Seq> {

@@ -33,7 +33,7 @@ fn event(seq: Seq, call: Option<&str>, by: By, body: Body) -> Event {
     Event {
         v: ENVELOPE_VERSION,
         seq,
-        ts: "2026-12-03T10:15:02.123Z".into(),
+        ts: "2026-12-03T10:15:02.123Z".parse().unwrap(),
         conversation: ConversationId("conv_01JE7Q".into()),
         call: call.map(|c| CallId(c.into())),
         cand: None,
@@ -227,6 +227,22 @@ fn fields_are_written_in_doc_order() {
     );
 }
 
+/// Lines as the log already holds them, one with a `deadline`.
+const STORED: [&str; 3] = [
+    r#"{"v":1,"seq":1,"ts":"2026-12-03T10:15:00.000Z","conversation":"conv_01JE7Q","kind":"conversation.state","by":{"kernel":true},"body":{"state":"Running","step":0}}"#,
+    r#"{"v":1,"seq":7,"ts":"2026-12-03T10:15:02.123Z","conversation":"conv_01JE7Q","kind":"call.declared","call":"c_17","by":{"plugin":"tool-fs","artifact":"sha256:9999999999999999999999999999999999999999999999999999999999999999"},"body":{"tool":"write_file","claims":{"reads":[],"writes":["file:/repo/a.py"],"risk":"reversible"},"args":{"blob":"sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","size":812}},"prev":"sha256:7777777777777777777777777777777777777777777777777777777777777777"}"#,
+    r#"{"v":1,"seq":9,"ts":"2026-12-03T10:15:02.987Z","conversation":"conv_01JE7Q","kind":"call.state","call":"c_17","by":{"kernel":true},"body":{"state":"Asking","verdict":"ask","deadline":"2026-12-03T10:20:02.987Z"},"prev":"sha256:7777777777777777777777777777777777777777777777777777777777777777"}"#,
+];
+
+#[test]
+fn stored_lines_are_written_back_byte_for_byte() {
+    for line in STORED {
+        let ev: Event = serde_json::from_str(line).unwrap();
+        assert_valid(ev.kind(), &serde_json::from_str(line).unwrap());
+        assert_eq!(serde_json::to_string(&ev).unwrap(), line);
+    }
+}
+
 #[test]
 fn unknown_fields_are_ignored() {
     let mut line = serde_json::to_value(&examples()[7]).unwrap();
@@ -274,6 +290,17 @@ fn invalid_lines_are_rejected() {
     both["by"]["kernel"] = json!(true);
     assert!(serde_json::from_value::<Event>(both.clone()).is_err());
     assert!(!validator("call.declared").is_valid(&both));
+
+    // A time is read only in the form the log writes it.
+    for ts in ["2026-02-31T00:00:00.000Z", "2026-12-03T10:15:02Z"] {
+        let mut bad_ts = base.clone();
+        bad_ts["ts"] = json!(ts);
+        let err = serde_json::from_value::<Event>(bad_ts).unwrap_err();
+        assert!(err.to_string().contains(ts), "{err}");
+    }
+    let mut bad_deadline = serde_json::to_value(&examples()[8]).unwrap();
+    bad_deadline["body"]["deadline"] = json!("2026-12-03T10:15:02.123+00:00");
+    assert!(serde_json::from_value::<Event>(bad_deadline).is_err());
 
     // A known kind with a body that does not fit is an error, not an unknown kind.
     let mut wrong = base;

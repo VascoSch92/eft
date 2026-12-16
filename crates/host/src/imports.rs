@@ -149,11 +149,9 @@ impl log_read::Host for Ctx {
         events
             .into_iter()
             .map(|e| {
-                let at_ms = kernel::epoch_ms(&e.ts)
-                    .ok_or_else(|| wasmtime::format_err!("bad timestamp `{}`", e.ts))?;
                 Ok(wit::Event {
                     seq: e.seq,
-                    at_ms,
+                    at_ms: e.ts.as_ms(),
                     kind: e.kind().into(),
                     body: e.body.to_json()?.to_string(),
                     call: e.call.map(|c| c.0),

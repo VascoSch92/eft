@@ -215,7 +215,7 @@ fn append(store: &JsonlStore, c: &ConversationId, n: usize) {
     let fence = store.acquire(c).unwrap();
     for _ in 0..n {
         let draft = EventDraft {
-            ts: "2026-12-03T10:15:02.123Z".into(),
+            ts: "2026-12-03T10:15:02.123Z".parse().unwrap(),
             call: None,
             cand: None,
             by: By::Kernel,
