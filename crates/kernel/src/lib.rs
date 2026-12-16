@@ -1,4 +1,4 @@
-//! Meet, scheduler, gate, budget, continue rule, and the call and candidate state machines, as pure functions.
+//! Meet, scheduler, budget, continue rule, and the call state machine, as pure functions.
 
 mod budget;
 mod call;

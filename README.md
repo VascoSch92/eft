@@ -8,7 +8,7 @@ The design lives in the architecture repo:
 ## Layout
 
 - `crates/` — the native Rust workspace (`types`, `kernel`, `log`,
-  `gateway`, `host`, `loop`, `versions`, and `eft`, the library and CLI).
+  `gateway`, `host`, `loop`, and `eft`, the library and CLI).
 - `wit/` — the WIT contract between kernel and plugins, copied from the architecture repo.
 - `plugins/` — plugins, a separate workspace built for `wasm32-unknown-unknown`.
 
