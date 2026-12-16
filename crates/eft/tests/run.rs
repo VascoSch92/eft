@@ -13,6 +13,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::fd::FromRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -206,7 +207,9 @@ model_calls = 10
     git(&source, &["init", "-q"]);
     git(&source, &["add", "."]);
     git(&source, &["commit", "-q", "-m", "source"]);
-    fs::write(eft.join("secrets.toml"), "model = \"test-key\"\n").unwrap();
+    // Only you may enter it, or the secrets in it are not read.
+    fs::set_permissions(&eft, fs::Permissions::from_mode(0o700)).unwrap();
+    eft::FileSecrets::set(&eft.join("secrets.toml"), "model", "test-key").unwrap();
 }
 
 /// `eft run` with `args`, in the workspace, with its own `HOME`.
@@ -707,7 +710,7 @@ fn a_conversation_resumes_where_it_left_off() {
 fn a_missing_key_says_how_to_set_it() {
     let h = home();
     source(&h, 9, 60_000);
-    fs::remove_file(h.home.join(".eft/secrets.toml")).unwrap();
+    eft::FileSecrets::remove(&h.home.join(".eft/secrets.toml"), "model").unwrap();
     let out = piped(eft(&h, &[]), "");
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.status.code(), Some(1), "{stderr}");

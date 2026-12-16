@@ -9,7 +9,6 @@
 //! terminal gives them. So there is nothing to restore when it ends.
 
 use std::collections::HashMap;
-use std::fs;
 use std::io::{self, Write};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -21,8 +20,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 
 use clap::Args;
-use eft::{Chunk, Conversation, ConversationSpec, Harness, Reply};
-use gateway::{Secret, Secrets};
+use eft::{Chunk, Conversation, ConversationSpec, FileSecrets, Harness, Reply};
+use gateway::Secrets;
 use log::{Content, Item, Subscription};
 use serde_json::Value;
 use types::{
@@ -97,13 +96,16 @@ fn chat(args: RunArgs) -> Result<(), String> {
             source.display()
         ));
     }
-    let secrets = Arc::new(FileSecrets::load()?);
+    let path = eft::default_secrets().ok_or("HOME is not set")?;
+    let secrets = Arc::new(FileSecrets::open(&path).map_err(|e| e.to_string())?);
     let harness = Harness::load(&source, None, secrets.clone()).map_err(|e| e.to_string())?;
     let model = harness.model();
-    let secret = &model.key.secret;
-    if secrets.resolve(secret).is_none() {
+    if let Some(key) = &model.key
+        && secrets.resolve(&key.secret).is_none()
+    {
+        let name = &key.secret;
         return Err(format!(
-            "the model's key, the secret `{secret}`, is not set; run `eft secret set {secret}`"
+            "the model's key, the secret `{name}`, is not set; run `eft secret set {name}`"
         ));
     }
     let (conv, how) = match &args.resume {
@@ -827,33 +829,6 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-}
-
-/// Stand-in for the secret store: `~/.eft/secrets.toml`, a table of names
-/// and values.
-struct FileSecrets(HashMap<String, String>);
-
-impl FileSecrets {
-    fn load() -> Result<FileSecrets, String> {
-        let Some(home) = std::env::var_os("HOME") else {
-            return Err("HOME is not set".into());
-        };
-        let path = PathBuf::from(home).join(".eft").join("secrets.toml");
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        };
-        toml::from_str(&text)
-            .map(FileSecrets)
-            .map_err(|e| format!("{}: {e}", path.display()))
-    }
-}
-
-impl Secrets for FileSecrets {
-    fn resolve(&self, name: &str) -> Option<Secret> {
-        self.0.get(name).map(|v| Secret::new(v.clone()))
-    }
 }
 
 // What Ctrl-C needs to know. A signal handler can only write to a pipe;

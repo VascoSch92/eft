@@ -65,7 +65,7 @@ struct ModelEntry {
     url: Option<String>,
     max_tokens: u32,
     context_tokens: u32,
-    key: KeyEntry,
+    key: Option<KeyEntry>,
 }
 
 #[derive(Deserialize)]
@@ -224,11 +224,11 @@ impl Harness {
                 adapter: m.model.adapter,
                 name: m.model.name,
                 max_tokens: m.model.max_tokens,
-                key: ModelKey {
-                    secret: m.model.key.secret,
-                    header: m.model.key.header,
-                    prefix: m.model.key.prefix,
-                },
+                key: m.model.key.map(|k| ModelKey {
+                    secret: k.secret,
+                    header: k.header,
+                    prefix: k.prefix,
+                }),
                 url: m.model.url,
             },
             commit,
