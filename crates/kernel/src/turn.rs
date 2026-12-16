@@ -177,10 +177,10 @@ impl Turn {
         }
     }
 
-    /// Whether `grant` lets `call` act now: this turn made it for `call`,
-    /// and the call is running. False once the call is final.
-    pub fn live(&self, call: &CallId, grant: &Grant) -> bool {
-        grant.turn == self.id && &grant.call == call && self.state(call) == Some(State::Enforcing)
+    /// Whether `grant` lets its call act now: this turn made it, and the
+    /// call is running. False once the call is final.
+    pub fn live(&self, grant: &Grant) -> bool {
+        grant.turn == self.id && self.state(&grant.call) == Some(State::Enforcing)
     }
 
     /// The state of a call, if the turn has it.
@@ -496,10 +496,10 @@ mod proofs {
     }
 
     /// In a turn with two calls in any states, a grant made by this turn
-    /// or another, for either call, lets a call act only if this turn made
-    /// it for that call and the call is Enforcing. Final states never
-    /// change (`final_states_are_absorbing`), so a grant is dead once its
-    /// call is final.
+    /// or another, for either call, lets its call act only if this turn
+    /// made it and the call is Enforcing. Final states never change
+    /// (`final_states_are_absorbing`), so a grant is dead once its call is
+    /// final.
     #[kani::proof]
     #[kani::unwind(4)]
     fn a_grant_acts_only_in_its_turn_for_its_call_while_it_runs() {
@@ -514,10 +514,9 @@ mod proofs {
             call: CallId(if kani::any() { "a" } else { "b" }.into()),
             claims: undeclared(),
         };
-        for c in &t.calls {
-            if t.live(&c.id, &g) {
-                assert!(g.turn.1 == 1 && g.call == c.id && c.state == State::Enforcing);
-            }
+        if t.live(&g) {
+            let c = t.calls.iter().find(|c| c.id == g.call).unwrap();
+            assert!(g.turn.1 == 1 && c.state == State::Enforcing);
         }
     }
 }

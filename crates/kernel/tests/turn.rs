@@ -176,18 +176,14 @@ impl Loop {
                 }
             }
         }
-        // A grant acts only for its own call, and never after the call's
-        // final event.
+        // A grant never acts after its call's final event.
         for g in &self.grants {
-            for j in 0..self.calls {
-                if self.turn.live(&id(j), g) {
-                    assert_eq!(&id(j), g.call(), "a grant acts for another call");
-                    let ended = self
-                        .log
-                        .iter()
-                        .any(|(c, b)| c == g.call() && final_event(b));
-                    assert!(!ended, "a grant acts after its call ended");
-                }
+            if self.turn.live(g) {
+                let ended = self
+                    .log
+                    .iter()
+                    .any(|(c, b)| c == g.call() && final_event(b));
+                assert!(!ended, "a grant acts after its call ended");
             }
         }
         Ok(())
@@ -557,8 +553,8 @@ fn grant(l: &mut Loop, call: usize) -> Grant {
     g
 }
 
-/// An effect outside the claims, on another call's grant, or after the
-/// call ended is refused.
+/// An effect outside the claims, or after the call ended, is refused, even
+/// while another call runs.
 #[test]
 fn a_grant_covers_its_call_its_claims_and_only_while_it_runs() {
     let mut l = Loop::new(
@@ -567,7 +563,7 @@ fn a_grant_covers_its_call_its_claims_and_only_while_it_runs() {
         vec![proposal(0, true), proposal(1, true)],
     );
     let g = grant(&mut l, 0);
-    assert!(l.turn.live(&id(0), &g));
+    assert!(l.turn.live(&g));
     assert!(g.allows_read("file:/a"));
     assert!(!g.allows_read("file:/b"), "outside the claims");
     assert!(
@@ -575,13 +571,13 @@ fn a_grant_covers_its_call_its_claims_and_only_while_it_runs() {
         "a read claim doesn't cover a write"
     );
     l.feed(Input::Finished(id(0), Ok(output()))).unwrap();
-    assert!(!l.turn.live(&id(0), &g), "after the call ended");
+    assert!(!l.turn.live(&g), "after the call ended");
 
     let g1 = grant(&mut l, 1);
-    assert!(l.turn.live(&id(1), &g1));
-    assert!(!l.turn.live(&id(1), &g), "another call's grant");
+    assert!(l.turn.live(&g1));
+    assert!(!l.turn.live(&g), "an ended call's grant while another runs");
     l.feed(Input::Stop).unwrap();
-    assert!(!l.turn.live(&id(1), &g1), "after the call was stopped");
+    assert!(!l.turn.live(&g1), "after the call was stopped");
 }
 
 /// A grant works only in the turn that made it, even for a call with the
@@ -592,8 +588,8 @@ fn a_grant_from_another_turn_is_refused() {
     let mut now = Loop::starting_at(9, Decision::Allow, 10, vec![proposal(0, true)]);
     let old = grant(&mut earlier, 0);
     let g = grant(&mut now, 0);
-    assert!(now.turn.live(&id(0), &g));
-    assert!(!now.turn.live(&id(0), &old));
+    assert!(now.turn.live(&g));
+    assert!(!now.turn.live(&old));
 }
 
 /// A call that declared nothing may touch nothing: its grant covers no key.

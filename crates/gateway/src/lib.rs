@@ -75,14 +75,14 @@ pub trait Live: Send + Sync {
 
 impl Live for Turn {
     fn live(&self, g: &Grant) -> bool {
-        Turn::live(self, g.call(), g)
+        Turn::live(self, g)
     }
 }
 
 /// A turn the loop shares with running calls. A poisoned lock is not live.
 impl Live for Mutex<Turn> {
     fn live(&self, g: &Grant) -> bool {
-        self.lock().is_ok_and(|t| t.live(g.call(), g))
+        self.lock().is_ok_and(|t| t.live(g))
     }
 }
 
