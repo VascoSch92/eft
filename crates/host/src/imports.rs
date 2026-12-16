@@ -1,5 +1,6 @@
-//! What a plugin imports: the state of one call, and the host side of
-//! `log-read` and `gateway`.
+//! What a plugin imports: the state of one call, the host side of
+//! `log-read` and `gateway`, and the conversions between their WIT types
+//! and the native ones.
 
 use std::sync::Arc;
 
@@ -69,6 +70,48 @@ pub(crate) fn from_wit(c: wit::Claims) -> Claims {
             wit::Risk::Reversible => Risk::Reversible,
             wit::Risk::Destructive => Risk::Destructive,
         },
+    }
+}
+
+impl From<HttpRequest> for gateway::HttpRequest {
+    fn from(r: HttpRequest) -> Self {
+        gateway::HttpRequest {
+            method: r.method,
+            url: r.url,
+            headers: r.headers,
+            body: r.body,
+        }
+    }
+}
+
+impl From<gateway::HttpRequest> for HttpRequest {
+    fn from(r: gateway::HttpRequest) -> Self {
+        HttpRequest {
+            method: r.method,
+            url: r.url,
+            headers: r.headers,
+            body: r.body,
+        }
+    }
+}
+
+impl From<HttpResponse> for gateway::HttpResponse {
+    fn from(r: HttpResponse) -> Self {
+        gateway::HttpResponse {
+            status: r.status,
+            headers: r.headers,
+            body: r.body,
+        }
+    }
+}
+
+impl From<gateway::HttpResponse> for HttpResponse {
+    fn from(r: gateway::HttpResponse) -> Self {
+        HttpResponse {
+            status: r.status,
+            headers: r.headers,
+            body: r.body,
+        }
     }
 }
 
@@ -207,19 +250,9 @@ impl wit_gateway::Host for Ctx {
         let Some((gateway, live, grant)) = self.effect(&g)? else {
             return Ok(Err(outside_invoke()));
         };
-        let req = gateway::HttpRequest {
-            method: req.method,
-            url: req.url,
-            headers: req.headers,
-            body: req.body,
-        };
         Ok(gateway
-            .fetch(live, grant, req)
-            .map(|r| HttpResponse {
-                status: r.status,
-                headers: r.headers,
-                body: r.body,
-            })
+            .fetch(live, grant, req.into())
+            .map(Into::into)
             .map_err(wit_error))
     }
 }
