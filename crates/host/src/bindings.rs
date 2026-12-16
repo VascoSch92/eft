@@ -1,4 +1,5 @@
-//! Host bindings for the nine plugin worlds in `wit/agent.wit`.
+//! Host bindings for the plugin worlds in `wit/agent.wit` that the host
+//! loads. `plugins/bindings-check` compiles the guest side of every world.
 //!
 //! The `tool` world imports every shared interface, so its module generates
 //! them once and the other worlds reuse them through `with`: one Rust type
@@ -16,14 +17,6 @@ pub mod tool {
     });
 }
 
-pub mod source {
-    wasmtime::component::bindgen!({
-        path: "../../wit",
-        world: "harness:api/source",
-        with: { "harness:api/types": super::tool::harness::api::types },
-    });
-}
-
 pub mod projection {
     wasmtime::component::bindgen!({
         path: "../../wit",
@@ -31,18 +24,6 @@ pub mod projection {
         with: {
             "harness:api/types": super::tool::harness::api::types,
             "harness:api/log-read": super::tool::harness::api::log_read,
-        },
-    });
-}
-
-pub mod compactor {
-    wasmtime::component::bindgen!({
-        path: "../../wit",
-        world: "harness:api/compactor",
-        with: {
-            "harness:api/types": super::tool::harness::api::types,
-            "harness:api/log-read": super::tool::harness::api::log_read,
-            "harness:api/plugin-types": super::tool::harness::api::plugin_types,
         },
     });
 }
@@ -58,46 +39,11 @@ pub mod policy {
     });
 }
 
-pub mod driver {
-    wasmtime::component::bindgen!({
-        path: "../../wit",
-        world: "harness:api/driver",
-        with: {
-            "harness:api/types": super::tool::harness::api::types,
-            "harness:api/log-read": super::tool::harness::api::log_read,
-            "harness:api/plugin-types": super::tool::harness::api::plugin_types,
-        },
-    });
-}
-
 pub mod model_adapter {
     wasmtime::component::bindgen!({
         path: "../../wit",
         world: "harness:api/model-adapter",
         with: { "harness:api/wire-types": super::tool::harness::api::wire_types },
-    });
-}
-
-pub mod verifier {
-    wasmtime::component::bindgen!({
-        path: "../../wit",
-        world: "harness:api/verifier",
-        with: {
-            "harness:api/types": super::tool::harness::api::types,
-            "harness:api/log-read": super::tool::harness::api::log_read,
-            "harness:api/plugin-types": super::tool::harness::api::plugin_types,
-        },
-    });
-}
-
-pub mod stop_voter {
-    wasmtime::component::bindgen!({
-        path: "../../wit",
-        world: "harness:api/stop-voter",
-        with: {
-            "harness:api/types": super::tool::harness::api::types,
-            "harness:api/log-read": super::tool::harness::api::log_read,
-        },
     });
 }
 

@@ -12,7 +12,7 @@
 //! (A2, W1). An error a tool or model adapter returns is its answer, not a
 //! crash.
 
-pub mod bindings;
+mod bindings;
 
 use std::fmt;
 use std::sync::Arc;
