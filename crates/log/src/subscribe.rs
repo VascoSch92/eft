@@ -97,6 +97,8 @@ pub enum Item {
 pub struct Subscription {
     store: StoreArc<dyn LogStore + Send + Sync>,
     conversation: ConversationId,
+    /// Keeps the topic in [`Log`]'s map while this subscription lives.
+    _topic: Arc<Mutex<Topic>>,
     inbox: Arc<Mutex<Inbox>>,
     /// The seq this subscription delivers next.
     next: Seq,
@@ -123,8 +125,8 @@ impl Log {
     /// new one as it is appended. To resume after a disconnect, pass the last
     /// seq you saw plus one.
     pub fn subscribe(&self, conversation: &ConversationId, from: Seq) -> Result<Subscription> {
-        let topic = self.topic(conversation);
-        let mut topic = lock(&topic);
+        let held = self.topic(conversation);
+        let mut topic = lock(&held);
         let head = match topic.head {
             Some(head) => head,
             None => {
@@ -143,17 +145,26 @@ impl Log {
             waker: None,
         }));
         topic.inboxes.push(Arc::clone(&inbox));
+        drop(topic);
         Ok(Subscription {
             store: StoreArc::clone(&self.store),
             conversation: conversation.clone(),
+            _topic: held,
             inbox,
             next: from.max(1),
             batch: VecDeque::new(),
         })
     }
 
+    /// The conversation's topic. Before adding one, drops the topics that no
+    /// subscription or append holds any more, so the map doesn't keep every
+    /// conversation. A topic is only handed out under the map's lock, so no
+    /// one can take one while it is dropped.
     fn topic(&self, conversation: &ConversationId) -> Arc<Mutex<Topic>> {
         let mut topics = lock(&self.topics);
+        if !topics.contains_key(conversation) {
+            topics.retain(|_, topic| Arc::strong_count(topic) > 1);
+        }
         Arc::clone(topics.entry(conversation.clone()).or_default())
     }
 }

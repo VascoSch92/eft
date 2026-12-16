@@ -259,6 +259,22 @@ mod props {
     }
 
     #[test]
+    fn the_log_forgets_a_conversation_nothing_holds() {
+        let (log, _) = log_with(1, 4);
+        let other = ConversationId("c2".into());
+        let third = ConversationId("c3".into());
+        let sub = log.subscribe(&conv(), 1).unwrap();
+        log.append(&other, draft(0), Fence(1)).unwrap();
+        let mut held: Vec<_> = lock(&log.topics).keys().cloned().collect();
+        held.sort_by(|a, b| a.0.cmp(&b.0));
+        // The subscription holds its topic; the append no longer holds its own.
+        assert_eq!(held, [conv(), other]);
+        drop(sub);
+        log.append(&third, draft(0), Fence(1)).unwrap();
+        assert_eq!(lock(&log.topics).keys().collect::<Vec<_>>(), [&third]);
+    }
+
+    #[test]
     fn a_reader_that_never_reads_never_holds_more_than_the_buffer() {
         let (log, store) = log_with(0, 4);
         let mut stalled = log.subscribe(&conv(), 1).unwrap();
@@ -397,6 +413,27 @@ mod models {
             let writer = appender(&log, 2);
             assert_eq!(take(&mut sub, 1), [3]);
             writer.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn another_conversation_never_drops_a_topic_in_use() {
+        loom::model(|| {
+            let (log, _) = log_with(1, 8);
+            let log = Arc::new(log);
+            // Adding a topic for `c2` drops the topics nothing holds.
+            let other = {
+                let log = Arc::clone(&log);
+                thread::spawn(move || {
+                    let c2 = ConversationId("c2".into());
+                    log.append(&c2, draft(0), Fence(1)).unwrap();
+                })
+            };
+            let mut sub = log.subscribe(&conv(), 1).unwrap();
+            assert_eq!(take(&mut sub, 1), [1]);
+            log.append(&conv(), draft(1), Fence(1)).unwrap();
+            assert_eq!(take(&mut sub, 1), [2]);
+            other.join().unwrap();
         });
     }
 
