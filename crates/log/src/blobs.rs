@@ -181,15 +181,6 @@ impl BlobStore for LocalBlobStore {
     }
 }
 
-/// A payload of a conversation, as replay finds it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Payload {
-    /// The event that references it.
-    pub seq: Seq,
-    pub blob: BlobRef,
-    pub content: Content,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Content {
     Present(Vec<u8>),
@@ -203,46 +194,6 @@ pub enum Content {
     Missing,
 }
 
-/// Walk a conversation and resolve every blob it references, in order.
-///
-/// A redacted or missing blob is reported as gone; it never stops the walk.
-/// Blobs inside events of kinds this crate does not know are not resolved.
-pub fn replay(
-    log: &dyn LogStore,
-    blobs: &dyn BlobStore,
-    conversation: &ConversationId,
-) -> Result<Vec<Payload>> {
-    const BATCH: u32 = 1024;
-    let mut events = Vec::new();
-    loop {
-        let batch = log.read(conversation, events.len() as Seq + 1, BATCH)?;
-        let done = batch.len() < BATCH as usize;
-        events.extend(batch);
-        if done {
-            break;
-        }
-    }
-    let redacted = redactions(&events);
-    let mut out = Vec::new();
-    for event in &events {
-        let Some(blob) = blob_ref(&event.body) else {
-            continue;
-        };
-        let content = match redacted.get(&blob.blob) {
-            Some(reason) => Content::Redacted {
-                reason: reason.clone(),
-            },
-            None => blobs.get(&blob.blob)?,
-        };
-        out.push(Payload {
-            seq: event.seq,
-            blob: blob.clone(),
-            content,
-        });
-    }
-    Ok(out)
-}
-
 /// The blobs that `redacted` events among `events` name, with the reason.
 /// They count as redacted even if the bytes are still there (F4).
 pub fn redactions<'a>(events: impl IntoIterator<Item = &'a Event>) -> HashMap<Digest, String> {
@@ -253,24 +204,6 @@ pub fn redactions<'a>(events: impl IntoIterator<Item = &'a Event>) -> HashMap<Di
             _ => None,
         })
         .collect()
-}
-
-/// The payload an event's body references, if any.
-fn blob_ref(body: &Body) -> Option<&BlobRef> {
-    match body {
-        Body::InputUser(b) | Body::InputSteer(b) => Some(&b.message),
-        Body::ModelRequest(b) => Some(&b.request),
-        Body::ModelResponse(b) => Some(&b.response),
-        Body::CallProposed(b) => Some(&b.args),
-        Body::CallDeclared(b) => Some(&b.args),
-        Body::CallResult(b) => Some(&b.output),
-        Body::ConversationState(_)
-        | Body::CallVote(_)
-        | Body::CallState(_)
-        | Body::TurnEnded(_)
-        | Body::Redacted(_)
-        | Body::Unknown { .. } => None,
-    }
 }
 
 /// What a redaction leaves in place of the bytes: why, and which `redacted`
