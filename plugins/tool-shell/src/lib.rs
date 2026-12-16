@@ -11,7 +11,10 @@ wit_bindgen::generate!({ path: "../../wit", world: "harness:api/tool" });
 
 use harness::api::gateway::{self, GatewayError};
 use harness::api::types::{Retention, Risk};
-use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use serde_json::json;
 
 const PARAMETERS: &str = r#"{
   "type": "object",
@@ -27,27 +30,17 @@ const PARAMETERS: &str = r#"{
   "required": ["command", "cwd"]
 }"#;
 
+#[derive(Deserialize)]
 struct Command {
     command: String,
     cwd: String,
-    secrets: Vec<(String, String)>,
+    /// Left out or `null`: none.
+    secrets: Option<BTreeMap<String, String>>,
 }
 
-fn parse(args: &str) -> Option<Command> {
-    let v: Value = serde_json::from_str(args).ok()?;
-    let secrets = match v.get("secrets") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(s) => s
-            .as_object()?
-            .iter()
-            .map(|(var, name)| Some((var.clone(), name.as_str()?.to_string())))
-            .collect::<Option<_>>()?,
-    };
-    Some(Command {
-        command: v.get("command")?.as_str()?.to_string(),
-        cwd: v.get("cwd")?.as_str()?.to_string(),
-        secrets,
-    })
+/// The arguments, or serde's message naming what is wrong with them.
+fn parse(args: &str) -> Result<Command, String> {
+    serde_json::from_str(args).map_err(|e| format!("arguments don't match the schema: {e}"))
 }
 
 fn error(e: GatewayError) -> String {
@@ -72,10 +65,11 @@ impl Guest for ToolShell {
     }
 
     fn declare(args: String) -> Claims {
-        let secrets = parse(&args).map(|c| c.secrets).unwrap_or_default();
+        let secrets = parse(&args).ok().and_then(|c| c.secrets);
         Claims {
             reads: secrets
                 .iter()
+                .flatten()
                 .map(|(_, name)| format!("secret:{name}"))
                 .collect(),
             writes: vec!["workspace:*".into()],
@@ -84,9 +78,10 @@ impl Guest for ToolShell {
     }
 
     fn invoke(args: String, g: &Grant) -> Result<ToolOutput, String> {
-        let c = parse(&args).ok_or("arguments don't match the schema")?;
+        let c = parse(&args)?;
         let argv = ["sh", "-c", &c.command].map(String::from);
-        let r = gateway::exec(g, &argv, &c.cwd, &[], &c.secrets).map_err(error)?;
+        let secrets: Vec<_> = c.secrets.into_iter().flatten().collect();
+        let r = gateway::exec(g, &argv, &c.cwd, &[], &secrets).map_err(error)?;
         let out = json!({
             "exit_code": r.exit_code,
             "stdout": String::from_utf8_lossy(&r.stdout),

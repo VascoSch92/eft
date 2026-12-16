@@ -9,7 +9,8 @@ wit_bindgen::generate!({ path: "../../wit", world: "harness:api/tool" });
 
 use harness::api::gateway::{self, GatewayError};
 use harness::api::types::{Retention, Risk};
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::json;
 
 const PARAMETERS: &str = r#"{
   "type": "object",
@@ -22,26 +23,22 @@ const PARAMETERS: &str = r#"{
   "required": ["op", "path"]
 }"#;
 
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
 enum Op {
-    Read(String),
-    Write(String, String, Option<u64>),
+    ReadFile {
+        path: String,
+    },
+    WriteFile {
+        path: String,
+        content: String,
+        version: Option<u64>,
+    },
 }
 
-fn parse(args: &str) -> Option<Op> {
-    let v: Value = serde_json::from_str(args).ok()?;
-    let path = v.get("path")?.as_str()?.to_string();
-    match v.get("op")?.as_str()? {
-        "read_file" => Some(Op::Read(path)),
-        "write_file" => {
-            let content = v.get("content")?.as_str()?.to_string();
-            let version = match v.get("version") {
-                None | Some(Value::Null) => None,
-                Some(n) => Some(n.as_u64()?),
-            };
-            Some(Op::Write(path, content, version))
-        }
-        _ => None,
-    }
+/// The arguments, or serde's message naming what is wrong with them.
+fn parse(args: &str) -> Result<Op, String> {
+    serde_json::from_str(args).map_err(|e| format!("arguments don't match the schema: {e}"))
 }
 
 fn error(e: GatewayError) -> String {
@@ -72,19 +69,19 @@ impl Guest for ToolFs {
 
     fn declare(args: String) -> Claims {
         match parse(&args) {
-            Some(Op::Read(path)) => Claims {
+            Ok(Op::ReadFile { path }) => Claims {
                 reads: vec![format!("file:{path}")],
                 writes: vec![],
                 risk: Risk::ReadOnly,
             },
-            Some(Op::Write(path, ..)) => Claims {
+            Ok(Op::WriteFile { path, .. }) => Claims {
                 reads: vec![],
                 writes: vec![format!("file:{path}")],
                 risk: Risk::Reversible,
             },
             // Arguments it can't read: claim everything, so the call runs
             // alone and its grant covers nothing (P1).
-            None => Claims {
+            Err(_) => Claims {
                 reads: vec![],
                 writes: vec!["*".into()],
                 risk: Risk::Destructive,
@@ -93,8 +90,8 @@ impl Guest for ToolFs {
     }
 
     fn invoke(args: String, g: &Grant) -> Result<ToolOutput, String> {
-        match parse(&args).ok_or("arguments don't match the schema")? {
-            Op::Read(path) => {
+        match parse(&args)? {
+            Op::ReadFile { path } => {
                 let (data, version) = gateway::read_file(g, &path).map_err(error)?;
                 let content = String::from_utf8_lossy(&data);
                 Ok(ToolOutput {
@@ -102,7 +99,11 @@ impl Guest for ToolFs {
                     retention: Retention::Refetchable,
                 })
             }
-            Op::Write(path, content, version) => {
+            Op::WriteFile {
+                path,
+                content,
+                version,
+            } => {
                 let v =
                     gateway::write_file(g, &path, content.as_bytes(), version).map_err(error)?;
                 Ok(ToolOutput {

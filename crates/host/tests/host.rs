@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use gateway::{Gateway, NoneBackend, Secret, Secrets};
-use host::{Crash, Grant, Host, Limits, LoadError, ModelRequest, Tool, ToolOutput};
+use host::{Crash, CrashKind, Grant, Host, Limits, LoadError, ModelRequest, Tool, ToolOutput};
 use kernel::{Action, Input, Proposal, Turn};
 use log::{EventDraft, Fence, JsonlStore, LocalBlobStore, LogStore};
 use types::{
@@ -312,14 +312,6 @@ fn invoke(t: &Tool, args: &str, claims: Claims) -> Result<Result<ToolOutput, Str
     t.invoke(&conv(), args, &gateway, Arc::new(Mutex::new(turn)), g)
 }
 
-fn is_out_of_fuel(c: &Crash) -> bool {
-    c.0.contains("fuel")
-}
-
-fn is_interrupt(c: &Crash) -> bool {
-    c.0.contains("interrupt")
-}
-
 #[test]
 fn a_projection_importing_the_gateway_fails_to_load() {
     let (_d, _s, host) = fuel_bound();
@@ -487,7 +479,11 @@ fn a_looping_policy_runs_out_of_fuel_and_counts_as_deny() {
         &claims(),
     );
     assert_eq!(v.vote, Vote::Failed);
-    assert!(v.reason.as_deref().unwrap().contains("fuel"), "{v:?}");
+    let reason = v.reason.as_deref().unwrap();
+    assert!(
+        reason.starts_with(&CrashKind::OutOfFuel.to_string()),
+        "{v:?}"
+    );
     assert_eq!(kernel::decide(Decision::Allow, &[v.vote]), Decision::Deny);
 }
 
@@ -502,34 +498,32 @@ fn a_looping_policy_runs_out_of_time_and_counts_as_deny() {
         &claims(),
     );
     assert_eq!(v.vote, Vote::Failed);
-    assert!(v.reason.as_deref().unwrap().contains("interrupt"), "{v:?}");
+    let reason = v.reason.as_deref().unwrap();
+    assert!(reason.starts_with(&CrashKind::Timeout.to_string()), "{v:?}");
     assert_eq!(kernel::decide(Decision::Allow, &[v.vote]), Decision::Deny);
 }
 
 /// A loop in every other kind is a crash, by fuel or by time.
 #[test]
 fn a_loop_in_any_other_kind_is_a_crash() {
-    for (setup, is_cause) in [
-        (
-            fuel_bound as fn() -> _,
-            is_out_of_fuel as fn(&Crash) -> bool,
-        ),
-        (time_bound, is_interrupt),
+    for (setup, kind) in [
+        (fuel_bound as fn() -> _, CrashKind::OutOfFuel),
+        (time_bound, CrashKind::Timeout),
     ] {
         let (_d, _s, host) = setup();
         let c = conv();
 
         let p = host.projection(&looping_projection()).unwrap();
-        assert!(is_cause(&p.view(&c, 0, 100).unwrap_err()));
+        assert_eq!(p.view(&c, 0, 100).unwrap_err().kind, kind);
 
         let t = host.tool(&tool("tool", true)).unwrap();
-        assert!(is_cause(&t.declare(&c, "{}").unwrap_err()));
-        assert!(is_cause(&invoke(&t, "{}", claims()).unwrap_err()));
+        assert_eq!(t.declare(&c, "{}").unwrap_err().kind, kind);
+        assert_eq!(invoke(&t, "{}", claims()).unwrap_err().kind, kind);
 
         let a = host
             .model_adapter(&model_adapter("model-adapter", true))
             .unwrap();
-        assert!(is_cause(&a.encode(&request()).unwrap_err()));
+        assert_eq!(a.encode(&request()).unwrap_err().kind, kind);
     }
 }
 
@@ -542,7 +536,8 @@ fn a_plugin_over_its_memory_limit_crashes_and_the_host_goes_on() {
     let crash = hog.view(&conv(), 0, 100).unwrap_err();
     // One page, then 16 at a time: the first growth past 4 MiB traps.
     let at_limit = format!("growing memory to {} bytes", 4 * MIB + 65_536);
-    assert!(crash.0.contains(&at_limit), "{crash:?}");
+    assert_eq!(crash.kind, CrashKind::Memory);
+    assert!(crash.msg.contains(&at_limit), "{crash:?}");
 
     let ok = host.projection(&projection_reading_head()).unwrap();
     assert_eq!(ok.view(&conv(), 0, 100).unwrap(), "");
@@ -610,7 +605,8 @@ fn more_memories_or_a_large_table_count_against_one_memory_limit() {
         .unwrap()
         .view(&conv(), 0, 100)
         .unwrap_err();
-    assert!(crash.0.contains("growing memory"), "{crash:?}");
+    assert_eq!(crash.kind, CrashKind::Memory);
+    assert!(crash.msg.contains("growing memory"), "{crash:?}");
 
     // 100M table elements are 800 MB.
     let grow = "(drop (table.grow 0 (ref.null func) (i32.const 100000000))) (i32.const 1)";
@@ -620,7 +616,8 @@ fn more_memories_or_a_large_table_count_against_one_memory_limit() {
         .unwrap()
         .view(&conv(), 0, 100)
         .unwrap_err();
-    assert!(crash.0.contains("growing tables"), "{crash:?}");
+    assert_eq!(crash.kind, CrashKind::Memory);
+    assert!(crash.msg.contains("growing tables"), "{crash:?}");
 }
 
 /// A log whose `head` takes 300 ms.
@@ -678,5 +675,8 @@ fn a_plugin_runs_within_its_own_limits() {
         .projection(&looping_projection())
         .unwrap()
         .with_limits(limits(10_000_000_000, 50));
-    assert!(is_interrupt(&p.view(&conv(), 0, 100).unwrap_err()));
+    assert_eq!(
+        p.view(&conv(), 0, 100).unwrap_err().kind,
+        CrashKind::Timeout
+    );
 }

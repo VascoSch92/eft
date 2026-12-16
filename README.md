@@ -26,8 +26,8 @@ cargo run -p eft
 Plugins need [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools):
 
 ```sh
-cd plugins
-cargo build --release --target wasm32-unknown-unknown
-wasm-tools component new target/wasm32-unknown-unknown/release/hello.wasm -o target/hello.component.wasm
-wasm-tools validate target/hello.component.wasm
+plugins/build.sh
 ```
+
+It builds every plugin and wraps each one as a component in
+`plugins/target/components/`.

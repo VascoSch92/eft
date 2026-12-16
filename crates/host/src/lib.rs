@@ -12,7 +12,8 @@
 //! (A2, W1). An error a tool or model adapter returns is its answer, not a
 //! crash.
 
-pub mod bindings;
+mod bindings;
+mod imports;
 
 use std::fmt;
 use std::sync::Arc;
@@ -23,14 +24,14 @@ use std::time::{Duration, Instant};
 use bindings::model_adapter::{ModelAdapter as AdapterWorld, ModelAdapterPre};
 use bindings::policy::{Policy as PolicyWorld, PolicyPre};
 use bindings::projection::{Projection as ProjectionWorld, ProjectionPre};
-use bindings::tool::harness::api::gateway as wit_gateway;
-use bindings::tool::harness::api::{log_read, plugin_types, types as wit, wire_types};
+use bindings::tool::harness::api::types as wit;
 use bindings::tool::{Tool as ToolWorld, ToolPre};
-use gateway::{Gateway, GatewayError, Live};
-use log::{BlobStore, Content, LogStore};
-use types::{CallId, CallVote, Claims, ConversationId, Digest, Retention, Risk, Seq, Vote};
+use gateway::{Gateway, Live};
+use imports::{Ctx, from_wit, to_wit};
+use log::{BlobStore, LogStore};
+use types::{CallId, CallVote, Claims, ConversationId, Retention, Seq, Vote};
 use wasmtime::component::types::ComponentItem;
-use wasmtime::component::{Component, HasSelf, InstancePre, Linker, Resource, ResourceTable};
+use wasmtime::component::{Component, HasSelf, InstancePre, Linker, ResourceTable};
 use wasmtime::{CallHook, Config, Engine, ResourceLimiter, Store, Trap, UpdateDeadline};
 
 pub use bindings::Grant;
@@ -94,20 +95,57 @@ impl std::error::Error for LoadError {}
 /// A plugin call that trapped, ran out of fuel, time or memory, or that the
 /// host could not run.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Crash(pub String);
+pub struct Crash {
+    pub kind: CrashKind,
+    /// The whole error chain.
+    pub msg: String,
+}
+
+/// Why a plugin call crashed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrashKind {
+    OutOfFuel,
+    /// Over its time limit.
+    Timeout,
+    /// Over its memory limit.
+    Memory,
+    /// Any other trap, such as `unreachable`.
+    Trap,
+    /// The host failed, such as reading the log for an import.
+    Host,
+}
 
 impl fmt::Display for Crash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        write!(f, "{}: {}", self.kind, self.msg)
+    }
+}
+
+impl fmt::Display for CrashKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            CrashKind::OutOfFuel => "out of fuel",
+            CrashKind::Timeout => "out of time",
+            CrashKind::Memory => "over the memory limit",
+            CrashKind::Trap => "trapped",
+            CrashKind::Host => "host error",
+        })
     }
 }
 
 impl std::error::Error for Crash {}
 
 fn crash(e: wasmtime::Error) -> Crash {
-    match e.downcast_ref::<Trap>() {
-        Some(trap) => Crash(trap.to_string()),
-        None => Crash(e.root_cause().to_string()),
+    let kind = match e.downcast_ref::<Trap>() {
+        Some(Trap::OutOfFuel) => CrashKind::OutOfFuel,
+        Some(Trap::Interrupt) => CrashKind::Timeout,
+        Some(_) => CrashKind::Trap,
+        None if e.downcast_ref::<OverLimit>().is_some() => CrashKind::Memory,
+        None => CrashKind::Host,
+    };
+    Crash {
+        kind,
+        msg: format!("{e:#}"),
     }
 }
 
@@ -135,27 +173,24 @@ impl Drop for Shared {
     }
 }
 
-/// The state of one call: what its `log-read` import may see, for `invoke`
-/// where its `gateway` import goes, and what it has used.
-struct Ctx {
-    log: Arc<dyn LogStore + Send + Sync>,
-    blobs: Arc<dyn BlobStore + Send + Sync>,
-    /// The conversation it reads, and the last seq it may see. `None` for a
-    /// call with no conversation, which can't read.
-    reads: Option<(ConversationId, Seq)>,
-    /// The gateway, and the turn that says whether the grant is live.
-    effects: Option<(Arc<Gateway>, Arc<dyn Live>)>,
-    memory: Memory,
-    clock: Clock,
-    table: ResourceTable,
-}
-
 /// Counts every memory and table of a call against one budget, so more
 /// memories or a large table don't get around it.
 struct Memory {
     used: usize,
     limit: usize,
 }
+
+/// The error a call gets when it grows past its memory limit.
+#[derive(Debug)]
+struct OverLimit(String);
+
+impl fmt::Display for OverLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OverLimit {}
 
 impl Memory {
     fn grow(
@@ -170,10 +205,10 @@ impl Memory {
             .saturating_mul(unit)
             .saturating_add(self.used);
         if total > self.limit {
-            wasmtime::bail!(
+            return Err(wasmtime::Error::new(OverLimit(format!(
                 "growing {what} to {total} bytes in all, over the limit of {} bytes",
                 self.limit
-            );
+            ))));
         }
         self.used = total;
         Ok(true)
@@ -255,58 +290,79 @@ impl Host {
     }
 
     pub fn projection(&self, wasm: &[u8]) -> Result<Projection, LoadError> {
-        let c = self.check(wasm, &[TYPES, LOG_READ], &["view"])?;
-        let pre = self.link(&c, |l| {
-            ProjectionWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c)
-        })?;
-        Ok(Projection {
-            shared: self.shared.clone(),
-            limits: self.shared.limits,
-            pre: ProjectionPre::new(pre).map_err(mismatch)?,
-        })
+        self.load(
+            wasm,
+            &[TYPES, LOG_READ],
+            &["view"],
+            |l| ProjectionWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c),
+            ProjectionPre::new,
+        )
     }
 
     pub fn policy(&self, wasm: &[u8]) -> Result<Policy, LoadError> {
-        let c = self.check(wasm, &[TYPES, LOG_READ], &["vote-on"])?;
-        let pre = self.link(&c, |l| {
-            PolicyWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c)
-        })?;
-        Ok(Policy {
-            shared: self.shared.clone(),
-            limits: self.shared.limits,
-            pre: PolicyPre::new(pre).map_err(mismatch)?,
-        })
+        self.load(
+            wasm,
+            &[TYPES, LOG_READ],
+            &["vote-on"],
+            |l| PolicyWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c),
+            PolicyPre::new,
+        )
     }
 
     /// Loads a tool and calls its `spec` once.
     pub fn tool(&self, wasm: &[u8]) -> Result<Tool, LoadError> {
-        let imports = [TYPES, LOG_READ, WIRE_TYPES, PLUGIN_TYPES, GATEWAY];
-        let c = self.check(wasm, &imports, &["spec", "declare", "invoke"])?;
-        let pre = self.link(&c, |l| ToolWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c))?;
-        let pre = ToolPre::new(pre).map_err(mismatch)?;
-        let spec = self
-            .shared
-            .run(&self.shared.limits, None, |store| {
+        let Plugin {
+            shared,
+            limits,
+            pre,
+        } = self.load(
+            wasm,
+            &[TYPES, LOG_READ, WIRE_TYPES, PLUGIN_TYPES, GATEWAY],
+            &["spec", "declare", "invoke"],
+            |l| ToolWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c),
+            ToolPre::new,
+        )?;
+        let spec = shared
+            .run(&limits, None, |store| {
                 pre.instantiate(&mut *store)?.call_spec(store)
             })
             .map_err(LoadError::Crash)?;
-        Ok(Tool {
-            shared: self.shared.clone(),
-            limits: self.shared.limits,
-            pre,
-            spec,
+        Ok(Plugin {
+            shared,
+            limits,
+            pre: (pre, spec),
         })
     }
 
     pub fn model_adapter(&self, wasm: &[u8]) -> Result<ModelAdapter, LoadError> {
-        let c = self.check(wasm, &[WIRE_TYPES], &["encode", "decode"])?;
-        let pre = self.link(&c, |l| {
-            AdapterWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c)
-        })?;
-        Ok(ModelAdapter {
+        self.load(
+            wasm,
+            &[WIRE_TYPES],
+            &["encode", "decode"],
+            |l| AdapterWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c),
+            ModelAdapterPre::new,
+        )
+    }
+
+    /// Checks `wasm` against a world, whose interfaces `add` puts in the
+    /// linker, and makes the world's `P` from it with `pre`.
+    fn load<P>(
+        &self,
+        wasm: &[u8],
+        imports: &[&str],
+        exports: &[&str],
+        add: impl FnOnce(&mut Linker<Ctx>) -> wasmtime::Result<()>,
+        pre: impl FnOnce(InstancePre<Ctx>) -> wasmtime::Result<P>,
+    ) -> Result<Plugin<P>, LoadError> {
+        let c = self.check(wasm, imports, exports)?;
+        // Checks the types of `c`'s imports against the world's.
+        let mut linker = Linker::new(&self.shared.engine);
+        add(&mut linker).map_err(mismatch)?;
+        let pre = pre(linker.instantiate_pre(&c).map_err(mismatch)?).map_err(mismatch)?;
+        Ok(Plugin {
             shared: self.shared.clone(),
             limits: self.shared.limits,
-            pre: ModelAdapterPre::new(pre).map_err(mismatch)?,
+            pre,
         })
     }
 
@@ -336,18 +392,6 @@ impl Host {
             }
         }
         Ok(c)
-    }
-
-    /// Checks the types of `c`'s imports against the world's, which `add`
-    /// puts in the linker.
-    fn link(
-        &self,
-        c: &Component,
-        add: impl FnOnce(&mut Linker<Ctx>) -> wasmtime::Result<()>,
-    ) -> Result<InstancePre<Ctx>, LoadError> {
-        let mut linker = Linker::new(&self.shared.engine);
-        add(&mut linker).map_err(mismatch)?;
-        linker.instantiate_pre(c).map_err(mismatch)
     }
 }
 
@@ -404,32 +448,33 @@ impl Shared {
     }
 
     /// What a call in `c` may read: the log up to its head now.
-    fn reads_now(&self, c: &ConversationId) -> Result<Option<(ConversationId, Seq)>, Crash> {
-        let head = self.log.head(c).map_err(|e| Crash(e.to_string()))?;
-        Ok(Some((c.clone(), head)))
+    fn reads_now(&self, c: &ConversationId) -> Result<(ConversationId, Seq), Crash> {
+        let head = self.log.head(c).map_err(|e| Crash {
+            kind: CrashKind::Host,
+            msg: e.to_string(),
+        })?;
+        Ok((c.clone(), head))
     }
 }
 
-macro_rules! with_limits {
-    ($($kind:ty),*) => {$(
-        impl $kind {
-            /// The same plugin, run within `limits` instead of its host's.
-            pub fn with_limits(mut self, limits: Limits) -> Self {
-                self.limits = limits;
-                self
-            }
-        }
-    )*};
-}
-
-with_limits!(Projection, Policy, Tool, ModelAdapter);
-
-/// A Projection: a pure function of the log (I2).
-pub struct Projection {
+/// A plugin of one kind, loaded by [`Host`]. Every call gets a fresh
+/// instance of it.
+pub struct Plugin<P> {
     shared: Arc<Shared>,
     limits: Limits,
-    pre: ProjectionPre<Ctx>,
+    pre: P,
 }
+
+impl<P> Plugin<P> {
+    /// The same plugin, run within `limits` instead of its host's.
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+}
+
+/// A Projection: a pure function of the log (I2).
+pub type Projection = Plugin<ProjectionPre<Ctx>>;
 
 impl Projection {
     /// The view of conversation `c` at seq `at`. The plugin reads no event
@@ -445,11 +490,7 @@ impl Projection {
 }
 
 /// A Policy: votes on one proposal (I4).
-pub struct Policy {
-    shared: Arc<Shared>,
-    limits: Limits,
-    pre: PolicyPre<Ctx>,
-}
+pub type Policy = Plugin<PolicyPre<Ctx>>;
 
 impl Policy {
     /// The policy's vote on a call in conversation `c`. A crash is a failed
@@ -469,7 +510,7 @@ impl Policy {
             claims: to_wit(claims),
         };
         let vote = self.shared.reads_now(c).and_then(|reads| {
-            self.shared.run(&self.limits, reads, |store| {
+            self.shared.run(&self.limits, Some(reads), |store| {
                 self.pre.instantiate(&mut *store)?.call_vote_on(store, &p)
             })
         });
@@ -488,7 +529,7 @@ impl Policy {
             },
             Err(c) => CallVote {
                 vote: Vote::Failed,
-                reason: Some(c.0),
+                reason: Some(c.to_string()),
             },
         }
     }
@@ -501,25 +542,24 @@ pub struct ToolOutput {
     pub retention: Retention,
 }
 
-/// A Tool: declares, then acts through the gateway with a grant (A5).
-pub struct Tool {
-    shared: Arc<Shared>,
-    limits: Limits,
-    pre: ToolPre<Ctx>,
-    spec: ToolSpec,
-}
+/// A Tool: declares, then acts through the gateway with a grant (A5). It
+/// keeps the spec it returned when it was loaded.
+pub type Tool = Plugin<(ToolPre<Ctx>, ToolSpec)>;
 
 impl Tool {
     pub fn spec(&self) -> &ToolSpec {
-        &self.spec
+        &self.pre.1
     }
 
     /// What a call with `args` in conversation `c` would read and write.
     pub fn declare(&self, c: &ConversationId, args: &str) -> Result<Claims, Crash> {
         let claims = self
             .shared
-            .run(&self.limits, self.shared.reads_now(c)?, |store| {
-                self.pre.instantiate(&mut *store)?.call_declare(store, args)
+            .run(&self.limits, Some(self.shared.reads_now(c)?), |store| {
+                self.pre
+                    .0
+                    .instantiate(&mut *store)?
+                    .call_declare(store, args)
             })?;
         Ok(from_wit(claims))
     }
@@ -538,10 +578,11 @@ impl Tool {
         grant: Grant,
     ) -> Result<Result<ToolOutput, String>, Crash> {
         let reads = self.shared.reads_now(c)?;
-        let out = self.shared.run(&self.limits, reads, |store| {
+        let out = self.shared.run(&self.limits, Some(reads), |store| {
             store.data_mut().effects = Some((gateway.clone(), live));
             let g = store.data_mut().table.push(grant)?;
             self.pre
+                .0
                 .instantiate(&mut *store)?
                 .call_invoke(store, args, g)
         })?;
@@ -559,11 +600,7 @@ impl Tool {
 
 /// A model adapter: translates between the normalized request and one
 /// provider's HTTP format. It imports nothing.
-pub struct ModelAdapter {
-    shared: Arc<Shared>,
-    limits: Limits,
-    pre: ModelAdapterPre<Ctx>,
-}
+pub type ModelAdapter = Plugin<ModelAdapterPre<Ctx>>;
 
 impl ModelAdapter {
     /// The HTTP request for `req`. `Ok(Err(..))` is an error the adapter
@@ -581,250 +618,5 @@ impl ModelAdapter {
         self.shared.run(&self.limits, None, |store| {
             self.pre.instantiate(&mut *store)?.call_decode(store, resp)
         })
-    }
-}
-
-fn to_wit(c: &Claims) -> wit::Claims {
-    wit::Claims {
-        reads: c.reads.clone(),
-        writes: c.writes.clone(),
-        risk: match c.risk {
-            Risk::ReadOnly => wit::Risk::ReadOnly,
-            Risk::Reversible => wit::Risk::Reversible,
-            Risk::Destructive => wit::Risk::Destructive,
-        },
-    }
-}
-
-fn from_wit(c: wit::Claims) -> Claims {
-    Claims {
-        reads: c.reads,
-        writes: c.writes,
-        risk: match c.risk {
-            wit::Risk::ReadOnly => Risk::ReadOnly,
-            wit::Risk::Reversible => Risk::Reversible,
-            wit::Risk::Destructive => Risk::Destructive,
-        },
-    }
-}
-
-impl wit::Host for Ctx {}
-
-impl wit::HostGrant for Ctx {
-    fn drop(&mut self, g: Resource<Grant>) -> wasmtime::Result<()> {
-        self.table.delete(g)?;
-        Ok(())
-    }
-}
-
-impl wire_types::Host for Ctx {}
-
-impl plugin_types::Host for Ctx {}
-
-impl log_read::Host for Ctx {
-    fn head(&mut self) -> wasmtime::Result<Seq> {
-        let (c, upto) = self.reads()?;
-        let head = self.log.head(c).map_err(|e| wasmtime::format_err!("{e}"))?;
-        Ok(head.min(upto))
-    }
-
-    fn read(&mut self, start: Seq, limit: u32) -> wasmtime::Result<Vec<wit::Event>> {
-        let (c, upto) = self.reads()?;
-        if start > upto {
-            return Ok(Vec::new());
-        }
-        // Ask the store for nothing past `upto`, so the host doesn't load it.
-        let limit = (upto - start).saturating_add(1).min(u64::from(limit)) as u32;
-        let events = self
-            .log
-            .read(c, start, limit)
-            .map_err(|e| wasmtime::format_err!("{e}"))?;
-        events
-            .into_iter()
-            .map(|e| {
-                let at_ms = kernel::epoch_ms(&e.ts)
-                    .ok_or_else(|| wasmtime::format_err!("bad timestamp `{}`", e.ts))?;
-                let mut json = serde_json::to_value(&e)?;
-                Ok(wit::Event {
-                    seq: e.seq,
-                    at_ms,
-                    kind: e.kind().into(),
-                    call: e.call.map(|c| c.0),
-                    body: json["body"].take().to_string(),
-                })
-            })
-            .collect()
-    }
-
-    /// Blobs are named by their content, so reading one keeps a call a
-    /// function of the log.
-    fn blob(&mut self, digest: String, max_bytes: u32) -> wasmtime::Result<Option<String>> {
-        self.reads()?;
-        let bytes = match self.blobs.get_prefix(&Digest(digest), max_bytes as usize) {
-            Ok(Content::Present(bytes)) => bytes,
-            Ok(Content::Redacted { .. } | Content::Missing) => return Ok(None),
-            Err(log::Error::InvalidDigest(_)) => return Ok(None),
-            Err(e) => wasmtime::bail!("{e}"),
-        };
-        // A character the cut split in two is left out, not shown as U+FFFD.
-        let bytes = match std::str::from_utf8(&bytes) {
-            Err(e) if e.error_len().is_none() => &bytes[..e.valid_up_to()],
-            _ => &bytes[..],
-        };
-        let mut text = String::from_utf8_lossy(bytes).into_owned();
-        let mut end = text.len().min(max_bytes as usize);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-        Ok(Some(text))
-    }
-}
-
-impl Ctx {
-    fn reads(&self) -> wasmtime::Result<(&ConversationId, Seq)> {
-        match &self.reads {
-            Some((c, upto)) => Ok((c, *upto)),
-            None => wasmtime::bail!("this call reads no conversation"),
-        }
-    }
-}
-
-impl Ctx {
-    /// The gateway, the turn and the grant for one effect, or `None`
-    /// outside `invoke`.
-    fn effect(
-        &self,
-        g: &Resource<Grant>,
-    ) -> wasmtime::Result<Option<(&Gateway, &dyn Live, &Grant)>> {
-        let Some((gateway, live)) = &self.effects else {
-            return Ok(None);
-        };
-        Ok(Some((gateway, &**live, self.table.get(g)?)))
-    }
-}
-
-/// Every effect goes to the gateway, which checks the grant.
-impl wit_gateway::Host for Ctx {
-    fn read_file(
-        &mut self,
-        g: Resource<Grant>,
-        path: String,
-    ) -> wasmtime::Result<Result<(Vec<u8>, u64), wit_gateway::GatewayError>> {
-        let Some((gateway, live, grant)) = self.effect(&g)? else {
-            return Ok(Err(outside_invoke()));
-        };
-        Ok(gateway.read_file(live, grant, &path).map_err(wit_error))
-    }
-
-    fn write_file(
-        &mut self,
-        g: Resource<Grant>,
-        path: String,
-        data: Vec<u8>,
-        read_version: Option<u64>,
-    ) -> wasmtime::Result<Result<u64, wit_gateway::GatewayError>> {
-        let Some((gateway, live, grant)) = self.effect(&g)? else {
-            return Ok(Err(outside_invoke()));
-        };
-        let written = gateway.write_file(live, grant, &path, &data, read_version);
-        Ok(written.map_err(wit_error))
-    }
-
-    fn exec(
-        &mut self,
-        g: Resource<Grant>,
-        argv: Vec<String>,
-        cwd: String,
-        stdin: Vec<u8>,
-        secrets: Vec<(String, String)>,
-    ) -> wasmtime::Result<Result<wit_gateway::ExecReport, wit_gateway::GatewayError>> {
-        let Some((gateway, live, grant)) = self.effect(&g)? else {
-            return Ok(Err(outside_invoke()));
-        };
-        let cmd = gateway::Command {
-            argv,
-            cwd,
-            stdin,
-            secrets,
-        };
-        Ok(gateway
-            .exec(live, grant, &cmd)
-            .map(|r| wit_gateway::ExecReport {
-                exit_code: r.exit_code,
-                stdout: r.stdout,
-                stderr: r.stderr,
-            })
-            .map_err(wit_error))
-    }
-
-    fn fetch(
-        &mut self,
-        g: Resource<Grant>,
-        req: HttpRequest,
-    ) -> wasmtime::Result<Result<HttpResponse, wit_gateway::GatewayError>> {
-        let Some((gateway, live, grant)) = self.effect(&g)? else {
-            return Ok(Err(outside_invoke()));
-        };
-        let req = gateway::HttpRequest {
-            method: req.method,
-            url: req.url,
-            headers: req.headers,
-            body: req.body,
-        };
-        Ok(gateway
-            .fetch(live, grant, req)
-            .map(|r| HttpResponse {
-                status: r.status,
-                headers: r.headers,
-                body: r.body,
-            })
-            .map_err(wit_error))
-    }
-
-    /// Refused: a tool has no model adapter or budget to call a model with.
-    fn model(
-        &mut self,
-        _g: Resource<Grant>,
-        _req: ModelRequest,
-    ) -> wasmtime::Result<Result<ModelResponse, wit_gateway::GatewayError>> {
-        let why = "a tool can't call a model yet".into();
-        Ok(Err(wit_gateway::GatewayError::NotGranted(why)))
-    }
-}
-
-fn outside_invoke() -> wit_gateway::GatewayError {
-    wit_gateway::GatewayError::NotGranted("no grant outside invoke".into())
-}
-
-fn wit_error(e: GatewayError) -> wit_gateway::GatewayError {
-    match e {
-        GatewayError::NotGranted(what) => wit_gateway::GatewayError::NotGranted(what),
-        GatewayError::StaleVersion(v) => wit_gateway::GatewayError::StaleVersion(v),
-        GatewayError::SandboxRefused(why) => wit_gateway::GatewayError::SandboxRefused(why),
-        GatewayError::Failed(why) => wit_gateway::GatewayError::Failed(why),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use kernel::epoch_ms;
-
-    #[test]
-    fn epoch_ms_reads_known_instants() {
-        assert_eq!(epoch_ms("1970-01-01T00:00:00.000Z"), Some(0));
-        assert_eq!(epoch_ms("2000-02-29T00:00:00.000Z"), Some(951_782_400_000));
-        assert_eq!(
-            epoch_ms("2026-11-30T00:55:02.123Z"),
-            Some(1_796_000_102_123)
-        );
-        assert_eq!(
-            epoch_ms("9999-12-31T23:59:59.999Z"),
-            Some(253_402_300_799_999)
-        );
-        assert_eq!(epoch_ms("2026-11-30 00:55:02.123Z"), None);
-        assert_eq!(epoch_ms("2026-13-30T00:55:02.123Z"), None);
-        // Non-ASCII of the right byte length is refused, not a panic.
-        assert_eq!(epoch_ms("2026é12-03T10:15:02.12Z"), None);
     }
 }

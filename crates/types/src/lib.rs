@@ -329,6 +329,14 @@ macro_rules! kinds {
                 })
             }
 
+            /// The body as JSON, as the envelope writes it.
+            pub fn to_json(&self) -> Result<Value, serde_json::Error> {
+                match self {
+                    $(Body::$variant(b) => serde_json::to_value(b),)*
+                    Body::Unknown { body, .. } => Ok(body.clone()),
+                }
+            }
+
             pub(crate) fn serialize_body<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
                 match self {
                     $(Body::$variant(b) => b.serialize(s),)*

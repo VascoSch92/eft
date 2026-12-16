@@ -5,7 +5,6 @@ resolver = "3"
 members = [
     "bindings-check",
     "context-basic",
-    "hello",
     "model-http",
     "policy-base",
     "tool-fs",

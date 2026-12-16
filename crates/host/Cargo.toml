@@ -10,11 +10,11 @@ publish = false
 gateway = { path = "../gateway" }
 kernel = { path = "../kernel" }
 log = { path = "../log" }
-serde_json = "1.0.157"
 types = { path = "../types" }
 wasmtime = { version = "51.0.1", features = ["call-hook"] }
 
 [dev-dependencies]
+serde_json = "1.0.157"
 tempfile = "3.27.0"
 wat = "1.264.0"
 wit-component = "0.263.0"
