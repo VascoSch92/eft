@@ -302,7 +302,8 @@ macro_rules! kinds {
         #[derive(Clone, Debug, PartialEq)]
         pub enum Body {
             $($variant($ty),)*
-            /// A kind this reader does not know, kept as it was read.
+            /// A kind this reader does not know, kept as it was read. Also any
+            /// body to write as given, as `eft log` does with inlined blobs.
             Unknown { kind: String, body: Value },
         }
 
