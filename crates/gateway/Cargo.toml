@@ -7,3 +7,14 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+kernel = { path = "../kernel" }
+reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls"] }
+sha2 = "0.11.3"
+types = { path = "../types" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[dev-dependencies]
+log = { path = "../log" }
+tempfile = "3.27.0"
