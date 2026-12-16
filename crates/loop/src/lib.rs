@@ -196,6 +196,13 @@ struct Run<'a> {
     reply: Option<(types::ModelResponse, Vec<(String, String)>)>,
 }
 
+impl Run<'_> {
+    /// Feeds `input` to the kernel's turn.
+    fn on(&self, input: Input) -> Result<Vec<Action>, Error> {
+        Ok(lock(&self.turn).on(input)?)
+    }
+}
+
 /// How a step starts.
 enum StepStart {
     /// The calls the model proposed, in its order.
@@ -478,7 +485,7 @@ impl AgentLoop {
             // Schedule, gate, execute, commit: the kernel says what to do.
             let made_calls = !proposals.is_empty();
             if made_calls {
-                let actions = self.on(&run, Input::Propose(proposals))?;
+                let actions = run.on(Input::Propose(proposals))?;
                 if self.drive(&mut run, actions)? {
                     return Ok((EndReason::StoppedByYou, None));
                 }
@@ -603,7 +610,7 @@ impl AgentLoop {
                 claims,
             },
         );
-        let actions = self.on(run, Input::Propose(vec![proposal]))?;
+        let actions = run.on(Input::Propose(vec![proposal]))?;
         self.drive(run, actions)
     }
 
@@ -659,7 +666,7 @@ impl AgentLoop {
                     run.checks.may_log(&call, &body)?;
                     let e = self.log(run.c, &mut run.open, Some(call.clone()), by, body)?;
                     run.checks.logged(&call, &e.body);
-                    self.on(run, Input::Durable(e.seq))?
+                    run.on(Input::Durable(e.seq))?
                 }
                 Action::CollectVotes(id) => {
                     let votes = self.votes(run, &id)?;
@@ -673,7 +680,7 @@ impl AgentLoop {
                     Some(out) => out,
                     None => {
                         stopped = true;
-                        self.on(run, Input::Stop)?
+                        run.on(Input::Stop)?
                     }
                 },
                 Action::Run(grant) => {
@@ -687,9 +694,9 @@ impl AgentLoop {
                     let tool = matches!(run.calls[&id].target, Target::Tool(_));
                     if tool && !run.inbox.take(|i| *i == Item::Stop).is_empty() {
                         stopped = true;
-                        out = self.on(run, Input::Stop)?;
+                        out = run.on(Input::Stop)?;
                     }
-                    out.extend(self.on(run, Input::Finished(id, result))?);
+                    out.extend(run.on(Input::Finished(id, result))?);
                     out
                 }
             };
@@ -735,7 +742,8 @@ impl AgentLoop {
     fn ask(&self, run: &mut Run, id: CallId) -> Result<Option<Vec<Action>>, Error> {
         let body = Body::ConversationState(ConversationState::AwaitingAnswer);
         self.log(run.c, &mut run.open, None, By::Kernel, body)?;
-        let deadline_ms = match lock(&run.turn).state(&id) {
+        let state = lock(&run.turn).state(&id);
+        let deadline_ms = match state {
             Some(State::Asking { deadline_ms }) => deadline_ms,
             _ => 0,
         };
@@ -750,7 +758,7 @@ impl AgentLoop {
             Some(Item::Answer(_, reply)) => {
                 // The time first: an answer taken after the deadline is too
                 // late, and the ask expires instead (V2).
-                let mut out = self.on(run, Input::Tick { now_ms: now_ms() })?;
+                let mut out = run.on(Input::Tick { now_ms: now_ms() })?;
                 if matches!(lock(&run.turn).state(&id), Some(State::Asking { .. })) {
                     let answer = match reply {
                         Reply::Allow => Answer::Allow,
@@ -769,17 +777,14 @@ impl AgentLoop {
                             Answer::Edit { args, claims }
                         }
                     };
-                    out.extend(self.on(run, Input::Answered(id, answer))?);
+                    out.extend(run.on(Input::Answered(id, answer))?);
                 }
                 out
             }
             // No answer by the deadline: the ask expires (V2).
-            _ => self.on(
-                run,
-                Input::Tick {
-                    now_ms: now_ms().max(deadline_ms),
-                },
-            )?,
+            _ => run.on(Input::Tick {
+                now_ms: now_ms().max(deadline_ms),
+            })?,
         };
         let body = Body::ConversationState(ConversationState::Running {
             step: run.open.step,
@@ -848,10 +853,6 @@ impl AgentLoop {
             }
             Target::Unknown => Ok(Err(format!("no tool is named `{}`", call.tool))),
         }
-    }
-
-    fn on(&self, run: &Run, input: Input) -> Result<Vec<Action>, Error> {
-        Ok(lock(&run.turn).on(input)?)
     }
 
     /// The model's adapter, which `new` found loaded.
