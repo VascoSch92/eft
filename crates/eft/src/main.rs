@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod init;
 mod log_cli;
 #[cfg(unix)]
 mod secret_cli;
@@ -42,6 +43,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Make the agent's source, ~/.eft/source, and the store.
+    Init(init::InitArgs),
     /// Show, verify and tail conversation logs.
     Log(log_cli::LogArgs),
     /// Set, list and delete secrets.
@@ -52,6 +55,7 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Command::Init(args) => init::run(cli.root, args),
         Command::Log(args) => {
             let Some(root) = cli.root.or_else(log::default_root) else {
                 eprintln!("eft: HOME is not set; pass --root DIR");

@@ -8,10 +8,11 @@
 //!
 //! # The source
 //!
-//! The source is `~/.eft/source/` by default ([`default_source`]). Its
-//! plugins are WebAssembly components, built beforehand (as by
-//! `plugins/build.sh`) and committed as `plugins/<name>.wasm`. `eft.toml`,
-//! at its root, names them and holds the settings:
+//! The source is `~/.eft/source/` by default ([`default_source`]), as
+//! `eft init` makes it. Its plugins are WebAssembly components, built
+//! beforehand (as by `plugins/build.sh`) and committed as
+//! `plugins/<name>.wasm`. `eft.toml`, at its root, names them and holds
+//! the settings:
 //!
 //! ```toml
 //! ask_ms = 300000                # how long an ask waits for you; 5 minutes if left out
