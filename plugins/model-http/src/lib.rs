@@ -228,11 +228,12 @@ mod tests {
                     .into_bytes(),
             };
             let echo = ModelHttp::decode(resp).unwrap().echo;
-            let value: Value = serde_json::from_str(&echo).unwrap();
+            // Empty if the field was lost: then the assert below says which.
+            let echo: Value = serde_json::from_str(&echo).unwrap_or_default();
             let req = ModelRequest {
                 model: "m".into(),
                 messages: json!([{"role": "assistant", "content": "hi",
-                    "echo": {"model": "m", "value": value}}])
+                    "echo": {"model": "m", "value": echo}}])
                 .to_string(),
                 tools: "[]".into(),
                 max_tokens: 64,

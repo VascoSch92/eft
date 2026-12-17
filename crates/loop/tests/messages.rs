@@ -2,7 +2,8 @@
 //! each request are a chat, every call is answered, nothing is cut without
 //! saying so, your message stays, and the start of the request stays put
 //! between steps once the context is full. Real log and blob stores,
-//! kernel, host, gateway and default plugins; the model is a local HTTP
+//! kernel, host, gateway and default plugins, with a fixed one in place of
+//! a builder or a context plugin in two tests; the model is a local HTTP
 //! server that checks each request as a strict provider would, and
 //! answers 400, as DeepSeek does, when a reasoning field is left out.
 //!
@@ -55,36 +56,43 @@ fn named_bytes<T>(name: &str, bytes: &[u8], load: impl FnOnce(&[u8]) -> T) -> Na
     }
 }
 
-/// A plugin whose one export always returns `text`: a context plugin's
-/// `view`, or a messages plugin's `build`.
-fn always(export: &str, text: &str) -> Vec<u8> {
-    // `build` returns the result at 0, `view` the string inside it at 4.
-    let (core, params, result, at) = match export {
-        "view" => ("i64 i32", "", "string", 4),
-        "build" => (
-            "i64 i32 i32 i32",
-            r#"(param "system" string)"#,
-            "(result string (error string))",
-            0,
-        ),
-        _ => unreachable!("{export}"),
-    };
-    let bytes: String = text.bytes().map(|b| format!("\\{b:02x}")).collect();
+/// A context plugin whose view is always `text`.
+fn fixed_view(text: &str) -> Vec<u8> {
     let len = text.len();
     wat::parse_str(format!(
         r#"(component
           (core module $m
             (memory (export "memory") 1)
-            (data (i32.const 16) "{bytes}")
+            (data (i32.const 16) {text:?})
+            (func (export "view") (param i64 i32) (result i32)
+              (i32.store (i32.const 0) (i32.const 16))
+              (i32.store (i32.const 4) (i32.const {len}))
+              (i32.const 0)))
+          (core instance $i (instantiate $m))
+          (func (export "view") (param "at" u64) (param "budget-tokens" u32) (result string)
+            (canon lift (core func $i "view") (memory (core memory $i "memory")))))"#
+    ))
+    .unwrap()
+}
+
+/// A messages plugin that always builds `text`.
+fn fixed_build(text: &str) -> Vec<u8> {
+    let len = text.len();
+    // The 0 at 0 says `ok`; the string's address and length follow.
+    wat::parse_str(format!(
+        r#"(component
+          (core module $m
+            (memory (export "memory") 1)
+            (data (i32.const 16) {text:?})
             (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 32768))
-            (func (export "run") (param {core}) (result i32)
+            (func (export "build") (param i64 i32 i32 i32) (result i32)
               (i32.store (i32.const 4) (i32.const 16))
               (i32.store (i32.const 8) (i32.const {len}))
-              (i32.const {at})))
+              (i32.const 0)))
           (core instance $i (instantiate $m))
-          (func (export "{export}") (param "at" u64) (param "budget-tokens" u32) {params}
-            (result {result})
-            (canon lift (core func $i "run") (memory (core memory $i "memory"))
+          (func (export "build") (param "at" u64) (param "budget-tokens" u32)
+            (param "system" string) (result (result string (error string)))
+            (canon lift (core func $i "build") (memory (core memory $i "memory"))
               (realloc (core func $i "realloc")))))"#
     ))
     .unwrap()
@@ -395,19 +403,13 @@ fn start(d: &Dirs, port: u16, s: Setup) -> (AgentLoop, Arc<JsonlStore>) {
     let host = Host::new(store.clone(), blobs.clone(), LIMITS).unwrap();
     let plugins = Plugins {
         messages: match &s.built {
-            Some(text) => named_bytes("fixed", &always("build", text), |b| {
-                host.messages(b).unwrap()
-            }),
+            Some(text) => named_bytes("fixed", &fixed_build(text), |b| host.messages(b).unwrap()),
             None => named("context-basic", |b| host.messages(b).unwrap()),
         },
         context: s
             .views
             .iter()
-            .map(|text| {
-                named_bytes("view", &always("view", text), |b| {
-                    host.projection(b).unwrap()
-                })
-            })
+            .map(|text| named_bytes("view", &fixed_view(text), |b| host.projection(b).unwrap()))
             .collect(),
         models: HashMap::from([(
             "model-http".to_string(),
@@ -498,6 +500,14 @@ fn send_when_asked(root: &Path, after: Seq, inbox: &Inbox, item: Item) -> JoinHa
 
 fn turn(agent: &mut AgentLoop, inbox: &Inbox) -> Option<EndReason> {
     agent.turn(&conv(), inbox).unwrap()
+}
+
+/// How many calls the log has, the model's included.
+fn calls(store: &JsonlStore) -> usize {
+    let log = store.read(&conv(), 1, u32::MAX).unwrap();
+    log.iter()
+        .filter(|e| matches!(e.body, Body::CallProposed(_)))
+        .count()
 }
 
 /// Why the last turn in the log failed.
@@ -756,7 +766,8 @@ fn a_long_message_arrives_whole_and_one_too_long_for_the_context_fails_the_turn(
     let (mut agent, _) = start(&d, server.port, setup);
     inbox.send(Item::Message(message));
     assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Failed));
-    assert!(server.bodies().is_empty());
+    // The first message's model call is the only one.
+    assert_eq!(calls(&store), 1);
     let error = turn_error(&store);
     assert!(error.contains("more than context_tokens = 2000"), "{error}");
 }
@@ -801,8 +812,7 @@ fn wrong_messages_from_a_builder_fail_the_turn_and_are_not_sent() {
     let inbox = Inbox::default();
     inbox.send(Item::Message("Hello.".into()));
     assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Failed));
-    let log = store.read(&conv(), 1, u32::MAX).unwrap();
-    assert!(!log.iter().any(|e| matches!(e.body, Body::CallProposed(_))));
+    assert_eq!(calls(&store), 0);
     assert_eq!(
         turn_error(&store),
         "the messages plugin `fixed` built wrong messages: \
