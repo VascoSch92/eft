@@ -373,10 +373,8 @@ fn a_resumed_conversation_is_watched_without_the_lease_and_sending_takes_it() {
     // the lease.
     let watcher = h.resume(running.id()).unwrap();
     let mut watch = watcher.watch().unwrap();
-    assert_eq!(
-        block_on(watch.next()).unwrap().unwrap(),
-        ConversationState::AwaitingAnswer
-    );
+    // The ask is logged just before the state, so the watch may start at Running.
+    watch_until(&mut watch, &ConversationState::AwaitingAnswer);
     assert!(matches!(watcher.send("me too"), Err(Error::Leased)));
     assert!(matches!(watcher.steer("this way"), Err(Error::Leased)));
     assert!(matches!(
