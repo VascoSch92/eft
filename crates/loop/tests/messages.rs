@@ -2,7 +2,8 @@
 //! each request are a chat, every call is answered, nothing is cut without
 //! saying so, your message stays, and the start of the request stays put
 //! between steps once the context is full. Real log and blob stores,
-//! kernel, host, gateway and default plugins; the model is a local HTTP
+//! kernel, host, gateway and default plugins, with a fixed one in place of
+//! a builder or a context plugin in two tests; the model is a local HTTP
 //! server that checks each request as a strict provider would, and
 //! answers 400, as DeepSeek does, when a reasoning field is left out.
 //!
@@ -44,12 +45,57 @@ fn wasm(name: &str) -> Vec<u8> {
 }
 
 fn named<T>(name: &str, load: impl FnOnce(&[u8]) -> T) -> Named<T> {
-    let bytes = wasm(&name.replace('-', "_"));
+    named_bytes(name, &wasm(&name.replace('-', "_")), load)
+}
+
+fn named_bytes<T>(name: &str, bytes: &[u8], load: impl FnOnce(&[u8]) -> T) -> Named<T> {
     Named {
         name: name.into(),
-        artifact: log::line_digest(&bytes),
-        plugin: load(&bytes),
+        artifact: log::line_digest(bytes),
+        plugin: load(bytes),
     }
+}
+
+/// A context plugin whose view is always `text`.
+fn fixed_view(text: &str) -> Vec<u8> {
+    let len = text.len();
+    wat::parse_str(format!(
+        r#"(component
+          (core module $m
+            (memory (export "memory") 1)
+            (data (i32.const 16) {text:?})
+            (func (export "view") (param i64 i32) (result i32)
+              (i32.store (i32.const 0) (i32.const 16))
+              (i32.store (i32.const 4) (i32.const {len}))
+              (i32.const 0)))
+          (core instance $i (instantiate $m))
+          (func (export "view") (param "at" u64) (param "budget-tokens" u32) (result string)
+            (canon lift (core func $i "view") (memory (core memory $i "memory")))))"#
+    ))
+    .unwrap()
+}
+
+/// A messages plugin that always builds `text`.
+fn fixed_build(text: &str) -> Vec<u8> {
+    let len = text.len();
+    // The 0 at 0 says `ok`; the string's address and length follow.
+    wat::parse_str(format!(
+        r#"(component
+          (core module $m
+            (memory (export "memory") 1)
+            (data (i32.const 16) {text:?})
+            (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 32768))
+            (func (export "build") (param i64 i32 i32 i32) (result i32)
+              (i32.store (i32.const 4) (i32.const 16))
+              (i32.store (i32.const 8) (i32.const {len}))
+              (i32.const 0)))
+          (core instance $i (instantiate $m))
+          (func (export "build") (param "at" u64) (param "budget-tokens" u32)
+            (param "system" string) (result (result string (error string)))
+            (canon lift (core func $i "build") (memory (core memory $i "memory"))
+              (realloc (core func $i "realloc")))))"#
+    ))
+    .unwrap()
 }
 
 struct NoSecrets;
@@ -278,6 +324,10 @@ struct Setup {
     context_tokens: u32,
     model_calls: u64,
     ask_ms: u64,
+    /// The view of each context plugin.
+    views: Vec<&'static str>,
+    /// What the messages plugin builds, in place of context-basic.
+    built: Option<String>,
     /// Bytes the loop's blob store refuses to keep, as a full disk would.
     refused_blob: Option<String>,
 }
@@ -289,6 +339,8 @@ impl Default for Setup {
             context_tokens: 32_000,
             model_calls: 10,
             ask_ms: 10_000,
+            views: vec![],
+            built: None,
             refused_blob: None,
         }
     }
@@ -350,8 +402,15 @@ fn start(d: &Dirs, port: u16, s: Setup) -> (AgentLoop, Arc<JsonlStore>) {
     }
     let host = Host::new(store.clone(), blobs.clone(), LIMITS).unwrap();
     let plugins = Plugins {
-        messages: named("context-basic", |b| host.messages(b).unwrap()),
-        context: Vec::new(),
+        messages: match &s.built {
+            Some(text) => named_bytes("fixed", &fixed_build(text), |b| host.messages(b).unwrap()),
+            None => named("context-basic", |b| host.messages(b).unwrap()),
+        },
+        context: s
+            .views
+            .iter()
+            .map(|text| named_bytes("view", &fixed_view(text), |b| host.projection(b).unwrap()))
+            .collect(),
         models: HashMap::from([(
             "model-http".to_string(),
             named("model-http", |b| host.model_adapter(b).unwrap()),
@@ -441,6 +500,26 @@ fn send_when_asked(root: &Path, after: Seq, inbox: &Inbox, item: Item) -> JoinHa
 
 fn turn(agent: &mut AgentLoop, inbox: &Inbox) -> Option<EndReason> {
     agent.turn(&conv(), inbox).unwrap()
+}
+
+/// How many calls the log has, the model's included.
+fn calls(store: &JsonlStore) -> usize {
+    let log = store.read(&conv(), 1, u32::MAX).unwrap();
+    log.iter()
+        .filter(|e| matches!(e.body, Body::CallProposed(_)))
+        .count()
+}
+
+/// Why the last turn in the log failed.
+fn turn_error(store: &JsonlStore) -> String {
+    let log = store.read(&conv(), 1, u32::MAX).unwrap();
+    log.iter()
+        .rev()
+        .find_map(|e| match &e.body {
+            Body::TurnEnded(t) => t.error.clone(),
+            _ => None,
+        })
+        .unwrap()
 }
 
 #[test]
@@ -687,17 +766,58 @@ fn a_long_message_arrives_whole_and_one_too_long_for_the_context_fails_the_turn(
     let (mut agent, _) = start(&d, server.port, setup);
     inbox.send(Item::Message(message));
     assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Failed));
-    assert!(server.bodies().is_empty());
-    let log = store.read(&conv(), 1, u32::MAX).unwrap();
-    let error = log
-        .iter()
-        .rev()
-        .find_map(|e| match &e.body {
-            Body::TurnEnded(t) => t.error.clone(),
-            _ => None,
-        })
-        .unwrap();
+    // The first message's model call is the only one.
+    assert_eq!(calls(&store), 1);
+    let error = turn_error(&store);
     assert!(error.contains("more than context_tokens = 2000"), "{error}");
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn the_model_sees_what_the_context_plugins_say() {
+    let d = dirs();
+    let server = serve(vec![reply("ok", &[])], Strict { reasoning: false });
+    let setup = Setup {
+        views: vec!["You prefer tabs.", "", "The tests are slow."],
+        ..Setup::default()
+    };
+    let (mut agent, _) = start(&d, server.port, setup);
+    let inbox = Inbox::default();
+    inbox.send(Item::Message("Hello.".into()));
+    assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
+    let ms = messages(&server.bodies()[0]);
+    assert_eq!(roles(&ms), ["system", "user"]);
+    let system = ms[0]["content"].as_str().unwrap();
+    let workspace = format!("The workspace is {}.", d.work.display());
+    let end = format!("{workspace}\n\nYou prefer tabs.\n\nThe tests are slow.");
+    assert!(system.ends_with(&end), "{system}");
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn wrong_messages_from_a_builder_fail_the_turn_and_are_not_sent() {
+    let d = dirs();
+    let server = serve(vec![], Strict { reasoning: false });
+    let unanswered = json!([
+        {"role": "system", "content": "s"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "x", "type": "function", "function": {"name": "fs", "arguments": "{}"}}]},
+        {"role": "user", "content": "q"},
+    ]);
+    let setup = Setup {
+        built: Some(unanswered.to_string()),
+        ..Setup::default()
+    };
+    let (mut agent, store) = start(&d, server.port, setup);
+    let inbox = Inbox::default();
+    inbox.send(Item::Message("Hello.".into()));
+    assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Failed));
+    assert_eq!(calls(&store), 0);
+    assert_eq!(
+        turn_error(&store),
+        "the messages plugin `fixed` built wrong messages: \
+         call `x` is not answered right after its message"
+    );
 }
 
 /// How much of each request's messages, as JSON, starts as the request

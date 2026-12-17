@@ -16,6 +16,7 @@ jobs:
   wit:
     name: parse the WIT
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install wasm-tools
@@ -28,6 +29,7 @@ jobs:
   plugins:
     name: plugins (wasm32 + component)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: plugins
@@ -60,21 +62,6 @@ jobs:
           (cd "$again/plugins/target/components" && sha256sum *.wasm) > "$RUNNER_TEMP/second"
           cat "$RUNNER_TEMP/first"
           diff "$RUNNER_TEMP/first" "$RUNNER_TEMP/second"
-      - name: Load the default plugins in the host
+      - name: Tests that need the plugins
         working-directory: .
-        run: cargo test -p host --test default_plugins --locked -- --ignored
-      - name: Run turns through the loop with the default plugins
-        working-directory: .
-        run: cargo test -p loop --test turn --locked -- --ignored
-      - name: Check what the model sees with a strict scripted provider
-        working-directory: .
-        run: cargo test -p loop --test messages --locked -- --ignored
-      - name: Drive conversations through the host API
-        working-directory: .
-        run: cargo test -p eft --test conversation --locked -- --ignored
-      - name: Make a source with eft init and load it
-        working-directory: .
-        run: cargo test -p eft --test init --locked -- --ignored
-      - name: Chat in a terminal with eft run
-        working-directory: .
-        run: cargo test -p eft --test run --locked -- --ignored
+        run: cargo test --workspace --tests --locked -- --ignored

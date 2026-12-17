@@ -3,6 +3,8 @@
 //! memory is a crash, which is a failed vote for a Policy (I2, I3, A2, W1).
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -598,6 +600,72 @@ fn a_tool_writes_through_the_gateway_within_its_claims() {
 
     assert_eq!(invoke(&t, b, claims), Ok(Err("refused".into())));
     assert!(!fs::exists(b).unwrap());
+}
+
+/// A tool that posts "hi" to the URL in its arguments, through the gateway,
+/// and returns the response's body, or fails with "refused".
+fn fetching_tool() -> Vec<u8> {
+    let body = r#"(import "harness:api/types@0.1.0" "[resource-drop]grant" (func $drop (param i32)))
+        (import "harness:api/gateway@0.1.0" "fetch"
+          (func $fetch (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (data (i32.const 128) "\00\01\00\00\01\00\00\00\01\01\00\00\01\00\00\00\02\01\00\00\02\00\00\00")
+        (data (i32.const 256) "td{}")
+        (data (i32.const 160) "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\02")
+        (data (i32.const 224) "\01\00\00\00\60\01\00\00\07\00\00\00")
+        (data (i32.const 352) "refused")
+        (data (i32.const 400) "POSThix-testyes")
+        (data (i32.const 432) "\96\01\00\00\06\00\00\00\9c\01\00\00\03\00\00\00")
+        (func (export "spec") (result i32) (i32.const 128))
+        (func (export "declare") (param i32 i32) (result i32) (i32.const 160))
+        (func (export "invoke") (param i32 i32 i32) (result i32)
+          (call $fetch (local.get 2)
+            (i32.const 400) (i32.const 4) (local.get 0) (local.get 1)
+            (i32.const 432) (i32.const 1) (i32.const 404) (i32.const 2)
+            (i32.const 512))
+          (call $drop (local.get 2))
+          (if (i32.load8_u (i32.const 512)) (then (return (i32.const 224))))
+          (i32.store (i32.const 196) (i32.load (i32.const 532)))
+          (i32.store (i32.const 200) (i32.load (i32.const 536)))
+          (i32.const 192))"#;
+    component("tool", body)
+}
+
+#[test]
+fn a_tool_fetches_through_the_gateway_within_its_claims() {
+    let (_d, _s, host) = fuel_bound();
+    let t = host.tool(&fetching_tool()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/a", listener.local_addr().unwrap());
+    let claims = |name: &str| Claims {
+        reads: vec![format!("host:{name}")],
+        writes: vec![],
+        risk: Risk::ReadOnly,
+    };
+    // It runs before the refused call, so a call that gets through is
+    // answered, not left waiting.
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let wait = Some(Duration::from_secs(10));
+        stream.set_read_timeout(wait).unwrap();
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\nhi") {
+            stream.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\npong")
+            .unwrap();
+        String::from_utf8(request).unwrap()
+    });
+
+    let refused = invoke(&t, &url, claims("example.com"));
+    assert_eq!(refused, Ok(Err("refused".into())));
+    let out = invoke(&t, &url, claims("127.0.0.1")).unwrap().unwrap();
+    assert_eq!(out.content, "pong");
+    let request = server.join().unwrap();
+    assert!(request.starts_with("POST /a HTTP/1.1\r\n"), "{request}");
+    assert!(request.contains("\r\nx-test: yes\r\n"), "{request}");
 }
 
 #[test]

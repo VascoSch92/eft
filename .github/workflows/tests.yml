@@ -10,6 +10,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # As in ci.yml.
+  WASM_TOOLS_VERSION: 1.264.0
 
 jobs:
   test:
@@ -20,16 +22,31 @@ jobs:
         # macOS too: fsync and file locks behave differently there.
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install && rustc --version
       - name: cargo test
         run: cargo test --workspace --locked
+      # The plugins job in ci.yml runs these on Linux. Terminals, signals and
+      # process groups behave differently on macOS.
+      - name: Install wasm-tools
+        if: runner.os == 'macOS'
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: wasm-tools@${{ env.WASM_TOOLS_VERSION }}
+      - name: Build the plugins
+        if: runner.os == 'macOS'
+        run: plugins/build.sh
+      - name: Tests that need the plugins
+        if: runner.os == 'macOS'
+        run: cargo test --workspace --tests --locked -- --ignored
 
   loom:
     name: loom (subscriptions)
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     env:
       # Builds the log crate on loom's mutexes, so loom can try every interleaving.
       RUSTFLAGS: --cfg loom
@@ -43,6 +60,7 @@ jobs:
   kani:
     name: kani (kernel)
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain from rust-toolchain.toml
