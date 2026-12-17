@@ -57,7 +57,7 @@ fn examples() -> Vec<Event> {
             2,
             None,
             plugin("source-cli"),
-            Body::InputUser(Input {
+            Body::InputUser(InputBody {
                 message: blob('a', 42),
             }),
         ),
@@ -65,7 +65,7 @@ fn examples() -> Vec<Event> {
             3,
             None,
             plugin("source-cli"),
-            Body::InputSteer(Input {
+            Body::InputSteer(InputBody {
                 message: blob('b', 17),
             }),
         ),

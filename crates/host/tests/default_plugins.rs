@@ -7,14 +7,14 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gateway::{Gateway, Live, NoneBackend, Secret, Secrets};
+use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
+use gateway::{Gateway, Live, Secret, Secrets, UnconfinedBackend};
 use host::{Grant, Host, HttpResponse, Limits, ModelRequest, Tool};
 use kernel::{Action, Proposal, Turn};
-use log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
 use serde_json::{Value, json};
 use types::{
     BlobRef, Body, By, CallDeclared, CallId, CallProposed, CallResult, CallState, CallStateChange,
-    Claims, ConversationId, ConversationStarted, ConversationState, Decision, Digest, Input,
+    Claims, ConversationId, ConversationStarted, ConversationState, Decision, Digest, InputBody,
     ModelResponse, Retention, Risk, Timestamp, Tokens, Vote,
 };
 
@@ -189,13 +189,13 @@ fn context_basic_builds_the_chat_from_a_log_made_before_this_change() {
         ),
         (
             None,
-            Body::InputUser(Input {
+            Body::InputUser(InputBody {
                 message: put("Hi."),
             }),
         ),
         (
             None,
-            Body::InputUser(Input {
+            Body::InputUser(InputBody {
                 message: put(&long),
             }),
         ),
@@ -244,7 +244,7 @@ fn context_basic_builds_the_chat_from_a_log_made_before_this_change() {
     events.push((Some("2.1.3"), state(CallState::Cancelled, crash)));
     events.push((
         None,
-        Body::InputSteer(Input {
+        Body::InputSteer(InputBody {
             message: put("Hurry."),
         }),
     ));
@@ -305,7 +305,7 @@ fn context_basic_keeps_the_start_and_end_of_a_long_output_and_marks_the_cut() {
     let mut events = vec![
         (
             None,
-            Body::InputUser(Input {
+            Body::InputUser(InputBody {
                 message: put("Run it."),
             }),
         ),
@@ -363,7 +363,7 @@ fn context_basic_says_so_when_your_messages_alone_do_not_fit() {
     let (d, store, host) = host();
     let blobs = LocalBlobStore::new(d.path());
     let message = blobs.put("x".repeat(40_000).as_bytes()).unwrap();
-    append(&store, vec![(None, Body::InputUser(Input { message }))]);
+    append(&store, vec![(None, Body::InputUser(InputBody { message }))]);
     let e = build(&host, 1, 8_000).unwrap_err();
     assert!(e.contains("more than context_tokens = 8000"), "{e}");
     assert!(e.contains("raise it in eft.toml"), "{e}");
@@ -400,7 +400,7 @@ fn tool_fs_claims_exactly_its_file() {
 /// A grant for one call with `claims`, minted by a real turn, and the
 /// turn, where the call is running.
 fn grant(claims: Claims) -> (Turn, Grant) {
-    let limits = kernel::Limits {
+    let limits = kernel::GateSettings {
         base: Decision::Allow,
         ask_ms: 1_000,
     };
@@ -410,7 +410,7 @@ fn grant(claims: Claims) -> (Turn, Grant) {
         size: 0,
     };
     let mut actions = turn
-        .on(kernel::Input::Propose(vec![Proposal {
+        .on(kernel::TurnInput::Propose(vec![Proposal {
             call: CallId("1".into()),
             tool: "fs".into(),
             args,
@@ -424,9 +424,9 @@ fn grant(claims: Claims) -> (Turn, Grant) {
             let input = match a {
                 Action::Append { .. } => {
                     seq += 1;
-                    kernel::Input::Durable(seq)
+                    kernel::TurnInput::Durable(seq)
                 }
-                Action::CollectVotes(id) => kernel::Input::Voted(id, vec![]),
+                Action::CollectVotes(id) => kernel::TurnInput::Voted(id, vec![]),
                 Action::Run(g) => return (turn, g),
                 Action::AskUser(_) => unreachable!("the base allows"),
             };
@@ -472,7 +472,7 @@ fn run_hooked(
     hook: impl Fn() + Send + Sync + 'static,
 ) -> Result<String, String> {
     let args = args.to_string();
-    let gateway = Arc::new(Gateway::new(Box::new(NoneBackend), Box::new(NoSecrets)).unwrap());
+    let gateway = Arc::new(Gateway::new(Box::new(UnconfinedBackend), Box::new(NoSecrets)).unwrap());
     let (turn, g) = grant(t.declare(&conv(), &args).unwrap());
     let live = Arc::new(Hooked {
         turn: Mutex::new(turn),
@@ -491,7 +491,7 @@ fn run(t: &Tool, args: &Value) -> Result<String, String> {
 /// A file's version, as the gateway sees it.
 fn version_of(path: &Path) -> u64 {
     let path = path.to_str().unwrap();
-    let gateway = Gateway::new(Box::new(NoneBackend), Box::new(NoSecrets)).unwrap();
+    let gateway = Gateway::new(Box::new(UnconfinedBackend), Box::new(NoSecrets)).unwrap();
     let (turn, g) = grant(claims(&[&format!("file:{path}")], &[], Risk::ReadOnly));
     gateway.read_file(&turn, &g, path).unwrap().1
 }

@@ -17,11 +17,13 @@ use std::thread::{self, JoinHandle};
 
 use std::time::{Duration, Instant};
 
-use eft_loop::{AgentLoop, Config, Error, Inbox, Item, Model, Named, Plugins, Reply};
-use gateway::{Gateway, ModelKey, NoneBackend, Secret, Secrets};
+use agent_loop::{
+    AgentLoop, Config, Error, Inbox, InboxItem, LoadedPlugin, Model, Plugins, UserAnswer,
+};
+use event_log::{BlobStore, Content, Fence, Integrity, JsonlStore, LocalBlobStore, LogStore};
+use gateway::{Gateway, ModelKey, Secret, Secrets, UnconfinedBackend};
 use host::{Host, Limits};
 use kernel::Budget;
-use log::{BlobStore, Content, Fence, JsonlStore, LocalBlobStore, LogStore, Verdict};
 use serde_json::{Value, json};
 use types::{
     BlobRef, Body, CallId, CallState, Commit, ConversationId, ConversationState, Decision, Digest,
@@ -36,11 +38,11 @@ fn wasm(name: &str) -> Vec<u8> {
     fs::read(format!("{dir}/{name}.wasm")).expect("run plugins/build.sh first")
 }
 
-fn named<T>(name: &str, load: impl FnOnce(&[u8]) -> T) -> Named<T> {
+fn named<T>(name: &str, load: impl FnOnce(&[u8]) -> T) -> LoadedPlugin<T> {
     let bytes = wasm(&name.replace('-', "_"));
-    Named {
+    LoadedPlugin {
         name: name.into(),
-        artifact: log::line_digest(&bytes),
+        artifact: event_log::line_digest(&bytes),
         plugin: load(&bytes),
     }
 }
@@ -195,18 +197,18 @@ struct Refusing {
 }
 
 impl BlobStore for Refusing {
-    fn put(&self, bytes: &[u8]) -> log::Result<BlobRef> {
+    fn put(&self, bytes: &[u8]) -> event_log::Result<BlobRef> {
         if self.refused.is_some_and(|r| r.as_bytes() == bytes) {
-            return Err(log::Error::Io(std::io::Error::other("refused")));
+            return Err(event_log::Error::Io(std::io::Error::other("refused")));
         }
         self.inner.put(bytes)
     }
 
-    fn get(&self, blob: &Digest) -> log::Result<Content> {
+    fn get(&self, blob: &Digest) -> event_log::Result<Content> {
         self.inner.get(blob)
     }
 
-    fn get_prefix(&self, blob: &Digest, max: usize) -> log::Result<Content> {
+    fn get_prefix(&self, blob: &Digest, max: usize) -> event_log::Result<Content> {
         self.inner.get_prefix(blob, max)
     }
 
@@ -218,7 +220,7 @@ impl BlobStore for Refusing {
         ts: Timestamp,
         blob: &Digest,
         reason: &str,
-    ) -> log::Result<Seq> {
+    ) -> event_log::Result<Seq> {
         self.inner
             .redact(log, conversation, fence, ts, blob, reason)
     }
@@ -262,9 +264,9 @@ fn try_agent(root: &Path, port: u16, s: Setup) -> Result<Agent, Error> {
             host.policy(b).unwrap().with_limits(fuel(s.policy_fuel))
         })],
     };
-    let gateway = Arc::new(Gateway::new(Box::new(NoneBackend), Box::new(Vault)).unwrap());
+    let gateway = Arc::new(Gateway::new(Box::new(UnconfinedBackend), Box::new(Vault)).unwrap());
     let config = Config {
-        limits: kernel::Limits {
+        gate: kernel::GateSettings {
             base: s.base,
             ask_ms: s.ask_ms,
         },
@@ -413,7 +415,7 @@ fn ended(events: &[Event]) -> Vec<EndReason> {
 fn verifies(store: &JsonlStore) {
     assert!(matches!(
         store.verify(&conv()).unwrap(),
-        Verdict::Intact { .. }
+        Integrity::Intact { .. }
     ));
 }
 
@@ -450,10 +452,12 @@ fn every_effect_follows_its_granted_event_and_every_call_ends_once() {
     let (mut agent, store, blobs) = agent(&d.root, server.port, Setup::default());
 
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Write a.txt, then show me the log.".into()));
+    inbox.send(InboxItem::Message(
+        "Write a.txt, then show me the log.".into(),
+    ));
     // Every read, write and command asks; these answers wait for their call.
     for call in ["1.1.1", "1.1.2", "1.1.3"] {
-        inbox.send(Item::Answer(id(call), Reply::Allow));
+        inbox.send(InboxItem::Answer(id(call), UserAnswer::Allow));
     }
     assert_eq!(
         agent.turn(&conv(), &inbox).unwrap(),
@@ -540,9 +544,12 @@ fn a_model_reads_a_50_kb_file_in_parts_and_changes_one_line() {
     let server = serve(replies, Box::new(|_, _| {}));
     let (mut agent, store, blobs) = agent(&d.root, server.port, Setup::default());
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Change line 500 of big.txt.".into()));
+    inbox.send(InboxItem::Message("Change line 500 of big.txt.".into()));
     for step in 1..=5 {
-        inbox.send(Item::Answer(id(&format!("1.{step}.1")), Reply::Allow));
+        inbox.send(InboxItem::Answer(
+            id(&format!("1.{step}.1")),
+            UserAnswer::Allow,
+        ));
     }
     assert_eq!(
         agent.turn(&conv(), &inbox).unwrap(),
@@ -614,8 +621,8 @@ fn crash_in_the_second_model_call(d: &Dirs) -> PathBuf {
     );
     let (mut first, _, _) = agent(&d.root, server.port, Setup::default());
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Write a.txt.".into()));
-    inbox.send(Item::Answer(id("1.1.1"), Reply::Allow));
+    inbox.send(InboxItem::Message("Write a.txt.".into()));
+    inbox.send(InboxItem::Answer(id("1.1.1"), UserAnswer::Allow));
     first.turn(&conv(), &inbox).unwrap();
     server.bodies.join().unwrap();
 
@@ -695,8 +702,8 @@ fn a_steer_lands_only_at_a_step_boundary_and_never_answers_an_ask() {
         replies,
         Box::new(move |k, _| {
             if k == 0 {
-                sender.send(Item::Steer("write c.txt instead".into()));
-                sender.send(Item::Message("next task".into()));
+                sender.send(InboxItem::Steer("write c.txt instead".into()));
+                sender.send(InboxItem::Message("next task".into()));
             }
         }),
     );
@@ -705,13 +712,13 @@ fn a_steer_lands_only_at_a_step_boundary_and_never_answers_an_ask() {
         ..Setup::default()
     };
     let (mut agent, store, _) = agent(&d.root, server.port, setup);
-    inbox.send(Item::Message("Write b.txt.".into()));
+    inbox.send(InboxItem::Message("Write b.txt.".into()));
     assert_eq!(
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::Completed)
     );
     // The message waits for the next turn.
-    assert_eq!(inbox.pending(), [Item::Message("next task".into())]);
+    assert_eq!(inbox.pending(), [InboxItem::Message("next task".into())]);
 
     let log = events(&*store);
     // The steer was waiting while the write asked, and did not answer it:
@@ -775,9 +782,9 @@ fn a_denied_call_never_runs() {
     };
     let (mut agent, store, _) = agent(&d.root, server.port, setup);
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Write c.txt.".into()));
+    inbox.send(InboxItem::Message("Write c.txt.".into()));
     // An answer can't help a call that never asks.
-    inbox.send(Item::Answer(id("1.1.1"), Reply::Allow));
+    inbox.send(InboxItem::Answer(id("1.1.1"), UserAnswer::Allow));
     assert_eq!(
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::Completed)
@@ -826,7 +833,7 @@ fn the_budget_ends_the_turn_before_a_model_call_past_it() {
     };
     let (mut agent, store, _) = agent(&d.root, server.port, setup);
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Write d.txt.".into()));
+    inbox.send(InboxItem::Message("Write d.txt.".into()));
     assert_eq!(
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::BudgetExhausted)
@@ -848,7 +855,7 @@ fn a_zero_budget_ends_the_turn_before_any_model_call() {
     };
     let (mut agent, store, _) = agent(&d.root, server.port, setup);
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Anything.".into()));
+    inbox.send(InboxItem::Message("Anything.".into()));
     assert_eq!(
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::BudgetExhausted)
@@ -956,8 +963,8 @@ fn a_call_you_deny_never_runs() {
     );
     let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Write e.txt.".into()));
-    inbox.send(Item::Answer(id("1.1.1"), Reply::Deny));
+    inbox.send(InboxItem::Message("Write e.txt.".into()));
+    inbox.send(InboxItem::Answer(id("1.1.1"), UserAnswer::Deny));
     assert_eq!(
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::Completed)
@@ -980,11 +987,14 @@ fn an_edited_call_runs_with_your_args_and_their_claims() {
     );
     let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Write f.txt.".into()));
+    inbox.send(InboxItem::Message("Write f.txt.".into()));
     let args = json!({"op": "write_file", "path": edited.to_str().unwrap(), "content": "yours"});
-    inbox.send(Item::Answer(id("1.1.1"), Reply::Edit(args.to_string())));
+    inbox.send(InboxItem::Answer(
+        id("1.1.1"),
+        UserAnswer::Edit(args.to_string()),
+    ));
     // The edit is decided again, and asks again.
-    inbox.send(Item::Answer(id("1.1.1"), Reply::Allow));
+    inbox.send(InboxItem::Answer(id("1.1.1"), UserAnswer::Allow));
     assert_eq!(
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::Completed)
@@ -1018,8 +1028,11 @@ fn an_edit_of_the_model_call_is_a_deny() {
     };
     let (mut agent, store, _) = agent(&d.root, server.port, setup);
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Anything.".into()));
-    inbox.send(Item::Answer(id("1.1.model"), Reply::Edit("{}".into())));
+    inbox.send(InboxItem::Message("Anything.".into()));
+    inbox.send(InboxItem::Answer(
+        id("1.1.model"),
+        UserAnswer::Edit("{}".into()),
+    ));
     assert_eq!(
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::Failed)
@@ -1048,8 +1061,8 @@ fn a_command_runs_once() {
     );
     let (mut agent, _, _) = agent(&d.root, server.port, Setup::default());
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Append x.".into()));
-    inbox.send(Item::Answer(id("1.1.1"), Reply::Allow));
+    inbox.send(InboxItem::Message("Append x.".into()));
+    inbox.send(InboxItem::Answer(id("1.1.1"), UserAnswer::Allow));
     assert_eq!(
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::Completed)
@@ -1068,7 +1081,7 @@ fn a_tool_that_is_not_loaded_is_denied_without_asking() {
     );
     let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Use nope.".into()));
+    inbox.send(InboxItem::Message("Use nope.".into()));
     assert_eq!(
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::Completed)
@@ -1101,10 +1114,10 @@ fn a_stop_ends_the_turn_at_the_next_step_boundary() {
     // the next model call.
     let server = serve(
         vec![reply("", &[("nope", json!({}))])],
-        Box::new(move |_, _| sender.send(Item::Stop)),
+        Box::new(move |_, _| sender.send(InboxItem::Stop)),
     );
     let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
-    inbox.send(Item::Message("Go.".into()));
+    inbox.send(InboxItem::Message("Go.".into()));
     assert_eq!(
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::StoppedByYou)
@@ -1123,10 +1136,10 @@ fn a_stop_sent_before_the_message_stops_no_turn() {
     let server = serve(vec![reply("done", &[])], Box::new(|_, _| {}));
     let (mut agent, _, _) = agent(&d.root, server.port, Setup::default());
     let inbox = Inbox::default();
-    inbox.send(Item::Stop);
+    inbox.send(InboxItem::Stop);
     assert_eq!(agent.turn(&conv(), &inbox).unwrap(), None);
-    inbox.send(Item::Stop);
-    inbox.send(Item::Message("Go.".into()));
+    inbox.send(InboxItem::Stop);
+    inbox.send(InboxItem::Message("Go.".into()));
     assert_eq!(
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::Completed)
@@ -1135,7 +1148,7 @@ fn a_stop_sent_before_the_message_stops_no_turn() {
 }
 
 /// Sends `item` once the log shows the conversation waiting for you.
-fn send_when_asked(root: &Path, inbox: &Inbox, item: Item) -> JoinHandle<()> {
+fn send_when_asked(root: &Path, inbox: &Inbox, item: InboxItem) -> JoinHandle<()> {
     send_when(root, inbox, item, |e| {
         matches!(
             e.body,
@@ -1148,7 +1161,7 @@ fn send_when_asked(root: &Path, inbox: &Inbox, item: Item) -> JoinHandle<()> {
 fn send_when(
     root: &Path,
     inbox: &Inbox,
-    item: Item,
+    item: InboxItem,
     pred: impl Fn(&Event) -> bool + Send + 'static,
 ) -> JoinHandle<()> {
     let (root, inbox) = (root.to_path_buf(), inbox.clone());
@@ -1176,8 +1189,12 @@ fn an_answer_sent_while_the_ask_waits_is_taken() {
     );
     let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Write h.txt.".into()));
-    let sender = send_when_asked(&d.root, &inbox, Item::Answer(id("1.1.1"), Reply::Allow));
+    inbox.send(InboxItem::Message("Write h.txt.".into()));
+    let sender = send_when_asked(
+        &d.root,
+        &inbox,
+        InboxItem::Answer(id("1.1.1"), UserAnswer::Allow),
+    );
     assert_eq!(
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::Completed)
@@ -1199,8 +1216,8 @@ fn a_stop_during_an_ask_cancels_the_call() {
     let server = serve(vec![write_reply(&path, "x")], Box::new(|_, _| {}));
     let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Write i.txt.".into()));
-    let sender = send_when_asked(&d.root, &inbox, Item::Stop);
+    inbox.send(InboxItem::Message("Write i.txt.".into()));
+    let sender = send_when_asked(&d.root, &inbox, InboxItem::Stop);
     assert_eq!(
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::StoppedByYou)
@@ -1224,7 +1241,7 @@ fn a_model_error_or_a_malformed_reply_fails_the_turn() {
         let server = serve_with(vec![reply], Box::new(|_, _| {}));
         let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
         let inbox = Inbox::default();
-        inbox.send(Item::Message("Anything.".into()));
+        inbox.send(InboxItem::Message("Anything.".into()));
         assert_eq!(
             agent.turn(&conv(), &inbox).unwrap(),
             Some(EndReason::Failed)
@@ -1254,9 +1271,9 @@ fn a_stop_kills_a_running_command() {
     let server = serve(vec![reply("", &[call])], Box::new(|_, _| {}));
     let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Sleep.".into()));
-    inbox.send(Item::Answer(id("1.1.1"), Reply::Allow));
-    let sender = send_when(&d.root, &inbox, Item::Stop, |e| {
+    inbox.send(InboxItem::Message("Sleep.".into()));
+    inbox.send(InboxItem::Answer(id("1.1.1"), UserAnswer::Allow));
+    let sender = send_when(&d.root, &inbox, InboxItem::Stop, |e| {
         is_state(e, &id("1.1.1"), CallState::Enforcing)
     });
     let start = Instant::now();
@@ -1296,7 +1313,7 @@ fn a_plugin_that_fails_before_the_model_call_logs_why_the_turn_failed() {
         let server = serve(vec![], Box::new(|_, _| {}));
         let (mut agent, store, _) = agent(&d.root, server.port, setup);
         let inbox = Inbox::default();
-        inbox.send(Item::Message("Anything.".into()));
+        inbox.send(InboxItem::Message("Anything.".into()));
         assert_eq!(
             agent.turn(&conv(), &inbox).unwrap(),
             Some(EndReason::Failed)
@@ -1328,7 +1345,7 @@ fn a_resumed_turn_counts_the_tokens_the_live_turn_counted() {
     };
     let (mut live, _, _) = agent(&d.root, server.port, setup);
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Go.".into()));
+    inbox.send(InboxItem::Message("Go.".into()));
     assert_eq!(
         live.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::BudgetExhausted)
@@ -1369,9 +1386,9 @@ fn a_steer_that_was_not_logged_goes_back_to_the_inbox() {
     let server = serve(
         vec![reply("", &[("nope", json!({}))])],
         Box::new(move |_, _| {
-            sender.send(Item::Steer("first".into()));
-            sender.send(Item::Steer("second".into()));
-            sender.send(Item::Steer("third".into()));
+            sender.send(InboxItem::Steer("first".into()));
+            sender.send(InboxItem::Steer("second".into()));
+            sender.send(InboxItem::Steer("third".into()));
         }),
     );
     let setup = Setup {
@@ -1379,12 +1396,15 @@ fn a_steer_that_was_not_logged_goes_back_to_the_inbox() {
         ..Setup::default()
     };
     let (mut agent, store, _) = agent(&d.root, server.port, setup);
-    inbox.send(Item::Message("Go.".into()));
+    inbox.send(InboxItem::Message("Go.".into()));
     assert!(matches!(agent.turn(&conv(), &inbox), Err(Error::Log(_))));
     server.bodies.join().unwrap();
     assert_eq!(
         inbox.pending(),
-        [Item::Steer("second".into()), Item::Steer("third".into())]
+        [
+            InboxItem::Steer("second".into()),
+            InboxItem::Steer("third".into())
+        ]
     );
     let steers = events(&*store)
         .iter()

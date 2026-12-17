@@ -3,13 +3,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use log::{
-    BlobStore, Content, Error, EventDraft, JsonlStore, LocalBlobStore, LogStore, Verdict,
+use event_log::{
+    BlobStore, Content, Error, EventDraft, Integrity, JsonlStore, LocalBlobStore, LogStore,
     redactions,
 };
 use tempfile::TempDir;
 use types::{
-    BlobRef, Body, By, ConversationId, Digest, Input, ModelResponse, Redacted, Seq, Tokens,
+    BlobRef, Body, By, ConversationId, Digest, InputBody, ModelResponse, Redacted, Seq, Tokens,
 };
 
 const TS: &str = "2026-12-03T10:15:02.123Z";
@@ -152,7 +152,7 @@ fn a_redacted_conversation_verifies_and_replay_reports_what_is_gone() {
     let question = blobs.put(b"what is in a.py?").unwrap();
     let secret = blobs.put(b"the answer, with a secret").unwrap();
     let lost = blobs.put(b"deleted behind the store's back").unwrap();
-    let input = |message: BlobRef| Body::InputUser(Input { message });
+    let input = |message: BlobRef| Body::InputUser(InputBody { message });
     log.append(&conv(), draft(input(question.clone())), fence)
         .unwrap();
     log.append(
@@ -203,7 +203,7 @@ fn a_redacted_conversation_verifies_and_replay_reports_what_is_gone() {
     );
     assert_eq!(
         log.verify(&conv()).unwrap(),
-        Verdict::Intact {
+        Integrity::Intact {
             head: 5,
             anchored: 5
         }
@@ -271,7 +271,7 @@ fn a_shared_blob_redacted_in_one_conversation_is_redacted_in_all() {
 
     let secret = blobs.put(b"a key, pasted twice").unwrap();
     let input = || {
-        draft(Body::InputUser(Input {
+        draft(Body::InputUser(InputBody {
             message: secret.clone(),
         }))
     };
@@ -296,7 +296,7 @@ fn a_shared_blob_redacted_in_one_conversation_is_redacted_in_all() {
     assert_eq!(log.head(&b).unwrap(), 1);
     assert_eq!(
         log.verify(&b).unwrap(),
-        Verdict::Intact {
+        Integrity::Intact {
             head: 1,
             anchored: 1
         }

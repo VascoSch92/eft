@@ -8,13 +8,13 @@ use types::CallId;
 
 /// Something you send a conversation.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Item {
+pub enum InboxItem {
     /// Waits for the current turn to end, then opens the next.
     Message(String),
     /// Lands at the next step boundary (L5).
     Steer(String),
     /// Taken only by the call it names, while that call is asking (V1).
-    Answer(CallId, Reply),
+    Answer(CallId, UserAnswer),
     /// Kills a running command, and is taken at the next step boundary,
     /// ask, or end of a tool call. One sent before a turn's first message
     /// came too late for the turn before, and is dropped.
@@ -23,7 +23,7 @@ pub enum Item {
 
 /// Your answer to an ask.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Reply {
+pub enum UserAnswer {
     Allow,
     Deny,
     /// Run the call with these arguments instead. It is declared and
@@ -34,29 +34,29 @@ pub enum Reply {
 /// What you sent that the loop has not taken yet. Clones share the queue,
 /// so another thread can send while a turn runs.
 #[derive(Clone, Default)]
-pub struct Inbox(Arc<(Mutex<VecDeque<Item>>, Condvar)>);
+pub struct Inbox(Arc<(Mutex<VecDeque<InboxItem>>, Condvar)>);
 
 impl Inbox {
-    pub fn send(&self, item: Item) {
+    pub fn send(&self, item: InboxItem) {
         lock(&self.0.0).push_back(item);
         self.0.1.notify_all();
     }
 
     /// What is still waiting, in order.
-    pub fn pending(&self) -> Vec<Item> {
+    pub fn pending(&self) -> Vec<InboxItem> {
         lock(&self.0.0).iter().cloned().collect()
     }
 
     /// Takes every item that `pick` matches, in order.
-    pub(crate) fn take(&self, pick: impl Fn(&Item) -> bool) -> Vec<Item> {
+    pub(crate) fn take(&self, pick: impl Fn(&InboxItem) -> bool) -> Vec<InboxItem> {
         let mut q = lock(&self.0.0);
-        let (taken, kept): (Vec<Item>, Vec<Item>) = q.drain(..).partition(|i| pick(i));
+        let (taken, kept): (Vec<InboxItem>, Vec<InboxItem>) = q.drain(..).partition(|i| pick(i));
         *q = kept.into();
         taken
     }
 
     /// Takes every item that `pick` maps to a value, in order.
-    pub(crate) fn take_map<T>(&self, pick: impl Fn(&Item) -> Option<T>) -> Vec<T> {
+    pub(crate) fn take_map<T>(&self, pick: impl Fn(&InboxItem) -> Option<T>) -> Vec<T> {
         let mut taken = Vec::new();
         lock(&self.0.0).retain(|i| match pick(i) {
             Some(t) => {
@@ -71,22 +71,22 @@ impl Inbox {
     /// Drops every stop queued before the first message.
     pub(crate) fn drop_stale_stops(&self) {
         let mut q = lock(&self.0.0);
-        let first = q.iter().position(|i| matches!(i, Item::Message(_)));
+        let first = q.iter().position(|i| matches!(i, InboxItem::Message(_)));
         let first = first.unwrap_or(q.len());
         let mut k = 0;
         q.retain(|i| {
             k += 1;
-            k > first || *i != Item::Stop
+            k > first || *i != InboxItem::Stop
         });
     }
 
     /// Whether a stop is waiting.
     pub(crate) fn stopping(&self) -> bool {
-        lock(&self.0.0).contains(&Item::Stop)
+        lock(&self.0.0).contains(&InboxItem::Stop)
     }
 
     /// Puts `items` back at the front of the queue, in order.
-    pub(crate) fn put_back(&self, items: Vec<Item>) {
+    pub(crate) fn put_back(&self, items: Vec<InboxItem>) {
         let mut q = lock(&self.0.0);
         for item in items.into_iter().rev() {
             q.push_front(item);
@@ -94,7 +94,11 @@ impl Inbox {
     }
 
     /// Takes the first item that `pick` matches, waiting for one until `until`.
-    pub(crate) fn wait(&self, pick: impl Fn(&Item) -> bool, until: Instant) -> Option<Item> {
+    pub(crate) fn wait(
+        &self,
+        pick: impl Fn(&InboxItem) -> bool,
+        until: Instant,
+    ) -> Option<InboxItem> {
         let mut q = lock(&self.0.0);
         loop {
             if let Some(i) = q.iter().position(&pick) {

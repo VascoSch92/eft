@@ -59,8 +59,8 @@ use std::path::PathBuf;
 
 use types::{CallId, Commit, ConversationId};
 
+pub use agent_loop::{Model, UserAnswer};
 pub use conversation::{Chunk, Conversation, Watch};
-pub use eft_loop::{Model, Reply};
 pub use gateway::Pipe;
 pub use harness::{ConversationSpec, Harness, default_source};
 #[cfg(unix)]
@@ -78,8 +78,8 @@ pub enum Error {
     Host(String),
     /// The plugin with this name failed to load.
     Plugin(String, host::LoadError),
-    Log(log::Error),
-    Loop(eft_loop::Error),
+    Log(event_log::Error),
+    Loop(agent_loop::Error),
     Gateway(gateway::GatewayError),
     /// Another writer holds the conversation's lease.
     Leased,
@@ -151,19 +151,19 @@ impl std::error::Error for Error {
     }
 }
 
-impl From<log::Error> for Error {
-    fn from(e: log::Error) -> Self {
+impl From<event_log::Error> for Error {
+    fn from(e: event_log::Error) -> Self {
         match e {
-            log::Error::Leased => Error::Leased,
+            event_log::Error::Leased => Error::Leased,
             e => Error::Log(e),
         }
     }
 }
 
-impl From<eft_loop::Error> for Error {
-    fn from(e: eft_loop::Error) -> Self {
+impl From<agent_loop::Error> for Error {
+    fn from(e: agent_loop::Error) -> Self {
         match e {
-            eft_loop::Error::Log(e) => e.into(),
+            agent_loop::Error::Log(e) => e.into(),
             e => Error::Loop(e),
         }
     }

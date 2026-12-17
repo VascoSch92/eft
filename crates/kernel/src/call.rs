@@ -44,7 +44,7 @@ impl State {
 
 /// Your answer to a call in Asking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Reply {
+pub(crate) enum AnswerKind {
     Allow,
     Deny,
     /// Run it with other arguments: it is declared and decided again (V3).
@@ -59,7 +59,7 @@ pub(crate) enum Ev {
     Decide,
     /// The meet of the votes, and the deadline if it is ask.
     Verdict(Decision, u64),
-    Answer(Reply),
+    Answer(AnswerKind),
     /// The time is now this.
     Tick(u64),
     /// The Granted event is durable.
@@ -81,9 +81,9 @@ pub(crate) fn next(state: State, ev: Ev) -> Option<State> {
         (Deciding, Ev::Verdict(Decision::Deny, _)) => Refused,
         (Deciding, Ev::Verdict(Decision::Ask, deadline_ms)) => Asking { deadline_ms },
         (Deciding, Ev::Verdict(Decision::Allow, _)) => Granted,
-        (Asking { .. }, Ev::Answer(Reply::Allow)) => Granted,
-        (Asking { .. }, Ev::Answer(Reply::Deny)) => Refused,
-        (Asking { .. }, Ev::Answer(Reply::Edit)) => Declared,
+        (Asking { .. }, Ev::Answer(AnswerKind::Allow)) => Granted,
+        (Asking { .. }, Ev::Answer(AnswerKind::Deny)) => Refused,
+        (Asking { .. }, Ev::Answer(AnswerKind::Edit)) => Declared,
         (Asking { deadline_ms }, Ev::Tick(now)) if now >= deadline_ms => Refused,
         (Asking { deadline_ms }, Ev::Tick(_)) => Asking { deadline_ms },
         (Granted, Ev::Durable) => Enforcing,
@@ -124,11 +124,11 @@ pub(crate) mod proofs {
         }
     }
 
-    fn any_reply() -> Reply {
+    fn any_answer() -> AnswerKind {
         match kani::any::<u8>() % 3 {
-            0 => Reply::Allow,
-            1 => Reply::Deny,
-            _ => Reply::Edit,
+            0 => AnswerKind::Allow,
+            1 => AnswerKind::Deny,
+            _ => AnswerKind::Edit,
         }
     }
 
@@ -138,7 +138,7 @@ pub(crate) mod proofs {
             1 => Ev::Schedule,
             2 => Ev::Decide,
             3 => Ev::Verdict(any_decision(), kani::any()),
-            4 => Ev::Answer(any_reply()),
+            4 => Ev::Answer(any_answer()),
             5 => Ev::Tick(kani::any()),
             6 => Ev::Durable,
             7 => Ev::Finished(kani::any()),
@@ -150,7 +150,7 @@ pub(crate) mod proofs {
     #[kani::proof]
     fn only_asking_accepts_an_answer() {
         let s = any_state();
-        if next(s, Ev::Answer(any_reply())).is_some() {
+        if next(s, Ev::Answer(any_answer())).is_some() {
             assert!(matches!(s, State::Asking { .. }));
         }
     }
@@ -186,7 +186,7 @@ pub(crate) mod proofs {
             assert!(matches!(
                 (s, ev),
                 (State::Deciding, Ev::Verdict(Decision::Allow, _))
-                    | (State::Asking { .. }, Ev::Answer(Reply::Allow))
+                    | (State::Asking { .. }, Ev::Answer(AnswerKind::Allow))
             ));
         }
     }

@@ -12,6 +12,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-loop"
+version = "0.1.0"
+dependencies = [
+ "event-log",
+ "gateway",
+ "host",
+ "kernel",
+ "serde_json",
+ "tempfile",
+ "types",
+ "wat",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -387,7 +401,7 @@ dependencies = [
  "gimli",
  "hashbrown 0.17.2",
  "libm",
- "log 0.4.35",
+ "log",
  "postcard",
  "pulley-interpreter",
  "regalloc2",
@@ -448,7 +462,7 @@ checksum = "2b5c35b9f2ca742b49837ff9eaaccbd0889ce98bdfdc94655e09308040bd2378"
 dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.2",
- "log 0.4.35",
+ "log",
  "smallvec",
  "target-lexicon",
 ]
@@ -602,13 +616,13 @@ dependencies = [
 name = "eft"
 version = "0.1.0"
 dependencies = [
+ "agent-loop",
  "clap",
+ "event-log",
  "gateway",
  "host",
  "kernel",
  "libc",
- "log 0.1.0",
- "loop",
  "serde",
  "serde_json",
  "tempfile",
@@ -673,6 +687,19 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "event-log"
+version = "0.1.0"
+dependencies = [
+ "loom",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "types",
 ]
 
 [[package]]
@@ -818,9 +845,9 @@ dependencies = [
 name = "gateway"
 version = "0.1.0"
 dependencies = [
+ "event-log",
  "kernel",
  "libc",
- "log 0.1.0",
  "reqwest",
  "sha2 0.11.3",
  "tempfile",
@@ -834,7 +861,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa83ebf2cebe8c974e052e120d354ccfd167556e0530602579f1ade5c2fae4b9"
 dependencies = [
  "libc",
- "log 0.4.35",
+ "log",
  "windows-link 0.101.0",
 ]
 
@@ -916,9 +943,9 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 name = "host"
 version = "0.1.0"
 dependencies = [
+ "event-log",
  "gateway",
  "kernel",
- "log 0.1.0",
  "serde_json",
  "tempfile",
  "types",
@@ -1187,7 +1214,7 @@ checksum = "6b996fe614c41395cdaedf3cf408a9534851090959d90d54a535f675550b64b1"
 dependencies = [
  "anyhow",
  "ittapi-sys",
- "log 0.4.35",
+ "log",
 ]
 
 [[package]]
@@ -1347,19 +1374,6 @@ dependencies = [
 
 [[package]]
 name = "log"
-version = "0.1.0"
-dependencies = [
- "loom",
- "proptest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "types",
-]
-
-[[package]]
-name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
@@ -1375,20 +1389,6 @@ dependencies = [
  "scoped-tls",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "loop"
-version = "0.1.0"
-dependencies = [
- "gateway",
- "host",
- "kernel",
- "log 0.1.0",
- "serde_json",
- "tempfile",
- "types",
- "wat",
 ]
 
 [[package]]
@@ -1634,7 +1634,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8345a00a393704a3195710f11800eb86a35ddee962cc2051eb20a0bb40da594d"
 dependencies = [
  "cranelift-bitset",
- "log 0.4.35",
+ "log",
  "pulley-macros",
  "wasmtime-internal-core",
 ]
@@ -1846,7 +1846,7 @@ dependencies = [
  "allocator-api2",
  "bumpalo",
  "hashbrown 0.17.2",
- "log 0.4.35",
+ "log",
  "rustc-hash",
  "serde",
  "smallvec",
@@ -1899,7 +1899,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "js-sys",
- "log 0.4.35",
+ "log",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -2472,7 +2472,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3"
 dependencies = [
- "log 0.4.35",
+ "log",
  "once_cell",
  "tracing-core",
 ]
@@ -2728,7 +2728,7 @@ checksum = "556cf3f0ea89f5944d254f94fcda920e3e6f79d892dc8558dfee493e52d775b4"
 dependencies = [
  "anyhow",
  "indexmap",
- "log 0.4.35",
+ "log",
  "petgraph",
  "smallvec",
  "wasm-encoder 0.263.0",
@@ -2821,7 +2821,7 @@ dependencies = [
  "indexmap",
  "ittapi",
  "libc",
- "log 0.4.35",
+ "log",
  "mach2",
  "memfd",
  "object",
@@ -2869,7 +2869,7 @@ dependencies = [
  "gimli",
  "hashbrown 0.17.2",
  "indexmap",
- "log 0.4.35",
+ "log",
  "object",
  "postcard",
  "rustc-demangle",
@@ -2893,7 +2893,7 @@ checksum = "6c24f0dc7319a8b3b771b6586257deb9cba8e17d92412154ecf0062ceb51bfcb"
 dependencies = [
  "base64 0.22.1",
  "directories",
- "log 0.4.35",
+ "log",
  "postcard",
  "rustix",
  "serde",
@@ -2951,7 +2951,7 @@ dependencies = [
  "cranelift-native",
  "gimli",
  "itertools",
- "log 0.4.35",
+ "log",
  "object",
  "pulley-interpreter",
  "smallvec",
@@ -3008,7 +3008,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f4f72e4d5be23320ee4dd70c8020e6ce861a0fb2851e91be91cbc842debddf8"
 dependencies = [
  "cranelift-codegen",
- "log 0.4.35",
+ "log",
  "object",
  "wasmtime-environ",
 ]
@@ -3219,7 +3219,7 @@ dependencies = [
  "anyhow",
  "bitflags",
  "indexmap",
- "log 0.4.35",
+ "log",
  "serde",
  "serde_derive",
  "serde_json",
@@ -3239,7 +3239,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "id-arena",
  "indexmap",
- "log 0.4.35",
+ "log",
  "semver",
  "serde",
  "serde_derive",

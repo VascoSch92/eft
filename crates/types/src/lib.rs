@@ -147,12 +147,18 @@ pub enum Risk {
     Destructive,
 }
 
+/// How a call's output may leave what the model sees, as its tool says. It
+/// is logged for a compactor; nothing acts on it yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Retention {
+    /// Only you can drop it.
     Pinned,
+    /// The model can get it again, as a file it read.
     Refetchable,
+    /// A summary can replace it, as for the output of a command.
     Summarizable,
+    /// Dropped first, as progress messages.
     Ephemeral,
 }
 
@@ -219,7 +225,7 @@ pub struct ConversationStarted {
 
 /// Body of `input.user` and `input.steer`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Input {
+pub struct InputBody {
     pub message: BlobRef,
 }
 
@@ -360,8 +366,8 @@ macro_rules! kinds {
 kinds! {
     "conversation.started" => ConversationStarted(ConversationStarted),
     "conversation.state" => ConversationState(ConversationState),
-    "input.user" => InputUser(Input),
-    "input.steer" => InputSteer(Input),
+    "input.user" => InputUser(InputBody),
+    "input.steer" => InputSteer(InputBody),
     "model.request" => ModelRequest(ModelRequest),
     "model.response" => ModelResponse(ModelResponse),
     "call.proposed" => CallProposed(CallProposed),

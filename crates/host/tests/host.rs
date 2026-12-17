@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use gateway::{Gateway, NoneBackend, Secret, Secrets};
+use event_log::{EventDraft, Fence, JsonlStore, LocalBlobStore, LogStore};
+use gateway::{Gateway, Secret, Secrets, UnconfinedBackend};
 use host::{Crash, CrashKind, Grant, Host, Limits, LoadError, ModelRequest, Tool, ToolOutput};
-use kernel::{Action, Input, Proposal, Turn};
-use log::{EventDraft, Fence, JsonlStore, LocalBlobStore, LogStore};
+use kernel::{Action, Proposal, Turn, TurnInput};
 use types::{
     BlobRef, Body, By, CallId, Claims, ConversationId, ConversationState, Decision, Digest,
     Retention, Risk, Vote,
@@ -261,7 +261,7 @@ fn request() -> ModelRequest {
 /// A grant for one call with `claims`, minted by a real turn, and the turn,
 /// where the call is running.
 fn grant(claims: Claims) -> (Turn, Grant) {
-    let limits = kernel::Limits {
+    let limits = kernel::GateSettings {
         base: Decision::Allow,
         ask_ms: 1_000,
     };
@@ -272,7 +272,7 @@ fn grant(claims: Claims) -> (Turn, Grant) {
         size: 0,
     };
     let mut actions = turn
-        .on(Input::Propose(vec![Proposal {
+        .on(TurnInput::Propose(vec![Proposal {
             call: call.clone(),
             tool: "t".into(),
             args,
@@ -286,9 +286,9 @@ fn grant(claims: Claims) -> (Turn, Grant) {
             let input = match a {
                 Action::Append { .. } => {
                     seq += 1;
-                    Input::Durable(seq)
+                    TurnInput::Durable(seq)
                 }
-                Action::CollectVotes(id) => Input::Voted(id, vec![]),
+                Action::CollectVotes(id) => TurnInput::Voted(id, vec![]),
                 Action::Run(g) => return (turn, g),
                 Action::AskUser(_) => unreachable!("the base allows"),
             };
@@ -309,7 +309,7 @@ impl Secrets for NoSecrets {
 
 /// Invokes `t` with `args`, on a fresh grant for `claims`.
 fn invoke(t: &Tool, args: &str, claims: Claims) -> Result<Result<ToolOutput, String>, Crash> {
-    let gateway = Arc::new(Gateway::new(Box::new(NoneBackend), Box::new(NoSecrets)).unwrap());
+    let gateway = Arc::new(Gateway::new(Box::new(UnconfinedBackend), Box::new(NoSecrets)).unwrap());
     let (turn, g) = grant(claims);
     t.invoke(&conv(), args, &gateway, Arc::new(Mutex::new(turn)), g)
 }
@@ -701,10 +701,10 @@ fn more_memories_or_a_large_table_count_against_one_memory_limit() {
 struct SlowLog(JsonlStore);
 
 impl LogStore for SlowLog {
-    fn acquire(&self, c: &ConversationId) -> log::Result<Fence> {
+    fn acquire(&self, c: &ConversationId) -> event_log::Result<Fence> {
         self.0.acquire(c)
     }
-    fn release(&self, c: &ConversationId, fence: Fence) -> log::Result<()> {
+    fn release(&self, c: &ConversationId, fence: Fence) -> event_log::Result<()> {
         self.0.release(c, fence)
     }
     fn append(
@@ -712,13 +712,18 @@ impl LogStore for SlowLog {
         c: &ConversationId,
         ev: EventDraft,
         fence: Fence,
-    ) -> log::Result<types::Event> {
+    ) -> event_log::Result<types::Event> {
         self.0.append(c, ev, fence)
     }
-    fn read(&self, c: &ConversationId, start: u64, limit: u32) -> log::Result<Vec<types::Event>> {
+    fn read(
+        &self,
+        c: &ConversationId,
+        start: u64,
+        limit: u32,
+    ) -> event_log::Result<Vec<types::Event>> {
         self.0.read(c, start, limit)
     }
-    fn head(&self, c: &ConversationId) -> log::Result<u64> {
+    fn head(&self, c: &ConversationId) -> event_log::Result<u64> {
         thread::sleep(Duration::from_millis(300));
         self.0.head(c)
     }
