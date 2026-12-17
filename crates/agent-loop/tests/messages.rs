@@ -438,6 +438,7 @@ fn start(d: &Dirs, port: u16, s: Setup) -> (AgentLoop, Arc<JsonlStore>) {
             adapter: "model-http".into(),
             name: s.model.into(),
             max_tokens: 256,
+            effort: None,
             key: None,
             url: Some(format!("http://127.0.0.1:{port}/v1/chat/completions")),
         },

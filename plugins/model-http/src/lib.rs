@@ -97,6 +97,9 @@ impl Guest for ModelHttp {
         if !specs.is_empty() {
             body["tools"] = specs.iter().map(tool).collect::<Result<_, _>>()?;
         }
+        if let Some(effort) = req.effort {
+            body["reasoning_effort"] = effort.into();
+        }
         Ok(HttpRequest {
             method: "POST".into(),
             url: URL.into(),
@@ -151,17 +154,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_token_cap_goes_as_max_completion_tokens() {
+    fn the_token_cap_and_the_effort_go_by_the_names_openai_takes() {
         let req = ModelRequest {
             model: "gpt-x".into(),
             messages: "[]".into(),
             tools: "[]".into(),
             max_tokens: 64,
+            effort: Some("low".into()),
         };
         let http = ModelHttp::encode(req).unwrap();
         let body: Value = serde_json::from_slice(&http.body).unwrap();
         assert_eq!(body["max_completion_tokens"], 64);
         assert!(body.get("max_tokens").is_none());
+        assert_eq!(body["reasoning_effort"], "low");
     }
 
     #[test]
@@ -186,6 +191,7 @@ mod tests {
                 messages: messages.to_string(),
                 tools: "[]".into(),
                 max_tokens: 64,
+                effort: None,
             };
             let http = ModelHttp::encode(req).unwrap();
             let body: Value = serde_json::from_slice(&http.body).unwrap();
@@ -237,6 +243,7 @@ mod tests {
                 .to_string(),
                 tools: "[]".into(),
                 max_tokens: 64,
+                effort: None,
             };
             let http = ModelHttp::encode(req).unwrap();
             let body: Value = serde_json::from_slice(&http.body).unwrap();

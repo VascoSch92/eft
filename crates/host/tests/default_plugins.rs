@@ -801,6 +801,7 @@ fn model_http_translates_chat_completions() {
         messages: r#"[{"role":"user","content":"hi"}]"#.into(),
         tools: r#"[{"name":"fs","description":"d","parameters":"{\"type\":\"object\"}"}]"#.into(),
         max_tokens: 64,
+        effort: None,
     };
     let http = a.encode(&req).unwrap().unwrap();
     assert_eq!(http.method, "POST");

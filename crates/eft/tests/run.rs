@@ -187,6 +187,7 @@ fn source(h: &Home, port: u16, ask_ms: u64) {
         "tool-fs",
         "tool-shell",
         "model-http",
+        "model-responses",
     ] {
         let from = format!("{built}/{}.wasm", name.replace('-', "_"));
         fs::copy(&from, source.join(format!("plugins/{name}.wasm")))
@@ -220,6 +221,26 @@ model_calls = 10
     // Only you may enter it, or the secrets in it are not read.
     fs::set_permissions(&eft, fs::Permissions::from_mode(0o700)).unwrap();
     eft::FileSecrets::set(&eft.join("secrets.toml"), "model", "test-key").unwrap();
+}
+
+/// The same, with the adapter for OpenAI's Responses API and an effort.
+fn openai_source(h: &Home, port: u16) {
+    source(h, port, 60_000);
+    let source = h.home.join(".eft/source");
+    let path = source.join("eft.toml");
+    let manifest = fs::read_to_string(&path)
+        .unwrap()
+        .replace("model-http", "model-responses")
+        .replace("chat/completions\"", "responses\"\neffort = \"high\"");
+    fs::write(path, manifest).unwrap();
+    git(&source, &["commit", "-q", "-a", "-m", "openai"]);
+}
+
+/// A reply of the Responses API.
+fn response(status: &str, output: Value) -> String {
+    json!({"id": "resp_1", "status": status, "output": output,
+           "usage": {"input_tokens": 10, "output_tokens": 5}})
+    .to_string()
 }
 
 /// `eft run` with `args`, in the workspace, with its own `HOME`.
@@ -713,6 +734,132 @@ fn a_failed_turn_shows_its_error() {
     assert!(stderr.contains("the turn failed: "), "{stderr}");
     assert!(out.stdout.is_empty());
     assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn openai_gets_its_reasoning_back_and_each_request_continues_the_last() {
+    let h = home();
+    let (a, b) = (h.work.join("a.txt"), h.work.join("b.txt"));
+    fs::write(&a, "from a").unwrap();
+    fs::write(&b, "from b").unwrap();
+    let reasoning = |n: u32| {
+        json!({"id": format!("rs_{n}"), "type": "reasoning", "summary": [],
+               "encrypted_content": format!("sealed {n}")})
+    };
+    let message = |phase: &str, text: &str| {
+        json!({"id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
+               "phase": phase,
+               "content": [{"type": "output_text", "text": text, "annotations": []}]})
+    };
+    let call = |n: u32, id: &str, (tool, args): (&str, Value)| {
+        json!({"id": format!("fc_{n}"), "type": "function_call", "status": "completed",
+               "call_id": id, "name": tool, "arguments": args.to_string()})
+    };
+    // The second call comes after more reasoning, so the order shows.
+    let first = |x: &str, y: &str| {
+        vec![
+            reasoning(1),
+            message("commentary", "Reading both."),
+            call(1, x, read(&a)),
+            reasoning(2),
+            call(2, y, read(&b)),
+        ]
+    };
+    let last = [reasoning(3), message("final_answer", "They differ.")];
+    let (port, _, server) = serve(vec![
+        now(response("completed", json!(first("call_x", "call_y")))),
+        now(response("completed", json!(last))),
+        now(response(
+            "completed",
+            json!([message("final_answer", "Bye.")]),
+        )),
+    ]);
+    openai_source(&h, port);
+
+    let out = piped(eft(&h, &[]), "Compare a.txt and b.txt.\n");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.stdout, b"Reading both.\nThey differ.\n", "{stderr}");
+    let store = h.home.join(".eft/store/conversations");
+    let id = fs::read_dir(store).unwrap().next().unwrap().unwrap();
+    let id = id.file_name().into_string().unwrap();
+    let out = piped(eft(&h, &["--resume", &id]), "Thanks.\n");
+    assert_eq!(out.stdout, b"Bye.\n", "{out:?}");
+
+    let bodies = server.join().unwrap();
+    let bodies: Vec<Value> = bodies
+        .iter()
+        .map(|b| serde_json::from_str(b).unwrap())
+        .collect();
+    assert_eq!(bodies[0]["store"], false);
+    assert_eq!(bodies[0]["reasoning"], json!({"effort": "high"}));
+    assert_eq!(bodies[0]["max_output_tokens"], 256);
+    let tool = &bodies[0]["tools"][0];
+    assert_eq!(tool["type"], "function");
+    assert_eq!(tool["strict"], false);
+    assert_eq!(tool["parameters"]["type"], "object");
+
+    let inputs: Vec<&[Value]> = bodies
+        .iter()
+        .map(|b| &b["input"].as_array().unwrap()[..])
+        .collect();
+    assert_eq!(inputs[0].len(), 2);
+    assert_eq!(inputs[0][0]["role"], "system");
+    assert_eq!(inputs[0][1]["content"], "Compare a.txt and b.txt.");
+    let (before, new) = inputs[1].split_at(2);
+    assert_eq!(before, inputs[0]);
+    // The calls go back with the ids their results answer.
+    assert_eq!(new[..5], first("call_2_1_1", "call_2_1_2"));
+    for (item, id, text) in [
+        (&new[5], "call_2_1_1", "from a"),
+        (&new[6], "call_2_1_2", "from b"),
+    ] {
+        assert_eq!(item["type"], "function_call_output");
+        assert_eq!(item["call_id"], id);
+        assert!(item["output"].as_str().unwrap().contains(text), "{item}");
+    }
+    let (before, new) = inputs[2].split_at(9);
+    assert_eq!(before, inputs[1]);
+    assert_eq!(new[..2], last);
+    assert_eq!(new[2..], [json!({"role": "user", "content": "Thanks."})]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_reply_openai_cut_or_failed_fails_the_turn_and_its_call_does_not_run() {
+    for (status, field, why, shown) in [
+        (
+            "incomplete",
+            "incomplete_details",
+            json!({"reason": "max_output_tokens"}),
+            "was cut at max_tokens",
+        ),
+        (
+            "failed",
+            "error",
+            json!({"code": "server_error", "message": "Try again."}),
+            "Try again.",
+        ),
+    ] {
+        let h = home();
+        let a = h.work.join("a.txt");
+        fs::write(&a, "old").unwrap();
+        let (tool, args) = read(&a);
+        let call = json!({"id": "fc_1", "type": "function_call", "status": "incomplete",
+                          "call_id": "call_x", "name": tool, "arguments": args.to_string()});
+        let mut reply: Value = serde_json::from_str(&response(status, json!([call]))).unwrap();
+        reply[field] = why;
+        let (port, _, server) = serve(vec![now(reply.to_string())]);
+        openai_source(&h, port);
+
+        let out = piped(eft(&h, &[]), "Read a.txt.\n");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains("the turn failed: "), "{stderr}");
+        assert!(stderr.contains(shown), "{stderr}");
+        assert!(out.stdout.is_empty());
+        // One request: the call did not run, or its result would go back.
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
 }
 
 #[test]

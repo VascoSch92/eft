@@ -101,6 +101,10 @@ fn init_makes_a_source_that_loads_and_the_store() {
     );
     assert!(manifest.contains("\ncontext = [] "), "{manifest}");
     assert!(!manifest.contains("url ="), "{manifest}");
+    assert!(
+        manifest.contains("\nadapter = \"model-responses\" "),
+        "{manifest}"
+    );
     assert!(!manifest.contains("store ="), "{manifest}");
     // The token budget lets a turn make all its requests with a full context.
     let t: toml::Table = manifest.parse().unwrap();
@@ -246,6 +250,10 @@ fn a_local_url_writes_no_key() {
     assert!(manifest.contains(r#"name = "llama3.2""#), "{manifest}");
     assert!(manifest.contains(&format!("url = \"{url}\"")), "{manifest}");
     assert!(!manifest.contains("key ="), "{manifest}");
+    assert!(
+        manifest.contains("\nadapter = \"model-http\" "),
+        "{manifest}"
+    );
 }
 
 #[test]
@@ -274,6 +282,17 @@ fn a_url_neither_https_nor_local_is_a_usage_error() {
         stderr(&out).contains("use https, or http to this machine"),
         "{out:?}"
     );
+    assert!(!home.join(".eft").exists());
+}
+
+#[test]
+fn a_url_needs_a_model() {
+    let (_tmp, home) = home();
+    let out = eft(&home, &["init", "--url", "https://example.com/v1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("--model <NAME>"), "{out:?}");
     assert!(!home.join(".eft").exists());
 }
 

@@ -1,0 +1,2 @@
+# wit-bindgen makes one argument of each field of a record: `encode` has 10.
+too-many-arguments-threshold = 10
