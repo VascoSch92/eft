@@ -28,9 +28,11 @@ use std::collections::HashMap;
 use harness::api::log_read::{self, Event};
 use serde_json::{Value, json};
 
-const SYSTEM: &str = "You are eft, a coding agent working in the user's workspace. \
-Use the tools to read and change files and to run commands. \
-Each call says what it will touch, and some calls wait for the user's approval.";
+/// Short on purpose: each tool's description goes with every request.
+const SYSTEM: &str = "You are eft, a coding agent. \
+Help the user with the code in their workspace. \
+Read files with the file tool, not the shell. \
+Be concise.";
 
 /// Events read at a time.
 const PAGE: u64 = 256;
