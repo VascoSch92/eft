@@ -158,7 +158,8 @@ struct Home {
     work: PathBuf,
 }
 
-/// Every conversation a test leaves must pass `eft log verify`.
+/// Every conversation a test leaves must pass `eft log verify`, with the
+/// head file at its last event.
 impl Drop for Home {
     fn drop(&mut self) {
         if thread::panicking() {
@@ -167,14 +168,23 @@ impl Drop for Home {
         let store = self.home.join(".eft/store/conversations");
         for conversation in fs::read_dir(store).into_iter().flatten() {
             let id = conversation.unwrap().file_name();
-            let out = Command::new(env!("CARGO_BIN_EXE_eft"))
-                .args(["log", "verify"])
-                .arg(&id)
-                .env("HOME", &self.home)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{id:?}: {out:?}");
+            let out = self.log(&["verify", id.to_str().unwrap()]);
+            assert!(out.ends_with("the head file matches\n"), "{id:?}: {out}");
         }
+    }
+}
+
+impl Home {
+    /// What `eft log` prints with `args`.
+    fn log(&self, args: &[&str]) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_eft"))
+            .arg("log")
+            .args(args)
+            .env("HOME", &self.home)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
     }
 }
 
@@ -707,7 +717,9 @@ fn a_command_you_deny_never_runs() {
     let (code, screen) = s.end();
     assert_eq!(code, 0, "{screen}");
     assert!(!h.work.join("never.txt").exists());
-    assert_eq!(server.join().unwrap().len(), 2);
+    let bodies = server.join().unwrap();
+    let refused = "[The user refused this call. It did not run.]";
+    assert!(bodies[1].contains(refused), "{}", bodies[1]);
 }
 
 #[test]
@@ -986,7 +998,12 @@ fn a_turn_goes_on_after_a_crash() {
     assert_eq!(out.stdout, b"Only a.txt is there.\nHello again.\n");
     assert!(a.exists() && !b.exists());
 
-    // The turn went on with what was done, and the open call cancelled.
+    // The open call was cancelled, and the turn went on with what was done.
+    let states = h.log(&["show", &id, "--kind", "call.state"]);
+    let cancelled = states
+        .lines()
+        .filter(|l| l.contains("the loop stopped before the call ended"));
+    assert_eq!(cancelled.count(), 1, "{states}");
     let bodies = server.join().unwrap();
     assert!(
         bodies[2].contains("Write a.txt and b.txt."),
