@@ -207,4 +207,39 @@ mod tests {
             ""
         );
     }
+
+    #[test]
+    fn every_field_that_holds_reasoning_goes_back_as_it_came() {
+        for (field, value) in [
+            ("reasoning_content", json!("r")),
+            ("reasoning", json!("r")),
+            (
+                "reasoning_details",
+                json!([{"type": "reasoning.text", "text": "r", "signature": "s"}]),
+            ),
+        ] {
+            let mut message = json!({"role": "assistant", "content": "hi"});
+            message[field] = value;
+            let resp = HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: json!({"choices": [{"message": message}]})
+                    .to_string()
+                    .into_bytes(),
+            };
+            let echo = ModelHttp::decode(resp).unwrap().echo;
+            let value: Value = serde_json::from_str(&echo).unwrap();
+            let req = ModelRequest {
+                model: "m".into(),
+                messages: json!([{"role": "assistant", "content": "hi",
+                    "echo": {"model": "m", "value": value}}])
+                .to_string(),
+                tools: "[]".into(),
+                max_tokens: 64,
+            };
+            let http = ModelHttp::encode(req).unwrap();
+            let body: Value = serde_json::from_slice(&http.body).unwrap();
+            assert_eq!(body["messages"][0], message);
+        }
+    }
 }

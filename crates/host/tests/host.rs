@@ -3,6 +3,8 @@
 //! memory is a crash, which is a failed vote for a Policy (I2, I3, A2, W1).
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -553,8 +555,9 @@ fn a_plugin_over_its_memory_limit_crashes_and_the_host_goes_on() {
 }
 
 /// A tool that writes "hi" to the path in its arguments, through the
-/// gateway, and fails with "refused" if the gateway refuses.
-fn writing_tool() -> Vec<u8> {
+/// gateway, and fails with "refused" if the gateway refuses. `before` runs
+/// at the start of `declare`.
+fn writing_tool(before: &str) -> Vec<u8> {
     let body = r#"(import "harness:api/types@0.1.0" "[resource-drop]grant" (func $drop (param i32)))
         (import "harness:api/gateway@0.1.0" "write-file"
           (func $write (param i32 i32 i32 i32 i32 i32 i64 i32)))
@@ -567,7 +570,7 @@ fn writing_tool() -> Vec<u8> {
         (data (i32.const 352) "refused")
         (data (i32.const 400) "hi")
         (func (export "spec") (result i32) (i32.const 128))
-        (func (export "declare") (param i32 i32) (result i32) (i32.const 160))
+        (func (export "declare") (param i32 i32) (result i32) BEFORE (i32.const 160))
         (func (export "invoke") (param i32 i32 i32) (result i32)
           (call $write (local.get 2) (local.get 0) (local.get 1)
             (i32.const 400) (i32.const 2) (i32.const 0) (i64.const 0) (i32.const 512))
@@ -575,13 +578,13 @@ fn writing_tool() -> Vec<u8> {
           (if (result i32) (i32.load8_u (i32.const 512))
             (then (i32.const 224))
             (else (i32.const 192))))"#;
-    component("tool", body)
+    component("tool", &body.replace("BEFORE", before))
 }
 
 #[test]
 fn a_tool_writes_through_the_gateway_within_its_claims() {
     let (_d, _s, host) = fuel_bound();
-    let t = host.tool(&writing_tool()).unwrap();
+    let t = host.tool(&writing_tool("")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let dir = fs::canonicalize(dir.path()).unwrap();
     let (a, b) = (dir.join("a"), dir.join("b"));
@@ -598,6 +601,89 @@ fn a_tool_writes_through_the_gateway_within_its_claims() {
 
     assert_eq!(invoke(&t, b, claims), Ok(Err("refused".into())));
     assert!(!fs::exists(b).unwrap());
+}
+
+#[test]
+fn a_tool_that_makes_up_a_grant_outside_invoke_crashes_and_writes_nothing() {
+    let (_d, _s, host) = fuel_bound();
+    let dir = tempfile::tempdir().unwrap();
+    let a = fs::canonicalize(dir.path()).unwrap().join("a");
+    // `declare` gets no grant, so it can only guess a handle.
+    for handle in [0, 1, 2] {
+        let write = format!(
+            "(call $write (i32.const {handle}) (local.get 0) (local.get 1)
+              (i32.const 400) (i32.const 2) (i32.const 0) (i64.const 0) (i32.const 512))"
+        );
+        let t = host.tool(&writing_tool(&write)).unwrap();
+        let crash = t.declare(&conv(), a.to_str().unwrap()).unwrap_err();
+        assert!(crash.msg.contains("unknown handle index"), "{crash:?}");
+        assert!(!a.exists());
+    }
+}
+
+/// A tool that posts "hi" to the URL in its arguments, through the gateway,
+/// and returns the response's body, or fails with "refused".
+fn fetching_tool() -> Vec<u8> {
+    let body = r#"(import "harness:api/types@0.1.0" "[resource-drop]grant" (func $drop (param i32)))
+        (import "harness:api/gateway@0.1.0" "fetch"
+          (func $fetch (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (data (i32.const 128) "\00\01\00\00\01\00\00\00\01\01\00\00\01\00\00\00\02\01\00\00\02\00\00\00")
+        (data (i32.const 256) "td{}")
+        (data (i32.const 160) "\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\02")
+        (data (i32.const 224) "\01\00\00\00\60\01\00\00\07\00\00\00")
+        (data (i32.const 352) "refused")
+        (data (i32.const 400) "POSThix-testyes")
+        (data (i32.const 432) "\96\01\00\00\06\00\00\00\9c\01\00\00\03\00\00\00")
+        (func (export "spec") (result i32) (i32.const 128))
+        (func (export "declare") (param i32 i32) (result i32) (i32.const 160))
+        (func (export "invoke") (param i32 i32 i32) (result i32)
+          (call $fetch (local.get 2)
+            (i32.const 400) (i32.const 4) (local.get 0) (local.get 1)
+            (i32.const 432) (i32.const 1) (i32.const 404) (i32.const 2)
+            (i32.const 512))
+          (call $drop (local.get 2))
+          (if (i32.load8_u (i32.const 512)) (then (return (i32.const 224))))
+          (i32.store (i32.const 196) (i32.load (i32.const 532)))
+          (i32.store (i32.const 200) (i32.load (i32.const 536)))
+          (i32.const 192))"#;
+    component("tool", body)
+}
+
+#[test]
+fn a_tool_fetches_through_the_gateway_within_its_claims() {
+    let (_d, _s, host) = fuel_bound();
+    let t = host.tool(&fetching_tool()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/a", listener.local_addr().unwrap());
+    let claims = |host: &str| Claims {
+        reads: vec![format!("host:{host}")],
+        writes: vec!["workspace:*".into()],
+        risk: Risk::Destructive,
+    };
+
+    let refused = invoke(&t, &url, claims("example.com"));
+    assert_eq!(refused, Ok(Err("refused".into())));
+
+    // Had the refused call connected, this would serve it and the next
+    // call would fail.
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\nhi") {
+            stream.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\npong")
+            .unwrap();
+        String::from_utf8(request).unwrap()
+    });
+    let out = invoke(&t, &url, claims("127.0.0.1")).unwrap().unwrap();
+    assert_eq!(out.content, "pong");
+    let request = server.join().unwrap();
+    assert!(request.starts_with("POST /a HTTP/1.1\r\n"), "{request}");
+    assert!(request.contains("\r\nx-test: yes\r\n"), "{request}");
 }
 
 #[test]
