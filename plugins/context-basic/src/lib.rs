@@ -28,18 +28,11 @@ use std::collections::HashMap;
 use harness::api::log_read::{self, Event};
 use serde_json::{Value, json};
 
-/// The rules are those of Pi's system prompt that fit eft's tools
-/// (github.com/earendil-works/pi at 1a6ac0b, MIT).
-const SYSTEM: &str = "\
-You are eft, a coding agent. You help the user inspect files, run commands and change code in \
-their workspace. Each call says what it will touch, and some calls wait for the user's approval.
-
-Rules:
-- Read files with the file tool, not with cat or sed in the shell.
-- Use the shell to list and search files, with ls, rg or find.
-- Make targeted edits. Write a whole file only when it is new or needs a complete rewrite.
-- Be concise in your answers.
-- Show file paths clearly when you work with files.";
+/// Short on purpose: each tool's description goes with every request.
+const SYSTEM: &str = "You are eft, a coding agent. \
+Help the user with the code in their workspace. \
+Read files with the file tool, not the shell. \
+Be concise.";
 
 /// Events read at a time.
 const PAGE: u64 = 256;
