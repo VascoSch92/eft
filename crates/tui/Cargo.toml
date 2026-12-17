@@ -1,0 +1,13 @@
+[package]
+name = "tui"
+description = "The terminal UI of eft run: an input box under the conversation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+unicode-width = "0.2.3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
