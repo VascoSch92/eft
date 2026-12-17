@@ -4,8 +4,8 @@
 //! The harness around the decide path is modelled as in the Lean file: a
 //! request is a number below `REQUESTS`, and a kernel policy or a plugin's
 //! vote is a table with one vote per request. Which kinds can request effects
-//! (P5) is enforced by the WIT worlds at link time; here it is the
-//! `imports_gateway` filter of the model.
+//! (A5) is enforced by the WIT worlds at link time; here it is the
+//! `imports_gateway` filter of the model. The Lean file calls A1–A6 P1–P6.
 
 use kernel::{admits, counts_as, decide, meet};
 use proptest::prelude::*;
@@ -74,7 +74,7 @@ fn requests(ps: &[Plugin]) -> Vec<Req> {
         .collect()
 }
 
-/// The effects that run: each request is decided on exactly as it runs (P4).
+/// The effects that run: each request is decided on exactly as it runs (A4).
 fn executed(k: &Kernel, ps: &[Plugin], human: &[bool]) -> Vec<Req> {
     requests(ps)
         .into_iter()
@@ -158,7 +158,7 @@ proptest! {
     ///
     /// Documents the Lean theorem, not kernel code: it holds by how the
     /// model's `requests` filters on `imports_gateway`. The WIT worlds
-    /// enforce it in the harness (P5).
+    /// enforce it in the harness (A5).
     #[test]
     fn only_effectors_act(k in kernel(), ps in plugins(), human in human()) {
         for e in executed(&k, &ps, &human) {
@@ -198,7 +198,7 @@ proptest! {
     }
 }
 
-/// P1: without the base decision, the meet over no votes is allow, so an
+/// A1: without the base decision, the meet over no votes is allow, so an
 /// effect the kernel denies runs.
 #[test]
 fn no_base_decision_widens() {
@@ -223,7 +223,7 @@ fn no_base_decision_widens() {
     assert!(!admits(kernel_verdict(&k, 0), human[0]));
 }
 
-/// P2: a kernel policy that means deny but crashes. Fail-closed refuses the
+/// A2: a kernel policy that means deny but crashes. Fail-closed refuses the
 /// effect; fail-open, as when erroring policies are skipped, runs it.
 #[test]
 fn fail_open_breaks_kernel_policy() {
@@ -242,7 +242,7 @@ fn fail_open_breaks_kernel_policy() {
     assert!(!admits(decide(Decision::Allow, &[Vote::Failed]), false));
 }
 
-/// P4: a hook that rewrites the request after the verdict runs an effect the
+/// A4: a hook that rewrites the request after the verdict runs an effect the
 /// kernel denies.
 ///
 /// Documents the Lean counterexample, not kernel code: the rewrite is the

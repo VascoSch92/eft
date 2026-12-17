@@ -24,7 +24,7 @@ use crate::{Error, EventDraft, Fence, LogStore, Result, line_digest};
 const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// `~/.eft/store`, or `None` if `HOME` is not set.
-pub fn default_root() -> Option<PathBuf> {
+pub fn default_store() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".eft").join("store"))
 }
 
@@ -70,7 +70,7 @@ struct Writer {
 
 /// The result of [`JsonlStore::verify`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Verdict {
+pub enum Integrity {
     /// Every line chains to the one before it, and the head file matches
     /// the line it names. `head` is the last seq, `anchored` the one the
     /// head file names (0 if there is none). Lines after `anchored` chain
@@ -202,11 +202,11 @@ impl JsonlStore {
     ///
     /// Returns the first seq where the log breaks. An incomplete last line
     /// is ignored: it was never acknowledged.
-    pub fn verify(&self, conversation: &ConversationId) -> Result<Verdict> {
+    pub fn verify(&self, conversation: &ConversationId) -> Result<Integrity> {
         let dir = self.conversation_dir(conversation)?;
         let head = read_head(&dir);
         let segments = segments(&dir.join("log"))?;
-        let broken = |seq, problem| Ok(Verdict::Broken(Break { seq, problem }));
+        let broken = |seq, problem| Ok(Integrity::Broken(Break { seq, problem }));
 
         let mut expected: Seq = 1;
         let mut prev: Option<Digest> = None;
@@ -263,13 +263,13 @@ impl JsonlStore {
         }
         let last = expected - 1;
         match head {
-            None if last == 0 => Ok(Verdict::Intact {
+            None if last == 0 => Ok(Integrity::Intact {
                 head: 0,
                 anchored: 0,
             }),
             None => broken(last, Problem::NoHead),
             Some(h) if h.seq > last => broken(last + 1, Problem::Missing),
-            Some(h) => Ok(Verdict::Intact {
+            Some(h) => Ok(Integrity::Intact {
                 head: last,
                 anchored: h.seq,
             }),
@@ -889,7 +889,7 @@ mod tests {
         assert_eq!(store.append(&conv, ev(2), fence).unwrap().seq, 3);
         assert_eq!(
             store.verify(&conv).unwrap(),
-            Verdict::Intact {
+            Integrity::Intact {
                 head: 3,
                 anchored: 3
             }

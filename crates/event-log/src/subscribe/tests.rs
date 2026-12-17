@@ -4,7 +4,7 @@ use std::task::{Context, Poll, Waker};
 
 use types::{Body, By, ConversationId, ConversationState, ENVELOPE_VERSION, Event, Seq};
 
-use super::{Item, Log, Mutex, Subscription, lock};
+use super::{Log, Mutex, Subscription, SubscriptionItem, lock};
 use crate::{Error, EventDraft, Fence, LogStore, Result};
 
 /// A log in memory. The lease is always `Fence(1)`; any other fence is stale.
@@ -101,7 +101,7 @@ fn log_with(stored: u32, buffer: usize) -> (Log, StoreArc<MemStore>) {
     (log, store)
 }
 
-fn poll(sub: &mut Subscription) -> Poll<Option<Result<Item>>> {
+fn poll(sub: &mut Subscription) -> Poll<Option<Result<SubscriptionItem>>> {
     sub.poll_next(&mut Context::from_waker(Waker::noop()))
 }
 
@@ -158,12 +158,12 @@ mod props {
         let head = store.head(&conv()).unwrap();
         for _ in 0..times {
             match poll(&mut r.sub) {
-                Poll::Ready(Some(Ok(Item::Event(e)))) => {
+                Poll::Ready(Some(Ok(SubscriptionItem::Event(e)))) => {
                     assert_eq!(e.seq, r.next, "gap or duplicate");
                     assert_eq!(e, store.read(&conv(), e.seq, 1).unwrap()[0]);
                     r.next += 1;
                 }
-                Poll::Ready(Some(Ok(Item::Lagged { resume_from }))) => {
+                Poll::Ready(Some(Ok(SubscriptionItem::Lagged { resume_from }))) => {
                     assert_eq!(resume_from, r.next);
                 }
                 Poll::Ready(Some(Err(e))) => panic!("subscription failed: {e}"),
@@ -253,7 +253,7 @@ mod props {
             log.append(&conv(), draft(step), Fence(1)).unwrap();
         }
         match poll(&mut ahead) {
-            Poll::Ready(Some(Ok(Item::Event(e)))) => assert_eq!(e.seq, 5),
+            Poll::Ready(Some(Ok(SubscriptionItem::Event(e)))) => assert_eq!(e.seq, 5),
             other => panic!("expected event 5, got {other:?}"),
         }
     }
@@ -290,7 +290,7 @@ mod props {
         };
         assert!(matches!(
             poll(&mut r.sub),
-            Poll::Ready(Some(Ok(Item::Lagged { resume_from: 1 })))
+            Poll::Ready(Some(Ok(SubscriptionItem::Lagged { resume_from: 1 })))
         ));
         drive(&mut r, &store, usize::MAX, true);
         assert_eq!(r.next, 1001);
@@ -310,8 +310,8 @@ mod models {
         let mut seqs = Vec::new();
         while seqs.len() < n {
             match block_on(sub.next()) {
-                Some(Ok(Item::Event(e))) => seqs.push(e.seq),
-                Some(Ok(Item::Lagged { resume_from })) => {
+                Some(Ok(SubscriptionItem::Event(e))) => seqs.push(e.seq),
+                Some(Ok(SubscriptionItem::Lagged { resume_from })) => {
                     assert_eq!(resume_from, sub.resume_from());
                 }
                 other => panic!("unexpected {other:?}"),
@@ -363,7 +363,7 @@ mod models {
                 thread::spawn(move || {
                     let mut sub = log.subscribe(&conv(), 1).unwrap();
                     let seen = match poll(&mut sub) {
-                        Poll::Ready(Some(Ok(Item::Event(e)))) => vec![e.seq],
+                        Poll::Ready(Some(Ok(SubscriptionItem::Event(e)))) => vec![e.seq],
                         _ => Vec::new(),
                     };
                     (sub, seen)
@@ -394,7 +394,7 @@ mod models {
             let mut sub = log.subscribe(&conv(), 1).unwrap();
             let mut bodies = Vec::new();
             while bodies.len() < 2 {
-                if let Some(Ok(Item::Event(e))) = block_on(sub.next()) {
+                if let Some(Ok(SubscriptionItem::Event(e))) = block_on(sub.next()) {
                     bodies.push((e.seq, e.body));
                 }
             }

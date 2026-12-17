@@ -1,20 +1,16 @@
 [package]
-name = "loop"
+name = "agent-loop"
 description = "The phases, the built-in driver, and runtime checks."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false
 
-[lib]
-# `loop` is a Rust keyword, so the library takes the design's name.
-name = "eft_loop"
-
 [dependencies]
+event-log = { path = "../event-log" }
 gateway = { path = "../gateway" }
 host = { path = "../host" }
 kernel = { path = "../kernel" }
-log = { path = "../log" }
 serde_json = "1.0.157"
 types = { path = "../types" }
 

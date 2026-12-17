@@ -21,9 +21,9 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-use eft::{Chunk, ConversationSpec, Error, Harness, Pipe, Reply};
+use eft::{Chunk, ConversationSpec, Error, Harness, Pipe, UserAnswer};
+use event_log::{Subscription, SubscriptionItem};
 use gateway::{Secret, Secrets};
-use log::{Item, Subscription};
 use serde_json::{Value, json};
 use types::{Body, CallId, CallState, Commit, ConversationId, ConversationState, EndReason, Event};
 
@@ -237,7 +237,7 @@ fn until_ended(sub: &mut Subscription, mut on_ask: impl FnMut(&Event)) -> Vec<Ev
     let mut events = Vec::new();
     loop {
         match block_on(sub.next()) {
-            Some(Ok(Item::Event(e))) => {
+            Some(Ok(SubscriptionItem::Event(e))) => {
                 if is_ask(&e) {
                     on_ask(&e);
                 }
@@ -247,7 +247,7 @@ fn until_ended(sub: &mut Subscription, mut on_ask: impl FnMut(&Event)) -> Vec<Ev
                     return events;
                 }
             }
-            Some(Ok(Item::Lagged { .. })) => {}
+            Some(Ok(SubscriptionItem::Lagged { .. })) => {}
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -257,8 +257,8 @@ fn until_ended(sub: &mut Subscription, mut on_ask: impl FnMut(&Event)) -> Vec<Ev
 fn until_ask(sub: &mut Subscription) -> CallId {
     loop {
         match block_on(sub.next()) {
-            Some(Ok(Item::Event(e))) if is_ask(&e) => return e.call.unwrap(),
-            Some(Ok(Item::Event(e))) => assert!(!matches!(e.body, Body::TurnEnded(_))),
+            Some(Ok(SubscriptionItem::Event(e))) if is_ask(&e) => return e.call.unwrap(),
+            Some(Ok(SubscriptionItem::Event(e))) => assert!(!matches!(e.body, Body::TurnEnded(_))),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -317,7 +317,7 @@ fn a_conversation_runs_through_the_api_with_an_answered_and_an_expired_ask() {
         let call = e.call.clone().unwrap();
         // The first ask is answered; the second waits until it expires.
         if asked.is_empty() {
-            c.answer(&call, Reply::Allow).unwrap();
+            c.answer(&call, UserAnswer::Allow).unwrap();
         }
         asked.push(call);
     });
@@ -347,7 +347,7 @@ fn a_conversation_runs_through_the_api_with_an_answered_and_an_expired_ask() {
     // Only a call that is asking takes an answer (V1).
     for call in &asked {
         assert!(matches!(
-            c.answer(call, Reply::Allow),
+            c.answer(call, UserAnswer::Allow),
             Err(Error::NotAsking(_))
         ));
     }
@@ -380,12 +380,12 @@ fn a_resumed_conversation_is_watched_without_the_lease_and_sending_takes_it() {
     assert!(matches!(watcher.send("me too"), Err(Error::Leased)));
     assert!(matches!(watcher.steer("this way"), Err(Error::Leased)));
     assert!(matches!(
-        watcher.answer(&call, Reply::Allow),
+        watcher.answer(&call, UserAnswer::Allow),
         Err(Error::Leased)
     ));
 
     // The watcher sees the turn go on and end.
-    running.answer(&call, Reply::Allow).unwrap();
+    running.answer(&call, UserAnswer::Allow).unwrap();
     watch_until(&mut watch, &ended_with(EndReason::Completed));
     let events = until_ended(&mut sub, |e| panic!("asked {e:?}"));
     assert_eq!(ended(&events), [EndReason::Completed]);
@@ -449,7 +449,7 @@ fn a_read_inside_the_workspace_does_not_ask() {
     let mut asked = Vec::new();
     let events = until_ended(&mut sub, |e| {
         let call = e.call.clone().unwrap();
-        c.answer(&call, Reply::Deny).unwrap();
+        c.answer(&call, UserAnswer::Deny).unwrap();
         asked.push(call);
     });
     // Only `.env` asked, and the answer was no.
@@ -508,7 +508,7 @@ fn stream_carries_a_commands_output_as_it_runs() {
     c.send("Print.").unwrap();
     let call = until_ask(&mut sub);
     let stream = c.stream(&call);
-    c.answer(&call, Reply::Allow).unwrap();
+    c.answer(&call, UserAnswer::Allow).unwrap();
     // The stream ends with the turn.
     let chunks: Vec<Chunk> = stream.iter().collect();
     let joined = |pipe| -> Vec<u8> {
@@ -614,7 +614,8 @@ fn a_secret_set_with_the_cli_is_used_and_never_shown() {
     let mut sub = c.subscribe(1).unwrap();
     c.send("Echo the token, twice.").unwrap();
     let events = until_ended(&mut sub, |e| {
-        c.answer(&e.call.clone().unwrap(), Reply::Allow).unwrap();
+        c.answer(&e.call.clone().unwrap(), UserAnswer::Allow)
+            .unwrap();
     });
     assert_eq!(ended(&events), [EndReason::Completed]);
     assert_eq!(server.join().unwrap(), 3);
@@ -622,16 +623,16 @@ fn a_secret_set_with_the_cli_is_used_and_never_shown() {
     let store = d.work.parent().unwrap().join("store");
     let root = store.to_str().unwrap();
     let id = c.id().0.as_str();
-    let log = eft(&["--root", root, "log", "show", id, "--inline-blobs"], "");
+    let log = eft(&["log", "show", id, "--store", root, "--inline-blobs"], "");
     assert!(log.contains("one=***") && log.contains("two=none"), "{log}");
     shown.push(log);
     shown.push(eft(
         &[
-            "--root",
-            root,
             "log",
             "show",
             id,
+            "--store",
+            root,
             "--inline-blobs",
             "--json",
         ],

@@ -32,12 +32,12 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use event_log::{BlobStore, EventDraft, Fence, LogStore};
 use gateway::{Gateway, HttpRequest, Live, ModelKey};
 use host::{Messages, ModelAdapter, ModelRequest, Policy, Projection, Tool};
 use kernel::{
-    Action, Answer, Budget, Grant, Input, Next, Proposal, State, ToolOutput, Turn, Vetoes,
+    Action, Answer, Budget, Grant, Next, Proposal, State, ToolOutput, Turn, TurnInput, Vetoes,
 };
-use log::{BlobStore, EventDraft, Fence, LogStore};
 use serde_json::{Value, json};
 use types::{
     Body, By, CallId, CallState, CallStateChange, Claims, Commit, ConversationId,
@@ -49,20 +49,20 @@ use check::Checks;
 pub use check::Violation;
 pub use error::Error;
 use inbox::lock;
-pub use inbox::{Inbox, Item, Reply};
+pub use inbox::{Inbox, InboxItem, UserAnswer};
 
 /// The tool name a model call is logged under.
 pub const MODEL_TOOL: &str = "model";
 
 /// A loaded plugin, with the name and artifact hash its events carry.
 #[derive(Clone)]
-pub struct Named<T> {
+pub struct LoadedPlugin<T> {
     pub name: String,
     pub artifact: Digest,
     pub plugin: T,
 }
 
-impl<T> Named<T> {
+impl<T> LoadedPlugin<T> {
     fn by(&self) -> By {
         By::Plugin {
             plugin: self.name.clone(),
@@ -77,12 +77,12 @@ impl<T> Named<T> {
 #[derive(Clone)]
 pub struct Plugins {
     /// Builds the messages of each request.
-    pub messages: Named<Messages>,
+    pub messages: LoadedPlugin<Messages>,
     /// Each adds its view to the system message.
-    pub context: Vec<Named<Projection>>,
-    pub models: HashMap<String, Named<ModelAdapter>>,
-    pub tools: Vec<Named<Tool>>,
-    pub policies: Vec<Named<Policy>>,
+    pub context: Vec<LoadedPlugin<Projection>>,
+    pub models: HashMap<String, LoadedPlugin<ModelAdapter>>,
+    pub tools: Vec<LoadedPlugin<Tool>>,
+    pub policies: Vec<LoadedPlugin<Policy>>,
 }
 
 /// The model the loop calls.
@@ -103,7 +103,7 @@ pub struct Model {
 
 #[derive(Clone)]
 pub struct Config {
-    pub limits: kernel::Limits,
+    pub gate: kernel::GateSettings,
     /// What one turn may spend.
     pub budget: Budget,
     /// The token budget of the messages.
@@ -208,7 +208,7 @@ struct Run<'a> {
 
 impl Run<'_> {
     /// Feeds `input` to the kernel's turn.
-    fn on(&self, input: Input) -> Result<Vec<Action>, Error> {
+    fn on(&self, input: TurnInput) -> Result<Vec<Action>, Error> {
         Ok(lock(&self.turn).on(input)?)
     }
 }
@@ -325,7 +325,7 @@ impl AgentLoop {
                 // after the last turn ended.
                 inbox.drop_stale_stops();
                 let messages = inbox.take_map(|i| match i {
-                    Item::Message(text) => Some(text.clone()),
+                    InboxItem::Message(text) => Some(text.clone()),
                     _ => None,
                 });
                 let mut open = None;
@@ -336,7 +336,11 @@ impl AgentLoop {
                         }
                         Err(e) => {
                             inbox.put_back(
-                                messages[k..].iter().cloned().map(Item::Message).collect(),
+                                messages[k..]
+                                    .iter()
+                                    .cloned()
+                                    .map(InboxItem::Message)
+                                    .collect(),
                             );
                             return Err(e);
                         }
@@ -362,7 +366,7 @@ impl AgentLoop {
         )?;
         self.state(c, ConversationState::Ended { reason })?;
         // Every call of the turn is final, so an answer left is for none.
-        inbox.take(|i| matches!(i, Item::Answer(..)));
+        inbox.take(|i| matches!(i, InboxItem::Answer(..)));
         Ok(Some(reason))
     }
 
@@ -372,7 +376,7 @@ impl AgentLoop {
             c,
             None,
             By::Kernel,
-            Body::InputUser(types::Input { message }),
+            Body::InputUser(types::InputBody { message }),
         )
     }
 
@@ -457,7 +461,7 @@ impl AgentLoop {
         open: Open,
     ) -> Result<(EndReason, Option<String>), Error> {
         let start = self.log.head(c)?;
-        let turn = Turn::new(c.clone(), start, self.config.limits, now_ms());
+        let turn = Turn::new(c.clone(), start, self.config.gate, now_ms());
         let mut run = Run {
             c,
             inbox,
@@ -470,16 +474,16 @@ impl AgentLoop {
         loop {
             // A step boundary: a stop ends the turn, and steers land (L5).
             // A steer not logged goes back to the inbox.
-            if !inbox.take(|i| *i == Item::Stop).is_empty() {
+            if !inbox.take(|i| *i == InboxItem::Stop).is_empty() {
                 return Ok((EndReason::StoppedByYou, None));
             }
             let steers = inbox.take_map(|i| match i {
-                Item::Steer(text) => Some(text.clone()),
+                InboxItem::Steer(text) => Some(text.clone()),
                 _ => None,
             });
             for (k, text) in steers.iter().enumerate() {
                 if let Err(e) = self.steer(&mut run, text) {
-                    inbox.put_back(steers[k..].iter().cloned().map(Item::Steer).collect());
+                    inbox.put_back(steers[k..].iter().cloned().map(InboxItem::Steer).collect());
                     return Err(e);
                 }
             }
@@ -497,7 +501,7 @@ impl AgentLoop {
             // Schedule, gate, execute, commit: the kernel says what to do.
             let made_calls = !proposals.is_empty();
             if made_calls {
-                let actions = run.on(Input::Propose(proposals))?;
+                let actions = run.on(TurnInput::Propose(proposals))?;
                 if self.drive(&mut run, actions)? {
                     return Ok((EndReason::StoppedByYou, None));
                 }
@@ -515,7 +519,7 @@ impl AgentLoop {
 
     fn steer(&self, run: &mut Run, text: &str) -> Result<Event, Error> {
         let message = self.blobs.put(text.as_bytes())?;
-        let body = Body::InputSteer(types::Input { message });
+        let body = Body::InputSteer(types::InputBody { message });
         self.log(run.c, &mut run.open, None, By::Kernel, body)
     }
 
@@ -643,7 +647,7 @@ impl AgentLoop {
                 claims,
             },
         );
-        let actions = run.on(Input::Propose(vec![proposal]))?;
+        let actions = run.on(TurnInput::Propose(vec![proposal]))?;
         self.drive(run, actions)
     }
 
@@ -699,21 +703,21 @@ impl AgentLoop {
                     run.checks.may_log(&call, &body)?;
                     let e = self.log(run.c, &mut run.open, Some(call.clone()), by, body)?;
                     run.checks.logged(&call, &e.body);
-                    run.on(Input::Durable(e.seq))?
+                    run.on(TurnInput::Durable(e.seq))?
                 }
                 Action::CollectVotes(id) => {
                     let votes = self.votes(run, &id)?;
                     let mut t = lock(&run.turn);
                     // The time now, so an ask's deadline counts from it.
-                    let mut out = t.on(Input::Tick { now_ms: now_ms() })?;
-                    out.extend(t.on(Input::Voted(id, votes))?);
+                    let mut out = t.on(TurnInput::Tick { now_ms: now_ms() })?;
+                    out.extend(t.on(TurnInput::Voted(id, votes))?);
                     out
                 }
                 Action::AskUser(id) => match self.ask(run, id)? {
                     Some(out) => out,
                     None => {
                         stopped = true;
-                        run.on(Input::Stop)?
+                        run.on(TurnInput::Stop)?
                     }
                 },
                 Action::Run(grant) => {
@@ -725,11 +729,11 @@ impl AgentLoop {
                     // take it, so the call ends Cancelled, not Failed.
                     let mut out = Vec::new();
                     let tool = matches!(run.calls[&id].target, Target::Tool(_));
-                    if tool && !run.inbox.take(|i| *i == Item::Stop).is_empty() {
+                    if tool && !run.inbox.take(|i| *i == InboxItem::Stop).is_empty() {
                         stopped = true;
-                        out = run.on(Input::Stop)?;
+                        out = run.on(TurnInput::Stop)?;
                     }
-                    out.extend(run.on(Input::Finished(id, result))?);
+                    out.extend(run.on(TurnInput::Finished(id, result))?);
                     out
                 }
             };
@@ -781,27 +785,29 @@ impl AgentLoop {
             _ => 0,
         };
         let until = Instant::now() + Duration::from_millis(deadline_ms.saturating_sub(now_ms()));
-        let pick = |i: &Item| match i {
-            Item::Stop => true,
-            Item::Answer(call, _) => *call == id,
+        let pick = |i: &InboxItem| match i {
+            InboxItem::Stop => true,
+            InboxItem::Answer(call, _) => *call == id,
             _ => false,
         };
         let actions = match run.inbox.wait(pick, until) {
-            Some(Item::Stop) => return Ok(None),
-            Some(Item::Answer(_, reply)) => {
+            Some(InboxItem::Stop) => return Ok(None),
+            Some(InboxItem::Answer(_, answer)) => {
                 // The time first: an answer taken after the deadline is too
                 // late, and the ask expires instead (V2).
-                let mut out = run.on(Input::Tick { now_ms: now_ms() })?;
+                let mut out = run.on(TurnInput::Tick { now_ms: now_ms() })?;
                 if matches!(lock(&run.turn).state(&id), Some(State::Asking { .. })) {
-                    let answer = match reply {
-                        Reply::Allow => Answer::Allow,
-                        Reply::Deny => Answer::Deny,
+                    let answer = match answer {
+                        UserAnswer::Allow => Answer::Allow,
+                        UserAnswer::Deny => Answer::Deny,
                         // The request was encoded before the ask, so an
                         // edit could not change what is sent: deny it.
-                        Reply::Edit(_) if matches!(run.calls[&id].target, Target::Model(_)) => {
+                        UserAnswer::Edit(_)
+                            if matches!(run.calls[&id].target, Target::Model(_)) =>
+                        {
                             Answer::Deny
                         }
-                        Reply::Edit(args) => {
+                        UserAnswer::Edit(args) => {
                             let call = run.calls.get_mut(&id).expect("an asking call is known");
                             let claims = self.declare(run.c, &call.target, &args);
                             call.claims = claims.clone().unwrap_or_else(kernel::undeclared);
@@ -810,12 +816,12 @@ impl AgentLoop {
                             Answer::Edit { args, claims }
                         }
                     };
-                    out.extend(run.on(Input::Answered(id, answer))?);
+                    out.extend(run.on(TurnInput::Answered(id, answer))?);
                 }
                 out
             }
             // No answer by the deadline: the ask expires (V2).
-            _ => run.on(Input::Tick {
+            _ => run.on(TurnInput::Tick {
                 now_ms: now_ms().max(deadline_ms),
             })?,
         };
@@ -898,7 +904,7 @@ impl AgentLoop {
     }
 
     /// The model's adapter, which `new` found loaded.
-    fn adapter(&self) -> &Named<ModelAdapter> {
+    fn adapter(&self) -> &LoadedPlugin<ModelAdapter> {
         &self.plugins.models[&self.config.model.adapter]
     }
 

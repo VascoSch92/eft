@@ -10,13 +10,13 @@ use types::{
     Claims, ConversationId, Decision, Retention, Seq, Timestamp, Vote,
 };
 
-use crate::call::{Ev, Reply, State, next};
+use crate::call::{AnswerKind, Ev, State, next};
 use crate::decide::decide;
 use crate::schedule::{covered, undeclared};
 
 /// The kernel's settings for a turn.
 #[derive(Clone, Copy, Debug)]
-pub struct Limits {
+pub struct GateSettings {
     /// The kernel's base decision, an operand of every verdict (A1).
     pub base: Decision,
     /// How long an ask waits for your answer (V2).
@@ -54,7 +54,7 @@ pub struct ToolOutput {
 }
 
 #[derive(Clone, Debug)]
-pub enum Input {
+pub enum TurnInput {
     /// The model's calls, in model order.
     Propose(Vec<Proposal>),
     /// The policies' votes on a call in Deciding. A crashed, timed-out or
@@ -155,7 +155,7 @@ struct Call {
 /// One turn's calls.
 pub struct Turn {
     id: TurnId,
-    limits: Limits,
+    gate: GateSettings,
     now_ms: u64,
     calls: Vec<Call>,
     /// One entry per `Append` not yet durable: the call it grants, if any.
@@ -168,10 +168,10 @@ pub struct Turn {
 impl Turn {
     /// The turn of `conversation` that the event at `start` began, at
     /// `now_ms` milliseconds since 1970. Its grants work only in it.
-    pub fn new(conversation: ConversationId, start: Seq, limits: Limits, now_ms: u64) -> Turn {
+    pub fn new(conversation: ConversationId, start: Seq, gate: GateSettings, now_ms: u64) -> Turn {
         Turn {
             id: (conversation, start),
-            limits,
+            gate,
             now_ms,
             calls: Vec::new(),
             unconfirmed: VecDeque::new(),
@@ -194,16 +194,16 @@ impl Turn {
     /// Takes one input and returns what to do next. On `Err` nothing
     /// changed: each input is checked before the turn changes, and a step
     /// taken after that can't fail.
-    pub fn on(&mut self, input: Input) -> Result<Vec<Action>, Rejected> {
+    pub fn on(&mut self, input: TurnInput) -> Result<Vec<Action>, Rejected> {
         let mut out = Vec::new();
         match input {
-            Input::Propose(proposals) => self.on_propose(&mut out, proposals)?,
-            Input::Voted(id, votes) => self.on_voted(&mut out, id, votes)?,
-            Input::Answered(id, answer) => self.on_answered(&mut out, id, answer)?,
-            Input::Durable(seq) => self.on_durable(&mut out, seq)?,
-            Input::Finished(id, result) => self.on_finished(&mut out, id, result)?,
-            Input::Tick { now_ms } => self.on_tick(&mut out, now_ms),
-            Input::Stop => self.on_stop(&mut out),
+            TurnInput::Propose(proposals) => self.on_propose(&mut out, proposals)?,
+            TurnInput::Voted(id, votes) => self.on_voted(&mut out, id, votes)?,
+            TurnInput::Answered(id, answer) => self.on_answered(&mut out, id, answer)?,
+            TurnInput::Durable(seq) => self.on_durable(&mut out, seq)?,
+            TurnInput::Finished(id, result) => self.on_finished(&mut out, id, result)?,
+            TurnInput::Tick { now_ms } => self.on_tick(&mut out, now_ms),
+            TurnInput::Stop => self.on_stop(&mut out),
         }
         self.advance(&mut out);
         Ok(out)
@@ -251,8 +251,8 @@ impl Turn {
         votes: Vec<Vote>,
     ) -> Result<(), Rejected> {
         let i = self.index(&id)?;
-        let verdict = decide(self.limits.base, &votes);
-        let deadline = Timestamp::from_ms(self.now_ms.saturating_add(self.limits.ask_ms));
+        let verdict = decide(self.gate.base, &votes);
+        let deadline = Timestamp::from_ms(self.now_ms.saturating_add(self.gate.ask_ms));
         let to = self.step(i, Ev::Verdict(verdict, deadline.as_ms()))?;
         let deadline = matches!(to, State::Asking { .. }).then_some(deadline);
         let reason = (to == State::Refused).then(|| "denied by policy".to_string());
@@ -277,15 +277,15 @@ impl Turn {
         }
         match answer {
             Answer::Allow => {
-                self.step(i, Ev::Answer(Reply::Allow))?;
+                self.step(i, Ev::Answer(AnswerKind::Allow))?;
                 self.record(out, i, None, None, None);
             }
             Answer::Deny => {
-                self.step(i, Ev::Answer(Reply::Deny))?;
+                self.step(i, Ev::Answer(AnswerKind::Deny))?;
                 self.record(out, i, None, Some("denied by you".into()), None);
             }
             Answer::Edit { args, claims } => {
-                self.step(i, Ev::Answer(Reply::Edit))?;
+                self.step(i, Ev::Answer(AnswerKind::Edit))?;
                 self.calls[i].args = args;
                 self.calls[i].claims = claims.unwrap_or_else(undeclared);
                 self.declare(out, i);
@@ -488,11 +488,11 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(4)]
     fn a_grant_acts_only_in_its_turn_for_its_call_while_it_runs() {
-        let limits = Limits {
+        let gate = GateSettings {
             base: Decision::Allow,
             ask_ms: 0,
         };
-        let mut t = Turn::new(ConversationId("c".into()), 1, limits, 0);
+        let mut t = Turn::new(ConversationId("c".into()), 1, gate, 0);
         t.calls = vec![any_call("a"), any_call("b")];
         let g = Grant {
             turn: (ConversationId("c".into()), if kani::any() { 1 } else { 2 }),

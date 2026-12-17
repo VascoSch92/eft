@@ -12,12 +12,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
 use gateway::{
-    CUT, CUT_HEADER, Command, Gateway, GatewayError, HttpRequest, ModelKey, NoneBackend,
-    OUTPUT_LIMIT, Pipe, Secret, Secrets,
+    CUT, CUT_HEADER, Command, Gateway, GatewayError, HttpRequest, ModelKey, OUTPUT_LIMIT, Pipe,
+    Secret, Secrets, UnconfinedBackend,
 };
-use kernel::{Action, Budget, Grant, Input, Proposal, ToolOutput, Turn};
-use log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
+use kernel::{Action, Budget, Grant, Proposal, ToolOutput, Turn, TurnInput};
 use types::{BlobRef, By, CallId, Claims, ConversationId, Decision, Digest, Retention, Risk};
 
 const TS: &str = "2026-12-03T10:15:02.123Z";
@@ -35,7 +35,7 @@ fn gateway() -> Gateway {
         ("api", "s3cr3t-api-value"),
         ("model", "s3cr3t-model-key"),
     ]));
-    Gateway::new(Box::new(NoneBackend), Box::new(vault)).unwrap()
+    Gateway::new(Box::new(UnconfinedBackend), Box::new(vault)).unwrap()
 }
 
 fn claims(reads: &[&str], writes: &[&str]) -> Claims {
@@ -56,13 +56,13 @@ fn no_args() -> BlobRef {
 /// Drives `turn` until `call` runs, appending its events with `append`,
 /// which returns each event's seq.
 fn run(turn: &mut Turn, p: Proposal, mut append: impl FnMut(Action) -> u64) -> Grant {
-    let mut actions = turn.on(Input::Propose(vec![p])).unwrap();
+    let mut actions = turn.on(TurnInput::Propose(vec![p])).unwrap();
     while !actions.is_empty() {
         let mut next = Vec::new();
         for a in actions {
             let input = match a {
-                Action::Append { .. } => Input::Durable(append(a)),
-                Action::CollectVotes(id) => Input::Voted(id, vec![]),
+                Action::Append { .. } => TurnInput::Durable(append(a)),
+                Action::CollectVotes(id) => TurnInput::Voted(id, vec![]),
                 Action::Run(g) => return g,
                 Action::AskUser(_) => unreachable!("the base allows"),
             };
@@ -73,8 +73,8 @@ fn run(turn: &mut Turn, p: Proposal, mut append: impl FnMut(Action) -> u64) -> G
     unreachable!("the call was never granted")
 }
 
-fn limits() -> kernel::Limits {
-    kernel::Limits {
+fn limits() -> kernel::GateSettings {
+    kernel::GateSettings {
         base: Decision::Allow,
         ask_ms: 1_000,
     }
@@ -192,7 +192,7 @@ fn a_grant_that_is_not_live_acts_on_nothing() {
 
     // After its call finished.
     let (mut turn, g) = grant(all);
-    turn.on(Input::Finished(g.call().clone(), Err("done".into())))
+    turn.on(TurnInput::Finished(g.call().clone(), Err("done".into())))
         .unwrap();
     assert!(not_granted(gw.write_file(&turn, &g, s(&a), b"x", None)));
     assert!(not_granted(gw.read_file(&turn, &g, s(&dir))));
@@ -414,7 +414,7 @@ fn a_command_is_killed_when_its_call_stops_or_it_times_out() {
         let turn = turn.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(200));
-            turn.lock().unwrap().on(kernel::Input::Stop).unwrap();
+            turn.lock().unwrap().on(kernel::TurnInput::Stop).unwrap();
         })
     };
     let start = Instant::now();
@@ -707,7 +707,7 @@ fn a_model_call_without_a_key_adds_no_header_and_reads_no_secret() {
             panic!("resolved `{name}`")
         }
     }
-    let gw = Gateway::new(Box::new(NoneBackend), Box::new(NoSecrets)).unwrap();
+    let gw = Gateway::new(Box::new(UnconfinedBackend), Box::new(NoSecrets)).unwrap();
     let (port, server) = serve(1, "200 OK");
     let (turn, g) = grant(claims(&["host:127.0.0.1", "host:example.com"], &[]));
 
@@ -810,7 +810,10 @@ fn no_secret_value_appears_in_any_event_or_blob() {
         output: blobs.put(&output).unwrap(),
         retention: Retention::Pinned,
     };
-    for a in turn.on(Input::Finished(g.call().clone(), Ok(out))).unwrap() {
+    for a in turn
+        .on(TurnInput::Finished(g.call().clone(), Ok(out)))
+        .unwrap()
+    {
         append(a);
     }
     assert!(store.head(&c).unwrap() > 5);

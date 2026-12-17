@@ -10,9 +10,10 @@
 //! sources interleave.
 //!
 //! The live queue is bounded. When a reader falls more than the buffer behind,
-//! publishing stops filling its queue, the reader gets [`Item::Lagged`], and
-//! it catches up from storage (O3). Publishing only ever pushes to a queue or
-//! drops it, so a reader that stops reading never slows `append`.
+//! publishing stops filling its queue, the reader gets
+//! [`SubscriptionItem::Lagged`], and it catches up from storage (O3).
+//! Publishing only ever pushes to a queue or drops it, so a reader that stops
+//! reading never slows `append`.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
@@ -28,7 +29,7 @@ use loom::sync::{Arc, Mutex, MutexGuard};
 #[cfg(not(loom))]
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// Events a subscriber can fall behind before it gets [`Item::Lagged`].
+/// Events a subscriber can fall behind before it gets [`SubscriptionItem::Lagged`].
 const DEFAULT_BUFFER: usize = 1024;
 
 /// Events read from storage at a time while a subscriber catches up.
@@ -84,7 +85,7 @@ enum Mode {
     clippy::large_enum_variant,
     reason = "nearly every item is an event; boxing it would allocate per event"
 )]
-pub enum Item {
+pub enum SubscriptionItem {
     Event(Event),
     /// The reader fell more than the buffer behind. Nothing is lost: the
     /// subscription goes on from `resume_from`, read from storage.
@@ -240,7 +241,7 @@ impl Subscription {
     /// it published has been delivered.
     ///
     /// While catching up this reads the store, which blocks on the disk.
-    pub async fn next(&mut self) -> Option<Result<Item>> {
+    pub async fn next(&mut self) -> Option<Result<SubscriptionItem>> {
         poll_fn(|cx| self.poll_next(cx)).await
     }
 
@@ -251,16 +252,16 @@ impl Subscription {
     }
 
     /// [`next`](Self::next) as a poll, for executors and stream adapters.
-    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Item>>> {
+    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<SubscriptionItem>>> {
         loop {
             if let Some(event) = self.batch.pop_front() {
                 self.next = event.seq + 1;
-                return Poll::Ready(Some(Ok(Item::Event(event))));
+                return Poll::Ready(Some(Ok(SubscriptionItem::Event(event))));
             }
             let mut inbox = lock(&self.inbox);
             if inbox.mode == Mode::Lagged {
                 inbox.mode = Mode::Behind;
-                return Poll::Ready(Some(Ok(Item::Lagged {
+                return Poll::Ready(Some(Ok(SubscriptionItem::Lagged {
                     resume_from: self.next,
                 })));
             }
@@ -268,7 +269,7 @@ impl Subscription {
                 && let Some(event) = inbox.queue.pop_front()
             {
                 self.next += 1;
-                return Poll::Ready(Some(Ok(Item::Event(event))));
+                return Poll::Ready(Some(Ok(SubscriptionItem::Event(event))));
             }
             if self.next <= inbox.head {
                 // Behind: what `next` needs is only in storage.

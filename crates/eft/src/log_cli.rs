@@ -2,13 +2,15 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use log::{BlobStore, Break, Content, JsonlStore, LocalBlobStore, Problem, Verdict, line_digest};
+use event_log::{
+    BlobStore, Break, Content, Integrity, JsonlStore, LocalBlobStore, Problem, line_digest,
+};
 use serde_json::{Value, json};
 use types::{Body, ConversationId, Digest, Event, Seq};
 
@@ -35,6 +37,9 @@ const BROKEN: u8 = 4;
     exit_codes!()
 ))]
 pub struct LogArgs {
+    /// The store [default: ~/.eft/store].
+    #[arg(long, global = true, value_name = "DIR")]
+    store: Option<PathBuf>,
     #[command(subcommand)]
     command: LogCommand,
 }
@@ -70,7 +75,7 @@ enum LogCommand {
     Verify {
         /// The conversation id, such as conv_01JE7Q.
         conversation: String,
-        /// Print the verdict as one JSON object.
+        /// Print the result as one JSON object.
         #[arg(long)]
         json: bool,
     },
@@ -100,26 +105,30 @@ impl From<io::Error> for Failure {
     }
 }
 
-impl From<log::Error> for Failure {
-    fn from(e: log::Error) -> Self {
+impl From<event_log::Error> for Failure {
+    fn from(e: event_log::Error) -> Self {
         Failure::Message(e.to_string())
     }
 }
 
-pub fn run(root: &Path, args: LogArgs) -> ExitCode {
+pub fn run(args: LogArgs) -> ExitCode {
+    let Some(root) = args.store.or_else(event_log::default_store) else {
+        eprintln!("eft: HOME is not set; pass --store DIR");
+        return ExitCode::FAILURE;
+    };
     let result = match args.command {
         LogCommand::Show {
             conversation,
             kind,
             inline_blobs,
             json,
-        } => open(root, &conversation)
+        } => open(&root, &conversation)
             .and_then(|(store, conv)| show(&store, &conv, &kind, inline_blobs, json)),
         LogCommand::Verify { conversation, json } => {
-            open(root, &conversation).and_then(|(store, conv)| verify(&store, &conv, json))
+            open(&root, &conversation).and_then(|(store, conv)| verify(&store, &conv, json))
         }
         LogCommand::Tail { conversation } => {
-            open(root, &conversation).and_then(|(store, conv)| tail(&store, &conv))
+            open(&root, &conversation).and_then(|(store, conv)| tail(&store, &conv))
         }
     };
     match result {
@@ -194,36 +203,36 @@ fn show(
 
 /// Exits 4 on a broken log, even when stdout is already closed.
 fn verify(store: &JsonlStore, conv: &ConversationId, json: bool) -> Result<ExitCode, Failure> {
-    let verdict = store.verify(conv)?;
-    let code = match verdict {
-        Verdict::Intact { .. } => ExitCode::SUCCESS,
-        Verdict::Broken(_) => ExitCode::from(BROKEN),
+    let integrity = store.verify(conv)?;
+    let code = match integrity {
+        Integrity::Intact { .. } => ExitCode::SUCCESS,
+        Integrity::Broken(_) => ExitCode::from(BROKEN),
     };
-    match print_verdict(&verdict, json) {
+    match print_integrity(&integrity, json) {
         Ok(()) | Err(Failure::Pipe) => Ok(code),
         Err(e) => Err(e),
     }
 }
 
-fn print_verdict(verdict: &Verdict, json: bool) -> Result<(), Failure> {
+fn print_integrity(integrity: &Integrity, json: bool) -> Result<(), Failure> {
     let mut out = io::stdout().lock();
-    match verdict {
-        Verdict::Intact { head, anchored } if json => writeln!(
+    match integrity {
+        Integrity::Intact { head, anchored } if json => writeln!(
             out,
             "{}",
             json!({"intact": true, "head": head, "anchored": anchored})
         )?,
-        Verdict::Intact { head: 0, .. } => writeln!(out, "intact: the log is empty")?,
-        Verdict::Intact { head, anchored } if anchored == head => {
+        Integrity::Intact { head: 0, .. } => writeln!(out, "intact: the log is empty")?,
+        Integrity::Intact { head, anchored } if anchored == head => {
             writeln!(out, "intact: {head} events, the head file matches")?
         }
-        Verdict::Intact { head, anchored } => writeln!(
+        Integrity::Intact { head, anchored } => writeln!(
             out,
             "intact: {head} events, but the head file only anchors up to seq {anchored}: \
             the last {} chain correctly and nothing vouches for them",
             head - anchored
         )?,
-        Verdict::Broken(Break { seq, problem }) => {
+        Integrity::Broken(Break { seq, problem }) => {
             let (name, reason) = match problem {
                 Problem::Unreadable => (
                     "unreadable",
@@ -265,7 +274,7 @@ fn print_verdict(verdict: &Verdict, json: bool) -> Result<(), Failure> {
 }
 
 /// Print every event, then poll the store for new ones. The subscriptions
-/// of [`log::Log`] only see appends made in the writer's process, so a
+/// of [`event_log::Log`] only see appends made in the writer's process, so a
 /// reader in another process reads the store. Stops when stdout is closed,
 /// as by `| head`, even while no event comes.
 ///
@@ -394,7 +403,7 @@ fn clean(s: &str) -> String {
 struct Inliner {
     blobs: LocalBlobStore,
     /// Blobs the conversation's `redacted` events name, with the reason:
-    /// [`log::redactions`].
+    /// [`event_log::redactions`].
     redacted: HashMap<Digest, String>,
 }
 
@@ -413,7 +422,7 @@ impl Inliner {
     fn new(store: &JsonlStore, conv: &ConversationId) -> Result<Self, Failure> {
         let mut redacted = HashMap::new();
         each_event(store, conv, 1, Seq::MAX, |event, _| {
-            redacted.extend(log::redactions([event]));
+            redacted.extend(event_log::redactions([event]));
             Ok(())
         })?;
         Ok(Inliner {

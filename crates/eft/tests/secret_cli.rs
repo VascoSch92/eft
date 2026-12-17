@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use eft::FileSecrets;
-use gateway::{Gateway, GatewayError, NoneBackend, Secrets};
-use kernel::{Action, Grant, Input, Proposal, Turn};
+use gateway::{Gateway, GatewayError, Secrets, UnconfinedBackend};
+use kernel::{Action, Grant, Proposal, Turn, TurnInput};
 use tempfile::TempDir;
 use types::{BlobRef, CallId, Claims, ConversationId, Decision, Digest, Risk};
 
@@ -379,11 +379,11 @@ fn ctrl_c_at_the_prompt_turns_echo_back_on() {
 
 /// A turn running one call that claims to read `reads`, and its grant.
 fn grant(reads: &[&str]) -> (Turn, Grant) {
-    let limits = kernel::Limits {
+    let gate = kernel::GateSettings {
         base: Decision::Allow,
         ask_ms: 1_000,
     };
-    let mut turn = Turn::new(ConversationId("c".into()), 1, limits, 0);
+    let mut turn = Turn::new(ConversationId("c".into()), 1, gate, 0);
     let p = Proposal {
         call: CallId("1".into()),
         tool: "t".into(),
@@ -398,16 +398,16 @@ fn grant(reads: &[&str]) -> (Turn, Grant) {
         }),
     };
     let mut seq = 1;
-    let mut actions = turn.on(Input::Propose(vec![p])).unwrap();
+    let mut actions = turn.on(TurnInput::Propose(vec![p])).unwrap();
     loop {
         let mut next = Vec::new();
         for a in actions {
             let input = match a {
                 Action::Append { .. } => {
                     seq += 1;
-                    Input::Durable(seq)
+                    TurnInput::Durable(seq)
                 }
-                Action::CollectVotes(id) => Input::Voted(id, vec![]),
+                Action::CollectVotes(id) => TurnInput::Voted(id, vec![]),
                 Action::Run(g) => return (turn, g),
                 Action::AskUser(_) => unreachable!("the base allows"),
             };
@@ -424,7 +424,7 @@ fn a_secret_set_with_the_cli_reaches_only_a_call_that_claims_it() {
     set(home, "api", "s3cr3t-api\n");
     set(home, "other", "s3cr3t-other\n");
     let secrets = FileSecrets::open(&file(home)).unwrap();
-    let gw = Gateway::new(Box::new(NoneBackend), Box::new(secrets)).unwrap();
+    let gw = Gateway::new(Box::new(UnconfinedBackend), Box::new(secrets)).unwrap();
     let work = TempDir::new().unwrap();
     let work = fs::canonicalize(work.path()).unwrap();
     let print = |name: &str| gateway::Command {

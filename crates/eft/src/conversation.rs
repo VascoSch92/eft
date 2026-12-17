@@ -5,10 +5,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use eft_loop::{AgentLoop, Config, Inbox, Item, Reply};
+use agent_loop::{AgentLoop, Config, Inbox, InboxItem, UserAnswer};
+use event_log::{BlobStore, Content, LogStore, Subscription};
 use gateway::{Gateway, Pipe, SandboxBackend};
 use kernel::Budget;
-use log::{BlobStore, Content, LogStore, Subscription};
 use types::{BlobRef, Body, CallId, CallState, ConversationId, ConversationState, Seq};
 
 use crate::Error;
@@ -54,7 +54,7 @@ struct Running {
 
 struct Worker {
     wake: Sender<()>,
-    thread: JoinHandle<Option<eft_loop::Error>>,
+    thread: JoinHandle<Option<agent_loop::Error>>,
 }
 
 impl Conversation {
@@ -99,7 +99,7 @@ impl Conversation {
     /// handle is dropped is lost.
     pub fn send(&self, text: &str) -> Result<(), Error> {
         let wake = self.worker()?;
-        self.inbox.send(Item::Message(text.into()));
+        self.inbox.send(InboxItem::Message(text.into()));
         let _ = wake.send(());
         Ok(())
     }
@@ -107,19 +107,19 @@ impl Conversation {
     /// Queues a steer. It lands at the next step boundary (L5).
     pub fn steer(&self, text: &str) -> Result<(), Error> {
         self.worker()?;
-        self.inbox.send(Item::Steer(text.into()));
+        self.inbox.send(InboxItem::Steer(text.into()));
         Ok(())
     }
 
     /// Answers the call's ask. Fails unless the call is asking (V1); an
     /// answer that comes after the ask's deadline is too late, and the
     /// call is refused (V2).
-    pub fn answer(&self, call: &CallId, reply: Reply) -> Result<(), Error> {
+    pub fn answer(&self, call: &CallId, answer: UserAnswer) -> Result<(), Error> {
         self.worker()?;
         if self.call_state(call)? != Some(CallState::Asking) {
             return Err(Error::NotAsking(call.clone()));
         }
-        self.inbox.send(Item::Answer(call.clone(), reply));
+        self.inbox.send(InboxItem::Answer(call.clone(), answer));
         Ok(())
     }
 
@@ -128,7 +128,7 @@ impl Conversation {
     /// nothing has nothing to stop.
     pub fn stop(&self) -> Result<(), Error> {
         if lock(&self.worker).is_some() {
-            self.inbox.send(Item::Stop);
+            self.inbox.send(InboxItem::Stop);
         }
         Ok(())
     }
@@ -242,7 +242,7 @@ impl Drop for Conversation {
             return;
         };
         lock(&self.running).closing = true;
-        self.inbox.send(Item::Stop);
+        self.inbox.send(InboxItem::Stop);
         drop(w.wake);
         let _ = w.thread.join();
     }
@@ -256,7 +256,7 @@ fn run(
     inbox: &Inbox,
     woken: &Receiver<()>,
     running: &Mutex<Running>,
-) -> Option<eft_loop::Error> {
+) -> Option<agent_loop::Error> {
     loop {
         {
             let mut r = lock(running);
@@ -322,13 +322,13 @@ impl Watch {
         }
         loop {
             match self.events.next().await? {
-                Ok(log::Item::Event(e)) => {
+                Ok(event_log::SubscriptionItem::Event(e)) => {
                     if let Body::ConversationState(s) = e.body {
                         return Some(Ok(s));
                     }
                 }
                 // It goes on from storage.
-                Ok(log::Item::Lagged { .. }) => {}
+                Ok(event_log::SubscriptionItem::Lagged { .. }) => {}
                 Err(e) => return Some(Err(e.into())),
             }
         }

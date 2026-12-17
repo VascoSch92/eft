@@ -39,6 +39,10 @@ pub struct InitArgs {
     /// [default: OpenAI's]. `http` only to this machine, which needs no key.
     #[arg(long, value_name = "URL", value_parser = parse_url)]
     url: Option<Url>,
+    /// Where conversations are logged [default: ~/.eft/store]. Secrets stay
+    /// in ~/.eft/secrets.toml.
+    #[arg(long, value_name = "DIR")]
+    store: Option<PathBuf>,
 }
 
 /// A model server's URL, and whether it is on this machine over `http`.
@@ -68,9 +72,8 @@ fn parse_url(url: &str) -> Result<Url, String> {
     })
 }
 
-/// `root` is the store, if `--root` names one.
-pub fn run(root: Option<PathBuf>, args: InitArgs) -> ExitCode {
-    match init(root, &args) {
+pub fn run(args: InitArgs) -> ExitCode {
+    match init(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(m) => {
             eprintln!("eft: {m}");
@@ -79,7 +82,7 @@ pub fn run(root: Option<PathBuf>, args: InitArgs) -> ExitCode {
     }
 }
 
-fn init(root: Option<PathBuf>, args: &InitArgs) -> Result<(), String> {
+fn init(args: &InitArgs) -> Result<(), String> {
     let plugins = PLUGINS.ok_or(
         "this eft was built without its plugins: run plugins/build.sh, then build eft again",
     )?;
@@ -102,16 +105,15 @@ fn init(root: Option<PathBuf>, args: &InitArgs) -> Result<(), String> {
         }
         _ => {}
     }
-    let default = log::default_root().ok_or("HOME is not set")?;
-    let elsewhere = root.as_ref().is_some_and(|r| *r != default);
-    let root = root.unwrap_or(default);
-    fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let root = fs::canonicalize(&root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let store = elsewhere.then_some(root.as_path());
+    let default = event_log::default_store().ok_or("HOME is not set")?;
+    let store = args.store.as_ref().unwrap_or(&default);
+    fs::create_dir_all(store).map_err(|e| format!("{}: {e}", store.display()))?;
+    let made = fs::canonicalize(store).map_err(|e| format!("{}: {e}", store.display()))?;
+    let elsewhere = (*store != default).then_some(made.as_path());
 
     // Made next to the source and renamed, so there is never half a source.
     let tmp = dir.join(format!(".source-{}", std::process::id()));
-    let made = make(&tmp, &manifest(args, store), plugins)
+    let commit = make(&tmp, &manifest(args, elsewhere), plugins)
         .and_then(|commit| {
             fs::rename(&tmp, &source).map_err(|e| format!("{}: {e}", source.display()))?;
             Ok(commit)
@@ -124,9 +126,9 @@ fn init(root: Option<PathBuf>, args: &InitArgs) -> Result<(), String> {
         "Made {}, the agent: eft.toml and {} plugins, at commit {}.",
         source.display(),
         plugins.len(),
-        &made[..made.len().min(12)]
+        &commit[..commit.len().min(12)]
     );
-    eprintln!("Made {}, where conversations are logged.", root.display());
+    eprintln!("Made {}, where conversations are logged.", made.display());
     eprintln!("\nNext:");
     if !args.url.as_ref().is_some_and(|u| u.local) {
         eprintln!("  eft secret set {SECRET}    # your API key");

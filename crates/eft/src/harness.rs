@@ -8,11 +8,11 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use eft_loop::{Config, Model, Named, Plugins};
-use gateway::{ModelKey, NoneBackend, SandboxBackend, Secrets};
+use agent_loop::{Config, LoadedPlugin, Model, Plugins};
+use event_log::{EventDraft, JsonlStore, LocalBlobStore, Log, LogStore};
+use gateway::{ModelKey, SandboxBackend, Secrets, UnconfinedBackend};
 use host::Host;
 use kernel::Budget;
-use log::{EventDraft, JsonlStore, LocalBlobStore, Log, LogStore};
 use serde::Deserialize;
 use types::{Body, By, Commit, ConversationId, ConversationStarted, Decision, Digest, Timestamp};
 
@@ -125,7 +125,7 @@ impl ConversationSpec {
     pub fn new(workspace: impl Into<PathBuf>) -> ConversationSpec {
         ConversationSpec {
             workspace: workspace.into(),
-            sandbox: Box::new(NoneBackend),
+            sandbox: Box::new(UnconfinedBackend),
             budget: None,
         }
     }
@@ -173,7 +173,7 @@ impl Harness {
 
         let root = match m.store {
             Some(store) => source.join(store),
-            None => log::default_root()
+            None => event_log::default_store()
                 .ok_or_else(|| Error::Manifest("HOME is not set; set store".into()))?,
         };
         let store = Arc::new(JsonlStore::new(&root));
@@ -188,14 +188,14 @@ impl Harness {
                 return Err(Error::Manifest(format!("`{name}` is not a plugin name")));
             }
             let bytes = show(source, &commit, &format!("plugins/{name}.wasm"))?;
-            Ok((log::line_digest(&bytes), bytes))
+            Ok((event_log::line_digest(&bytes), bytes))
         };
         fn named<T>(
             name: &str,
             (artifact, bytes): (Digest, Vec<u8>),
             load: impl FnOnce(&[u8]) -> Result<T, host::LoadError>,
-        ) -> Result<Named<T>, Error> {
-            Ok(Named {
+        ) -> Result<LoadedPlugin<T>, Error> {
+            Ok(LoadedPlugin {
                 name: name.into(),
                 artifact,
                 plugin: load(&bytes).map_err(|e| Error::Plugin(name.into(), e))?,
@@ -228,7 +228,7 @@ impl Harness {
         }
 
         let config = Config {
-            limits: kernel::Limits {
+            gate: kernel::GateSettings {
                 base: Decision::Allow,
                 ask_ms: m.ask_ms.unwrap_or(ASK_MS),
             },
@@ -297,7 +297,10 @@ impl Harness {
                 };
                 log.append(&id, draft, fence).map(|_| ())
             }
-            Ok(_) => Err(log::Error::Corrupt(format!("{} exists already", id.0))),
+            Ok(_) => Err(event_log::Error::Corrupt(format!(
+                "{} exists already",
+                id.0
+            ))),
             Err(e) => Err(e),
         };
         let released = log.release(&id, fence);
@@ -317,7 +320,7 @@ impl Harness {
         Conversation::new(
             self.shared.clone(),
             id.clone(),
-            Box::new(NoneBackend),
+            Box::new(UnconfinedBackend),
             budget,
         )
     }
@@ -327,10 +330,10 @@ impl Harness {
 /// cost limit, since nothing meters cost yet.
 fn check(budget: &Budget) -> Result<(), Error> {
     if Budget::is_limited(budget.cost_micro_usd) {
-        return Err(Error::Loop(eft_loop::Error::CostNotMetered));
+        return Err(Error::Loop(agent_loop::Error::CostNotMetered));
     }
     if !Budget::is_limited(budget.model_calls) {
-        return Err(Error::Loop(eft_loop::Error::UnlimitedModelCalls));
+        return Err(Error::Loop(agent_loop::Error::UnlimitedModelCalls));
     }
     Ok(())
 }

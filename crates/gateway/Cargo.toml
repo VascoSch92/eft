@@ -16,5 +16,5 @@ types = { path = "../types" }
 libc = "0.2.191"
 
 [dev-dependencies]
-log = { path = "../log" }
+event-log = { path = "../event-log" }
 tempfile = "3.27.0"

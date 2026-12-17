@@ -11,7 +11,7 @@ use crate::Violation;
 /// conversation from its log first.
 #[derive(Debug)]
 pub enum Error {
-    Log(log::Error),
+    Log(event_log::Error),
     /// The kernel refused an input: a bug in the loop.
     Kernel(Rejected),
     Violation(Violation),
@@ -54,8 +54,8 @@ impl std::error::Error for Error {
     }
 }
 
-impl From<log::Error> for Error {
-    fn from(e: log::Error) -> Self {
+impl From<event_log::Error> for Error {
+    fn from(e: event_log::Error) -> Self {
         Error::Log(e)
     }
 }

@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
-use log::{EventDraft, Item, JsonlStore, Log, LogStore, Subscription};
+use event_log::{EventDraft, JsonlStore, Log, LogStore, Subscription, SubscriptionItem};
 use tempfile::TempDir;
 use types::{Body, By, ConversationId, ConversationState, Event, Seq};
 
@@ -61,11 +61,11 @@ impl Got {
     fn until(&mut self, sub: &mut Subscription, last: Seq, mut between: impl FnMut(&Self)) {
         while self.events.last().is_none_or(|e| e.seq < last) {
             match block_on(sub.next()) {
-                Some(Ok(Item::Event(e))) => {
+                Some(Ok(SubscriptionItem::Event(e))) => {
                     self.events.push(e);
                     between(self);
                 }
-                Some(Ok(Item::Lagged { resume_from })) => {
+                Some(Ok(SubscriptionItem::Lagged { resume_from })) => {
                     assert_eq!(resume_from, sub.resume_from());
                     self.lagged.push(resume_from);
                 }
@@ -170,7 +170,7 @@ fn a_subscription_ends_after_the_log_is_dropped() {
     log.append(&conv(), draft(0), fence).unwrap();
     let mut sub = log.subscribe(&conv(), 1).unwrap();
     drop(log);
-    assert!(matches!(block_on(sub.next()), Some(Ok(Item::Event(e))) if e.seq == 1));
+    assert!(matches!(block_on(sub.next()), Some(Ok(SubscriptionItem::Event(e))) if e.seq == 1));
     assert!(block_on(sub.next()).is_none());
 }
 
@@ -188,5 +188,8 @@ fn a_refused_append_is_not_published() {
             .is_pending()
     );
     let event = log.append(&conv(), draft(1), fence).unwrap();
-    assert_eq!(block_on(sub.next()).unwrap().unwrap(), Item::Event(event));
+    assert_eq!(
+        block_on(sub.next()).unwrap().unwrap(),
+        SubscriptionItem::Event(event)
+    );
 }

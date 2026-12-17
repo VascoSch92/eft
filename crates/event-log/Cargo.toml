@@ -1,5 +1,5 @@
 [package]
-name = "log"
+name = "event-log"
 description = "Log store (JSONL segments, hash chain), blobs, and subscriptions."
 version.workspace = true
 edition.workspace = true

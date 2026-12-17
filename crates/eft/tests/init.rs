@@ -253,7 +253,7 @@ fn a_local_url_writes_no_key() {
 fn a_store_elsewhere_is_written_in_the_manifest() {
     let (_tmp, home) = home();
     let logs = home.join("logs");
-    init(&home, &["--root", logs.to_str().unwrap()]);
+    init(&home, &["--store", logs.to_str().unwrap()]);
     let manifest = load(&home);
     assert!(
         manifest.contains(&format!("store = \"{}\"", logs.display())),

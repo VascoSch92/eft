@@ -9,12 +9,12 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use log::{BlobStore, EventDraft, Fence, JsonlStore, LocalBlobStore, LogStore, line_digest};
+use event_log::{BlobStore, EventDraft, Fence, JsonlStore, LocalBlobStore, LogStore, line_digest};
 use serde_json::Value;
 use tempfile::TempDir;
 use types::{
     BlobRef, Body, By, CallId, CallProposed, CallResult, CallState, ConversationId,
-    ConversationState, Digest, Input, ModelResponse, Redacted, Retention, Tokens,
+    ConversationState, Digest, InputBody, ModelResponse, Redacted, Retention, Tokens,
 };
 
 const CONV: &str = "conv_01JE7Q";
@@ -54,7 +54,7 @@ fn build() -> (TempDir, JsonlStore, Fence) {
 
     store.append(&conv(), running(0), fence).unwrap();
     let message = blobs.put(b"hello world").unwrap();
-    append(None, Body::InputUser(Input { message }));
+    append(None, Body::InputUser(InputBody { message }));
     let args = blobs.put("a".repeat(500).as_bytes()).unwrap();
     append(
         Some("call_1"),
@@ -100,7 +100,7 @@ fn build() -> (TempDir, JsonlStore, Fence) {
     };
     append(
         None,
-        Body::InputUser(Input {
+        Body::InputUser(InputBody {
             message: never_stored,
         }),
     );
@@ -115,7 +115,7 @@ fn segment(root: &Path) -> PathBuf {
 
 fn eft(root: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
-    cmd.arg("--root").arg(root).args(args);
+    cmd.args(args).arg("--store").arg(root);
     cmd
 }
 
@@ -279,7 +279,7 @@ fn show_inline_blobs_trusts_redacted_events_over_the_blob_store() {
             &conv(),
             draft(
                 None,
-                Body::InputUser(Input {
+                Body::InputUser(InputBody {
                     message: message.clone(),
                 }),
             ),
@@ -530,6 +530,19 @@ fn help_and_version() {
         "{help}"
     );
     assert_eq!(run(dir.path(), &["log", "show"]).status.code(), Some(2));
+}
+
+#[test]
+fn the_commands_that_use_no_store_flag_refuse_it() {
+    for args in [["run", "--store", "x"], ["secret", "--store", "x"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_eft"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("unexpected argument '--store'"), "{err}");
+    }
 }
 
 fn head_file(root: &Path) -> PathBuf {

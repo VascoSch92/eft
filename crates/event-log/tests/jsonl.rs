@@ -4,7 +4,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use log::{Break, Error, EventDraft, Fence, JsonlStore, LogStore, Problem, Verdict, line_digest};
+use event_log::{
+    Break, Error, EventDraft, Fence, Integrity, JsonlStore, LogStore, Problem, line_digest,
+};
 use tempfile::TempDir;
 use types::{Body, By, ConversationId, ConversationState, Event, Seq};
 
@@ -130,7 +132,7 @@ fn seq_is_gapless_across_rotations_and_restarts() {
     assert_eq!(store.head(&conv()).unwrap(), 40);
     assert_eq!(
         store.verify(&conv()).unwrap(),
-        Verdict::Intact {
+        Integrity::Intact {
             head: 40,
             anchored: 40
         }
@@ -154,7 +156,7 @@ fn an_empty_conversation_has_head_zero() {
     assert_eq!(store.head(&conv()).unwrap(), 0);
     assert_eq!(
         store.verify(&conv()).unwrap(),
-        Verdict::Intact {
+        Integrity::Intact {
             head: 0,
             anchored: 0
         }
@@ -179,7 +181,7 @@ fn a_crash_mid_write_loses_only_the_unacknowledged_line() {
     assert_eq!(seqs(&read_all(&store)), acked);
     assert_eq!(
         store.verify(&conv()).unwrap(),
-        Verdict::Intact {
+        Integrity::Intact {
             head: 12,
             anchored: 12
         }
@@ -191,7 +193,7 @@ fn a_crash_mid_write_loses_only_the_unacknowledged_line() {
     assert_eq!(seqs(&read_all(&store)), (1..=13).collect::<Vec<_>>());
     assert_eq!(
         store.verify(&conv()).unwrap(),
-        Verdict::Intact {
+        Integrity::Intact {
             head: 13,
             anchored: 13
         }
@@ -217,7 +219,7 @@ fn a_crash_right_after_rotation_reopens_cleanly() {
     assert_eq!(seqs(&read_all(&store)), (1..=20).collect::<Vec<_>>());
     assert_eq!(
         store.verify(&conv()).unwrap(),
-        Verdict::Intact {
+        Integrity::Intact {
             head: 20,
             anchored: 20
         }
@@ -236,7 +238,7 @@ fn verify_names_the_seq_of_any_edited_line() {
         rewrite_line(&dir, edited, |l| l.replace(".123Z", ".124Z"));
         assert_eq!(
             store.verify(&conv()).unwrap(),
-            Verdict::Broken(Break {
+            Integrity::Broken(Break {
                 seq: edited,
                 problem: Problem::Edited
             }),
@@ -263,7 +265,7 @@ fn verify_names_the_seq_of_an_edited_prev() {
         });
         assert_eq!(
             store.verify(&conv()).unwrap(),
-            Verdict::Broken(Break {
+            Integrity::Broken(Break {
                 seq: edited,
                 problem: Problem::Edited
             }),
@@ -286,7 +288,7 @@ fn verify_says_how_far_the_head_file_anchors() {
     fs::write(&head, at_5).unwrap();
     assert_eq!(
         store.verify(&conv()).unwrap(),
-        Verdict::Intact {
+        Integrity::Intact {
             head: 7,
             anchored: 5
         }
@@ -301,7 +303,7 @@ fn verify_says_how_far_the_head_file_anchors() {
     });
     assert_eq!(
         store.verify(&conv()).unwrap(),
-        Verdict::Broken(Break {
+        Integrity::Broken(Break {
             seq: 7,
             problem: Problem::Edited
         })
@@ -324,7 +326,7 @@ fn verify_finds_removed_lines() {
     fs::write(path, gap).unwrap();
     assert_eq!(
         store.verify(&conv()).unwrap(),
-        Verdict::Broken(Break {
+        Integrity::Broken(Break {
             seq: 3,
             problem: Problem::WrongSeq { found: 4 }
         })
@@ -335,7 +337,7 @@ fn verify_finds_removed_lines() {
     fs::write(path, cut).unwrap();
     assert_eq!(
         store.verify(&conv()).unwrap(),
-        Verdict::Broken(Break {
+        Integrity::Broken(Break {
             seq: 6,
             problem: Problem::Missing
         })
@@ -467,7 +469,7 @@ fn reopening_does_not_hide_an_edited_last_line() {
     assert!(matches!(store.acquire(&conv()), Err(Error::Corrupt(_))));
     assert_eq!(
         store.verify(&conv()).unwrap(),
-        Verdict::Broken(Break {
+        Integrity::Broken(Break {
             seq: 12,
             problem: Problem::Edited
         })
@@ -490,7 +492,7 @@ fn reopening_does_not_hide_removed_lines() {
     assert!(matches!(store.acquire(&conv()), Err(Error::Corrupt(_))));
     assert_eq!(
         store.verify(&conv()).unwrap(),
-        Verdict::Broken(Break {
+        Integrity::Broken(Break {
             seq: 12,
             problem: Problem::Missing
         })
@@ -526,7 +528,7 @@ fn a_stale_or_unreadable_head_file_still_reopens() {
     assert_eq!(store.append(&conv(), draft(0), fence).unwrap().seq, 14);
     assert_eq!(
         store.verify(&conv()).unwrap(),
-        Verdict::Intact {
+        Integrity::Intact {
             head: 14,
             anchored: 14
         }
@@ -567,7 +569,7 @@ fn every_cut_of_the_last_line_recovers() {
         assert_eq!(lines(&dir).pop().unwrap().1, sixth, "cut at byte {cut}");
         assert_eq!(
             store.verify(&conv()).unwrap(),
-            Verdict::Intact {
+            Integrity::Intact {
                 head: 6,
                 anchored: 6
             }
@@ -601,7 +603,7 @@ fn concurrent_appends_keep_every_log_gapless() {
         assert_eq!(seqs(&events), (1..=30).collect::<Vec<_>>());
         assert_eq!(
             store.verify(c).unwrap(),
-            Verdict::Intact {
+            Integrity::Intact {
                 head: 30,
                 anchored: 30
             }

@@ -26,9 +26,9 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 
 use clap::Args;
-use eft::{Chunk, Conversation, ConversationSpec, FileSecrets, Harness, Reply};
+use eft::{Chunk, Conversation, ConversationSpec, FileSecrets, Harness, UserAnswer};
+use event_log::{Content, Subscription, SubscriptionItem};
 use gateway::Secrets;
-use log::{Content, Item, Subscription};
 use serde_json::Value;
 use tui::{Colors, Style, Tui};
 use types::{
@@ -381,9 +381,9 @@ impl Chat {
         loop {
             return match self.events.poll_next(&mut cx) {
                 Poll::Pending => Ok(None),
-                Poll::Ready(Some(Ok(Item::Event(e)))) => Ok(Some(e)),
+                Poll::Ready(Some(Ok(SubscriptionItem::Event(e)))) => Ok(Some(e)),
                 // It goes on from storage.
-                Poll::Ready(Some(Ok(Item::Lagged { .. }))) => continue,
+                Poll::Ready(Some(Ok(SubscriptionItem::Lagged { .. }))) => continue,
                 Poll::Ready(Some(Err(e))) => Err(e.to_string()),
                 Poll::Ready(None) => Err("the log was closed".into()),
             };
@@ -653,7 +653,7 @@ impl Chat {
         match e.body {
             Body::CallProposed(p) => {
                 let args = self.text(&p.args);
-                if p.tool != eft_loop::MODEL_TOOL {
+                if p.tool != agent_loop::MODEL_TOOL {
                     let text = format!("- {}", summary(&p.tool, &args));
                     self.screen.say_line(Kind::Doing, &text);
                 }
@@ -725,7 +725,7 @@ impl Chat {
         let model = match self.calls.get_mut(id) {
             Some(call) => {
                 call.running = false;
-                call.tool == eft_loop::MODEL_TOOL
+                call.tool == agent_loop::MODEL_TOOL
             }
             None => true,
         };
@@ -851,7 +851,7 @@ impl Chat {
                 return;
             }
             match serde_json::from_str::<Value>(line) {
-                Ok(args) => Reply::Edit(args.to_string()),
+                Ok(args) => UserAnswer::Edit(args.to_string()),
                 Err(e) => {
                     screen.say(Kind::Ask, &format!("not JSON: {e}\n"));
                     screen.prompt(EDIT);
@@ -860,8 +860,8 @@ impl Chat {
             }
         } else {
             match line {
-                "allow" => Reply::Allow,
-                "deny" => Reply::Deny,
+                "allow" => UserAnswer::Allow,
+                "deny" => UserAnswer::Deny,
                 "edit" => {
                     ask.editing = true;
                     let args = self.calls.get(&ask.call).map_or("", |c| c.args.as_str());

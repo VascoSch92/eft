@@ -1,6 +1,5 @@
 //! The `eft` command-line interface.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -36,10 +35,6 @@ pub(crate) use exit_codes;
     )
 )]
 struct Cli {
-    /// The store root [default: ~/.eft/store]. Secrets stay in
-    /// ~/.eft/secrets.toml.
-    #[arg(long, global = true, value_name = "DIR")]
-    root: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -61,14 +56,8 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Init(args) => init::run(cli.root, args),
-        Command::Log(args) => {
-            let Some(root) = cli.root.or_else(log::default_root) else {
-                eprintln!("eft: HOME is not set; pass --root DIR");
-                return ExitCode::FAILURE;
-            };
-            log_cli::run(&root, args)
-        }
+        Command::Init(args) => init::run(args),
+        Command::Log(args) => log_cli::run(args),
         #[cfg(unix)]
         Command::Run(args) => run_cli::run(args),
         #[cfg(unix)]

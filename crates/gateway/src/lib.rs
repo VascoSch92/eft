@@ -202,9 +202,9 @@ pub const CUT_HEADER: &str = "eft-cut";
 /// so nothing it started in the background outlives it. A process that
 /// leaves the group, with `setsid`, escapes: the backend stops waiting for
 /// its output [`GRACE`] after the command exits.
-pub struct NoneBackend;
+pub struct UnconfinedBackend;
 
-impl SandboxBackend for NoneBackend {
+impl SandboxBackend for UnconfinedBackend {
     fn exec(
         &self,
         cmd: &Command,

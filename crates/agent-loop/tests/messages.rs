@@ -19,11 +19,11 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use eft_loop::{AgentLoop, Config, Inbox, Item, Model, Named, Plugins, Reply};
-use gateway::{Gateway, NoneBackend, Secret, Secrets};
+use agent_loop::{AgentLoop, Config, Inbox, InboxItem, LoadedPlugin, Model, Plugins, UserAnswer};
+use event_log::{BlobStore, Content, EventDraft, Fence, JsonlStore, LocalBlobStore, LogStore};
+use gateway::{Gateway, Secret, Secrets, UnconfinedBackend};
 use host::{CrashKind, Host, Limits};
 use kernel::Budget;
-use log::{BlobStore, Content, EventDraft, Fence, JsonlStore, LocalBlobStore, LogStore};
 use serde_json::{Value, json};
 use types::{
     BlobRef, Body, By, CallId, ConversationId, ConversationStarted, ConversationState, Digest,
@@ -44,14 +44,14 @@ fn wasm(name: &str) -> Vec<u8> {
     fs::read(format!("{dir}/{name}.wasm")).expect("run plugins/build.sh first")
 }
 
-fn named<T>(name: &str, load: impl FnOnce(&[u8]) -> T) -> Named<T> {
+fn named<T>(name: &str, load: impl FnOnce(&[u8]) -> T) -> LoadedPlugin<T> {
     named_bytes(name, &wasm(&name.replace('-', "_")), load)
 }
 
-fn named_bytes<T>(name: &str, bytes: &[u8], load: impl FnOnce(&[u8]) -> T) -> Named<T> {
-    Named {
+fn named_bytes<T>(name: &str, bytes: &[u8], load: impl FnOnce(&[u8]) -> T) -> LoadedPlugin<T> {
+    LoadedPlugin {
         name: name.into(),
-        artifact: log::line_digest(bytes),
+        artifact: event_log::line_digest(bytes),
         plugin: load(bytes),
     }
 }
@@ -353,18 +353,18 @@ struct Refusing {
 }
 
 impl BlobStore for Refusing {
-    fn put(&self, bytes: &[u8]) -> log::Result<BlobRef> {
+    fn put(&self, bytes: &[u8]) -> event_log::Result<BlobRef> {
         if self.refused.as_ref().is_some_and(|r| r.as_bytes() == bytes) {
-            return Err(log::Error::Io(std::io::Error::other("refused")));
+            return Err(event_log::Error::Io(std::io::Error::other("refused")));
         }
         self.inner.put(bytes)
     }
 
-    fn get(&self, blob: &Digest) -> log::Result<Content> {
+    fn get(&self, blob: &Digest) -> event_log::Result<Content> {
         self.inner.get(blob)
     }
 
-    fn get_prefix(&self, blob: &Digest, max: usize) -> log::Result<Content> {
+    fn get_prefix(&self, blob: &Digest, max: usize) -> event_log::Result<Content> {
         self.inner.get_prefix(blob, max)
     }
 
@@ -376,7 +376,7 @@ impl BlobStore for Refusing {
         ts: Timestamp,
         blob: &Digest,
         reason: &str,
-    ) -> log::Result<Seq> {
+    ) -> event_log::Result<Seq> {
         self.inner
             .redact(log, conversation, fence, ts, blob, reason)
     }
@@ -421,9 +421,9 @@ fn start(d: &Dirs, port: u16, s: Setup) -> (AgentLoop, Arc<JsonlStore>) {
             .collect(),
         policies: vec![named("policy-base", |b| host.policy(b).unwrap())],
     };
-    let gateway = Arc::new(Gateway::new(Box::new(NoneBackend), Box::new(NoSecrets)).unwrap());
+    let gateway = Arc::new(Gateway::new(Box::new(UnconfinedBackend), Box::new(NoSecrets)).unwrap());
     let config = Config {
-        limits: kernel::Limits {
+        gate: kernel::GateSettings {
             base: types::Decision::Allow,
             ask_ms: s.ask_ms,
         },
@@ -474,7 +474,7 @@ fn answers(ms: &[Value]) -> HashMap<String, String> {
 
 /// Sends `item` once the log shows the conversation waiting for you after
 /// seq `after`.
-fn send_when_asked(root: &Path, after: Seq, inbox: &Inbox, item: Item) -> JoinHandle<()> {
+fn send_when_asked(root: &Path, after: Seq, inbox: &Inbox, item: InboxItem) -> JoinHandle<()> {
     let (root, inbox) = (root.to_path_buf(), inbox.clone());
     thread::spawn(move || {
         let start = Instant::now();
@@ -536,8 +536,10 @@ fn a_reply_with_a_read_and_a_refused_call_then_a_reply_is_a_chat() {
     );
     let (mut agent, _) = start(&d, server.port, Setup::default());
     let inbox = Inbox::default();
-    inbox.send(Item::Message("What is in a.txt? Then delete it.".into()));
-    inbox.send(Item::Answer(id("2.1.2"), Reply::Deny));
+    inbox.send(InboxItem::Message(
+        "What is in a.txt? Then delete it.".into(),
+    ));
+    inbox.send(InboxItem::Answer(id("2.1.2"), UserAnswer::Deny));
     assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
     let bodies = server.bodies();
     let ms = messages(&bodies[1]);
@@ -596,22 +598,25 @@ fn every_way_a_call_ends_gets_an_answer_the_model_understands() {
     let (mut agent, store) = start(&d, server.port, setup);
     let inbox = Inbox::default();
     // Two messages open the turn.
-    inbox.send(Item::Message("First.".into()));
-    inbox.send(Item::Message("Second.".into()));
+    inbox.send(InboxItem::Message("First.".into()));
+    inbox.send(InboxItem::Message("Second.".into()));
     let edit = json!({"command": "echo two", "cwd": d.work.to_str().unwrap()}).to_string();
-    inbox.send(Item::Answer(id("2.1.3"), Reply::Edit(edit.clone())));
-    inbox.send(Item::Answer(id("2.1.3"), Reply::Allow));
+    inbox.send(InboxItem::Answer(
+        id("2.1.3"),
+        UserAnswer::Edit(edit.clone()),
+    ));
+    inbox.send(InboxItem::Answer(id("2.1.3"), UserAnswer::Allow));
     // 1.1.4 gets no answer, and its ask expires.
-    inbox.send(Item::Answer(id("2.1.5"), Reply::Deny));
+    inbox.send(InboxItem::Answer(id("2.1.5"), UserAnswer::Deny));
     assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
 
     // The next turn: you stop it while its call asks.
-    inbox.send(Item::Message("Third.".into()));
+    inbox.send(InboxItem::Message("Third.".into()));
     let after = store.head(&conv()).unwrap();
-    let stop = send_when_asked(&d.root, after, &inbox, Item::Stop);
+    let stop = send_when_asked(&d.root, after, &inbox, InboxItem::Stop);
     assert_eq!(turn(&mut agent, &inbox), Some(EndReason::StoppedByYou));
     stop.join().unwrap();
-    inbox.send(Item::Message("Fourth.".into()));
+    inbox.send(InboxItem::Message("Fourth.".into()));
     assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
     let bodies = server.bodies();
 
@@ -682,8 +687,8 @@ fn a_turn_resumed_after_a_crash_in_a_batch_answers_every_call() {
     };
     let (mut agent, _) = start(&d, server.port, setup);
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Go.".into()));
-    inbox.send(Item::Answer(id("2.1.2"), Reply::Allow));
+    inbox.send(InboxItem::Message("Go.".into()));
+    inbox.send(InboxItem::Answer(id("2.1.2"), UserAnswer::Allow));
     assert!(agent.turn(&conv(), &inbox).is_err());
     // The next turn recovers the conversation and resumes the turn.
     assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
@@ -723,7 +728,7 @@ fn reasoning_goes_back_to_the_model_that_wrote_it_and_to_no_other() {
     };
     let (mut agent, _) = start(&d, server.port, setup);
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Read a.txt.".into()));
+    inbox.send(InboxItem::Message("Read a.txt.".into()));
     assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
     let bodies = server.bodies();
     let ms = messages(&bodies[2]);
@@ -734,7 +739,7 @@ fn reasoning_goes_back_to_the_model_that_wrote_it_and_to_no_other() {
     // Another model on the same conversation gets none of it.
     let server = serve(vec![reply("Hi.", &[])], Strict { reasoning: false });
     let (mut agent, _) = start(&d, server.port, Setup::default());
-    inbox.send(Item::Message("Hello.".into()));
+    inbox.send(InboxItem::Message("Hello.".into()));
     assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
     let body = &server.bodies()[0];
     assert!(!body.contains("reasoning"), "{body}");
@@ -753,7 +758,7 @@ fn a_long_message_arrives_whole_and_one_too_long_for_the_context_fails_the_turn(
     let server = serve(vec![reply("ok", &[])], Strict { reasoning: false });
     let (mut agent, store) = start(&d, server.port, Setup::default());
     let inbox = Inbox::default();
-    inbox.send(Item::Message(message.clone()));
+    inbox.send(InboxItem::Message(message.clone()));
     assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
     assert_eq!(messages(&server.bodies()[0])[1]["content"], message);
 
@@ -764,7 +769,7 @@ fn a_long_message_arrives_whole_and_one_too_long_for_the_context_fails_the_turn(
     };
     drop(agent);
     let (mut agent, _) = start(&d, server.port, setup);
-    inbox.send(Item::Message(message));
+    inbox.send(InboxItem::Message(message));
     assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Failed));
     // The first message's model call is the only one.
     assert_eq!(calls(&store), 1);
@@ -783,7 +788,7 @@ fn the_model_sees_what_the_context_plugins_say() {
     };
     let (mut agent, _) = start(&d, server.port, setup);
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Hello.".into()));
+    inbox.send(InboxItem::Message("Hello.".into()));
     assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
     let ms = messages(&server.bodies()[0]);
     assert_eq!(roles(&ms), ["system", "user"]);
@@ -810,7 +815,7 @@ fn wrong_messages_from_a_builder_fail_the_turn_and_are_not_sent() {
     };
     let (mut agent, store) = start(&d, server.port, setup);
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Hello.".into()));
+    inbox.send(InboxItem::Message("Hello.".into()));
     assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Failed));
     assert_eq!(calls(&store), 0);
     assert_eq!(
@@ -854,7 +859,7 @@ fn reads(steps: usize, bytes: usize, context_tokens: u32) -> (Dirs, Vec<String>)
     };
     let (mut agent, _) = start(&d, server.port, setup);
     let inbox = Inbox::default();
-    inbox.send(Item::Message("Read big.txt again and again.".into()));
+    inbox.send(InboxItem::Message("Read big.txt again and again.".into()));
     assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
     (d, server.bodies())
 }
