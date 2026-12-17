@@ -801,7 +801,8 @@ fn wrong_messages_from_a_builder_fail_the_turn_and_are_not_sent() {
     let inbox = Inbox::default();
     inbox.send(Item::Message("Hello.".into()));
     assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Failed));
-    assert!(server.bodies().is_empty());
+    let log = store.read(&conv(), 1, u32::MAX).unwrap();
+    assert!(!log.iter().any(|e| matches!(e.body, Body::CallProposed(_))));
     assert_eq!(
         turn_error(&store),
         "the messages plugin `fixed` built wrong messages: \

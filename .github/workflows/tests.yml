@@ -10,6 +10,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # As in ci.yml.
+  WASM_TOOLS_VERSION: 1.264.0
 
 jobs:
   test:
@@ -33,7 +35,7 @@ jobs:
         if: runner.os == 'macOS'
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: wasm-tools@1.264.0
+          tool: wasm-tools@${{ env.WASM_TOOLS_VERSION }}
       - name: Build the plugins
         if: runner.os == 'macOS'
         run: plugins/build.sh

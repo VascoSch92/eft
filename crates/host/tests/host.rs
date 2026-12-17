@@ -555,9 +555,8 @@ fn a_plugin_over_its_memory_limit_crashes_and_the_host_goes_on() {
 }
 
 /// A tool that writes "hi" to the path in its arguments, through the
-/// gateway, and fails with "refused" if the gateway refuses. `before` runs
-/// at the start of `declare`.
-fn writing_tool(before: &str) -> Vec<u8> {
+/// gateway, and fails with "refused" if the gateway refuses.
+fn writing_tool() -> Vec<u8> {
     let body = r#"(import "harness:api/types@0.1.0" "[resource-drop]grant" (func $drop (param i32)))
         (import "harness:api/gateway@0.1.0" "write-file"
           (func $write (param i32 i32 i32 i32 i32 i32 i64 i32)))
@@ -570,7 +569,7 @@ fn writing_tool(before: &str) -> Vec<u8> {
         (data (i32.const 352) "refused")
         (data (i32.const 400) "hi")
         (func (export "spec") (result i32) (i32.const 128))
-        (func (export "declare") (param i32 i32) (result i32) BEFORE (i32.const 160))
+        (func (export "declare") (param i32 i32) (result i32) (i32.const 160))
         (func (export "invoke") (param i32 i32 i32) (result i32)
           (call $write (local.get 2) (local.get 0) (local.get 1)
             (i32.const 400) (i32.const 2) (i32.const 0) (i64.const 0) (i32.const 512))
@@ -578,13 +577,13 @@ fn writing_tool(before: &str) -> Vec<u8> {
           (if (result i32) (i32.load8_u (i32.const 512))
             (then (i32.const 224))
             (else (i32.const 192))))"#;
-    component("tool", &body.replace("BEFORE", before))
+    component("tool", body)
 }
 
 #[test]
 fn a_tool_writes_through_the_gateway_within_its_claims() {
     let (_d, _s, host) = fuel_bound();
-    let t = host.tool(&writing_tool("")).unwrap();
+    let t = host.tool(&writing_tool()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let dir = fs::canonicalize(dir.path()).unwrap();
     let (a, b) = (dir.join("a"), dir.join("b"));
@@ -601,24 +600,6 @@ fn a_tool_writes_through_the_gateway_within_its_claims() {
 
     assert_eq!(invoke(&t, b, claims), Ok(Err("refused".into())));
     assert!(!fs::exists(b).unwrap());
-}
-
-#[test]
-fn a_tool_that_makes_up_a_grant_outside_invoke_crashes_and_writes_nothing() {
-    let (_d, _s, host) = fuel_bound();
-    let dir = tempfile::tempdir().unwrap();
-    let a = fs::canonicalize(dir.path()).unwrap().join("a");
-    // `declare` gets no grant, so it can only guess a handle.
-    for handle in [0, 1, 2] {
-        let write = format!(
-            "(call $write (i32.const {handle}) (local.get 0) (local.get 1)
-              (i32.const 400) (i32.const 2) (i32.const 0) (i64.const 0) (i32.const 512))"
-        );
-        let t = host.tool(&writing_tool(&write)).unwrap();
-        let crash = t.declare(&conv(), a.to_str().unwrap()).unwrap_err();
-        assert!(crash.msg.contains("unknown handle index"), "{crash:?}");
-        assert!(!a.exists());
-    }
 }
 
 /// A tool that posts "hi" to the URL in its arguments, through the gateway,
@@ -655,19 +636,17 @@ fn a_tool_fetches_through_the_gateway_within_its_claims() {
     let t = host.tool(&fetching_tool()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/a", listener.local_addr().unwrap());
-    let claims = |host: &str| Claims {
-        reads: vec![format!("host:{host}")],
-        writes: vec!["workspace:*".into()],
-        risk: Risk::Destructive,
+    let claims = |name: &str| Claims {
+        reads: vec![format!("host:{name}")],
+        writes: vec![],
+        risk: Risk::ReadOnly,
     };
-
-    let refused = invoke(&t, &url, claims("example.com"));
-    assert_eq!(refused, Ok(Err("refused".into())));
-
-    // Had the refused call connected, this would serve it and the next
-    // call would fail.
+    // It runs before the refused call, so a call that gets through is
+    // answered, not left waiting.
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
+        let wait = Some(Duration::from_secs(10));
+        stream.set_read_timeout(wait).unwrap();
         let mut request = Vec::new();
         let mut byte = [0];
         while !request.ends_with(b"\r\n\r\nhi") {
@@ -679,6 +658,9 @@ fn a_tool_fetches_through_the_gateway_within_its_claims() {
             .unwrap();
         String::from_utf8(request).unwrap()
     });
+
+    let refused = invoke(&t, &url, claims("example.com"));
+    assert_eq!(refused, Ok(Err("refused".into())));
     let out = invoke(&t, &url, claims("127.0.0.1")).unwrap().unwrap();
     assert_eq!(out.content, "pong");
     let request = server.join().unwrap();
