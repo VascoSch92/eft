@@ -158,6 +158,26 @@ struct Home {
     work: PathBuf,
 }
 
+/// Every conversation a test leaves must pass `eft log verify`.
+impl Drop for Home {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            return;
+        }
+        let store = self.home.join(".eft/store/conversations");
+        for conversation in fs::read_dir(store).into_iter().flatten() {
+            let id = conversation.unwrap().file_name();
+            let out = Command::new(env!("CARGO_BIN_EXE_eft"))
+                .args(["log", "verify"])
+                .arg(&id)
+                .env("HOME", &self.home)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{id:?}: {out:?}");
+        }
+    }
+}
+
 /// An empty `HOME` and a workspace.
 fn home() -> Home {
     let tmp = tempfile::tempdir().unwrap();
@@ -666,6 +686,32 @@ fn only_an_explicit_allow_allows_and_deny_refuses() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn a_command_you_deny_never_runs() {
+    let h = home();
+    let (port, _, server) = serve(vec![
+        now(reply("", &[shell(&h.work, "touch never.txt")])),
+        now(reply("Not touched.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::start(&h, &["--plain"]);
+    s.expect("> ");
+    s.send("Touch never.txt.\n");
+    s.expect("ask: shell would run this command");
+    s.expect(CHOOSE);
+    s.send("deny\n");
+    s.expect("  refused: denied by you\n");
+    s.expect("Not touched.\n");
+    s.expect("> ");
+    s.send("\x04");
+    let (code, screen) = s.end();
+    assert_eq!(code, 0, "{screen}");
+    assert!(!h.work.join("never.txt").exists());
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn edit_runs_the_call_with_the_arguments_you_type() {
     let h = home();
     let b = h.work.join("b.txt");
@@ -905,6 +951,51 @@ fn a_conversation_resumes_where_it_left_off() {
     // The model saw the first exchange.
     assert!(bodies[1].contains("The first message."), "{}", bodies[1]);
     assert!(bodies[1].contains("One."), "{}", bodies[1]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_turn_goes_on_after_a_crash() {
+    let h = home();
+    let (a, b) = (h.work.join("a.txt"), h.work.join("b.txt"));
+    let (port, _, server) = serve(vec![
+        now(reply("", &[write(&a, "x")])),
+        now(reply("", &[write(&b, "x")])),
+        now(reply("Only a.txt is there.", &[])),
+        now(reply("Hello again.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::start(&h, &["--plain"]);
+    s.expect("> ");
+    s.send("Write a.txt and b.txt.\n");
+    s.expect(CHOOSE);
+    s.send("allow\n");
+    s.expect("ask: fs would write");
+    s.expect(CHOOSE);
+    // SIGKILL: eft gets no chance to clean up.
+    s.child.kill().unwrap();
+    s.end();
+
+    let store = h.home.join(".eft/store/conversations");
+    let id = fs::read_dir(store).unwrap().next().unwrap().unwrap();
+    let id = id.file_name().into_string().unwrap();
+    let out = piped(eft(&h, &["--resume", &id]), "Hello.\n");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(out.stdout, b"Only a.txt is there.\nHello again.\n");
+    assert!(a.exists() && !b.exists());
+
+    // The turn went on with what was done, and the open call cancelled.
+    let bodies = server.join().unwrap();
+    assert!(
+        bodies[2].contains("Write a.txt and b.txt."),
+        "{}",
+        bodies[2]
+    );
+    assert!(!bodies[2].contains("Hello."), "{}", bodies[2]);
+    let cancelled = "[eft stopped before this call ran. It did not run.]";
+    assert_eq!(bodies[2].matches(cancelled).count(), 1, "{}", bodies[2]);
 }
 
 #[test]
