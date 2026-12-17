@@ -60,6 +60,8 @@ fn run(name: &str, how: &str) -> (i32, String) {
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    // A pointer: openpty takes a *mut on macOS and a *const on Linux.
+    let win = &mut win as *mut libc::winsize;
     // SAFETY: openpty fills two fds; no name or settings.
     let made = unsafe {
         libc::openpty(
@@ -67,7 +69,7 @@ fn run(name: &str, how: &str) -> (i32, String) {
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut win,
+            win,
         )
     };
     assert_eq!(made, 0, "openpty: {}", std::io::Error::last_os_error());
