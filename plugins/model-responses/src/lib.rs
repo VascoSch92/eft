@@ -7,8 +7,8 @@
 //!   calls. They go into its `echo`, and back in the same order, so the
 //!   model keeps its reasoning between steps. Only the model that wrote
 //!   them gets them; another gets the text and the calls.
-//! - The id, name and arguments of a call stay out of the `echo`: the
-//!   message has them, with the id its result answers.
+//! - The `call_id`, name and arguments of a call stay out of the `echo`:
+//!   the message has them, with the id its result answers.
 //! - A reply that was cut, as at the token cap, is an error: its last call
 //!   may be half written.
 //! - The tools are `[{"name", "description", "parameters"}]`, with the
@@ -65,8 +65,10 @@ fn items(m: &Value, model: &str) -> Vec<Value> {
         let item = |i: &Value| {
             let mut i = i.clone();
             if i["type"] == "function_call" {
-                i.as_object_mut()?
-                    .extend(calls.next()?.as_object()?.clone());
+                let Value::Object(call) = calls.next()? else {
+                    return None;
+                };
+                i.as_object_mut()?.extend(call);
             }
             Some(i)
         };
@@ -113,8 +115,6 @@ impl Guest for ModelResponses {
             "input": input,
             "max_output_tokens": req.max_tokens,
             "store": false,
-            // OpenAI's default by now; a server with the same API may need it.
-            "include": ["reasoning.encrypted_content"],
         });
         if !specs.is_empty() {
             body["tools"] = specs.iter().map(tool).collect::<Result<_, _>>()?;
@@ -175,7 +175,7 @@ export!(ModelResponses);
 mod tests {
     use super::*;
 
-    /// The body of the request with `messages` to the model `m`.
+    /// The body of the request to OpenAI with `messages` to the model `m`.
     fn sent(messages: Value) -> Value {
         let req = ModelRequest {
             model: "m".into(),
@@ -184,7 +184,9 @@ mod tests {
             max_tokens: 64,
             effort: None,
         };
-        serde_json::from_slice(&ModelResponses::encode(req).unwrap().body).unwrap()
+        let http = ModelResponses::encode(req).unwrap();
+        assert_eq!(http.url, "https://api.openai.com/v1/responses");
+        serde_json::from_slice(&http.body).unwrap()
     }
 
     fn decode(status: u16, body: Value) -> Result<ModelResponse, String> {

@@ -10,6 +10,8 @@
 //!   model could misread them.
 //! - The token cap goes as `max_completion_tokens`: OpenAI's reasoning
 //!   models reject the older `max_tokens`.
+//! - The effort goes as `reasoning_effort`. From GPT-5.4 on, OpenAI refuses
+//!   tools with any but `none` here: `model-responses` is for that.
 //! - The tools are `[{"name", "description", "parameters"}]`, with the
 //!   parameters as a JSON schema, as an object or a string. Each becomes a
 //!   `function` tool.

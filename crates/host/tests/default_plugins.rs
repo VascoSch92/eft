@@ -1,4 +1,4 @@
-//! The five default plugins load in the host and do what they declare.
+//! The default plugins load in the host and do what they declare.
 //! They are built by `plugins/build.sh`, which the plugins CI job runs
 //! before these tests.
 

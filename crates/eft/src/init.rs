@@ -31,9 +31,9 @@ pub struct InitArgs {
     /// The model's name at the provider.
     #[arg(long, value_name = "NAME", default_value = MODEL)]
     model: String,
-    /// The full chat-completions URL of an OpenAI-compatible server
-    /// [default: OpenAI's Responses API]. `http` only to this machine,
-    /// which needs no key.
+    /// The full chat-completions URL of an OpenAI-compatible server, which
+    /// needs --model too. Without it, eft uses OpenAI's Responses API.
+    /// `http` only to this machine, which needs no key.
     #[arg(long, value_name = "URL", value_parser = parse_url, requires = "model")]
     url: Option<Url>,
     /// Where conversations are logged [default: ~/.eft/store]. Secrets stay
@@ -232,13 +232,13 @@ tools = ["tool-fs", "tool-shell"]  # read and write files, run commands
 [model]
 {adapter:<34} # one of plugins.models
 {name:<34} # the model's name at the provider
-{url}max_tokens = 16000                 # the most one reply may use, reasoning included
+{url}max_tokens = 25000                 # the most one reply may use, reasoning included
 context_tokens = 64000             # the most of the conversation sent with each request
 # effort = "high"                  # how hard the model reasons, if not its default
 {key}
 [budget]                           # what one turn may spend before it stops
 model_calls = 50                   # requests to the model
-tokens = 4000000                   # tokens in and out: each request counts all it sends again
+tokens = 4500000                   # tokens in and out: each request counts all it sends again
 wall_ms = 1800000                  # 30 minutes, waiting for your answers included
 "#,
         models = format!("models = [\"{adapter}\"]"),
