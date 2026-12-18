@@ -49,8 +49,16 @@ struct Running {
     busy: bool,
     /// The handle is being dropped: start no more turns.
     closing: bool,
-    /// The streams of the calls of the running turn.
-    streams: HashMap<CallId, Vec<Sender<Chunk>>>,
+    /// The streams of the calls since the last message was sent.
+    streams: HashMap<CallId, Feed>,
+}
+
+/// What a call puts out, on its way to who asks for its stream.
+enum Feed {
+    /// Nobody asked yet: what it put out so far, for the first who does.
+    Kept(Vec<Chunk>),
+    /// Who gets what it puts out next.
+    Live(Vec<Sender<Chunk>>),
 }
 
 struct Worker {
@@ -69,12 +77,15 @@ impl Conversation {
         let tapped = running.clone();
         let gateway = Gateway::new(sandbox, Box::new(shared.secrets.clone()))?.with_tap(Box::new(
             move |call, pipe, bytes| {
-                if let Some(streams) = lock(&tapped).streams.get_mut(call) {
-                    let chunk = Chunk {
-                        pipe,
-                        bytes: bytes.to_vec(),
-                    };
-                    streams.retain(|s| s.send(chunk.clone()).is_ok());
+                let chunk = Chunk {
+                    pipe,
+                    bytes: bytes.to_vec(),
+                };
+                let mut running = lock(&tapped);
+                let feed = running.streams.entry(call.clone());
+                match feed.or_insert_with(|| Feed::Kept(Vec::new())) {
+                    Feed::Kept(kept) => kept.push(chunk),
+                    Feed::Live(to) => to.retain(|s| s.send(chunk.clone()).is_ok()),
                 }
             },
         ));
@@ -100,6 +111,10 @@ impl Conversation {
     /// handle is dropped is lost.
     pub fn send(&self, text: &str) -> Result<(), Error> {
         let wake = self.worker()?;
+        // What was kept for the streams nobody asked for is dropped.
+        lock(&self.running)
+            .streams
+            .retain(|_, feed| matches!(feed, Feed::Live(_)));
         self.inbox.send(InboxItem::Message(text.into()));
         let _ = wake.send(());
         Ok(())
@@ -164,17 +179,31 @@ impl Conversation {
         state_at(&*self.shared.log, &self.id, head)
     }
 
-    /// What `call` puts out from now on, as it does: what its command
-    /// prints, or what the model writes if it is a model call whose reply
-    /// comes as a stream. The log keeps only the whole output, so this is
-    /// all you see of it live. It ends when the call's turn ends, and at
-    /// once unless this handle runs a turn. A command that gets a secret
-    /// is not streamed.
+    /// What `call` puts out, as it does: what its command prints, or what
+    /// the model writes if it is a model call whose reply comes as a
+    /// stream. The log keeps only the whole output, so this is all you see
+    /// of it live. A command that gets a secret is not streamed.
+    ///
+    /// The first to ask gets all the call put out so far, which is kept
+    /// until the next message is sent; who asks later gets what it puts
+    /// out from then on. A stream ends when the call's turn ends, and at
+    /// once unless this handle runs a turn.
     pub fn stream(&self, call: &CallId) -> Receiver<Chunk> {
         let (tx, rx) = mpsc::channel();
         let mut running = lock(&self.running);
+        let mut to = match running.streams.remove(call) {
+            Some(Feed::Kept(kept)) => {
+                for chunk in kept {
+                    let _ = tx.send(chunk);
+                }
+                Vec::new()
+            }
+            Some(Feed::Live(to)) => to,
+            None => Vec::new(),
+        };
         if running.busy {
-            running.streams.entry(call.clone()).or_default().push(tx);
+            to.push(tx);
+            running.streams.insert(call.clone(), Feed::Live(to));
         }
         rx
     }
@@ -272,7 +301,8 @@ fn run(
         {
             let mut r = lock(running);
             r.busy = false;
-            r.streams.clear();
+            // The streams end; what nobody asked for yet is kept.
+            r.streams.retain(|_, feed| matches!(feed, Feed::Kept(_)));
         }
         match ended {
             Err(e) => return Some(e),

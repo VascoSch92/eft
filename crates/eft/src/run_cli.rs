@@ -773,7 +773,7 @@ impl Chat {
                     call.args = args;
                     call.claims = Some(d.claims);
                 }
-                // Before it can run, so its output is all seen.
+                // It may run already: its stream has what it put out so far.
                 if !self.streams.contains_key(&id) {
                     let rx = self.conv.stream(&id);
                     self.streams.insert(
