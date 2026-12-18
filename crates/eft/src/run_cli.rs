@@ -24,6 +24,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
+use std::time::Instant;
 
 use clap::Args;
 use eft::{Chunk, Conversation, ConversationSpec, FileSecrets, Harness, UserAnswer};
@@ -43,6 +44,11 @@ const STOPPED: i32 = 3;
 
 /// How often a running command's output is shown, in milliseconds.
 const REFRESH_MS: i32 = 50;
+
+/// The mark in the status line while a turn runs: one after the other,
+/// each for `MARK_MS`, so you see that eft is not stuck.
+const MARKS: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const MARK_MS: i32 = 100;
 
 /// What an ask shows of a file's new content, at most.
 const SHOWN_LINES: usize = 40;
@@ -334,6 +340,10 @@ struct Chat {
     place: String,
     /// What the conversation does, for the status line.
     state: String,
+    /// A turn runs and does not wait for you.
+    working: bool,
+    /// When the last turn started.
+    since: Instant,
 }
 
 impl Chat {
@@ -361,6 +371,8 @@ impl Chat {
             draft: None,
             place: String::new(),
             state: "idle".into(),
+            working: false,
+            since: Instant::now(),
         })
     }
 
@@ -400,6 +412,7 @@ impl Chat {
         }
         INTERRUPTS.store(0, SeqCst);
         TURN.store(true, SeqCst);
+        self.since = Instant::now();
         self.conv.send(text).map_err(|e| e.to_string())?;
         // A turn left open by a crash may run first; ours starts with our
         // message. Its state is logged just after its end.
@@ -423,6 +436,9 @@ impl Chat {
                 }
             }
             self.print_streams();
+            if self.working {
+                self.status();
+            }
             if self.asking.is_some()
                 && let Some(line) = self.take_line()
             {
@@ -451,6 +467,8 @@ impl Chat {
         let mut fds = [pollfd(self.woken), pollfd(stdin), pollfd(signals)];
         let timeout = if self.calls.values().any(|c| c.running) {
             REFRESH_MS
+        } else if self.working && matches!(self.screen, Screen::Boxed(_)) {
+            MARK_MS
         } else {
             -1
         };
@@ -588,7 +606,17 @@ impl Chat {
         let Screen::Boxed(tui) = &mut self.screen else {
             return;
         };
-        let mut status = format!("{} · {}", self.place, self.state);
+        let mut status = self.place.clone();
+        if self.working {
+            let ms = self.since.elapsed().as_millis();
+            let mark = MARKS[(ms / MARK_MS as u128) as usize % MARKS.len()];
+            let secs = ms / 1000;
+            match secs / 60 {
+                0 => status.push_str(&format!(" · {mark} {secs}s")),
+                mins => status.push_str(&format!(" · {mark} {mins}m{:02}s", secs % 60)),
+            }
+        }
+        status.push_str(&format!(" · {}", self.state));
         match self.queued.len() {
             0 => {}
             1 => status.push_str(" · 1 message waits"),
@@ -640,6 +668,7 @@ impl Chat {
                     }
                 }
                 Body::ConversationState(state) => {
+                    self.working = matches!(state, ConversationState::Running { .. });
                     self.state = match state {
                         ConversationState::Running { step } => {
                             format!("running, step {step} · Ctrl-C stops")

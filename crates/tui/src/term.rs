@@ -193,9 +193,12 @@ impl Tui {
         self.draw("");
     }
 
+    /// Sets the status line. Nothing is drawn if it already says so.
     pub fn set_status(&mut self, status: &str) {
-        self.status = status.into();
-        self.draw("");
+        if self.status != status {
+            self.status = status.into();
+            self.draw("");
+        }
     }
 
     /// Takes the text out of the box, and leaves it empty.
