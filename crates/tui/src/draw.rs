@@ -20,6 +20,12 @@ pub enum Style {
     Ask,
     /// An error or a warning.
     Error,
+    /// Bold, in the terminal's own colour.
+    Bold,
+    /// Italic, in the terminal's own colour.
+    Italic,
+    /// Code.
+    Code,
     /// A colour of its own, as the title's.
     Rgb(u8, u8, u8),
 }
@@ -27,7 +33,8 @@ pub enum Style {
 impl Style {
     fn rgb(self) -> Option<(u8, u8, u8)> {
         match self {
-            Style::Plain => None,
+            Style::Plain | Style::Bold | Style::Italic => None,
+            Style::Code => Some((86, 182, 194)),
             Style::Dim => Some((138, 138, 138)),
             Style::Border => Some((98, 98, 98)),
             Style::Ask => Some((229, 192, 123)),
@@ -68,8 +75,14 @@ impl Colors {
         }
     }
 
-    /// The SGR parameters that give `style`, or nothing.
+    /// The SGR parameters that give `style`, or nothing. Bold and italic
+    /// are not colours, so they are given whatever the colours are.
     fn sgr(self, style: Style) -> Option<String> {
+        match style {
+            Style::Bold => return Some("1".into()),
+            Style::Italic => return Some("3".into()),
+            _ => {}
+        }
         let (r, g, b) = style.rgb()?;
         match self {
             Colors::None => None,
@@ -225,7 +238,7 @@ fn wrap(items: Vec<Item>, width: usize, indent: usize) -> Vec<Row> {
 /// above the box, the box, and the status line.
 pub struct View<'a> {
     /// What was printed after the last newline.
-    pub tail: &'a [(Style, String)],
+    pub tail: &'a Line,
     pub prompt: &'a str,
     pub prompt_style: Style,
     pub input: &'a Input,
@@ -238,12 +251,7 @@ pub fn frame(view: &View, width: usize, height: usize) -> Vec<Row> {
     let width = width.max(1);
     let mut rows = Vec::new();
     if !view.tail.is_empty() {
-        let items = view
-            .tail
-            .iter()
-            .flat_map(|(style, text)| cells(text, *style, false))
-            .collect();
-        rows.extend(wrap(items, width, 0));
+        rows.extend(view.tail.rows(width));
     }
     let boxed = width >= 5;
     let inner = if boxed { width - 4 } else { width };
@@ -381,27 +389,187 @@ pub fn render(row: &Row, colors: Colors) -> String {
     out
 }
 
-/// A line printed above the box: `spans`, escaped, as the bytes that draw
-/// them. A newline in them is escaped too.
-pub fn line(spans: &[(Style, String)], colors: Colors) -> String {
-    let row: Row = spans
+/// The cells of a line printed above the box: `spans`, escaped. A
+/// newline in them is escaped too.
+fn line(spans: &[(Style, String)]) -> impl Iterator<Item = Cell> {
+    spans
         .iter()
         .flat_map(|(style, text)| cells(text, *style, false))
         .filter_map(|item| match item {
             Item::Cell(c) => Some(c),
             Item::Break => None,
         })
-        .collect();
-    render(&row, colors)
 }
 
-/// The rows `spans` take on a screen `width` wide.
-pub fn rows(spans: &[(Style, String)], width: usize) -> Vec<Row> {
-    let items = spans
-        .iter()
-        .flat_map(|(style, text)| cells(text, *style, false))
-        .collect();
-    wrap(items, width, 0)
+fn space(c: &Cell) -> bool {
+    c.text.chars().all(|ch| ch == ' ')
+}
+
+/// How wide the spaces are that `spans` start with.
+fn indentation(spans: &[(Style, String)]) -> usize {
+    line(spans).take_while(space).map(|c| c.width).sum()
+}
+
+/// The rows a line printed above the box takes on a screen `width` wide,
+/// when its first row starts `first` columns in and the rows after it
+/// `rest`. The rows don't hold those columns: [`indented`] adds them.
+/// With them, how wide the spaces at the line's end are that had no room.
+///
+/// The line is broken between words, and the spaces it is broken at are
+/// left out. A word too long for a row starts a row and is cut. So the
+/// rows before the last don't change when the line gets longer.
+fn flow(spans: &[(Style, String)], width: usize, first: usize, rest: usize) -> (Vec<Row>, usize) {
+    let room = |indent: usize| width.saturating_sub(indent).max(1);
+    let wide = |cells: &[Cell]| cells.iter().map(|c| c.width).sum::<usize>();
+    let mut rows = vec![Row::new()];
+    // How wide the last row is, and how much room it has.
+    let (mut used, mut room_now) = (0, room(first));
+    let mut gap: Vec<Cell> = Vec::new();
+    let mut cells = line(spans).peekable();
+    while let Some(c) = cells.next() {
+        if space(&c) {
+            gap.push(c);
+            continue;
+        }
+        let mut word = vec![c];
+        while let Some(c) = cells.next_if(|c| !space(c)) {
+            word.push(c);
+        }
+        // The spaces a line starts with are its indentation: they stay.
+        let started = used > 0 || rows.len() > 1;
+        if started && used + wide(&gap) + wide(&word) > room_now {
+            rows.push(Row::new());
+            (used, room_now) = (0, room(rest));
+            gap.clear();
+        }
+        for mut c in gap.drain(..).chain(word) {
+            if used + c.width > room_now && used > 0 {
+                rows.push(Row::new());
+                (used, room_now) = (0, room(rest));
+            }
+            if c.width > room_now {
+                c.text = "?".into();
+                c.width = 1;
+            }
+            used += c.width;
+            if let Some(row) = rows.last_mut() {
+                row.push(c);
+            }
+        }
+    }
+    let mut left = 0;
+    for c in gap {
+        if left == 0 && used + c.width <= room_now {
+            used += c.width;
+            if let Some(row) = rows.last_mut() {
+                row.push(c);
+            }
+        } else {
+            left += c.width;
+        }
+    }
+    (rows, left)
+}
+
+/// `row`, `by` columns in. An empty row stays empty.
+fn indented(mut row: Row, by: usize) -> Row {
+    if by > 0 && !row.is_empty() {
+        row.insert(0, cell(&" ".repeat(by), Style::Plain));
+    }
+    row
+}
+
+/// How far in what is printed above the box starts.
+const MARGIN: usize = 1;
+
+/// A line printed above the box that has not ended yet, as rows.
+///
+/// It starts [`MARGIN`] in. When it is too long for a row it is broken
+/// between words, and its other rows start under its first word: as far
+/// in as the line's own indentation, or as [`Line::lead`] said.
+#[derive(Default)]
+pub struct Line {
+    /// What of the line is in no row above yet: its last row.
+    tail: Vec<(Style, String)>,
+    /// How far in from the margin its rows after the first start, once
+    /// `lead` or the first break said so.
+    hang: Option<usize>,
+    /// The tail is not the line's first row.
+    broken: bool,
+}
+
+impl Line {
+    /// Whether nothing of the line waits for the rest.
+    pub fn is_empty(&self) -> bool {
+        self.tail.is_empty()
+    }
+
+    /// Adds `text`, which has no newline, and returns the rows that are
+    /// full now: they don't change any more.
+    pub fn push(&mut self, style: Style, text: &str, width: usize) -> Vec<Row> {
+        if !text.is_empty() {
+            self.tail.push((style, text.to_string()));
+        }
+        let (first, rest) = self.indents(width);
+        let (mut rows, left) = flow(&self.tail, width, first, rest);
+        let Some(last) = rows.pop().filter(|_| !rows.is_empty()) else {
+            return Vec::new();
+        };
+        self.tail = last.into_iter().map(|c| (c.style, c.text)).collect();
+        if left > 0 {
+            // The next word still starts a row of its own.
+            self.tail.push((Style::Plain, " ".repeat(left)));
+        }
+        self.hang = Some(rest.saturating_sub(margin(width)));
+        self.broken = true;
+        set_in(rows, first, rest)
+    }
+
+    /// What the line holds so far is its start: its other rows start
+    /// under what comes next.
+    pub fn lead(&mut self) {
+        if !self.broken {
+            self.hang = Some(line(&self.tail).map(|c| c.width).sum());
+        }
+    }
+
+    /// The rows the line has now.
+    pub fn rows(&self, width: usize) -> Vec<Row> {
+        let (first, rest) = self.indents(width);
+        set_in(flow(&self.tail, width, first, rest).0, first, rest)
+    }
+
+    /// Ends the line: its rows, after which it is empty.
+    pub fn end(&mut self, width: usize) -> Vec<Row> {
+        let rows = self.rows(width);
+        *self = Line::default();
+        rows
+    }
+
+    /// How far in the tail's first row starts, and its rows after that.
+    fn indents(&self, width: usize) -> (usize, usize) {
+        let margin = margin(width);
+        let hang = self.hang.unwrap_or_else(|| indentation(&self.tail));
+        // Not so far in that half the screen is lost.
+        let rest = if (margin + hang) * 2 > width {
+            margin
+        } else {
+            margin + hang
+        };
+        (if self.broken { rest } else { margin }, rest)
+    }
+}
+
+/// The margin on a screen `width` wide: none on one too narrow for it.
+fn margin(width: usize) -> usize {
+    if width < 8 { 0 } else { MARGIN }
+}
+
+fn set_in(rows: Vec<Row>, first: usize, rest: usize) -> Vec<Row> {
+    rows.into_iter()
+        .enumerate()
+        .map(|(k, row)| indented(row, if k == 0 { first } else { rest }))
+        .collect()
 }
 
 #[cfg(test)]
@@ -437,9 +605,15 @@ mod tests {
             .collect()
     }
 
+    const NOTHING: &Line = &Line {
+        tail: Vec::new(),
+        hang: None,
+        broken: false,
+    };
+
     fn view<'a>(input: &'a Input, status: &'a str) -> View<'a> {
         View {
-            tail: &[],
+            tail: NOTHING,
             prompt: "> ",
             prompt_style: Style::Plain,
             input,
@@ -518,7 +692,8 @@ mod tests {
     fn what_could_take_over_the_terminal_is_shown_escaped() {
         let mut i = Input::default();
         i.key(Key::Paste("a\tb".into()));
-        let tail = [(Style::Plain, "\x1b[2J\r\u{202e}x".to_string())];
+        let mut tail = Line::default();
+        tail.push(Style::Plain, "\x1b[2J\r\u{202e}x", 40);
         let v = View {
             tail: &tail,
             prompt: "\x07? ",
@@ -527,17 +702,16 @@ mod tests {
         assert_eq!(
             texts(&frame(&v, 40, 10)),
             [
-                "\\x1b[2J\\x0d\\u{202e}x",
+                " \\x1b[2J\\x0d\\u{202e}x",
                 "╭──────────────────────────────────────╮",
                 "│ \\x07? a    b█                        │",
                 "╰──────────────────────────────────────╯",
                 "s\\x1b]0;t\\x07",
             ]
         );
-        assert_eq!(
-            line(&[(Style::Plain, "\x1b[31mred\n".into())], Colors::None),
-            "\\x1b[31mred\\x0a"
-        );
+        let mut line = Line::default();
+        line.push(Style::Plain, "\x1b[31mred\n", 40);
+        assert_eq!(texts(&line.end(40)), [" \\x1b[31mred\\x0a"]);
     }
 
     #[test]
@@ -609,12 +783,68 @@ mod tests {
         assert_eq!(indexed(138, 138, 138), 245);
     }
 
+    /// What printing `pieces` one after the other leaves on a screen
+    /// `width` wide: the rows that went up, then those of the tail.
+    fn printed(pieces: &[&str], width: usize, lead: Option<usize>) -> Vec<String> {
+        let mut line = Line::default();
+        let mut rows = Vec::new();
+        for (k, piece) in pieces.iter().enumerate() {
+            rows.extend(line.push(Style::Plain, piece, width));
+            if lead == Some(k) {
+                line.lead();
+            }
+        }
+        rows.extend(line.end(width));
+        rows.iter().map(plain).collect()
+    }
+
     #[test]
-    fn a_long_tail_takes_several_rows() {
-        let tail = [(Style::Dim, "abcdefghij".to_string())];
+    fn a_line_starts_a_column_in_and_is_broken_between_words() {
+        assert_eq!(printed(&["one two"], 20, None), [" one two"]);
         assert_eq!(
-            rows(&tail, 4).iter().map(plain).collect::<Vec<_>>(),
-            ["abcd", "efgh", "ij"]
+            printed(&["one two three fourfivesixseven"], 10, None),
+            [" one two", " three", " fourfives", " ixseven"]
         );
+        // An empty line has no margin to show.
+        assert_eq!(printed(&[""], 20, None), [""]);
+        // Too narrow for a margin.
+        assert_eq!(printed(&["one two"], 5, None), ["one", "two"]);
+    }
+
+    #[test]
+    fn the_rows_after_the_first_start_under_the_lines_first_word() {
+        // As far in as the line itself is.
+        assert_eq!(
+            printed(&["  one two three four"], 12, None),
+            ["   one two", "   three", "   four"]
+        );
+        // Or as far as its lead goes.
+        assert_eq!(
+            printed(&["  • ", "one two three four"], 14, Some(0)),
+            ["   • one two", "     three", "     four"]
+        );
+        // But not so far that half the screen is lost.
+        assert_eq!(
+            printed(&["        one two three"], 14, None),
+            ["         one", " two three"]
+        );
+    }
+
+    #[test]
+    fn a_line_that_comes_in_pieces_gives_the_rows_it_gives_whole() {
+        let text = "  The quick  brown fox jumps over averyveryverylongword and  on. ";
+        for width in [8, 9, 12, 17, 30, 80] {
+            let whole = printed(&[text], width, None);
+            // Cut anywhere, in two and in three.
+            for a in 0..=text.len() {
+                for b in a..=text.len() {
+                    let pieces = [&text[..a], &text[a..b], &text[b..]];
+                    assert_eq!(printed(&pieces, width, None), whole, "{width} {pieces:?}");
+                }
+            }
+            // And one character at a time.
+            let each: Vec<&str> = text.split_inclusive(|_| true).collect();
+            assert_eq!(printed(&each, width, None), whole, "{width}");
+        }
     }
 }

@@ -7,6 +7,8 @@ use clap::{Parser, Subcommand};
 mod init;
 mod log_cli;
 #[cfg(unix)]
+mod markdown;
+#[cfg(unix)]
 mod run_cli;
 #[cfg(unix)]
 mod secret_cli;
