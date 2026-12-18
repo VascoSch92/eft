@@ -8,14 +8,14 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
 use gateway::{
-    CUT, CUT_HEADER, Command, Gateway, GatewayError, HttpRequest, ModelKey, OUTPUT_LIMIT, Pipe,
-    Secret, Secrets, UnconfinedBackend,
+    CUT, CUT_HEADER, Command, Gateway, GatewayError, HttpRequest, ModelKey, OUTPUT_LIMIT, Piece,
+    Pipe, Secret, Secrets, UnconfinedBackend,
 };
 use kernel::{Action, Budget, Grant, Proposal, ToolOutput, Turn, TurnInput};
 use types::{BlobRef, By, CallId, Claims, ConversationId, Decision, Digest, Retention, Risk};
@@ -553,6 +553,138 @@ fn serve(n: usize, status: &'static str) -> (u16, JoinHandle<Vec<String>>) {
     (port, server)
 }
 
+/// Reads a reply that must not come as a stream.
+fn unread(_: Vec<String>) -> Result<Piece, String> {
+    panic!("the reply was read as a stream")
+}
+
+/// Serves one request with an event stream: `first`, then `rest` once
+/// the returned sender sends or is dropped.
+fn stream(first: &'static str, rest: Vec<u8>) -> (u16, mpsc::Sender<()>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (release, hold) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !buf.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            buf.push(byte[0]);
+        }
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\n\
+                    connection: close\r\n\r\n";
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(first.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let _ = hold.recv_timeout(Duration::from_secs(30));
+        // The reader may have given up: then the write fails.
+        let _ = stream.write_all(&rest);
+    });
+    (port, release, server)
+}
+
+#[test]
+fn a_streamed_model_reply_is_read_and_tapped_as_it_arrives() {
+    type Seen = Arc<Mutex<Vec<(CallId, Pipe, String)>>>;
+    let seen: Seen = Arc::default();
+    let tapped = seen.clone();
+    let gw = gateway().with_tap(Box::new(move |call, pipe, bytes| {
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        tapped.lock().unwrap().push((call.clone(), pipe, text))
+    }));
+    // The key in an event is masked before anything sees it.
+    let rest = ": still here\n\ndata: two s3cr3t-model-key\n\ndata: [DONE]\n\n";
+    let (port, release, server) = stream("data: one\n\n", rest.into());
+    let (turn, g) = grant(claims(&["host:127.0.0.1"], &[]));
+
+    let batches: Mutex<Vec<Vec<String>>> = Mutex::default();
+    let read = |events: Vec<String>| {
+        batches.lock().unwrap().push(events.clone());
+        // The first event is read while the server still holds the rest.
+        let _ = release.send(());
+        Ok(Piece {
+            text: events.join("+"),
+            reasoning: if events[0] == "one" {
+                "hm".into()
+            } else {
+                String::new()
+            },
+            // Nothing is kept of the first.
+            keep: if events[0] == "one" {
+                String::new()
+            } else {
+                format!("kept {}", events.join("+"))
+            },
+        })
+    };
+    let resp = gw
+        .model(&turn, &g, &budget(5), get(port, "/"), Some(&key()), &read)
+        .unwrap();
+    server.join().unwrap();
+
+    let batches = batches.into_inner().unwrap();
+    assert_eq!(batches[0], ["one"], "{batches:?}");
+    assert_eq!(batches.concat(), ["one", "two ***", "[DONE]"]);
+    // What the reader keeps is the body, a line each.
+    let body = String::from_utf8(resp.body).unwrap();
+    assert!(body.lines().all(|l| l.starts_with("kept ")), "{body}");
+    let kept = body.replace("kept ", "").replace('\n', "+");
+    assert_eq!(kept, "two ***+[DONE]+", "{body}");
+    assert!(resp.headers.iter().any(|(n, _)| n == "content-type"));
+
+    let got = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(got.iter().all(|(call, _, _)| call == g.call()));
+    assert_eq!(got[0], (g.call().clone(), Pipe::Reasoning, "hm".into()));
+    assert_eq!(got[1], (g.call().clone(), Pipe::Text, "one".into()));
+    let text: String = got[1..].iter().map(|(_, _, t)| t.as_str()).collect();
+    assert!(got[1..].iter().all(|(_, pipe, _)| *pipe == Pipe::Text));
+    assert_eq!(text.replace('+', ""), "onetwo ***[DONE]", "{got:?}");
+}
+
+#[test]
+fn a_streamed_reply_its_reader_refuses_fails_and_one_too_long_is_cut() {
+    let gw = gateway();
+    let (turn, g) = grant(claims(&["host:127.0.0.1"], &[]));
+    let (port, release, server) = stream("data: one\n\n", b"data: two\n\n".to_vec());
+    let refuse = |_: Vec<String>| Err("not an event I know".to_string());
+    let r = gw.model(&turn, &g, &budget(5), get(port, "/"), None, &refuse);
+    drop(release);
+    assert!(
+        matches!(&r, Err(GatewayError::Failed(why)) if why == "not an event I know"),
+        "{r:?}"
+    );
+    server.join().unwrap();
+
+    // What is kept is cut like any other body.
+    let events = "data: x\n\n".repeat(10);
+    let (port, release, server) = stream("", events.into());
+    drop(release);
+    let keep = |events: Vec<String>| {
+        Ok(Piece {
+            keep: "k".repeat(events.len() << 20),
+            ..Piece::default()
+        })
+    };
+    let resp = gw
+        .model(&turn, &g, &budget(5), get(port, "/"), None, &keep)
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(resp.body.len(), OUTPUT_LIMIT);
+    let cut = (CUT_HEADER.to_string(), OUTPUT_LIMIT.to_string());
+    assert!(resp.headers.contains(&cut), "{:?}", resp.headers);
+
+    // An event that never ends is not read for ever.
+    let (port, release, server) = stream("data: ", vec![b'x'; OUTPUT_LIMIT + (1 << 20)]);
+    drop(release);
+    let r = gw.model(&turn, &g, &budget(5), get(port, "/"), None, &unread);
+    assert!(
+        matches!(&r, Err(GatewayError::Failed(why)) if why.starts_with("an event of the stream is over ")),
+        "{r:?}"
+    );
+    server.join().unwrap();
+}
+
 fn get(port: u16, path: &str) -> HttpRequest {
     HttpRequest {
         method: "GET".into(),
@@ -665,7 +797,14 @@ fn a_model_call_needs_its_host_and_budget_and_gets_the_key() {
     let (port, server) = serve(1, "200 OK");
 
     let (turn, g) = grant(claims(&["host:example.com"], &[]));
-    let r = gw.model(&turn, &g, &budget(5), get(port, "/refused"), Some(&key()));
+    let r = gw.model(
+        &turn,
+        &g,
+        &budget(5),
+        get(port, "/refused"),
+        Some(&key()),
+        &unread,
+    );
     assert!(not_granted(r));
     // Plain http to another machine would send the key in the clear.
     let mut clear = get(port, "/");
@@ -675,18 +814,28 @@ fn a_model_call_needs_its_host_and_budget_and_gets_the_key() {
         &g,
         &budget(5),
         clear,
-        Some(&key())
+        Some(&key()),
+        &unread
     )));
 
     let (turn, g) = grant(claims(&["host:127.0.0.1"], &[]));
-    let r = gw.model(&turn, &g, &budget(0), get(port, "/spent"), Some(&key()));
+    let r = gw.model(
+        &turn,
+        &g,
+        &budget(0),
+        get(port, "/spent"),
+        Some(&key()),
+        &unread,
+    );
     assert!(matches!(r, Err(GatewayError::Failed(_))));
 
     // The adapter can't choose the key header's value.
     let mut req = get(port, "/ok");
     req.headers
         .push(("Authorization".into(), "Bearer forged".into()));
-    let resp = gw.model(&turn, &g, &budget(5), req, Some(&key())).unwrap();
+    let resp = gw
+        .model(&turn, &g, &budget(5), req, Some(&key()), &unread)
+        .unwrap();
     let echoed = String::from_utf8(resp.body).unwrap();
     assert!(echoed.contains("authorization: Bearer ***"), "{echoed}");
     assert!(!echoed.contains("forged"), "{echoed}");
@@ -714,9 +863,16 @@ fn a_model_call_without_a_key_adds_no_header_and_reads_no_secret() {
     // Still only https or this machine: the request holds the conversation.
     let mut clear = get(port, "/");
     clear.url = "http://example.com/v1".into();
-    assert!(not_granted(gw.model(&turn, &g, &budget(5), clear, None)));
+    assert!(not_granted(gw.model(
+        &turn,
+        &g,
+        &budget(5),
+        clear,
+        None,
+        &unread
+    )));
 
-    let resp = gw.model(&turn, &g, &budget(5), get(port, "/ok"), None);
+    let resp = gw.model(&turn, &g, &budget(5), get(port, "/ok"), None, &unread);
     assert_eq!(resp.unwrap().status, 200);
     let heads = server.join().unwrap();
     assert!(heads[0].starts_with("GET /ok "), "{heads:?}");
@@ -793,7 +949,7 @@ fn no_secret_value_appears_in_any_event_or_blob() {
     let report = gw.exec(&turn, &g, &echo).unwrap();
     let (port, server) = serve(1, "200 OK");
     let resp = gw
-        .model(&turn, &g, &budget(5), get(port, "/"), Some(&key()))
+        .model(&turn, &g, &budget(5), get(port, "/"), Some(&key()), &unread)
         .unwrap();
     server.join().unwrap();
     let mut missing = echo.clone();

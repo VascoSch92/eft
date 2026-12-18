@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use event_log::{BlobStore, EventDraft, Fence, LogStore};
-use gateway::{Gateway, HttpRequest, Live, ModelKey};
+use gateway::{Gateway, HttpRequest, Live, ModelKey, Piece};
 use host::{Messages, ModelAdapter, ModelRequest, Policy, Projection, Tool};
 use kernel::{
     Action, Answer, Budget, Grant, Next, Proposal, State, ToolOutput, Turn, TurnInput, Vetoes,
@@ -95,6 +95,8 @@ pub struct Model {
     pub max_tokens: u32,
     /// How hard it reasons, as the provider names it. `None` is its default.
     pub effort: Option<String>,
+    /// Ask for each reply as a stream, so it is shown while it is written.
+    pub stream: bool,
     /// Where the gateway finds the provider's key. `None` for a server
     /// that takes none, as one on this machine.
     pub key: Option<ModelKey>,
@@ -599,6 +601,7 @@ impl AgentLoop {
             tools: self.tool_list.clone(),
             max_tokens: m.max_tokens,
             effort: m.effort.clone(),
+            streaming: m.stream,
         };
         let name = &adapter.name;
         let mut http: HttpRequest = match adapter.plugin.encode(&req) {
@@ -628,6 +631,7 @@ impl AgentLoop {
             "tools": req.tools,
             "max_tokens": req.max_tokens,
             "effort": req.effort,
+            "stream": req.streaming,
         })
         .to_string();
         let claims = Claims {
@@ -864,11 +868,24 @@ impl AgentLoop {
                 let mut left = self.left(run);
                 left.model_calls = left.model_calls.saturating_add(1);
                 let key = self.config.model.key.as_ref();
-                let resp = match self.gateway.model(&*run.turn, &grant, &left, req, key) {
+                let adapter = &self.adapter().plugin;
+                let read = |events: Vec<String>| match adapter.piece(&events) {
+                    Ok(Ok(p)) => Ok(Piece {
+                        text: p.content,
+                        reasoning: p.reasoning,
+                        keep: p.keep,
+                    }),
+                    Ok(Err(e)) => Err(e),
+                    Err(crash) => Err(format!("the model adapter crashed: {crash}")),
+                };
+                let resp = match self
+                    .gateway
+                    .model(&*run.turn, &grant, &left, req, key, &read)
+                {
                     Ok(resp) => resp,
                     Err(e) => return Ok(Err(e.to_string())),
                 };
-                let reply = match self.adapter().plugin.decode(&resp.into()) {
+                let reply = match adapter.decode(&resp.into()) {
                     Ok(Ok(reply)) => reply,
                     Ok(Err(e)) => return Ok(Err(e)),
                     Err(crash) => return Ok(Err(format!("the model adapter crashed: {crash}"))),

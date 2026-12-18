@@ -19,7 +19,8 @@
 //! until it exits, its call stops or it times out, and then nothing it
 //! started is left running. What a command prints, and the body of an HTTP
 //! response, is cut at [`OUTPUT_LIMIT`] bytes. A [`Tap`] sees what a
-//! command prints while it runs, unless the command gets a secret.
+//! command prints while it runs, unless the command gets a secret, and
+//! what a model writes while it writes it, with the provider's key masked.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -140,20 +141,39 @@ pub struct ExecReport {
 /// Asked while a command runs: why to kill it now, if it should be.
 pub type Stop<'a> = &'a dyn Fn() -> Option<String>;
 
-/// A command's stdout or stderr.
+/// Where a piece of a call's output comes from: a command's stdout or
+/// stderr, or a model's text or reasoning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pipe {
     Stdout,
     Stderr,
+    Text,
+    Reasoning,
 }
 
 /// Given each piece of a command's output as it is read.
 pub type Out<'a> = &'a dyn Fn(Pipe, &[u8]);
 
-/// Given each piece of a command's output as it is read, with the call that
-/// runs it. What it sees is not masked, so a command that gets a secret
-/// is not tapped.
+/// Given each piece of a call's output as it is read, with the call. What
+/// it sees of a command is not masked, so a command that gets a secret is
+/// not tapped.
 pub type Tap = Box<dyn Fn(&CallId, Pipe, &[u8]) + Send + Sync>;
+
+/// What the model adapter makes of some events of a streamed reply.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Piece {
+    /// The text they add, for the tap.
+    pub text: String,
+    /// The reasoning they add, for the tap.
+    pub reasoning: String,
+    /// What the adapter needs of them once the reply has ended, on one
+    /// line. Empty for nothing.
+    pub keep: String,
+}
+
+/// Given the events of a streamed model reply as they arrive: the `data`
+/// of each, in order, with the provider's key masked.
+pub type Reader<'a> = &'a dyn Fn(Vec<String>) -> std::result::Result<Piece, String>;
 
 /// Runs the gateway's commands. A kernel-tier slot that only you fill
 /// (docs/14).
@@ -518,7 +538,7 @@ impl Gateway {
     pub fn fetch(&self, live: &dyn Live, g: &Grant, req: HttpRequest) -> Result<HttpResponse> {
         alive(live, g)?;
         covers(g, &host_key(&req.url)?, false)?;
-        self.send(req)
+        self.send(req, None)
     }
 
     /// Sends a model request the adapter encoded, to a host the grant
@@ -526,6 +546,12 @@ impl Gateway {
     /// `https`, or `http` to this machine, with a key or without, so
     /// neither the key nor the conversation crosses a network in the
     /// clear. Refused once the budget is spent (L4).
+    ///
+    /// A reply that comes as an event stream (`text/event-stream`) is
+    /// given to `read` as it arrives. The tap gets the text and the
+    /// reasoning `read` returns, and the body returned is not the stream:
+    /// it is what `read` kept, one line per piece. The key is masked in
+    /// each event by itself, so not one that two events share.
     pub fn model(
         &self,
         live: &dyn Live,
@@ -533,6 +559,7 @@ impl Gateway {
         left: &Budget,
         mut req: HttpRequest,
         key: Option<&ModelKey>,
+        read: Reader,
     ) -> Result<HttpResponse> {
         alive(live, g)?;
         covers(g, &host_key(&req.url)?, false)?;
@@ -545,16 +572,35 @@ impl Gateway {
         if left.is_spent() {
             return Err(failed("the budget is spent"));
         }
-        let Some(key) = key else {
-            return self.send(req);
+        let secret = key.map(|k| self.secret(&k.secret)).transpose()?;
+        if let (Some(key), Some(secret)) = (key, &secret) {
+            req.headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case(&key.header));
+            let value = format!("{}{}", key.prefix, secret.expose());
+            req.headers.push((key.header.clone(), value));
+        }
+        let values: Vec<&str> = secret.iter().map(|s| s.expose()).collect();
+        let events = |events: Vec<String>| {
+            let masked = |e: &String| {
+                String::from_utf8_lossy(&mask(e.as_bytes(), &values, false)).into_owned()
+            };
+            let piece = read(events.iter().map(masked).collect()).map_err(failed)?;
+            if let Some(tap) = &self.tap {
+                for (pipe, text) in [
+                    (Pipe::Reasoning, &piece.reasoning),
+                    (Pipe::Text, &piece.text),
+                ] {
+                    if !text.is_empty() {
+                        tap(g.call(), pipe, text.as_bytes());
+                    }
+                }
+            }
+            Ok(piece.keep)
         };
-        let secret = self.secret(&key.secret)?;
-        req.headers
-            .retain(|(name, _)| !name.eq_ignore_ascii_case(&key.header));
-        let value = format!("{}{}", key.prefix, secret.expose());
-        req.headers.push((key.header.clone(), value));
-        let mut resp = self.send(req)?;
-        let values = [secret.expose()];
+        let mut resp = self.send(req, Some(&events))?;
+        if values.is_empty() {
+            return Ok(resp);
+        }
         let cut = resp.headers.iter().any(|(n, _)| n == CUT_HEADER);
         resp.body = mask(&resp.body, &values, cut);
         for (_, v) in &mut resp.headers {
@@ -572,7 +618,15 @@ impl Gateway {
     /// Sends `req`. A `Host` header is refused: the host is the URL's, the
     /// one the grant was checked against. A body over [`OUTPUT_LIMIT`]
     /// bytes is cut there, and [`CUT_HEADER`] added.
-    fn send(&self, req: HttpRequest) -> Result<HttpResponse> {
+    ///
+    /// With `events`, a body that is an event stream is read as it
+    /// arrives: `events` gets the events each read completes, and what it
+    /// returns, if not empty, is a line of the body in place of them.
+    fn send(
+        &self,
+        req: HttpRequest,
+        events: Option<&dyn Fn(Vec<String>) -> Result<String>>,
+    ) -> Result<HttpResponse> {
         if req
             .headers
             .iter()
@@ -591,7 +645,7 @@ impl Gateway {
         for (name, value) in &req.headers {
             b = b.header(name, value);
         }
-        let r = b.send().map_err(failed)?;
+        let mut r = b.send().map_err(failed)?;
         let status = r.status().as_u16();
         let mut headers: Vec<(String, String)> = r
             .headers()
@@ -603,10 +657,43 @@ impl Gateway {
                 )
             })
             .collect();
+        let stream =
+            |(n, v): &(String, String)| n == "content-type" && v.starts_with("text/event-stream");
         let mut body = Vec::new();
-        r.take(OUTPUT_LIMIT as u64 + 1)
-            .read_to_end(&mut body)
-            .map_err(failed)?;
+        match events.filter(|_| headers.iter().any(stream)) {
+            None => {
+                r.take(OUTPUT_LIMIT as u64 + 1)
+                    .read_to_end(&mut body)
+                    .map_err(failed)?;
+            }
+            Some(events) => {
+                let mut stream = EventStream::default();
+                let mut buf = vec![0; 16 << 10];
+                while body.len() <= OUTPUT_LIMIT {
+                    let n = match r.read(&mut buf) {
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        n => n.map_err(failed)?,
+                    };
+                    // The end of the stream ends its last event.
+                    let done = stream.push(if n == 0 { b"\n\n" } else { &buf[..n] });
+                    if stream.unfinished() > OUTPUT_LIMIT {
+                        return Err(failed(format!(
+                            "an event of the stream is over {OUTPUT_LIMIT} bytes"
+                        )));
+                    }
+                    if !done.is_empty() {
+                        let keep = events(done)?;
+                        if !keep.is_empty() {
+                            body.extend_from_slice(keep.as_bytes());
+                            body.push(b'\n');
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+        }
         if body.len() > OUTPUT_LIMIT {
             body.truncate(OUTPUT_LIMIT);
             headers.push((CUT_HEADER.into(), OUTPUT_LIMIT.to_string()));
@@ -616,6 +703,45 @@ impl Gateway {
             headers,
             body,
         })
+    }
+}
+
+/// Splits an event stream into its events, as server-sent events are
+/// written, but for lines that end in a lone carriage return.
+#[derive(Default)]
+struct EventStream {
+    /// The line that has not ended.
+    line: Vec<u8>,
+    /// The data lines of the event that has not ended.
+    data: Vec<String>,
+}
+
+impl EventStream {
+    /// The `data` of each event that `bytes` end. An event without data,
+    /// such as a comment that keeps the connection open, is left out.
+    fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        let mut done = Vec::new();
+        for &b in bytes {
+            if b != b'\n' {
+                self.line.push(b);
+                continue;
+            }
+            let line = std::mem::take(&mut self.line);
+            let line = String::from_utf8_lossy(&line);
+            let line = line.strip_suffix('\r').unwrap_or(&line);
+            if let Some(data) = line.strip_prefix("data:") {
+                let data = data.strip_prefix(' ').unwrap_or(data);
+                self.data.push(data.into());
+            } else if line.is_empty() && !self.data.is_empty() {
+                done.push(std::mem::take(&mut self.data).join("\n"));
+            }
+        }
+        done
+    }
+
+    /// The bytes of the event that has not ended.
+    fn unfinished(&self) -> usize {
+        self.line.len() + self.data.iter().map(String::len).sum::<usize>()
     }
 }
 
@@ -770,7 +896,25 @@ fn mask(bytes: &[u8], values: &[&str], cut: bool) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::mask;
+    use super::{EventStream, mask};
+
+    #[test]
+    fn an_event_stream_gives_each_events_data_however_it_is_cut() {
+        let stream = ": a comment\n\nevent: named\ndata: one\n\ndata:two\r\ndata:  2\r\n\r\n\
+                      id: 7\n\ndata: {\"a\": \"\u{e9}\"}\n\ndata: last";
+        let events = ["one", "two\n 2", "{\"a\": \"\u{e9}\"}", "last"];
+        for size in 1..=stream.len() {
+            let mut s = EventStream::default();
+            let mut got = Vec::new();
+            for bytes in stream.as_bytes().chunks(size) {
+                got.extend(s.push(bytes));
+            }
+            // The stream's end ends the event that no empty line ended.
+            assert_eq!(got, events[..3], "in pieces of {size}");
+            got.extend(s.push(b"\n\n"));
+            assert_eq!(got, events, "in pieces of {size}");
+        }
+    }
 
     #[test]
     fn mask_replaces_every_occurrence() {

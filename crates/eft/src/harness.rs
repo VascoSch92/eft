@@ -75,6 +75,7 @@ struct ModelEntry {
     url: Option<String>,
     max_tokens: u32,
     effort: Option<String>,
+    stream: Option<bool>,
     context_tokens: u32,
     key: Option<KeyEntry>,
 }
@@ -240,6 +241,7 @@ impl Harness {
                 name: m.model.name,
                 max_tokens: m.model.max_tokens,
                 effort: m.model.effort,
+                stream: m.model.stream.unwrap_or(true),
                 key: m.model.key.map(|k| ModelKey {
                     secret: k.secret,
                     header: k.header,

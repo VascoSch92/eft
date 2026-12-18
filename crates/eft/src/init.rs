@@ -235,6 +235,7 @@ tools = ["tool-fs", "tool-shell"]  # read and write files, run commands
 {url}max_tokens = 25000                 # the most one reply may use, reasoning included
 context_tokens = 64000             # the most of the conversation sent with each request
 # effort = "high"                  # how hard the model reasons, if not its default
+# stream = false                   # wait for each reply whole, if the server can't stream
 {key}
 [budget]                           # what one turn may spend before it stops
 model_calls = 50                   # requests to the model

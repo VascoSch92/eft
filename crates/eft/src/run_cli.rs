@@ -28,7 +28,7 @@ use std::thread;
 use clap::Args;
 use eft::{Chunk, Conversation, ConversationSpec, FileSecrets, Harness, UserAnswer};
 use event_log::{Content, Subscription, SubscriptionItem};
-use gateway::Secrets;
+use gateway::{Pipe, Secrets};
 use serde_json::Value;
 use tui::{Colors, Style, Tui};
 use types::{
@@ -291,10 +291,23 @@ struct Call {
     running: bool,
 }
 
-/// What a running command prints, and the end of a character cut in two.
+/// What a call puts out while it runs: a command's output, or the reply
+/// a model writes.
 struct Stream {
     rx: Receiver<Chunk>,
+    /// The end of a character of a command's output that was cut in two.
     cut: Vec<u8>,
+    /// The part of the model's reply the last piece was of: its reasoning
+    /// or its text.
+    part: Option<Pipe>,
+    /// Something of that part is shown.
+    shown: bool,
+    /// The whitespace that part has at its end so far. It is shown once
+    /// more of the part comes, so a part ends as a whole reply does.
+    held: String,
+    /// Some reasoning was shown, and some text.
+    thought: bool,
+    said: bool,
 }
 
 /// An ask that waits for your answer.
@@ -322,6 +335,9 @@ struct Chat {
     asking: Option<Ask>,
     /// Why the last call failed, for a turn that fails without saying why.
     failure: Option<String>,
+    /// Whether the model call that just ended showed its reasoning, and
+    /// its text, while the reply came.
+    streamed: (bool, bool),
     screen: Screen,
     // What only the box uses.
     /// Messages you sent during a turn, to send after it.
@@ -355,6 +371,7 @@ impl Chat {
             streams: HashMap::new(),
             asking: None,
             failure: None,
+            streamed: (false, false),
             screen: Screen::Lines,
             queued: VecDeque::new(),
             answers: VecDeque::new(),
@@ -617,8 +634,13 @@ impl Chat {
         let Some(id) = e.call else {
             match e.body {
                 Body::ModelResponse(r) => {
-                    self.thinking(&r);
-                    self.model_text(&r.response);
+                    let (thought, said) = std::mem::take(&mut self.streamed);
+                    if !thought {
+                        self.thinking(&r, said);
+                    }
+                    if !said {
+                        self.model_text(&r.response);
+                    }
                 }
                 Body::TurnEnded(t) => {
                     let failure = self.failure.take();
@@ -682,6 +704,11 @@ impl Chat {
                         Stream {
                             rx,
                             cut: Vec::new(),
+                            part: None,
+                            shown: false,
+                            held: String::new(),
+                            thought: false,
+                            said: false,
                         },
                     );
                 }
@@ -718,6 +745,8 @@ impl Chat {
             print_stream(&mut self.screen, &mut s);
             let rest = clean(&String::from_utf8_lossy(&s.cut));
             self.screen.say(Kind::Doing, &rest);
+            end_part(&mut self.screen, &s);
+            self.streamed = (s.thought, s.said);
         }
         if self.asking.as_ref().is_some_and(|a| a.call == *id) {
             self.end_ask();
@@ -750,11 +779,12 @@ impl Chat {
     }
 
     /// Says that the model reasoned, and shows what it thought if the
-    /// provider gave it.
-    fn thinking(&mut self, r: &types::ModelResponse) {
+    /// provider gave it. `after` its text, if that was shown as it came.
+    fn thinking(&mut self, r: &types::ModelResponse, after: bool) {
         let mut text = match (r.tokens.reasoning, &r.reasoning) {
             (0, None) => return,
             (0, _) => "thinking".to_string(),
+            (n, _) if after => format!("thought for {n} tokens"),
             (n, _) => format!("thinking, {n} tokens"),
         };
         if let Some(blob) = &r.reasoning {
@@ -783,17 +813,7 @@ impl Chat {
         if !FRESH.load(SeqCst) {
             say("\n");
         }
-        let mut out = io::stdout().lock();
-        let written = writeln!(out, "{}", clean(text)).and_then(|()| out.flush());
-        if let Err(e) = written {
-            // Stdout was closed, as by `| head`: leave quietly.
-            let code = if e.kind() == io::ErrorKind::BrokenPipe {
-                0
-            } else {
-                1
-            };
-            std::process::exit(code);
-        }
+        answer(&format!("{}\n", clean(text)));
     }
 
     /// Shows an ask, and waits for your answer if there is a terminal.
@@ -925,13 +945,73 @@ impl Chat {
     }
 }
 
-/// Shows what the command printed since last time, stdout and stderr alike.
+/// Shows what came since last time: what a command printed, stdout and
+/// stderr alike, or what a model wrote.
 fn print_stream(screen: &mut Screen, s: &mut Stream) {
     let mut text = String::new();
     while let Ok(chunk) = s.rx.try_recv() {
-        text.push_str(&decode(&mut s.cut, &chunk.bytes));
+        match chunk.pipe {
+            Pipe::Stdout | Pipe::Stderr => text.push_str(&decode(&mut s.cut, &chunk.bytes)),
+            part => print_piece(screen, s, part, &String::from_utf8_lossy(&chunk.bytes)),
+        }
     }
     screen.say(Kind::Doing, &clean(&text));
+}
+
+/// Shows a piece of the reply a model writes, as the whole reply is shown
+/// once it is there: its reasoning under `thinking`, then its text.
+fn print_piece(screen: &mut Screen, s: &mut Stream, part: Pipe, piece: &str) {
+    if s.part != Some(part) {
+        end_part(screen, s);
+        (s.part, s.shown) = (Some(part), false);
+        s.held.clear();
+    }
+    let reasoning = part == Pipe::Reasoning;
+    let piece = [&s.held, piece].concat();
+    let mut text = piece.trim_end();
+    s.held = piece[text.len()..].into();
+    if !s.shown {
+        if reasoning {
+            text = text.trim_start();
+        }
+        if text.is_empty() {
+            // Reasoning starts at its first word; text keeps what it starts with.
+            if !reasoning {
+                s.held = piece;
+            }
+            return;
+        }
+        if reasoning {
+            screen.say_line(Kind::Doing, "thinking");
+            screen.say(Kind::Doing, "  ");
+        } else if !screen.fresh() {
+            screen.say(Kind::Doing, "\n");
+        }
+        s.shown = true;
+    }
+    let text = clean(text);
+    if reasoning {
+        s.thought = true;
+        screen.say(Kind::Doing, &text.replace('\n', "\n  "));
+    } else {
+        s.said = true;
+        match *screen {
+            Screen::Boxed(_) => screen.say(Kind::Plain, &text),
+            Screen::Lines => answer(&text),
+        }
+    }
+}
+
+/// Ends the line of the part of the model's reply that was shown last.
+fn end_part(screen: &mut Screen, s: &Stream) {
+    if !s.shown {
+        return;
+    }
+    if s.part == Some(Pipe::Text) && matches!(*screen, Screen::Lines) {
+        answer("\n");
+    } else if !screen.fresh() {
+        screen.say(Kind::Doing, "\n");
+    }
 }
 
 /// One line about a call: the tool and what it touches.
@@ -1255,6 +1335,23 @@ fn raw_say(text: &str) {
         bytes = &bytes[n as usize..];
     }
     FRESH.store(true, SeqCst);
+}
+
+/// Writes the model's text to stdout, the only thing eft writes there
+/// when it does not draw the box.
+fn answer(text: &str) {
+    let mut out = io::stdout().lock();
+    if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        // Stdout was closed, as by `| head`: leave quietly.
+        let code = if e.kind() == io::ErrorKind::BrokenPipe {
+            0
+        } else {
+            1
+        };
+        std::process::exit(code);
+    }
+    // On a terminal, what stderr says next goes on the same line.
+    FRESH.store(text.ends_with('\n'), SeqCst);
 }
 
 /// Writes to stderr. A failed write is not worth stopping for.
