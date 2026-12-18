@@ -363,7 +363,30 @@ struct Shown {
     bytes: Vec<u8>,
     /// The program has closed the terminal.
     closed: bool,
-    term: vt100::Parser,
+    term: vt100::Parser<Frames>,
+}
+
+/// Whether the program is in the middle of a frame: it has started a
+/// synchronized update and not ended it. A terminal shows nothing of a
+/// frame until it is whole, and macOS hands one over in pieces.
+#[derive(Default)]
+struct Frames {
+    drawing: bool,
+}
+
+impl vt100::Callbacks for Frames {
+    fn unhandled_csi(
+        &mut self,
+        _: &mut vt100::Screen,
+        private: Option<u8>,
+        _: Option<u8>,
+        params: &[&[u16]],
+        set: char,
+    ) {
+        if private == Some(b'?') && params == [[2026]] {
+            self.drawing = set == 'h';
+        }
+    }
 }
 
 type Screen = Arc<(Mutex<Shown>, Condvar)>;
@@ -442,7 +465,12 @@ impl Session {
         let shown = Shown {
             bytes: Vec::new(),
             closed: false,
-            term: vt100::Parser::new(nonzero(rows), nonzero(cols), 10_000),
+            term: vt100::Parser::new_with_callbacks(
+                nonzero(rows),
+                nonzero(cols),
+                10_000,
+                Frames::default(),
+            ),
         };
         let screen: Screen = Arc::new((Mutex::new(shown), Condvar::new()));
         let (shown, mut reader) = (screen.clone(), master.try_clone().unwrap());
@@ -517,11 +545,12 @@ impl Session {
     }
 
     /// Waits until the screen is as `ready` wants, and returns its rows.
+    /// It looks at whole frames only.
     fn until(&self, what: &str, ready: impl Fn(&vt100::Screen) -> bool) -> Vec<String> {
         let deadline = Instant::now() + WAIT;
         let mut s = self.screen.0.lock().unwrap();
         loop {
-            if ready(s.term.screen()) {
+            if !s.term.callbacks().drawing && ready(s.term.screen()) {
                 return rows(s.term.screen());
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1964,32 +1993,30 @@ fn the_status_line_moves_and_counts_the_seconds_while_a_turn_runs() {
     s.send("go\r");
     arrivals.recv_timeout(WAIT).unwrap();
     // The model has not answered: the mark moves and the seconds go up.
-    let status = |s: &Session, secs: &str| {
-        let shown = s.shows(&format!("{secs} · running, step 1 · Ctrl-C stops"));
-        shown.last_non_empty().to_string()
+    let is_mark = |c: char| ('⠀'..='⣿').contains(&c);
+    let status = |rows: &Vec<String>| -> Option<(char, u32)> {
+        let running = "s · running, step 1 · Ctrl-C stops";
+        let (before, _) = rows.last_non_empty().split_once(running)?;
+        let mut words = before.rsplit(' ');
+        let seconds = words.next()?.parse().ok()?;
+        let mark = words.next()?.chars().next().filter(|&c| is_mark(c))?;
+        Some((mark, seconds))
     };
-    let at_0 = status(&s, " 0s");
-    let at_1 = status(&s, " 1s");
-    let mark = |line: &str| {
-        let before = line.split(" · running").next().unwrap();
-        before.chars().rev().find(|c| ('⠀'..='⣿').contains(c))
-    };
-    assert!(mark(&at_0).is_some(), "{at_0}");
-    let marks: std::collections::HashSet<_> = (0..20)
-        .map(|_| {
-            thread::sleep(Duration::from_millis(30));
-            mark(s.shows("running, step 1").last_non_empty())
-        })
-        .collect();
-    assert!(
-        marks.len() > 1 && !marks.contains(&None),
-        "{marks:?} {at_1}"
-    );
+    let shown = s.until("the mark and the seconds", |screen| {
+        status(&rows(screen)).is_some()
+    });
+    let (mark, seconds) = status(&shown).unwrap();
+    s.until("another mark", |screen| {
+        status(&rows(screen)).is_some_and(|(m, _)| m != mark)
+    });
+    s.until("more seconds", |screen| {
+        status(&rows(screen)).is_some_and(|(_, n)| n > seconds)
+    });
     drop(release);
     s.shows("Done.");
     // At rest there is neither.
     let shown = s.shows("· idle");
-    assert!(mark(shown.last_non_empty()).is_none(), "{shown:?}");
+    assert!(!shown.last_non_empty().contains(is_mark), "{shown:?}");
     assert!(!shown.last_non_empty().contains("s · idle"), "{shown:?}");
     s.send("\x04");
     assert_eq!(s.end().0, 0);
