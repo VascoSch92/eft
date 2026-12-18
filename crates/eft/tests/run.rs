@@ -13,7 +13,7 @@
 #![cfg(unix)]
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
@@ -378,6 +378,8 @@ struct Mode {
 /// `eft run` in a pseudo-terminal, as you would use it. Dropping it kills
 /// the program if it still runs, as after a failed test.
 struct Session {
+    /// The owner of the terminal's session, which ends as the program did;
+    /// see [`under_an_owner`].
     child: Child,
     master: File,
     screen: Screen,
@@ -429,19 +431,13 @@ impl Session {
         if piped {
             cmd.stdout(Stdio::piped());
         }
-        // SAFETY: setsid and ioctl are async-signal-safe. The terminal
-        // becomes the child's, so Ctrl-C typed into it is SIGINT.
+        // SAFETY: it calls only what is async-signal-safe.
         unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            cmd.pre_exec(|| under_an_owner());
         }
         let child = cmd.spawn().unwrap();
-        // The child's copies of the terminal are the only ones left, so it
-        // reads as closed once the child is gone.
+        // The owner's and the program's copies of the terminal are the only
+        // ones left, so it reads as closed once both are gone.
         drop(cmd);
         let shown = Shown {
             bytes: Vec::new(),
@@ -586,6 +582,79 @@ impl Session {
     fn mode(&self) -> Mode {
         mode(&self.master)
     }
+
+    /// Sends `signal` to the program. The owner gets it too, and lets it
+    /// pass.
+    fn signal(&self, signal: libc::c_int) {
+        // SAFETY: kill takes no pointers; the owner is not reaped yet, and
+        // its process group is the program's.
+        unsafe { libc::kill(-(self.child.id() as libc::pid_t), signal) };
+    }
+}
+
+/// Runs in the child that `pre_exec` forks, where the terminal is already
+/// stdin. Makes it the owner of a new session with that terminal, as your
+/// shell is, and returns in a child of it, which becomes the program: so
+/// Ctrl-C typed into the terminal is SIGINT for the program. The owner
+/// waits for the program, then until all that the terminal holds is read,
+/// and ends as the program did.
+///
+/// Without the owner, the program owns the session and holds the terminal's
+/// last copies. When such a process exits, macOS drops what nobody has read
+/// within about half a second, so a test whose reader is that late sees a
+/// screen that is cut off.
+///
+/// # Safety
+///
+/// Only for `pre_exec`. It calls only what is async-signal-safe.
+unsafe fn under_an_owner() -> std::io::Result<()> {
+    extern "C" fn pass(_: libc::c_int) {}
+    let failed = || Err(std::io::Error::last_os_error());
+    let interrupted = || std::io::Error::last_os_error().kind() == ErrorKind::Interrupted;
+    // SAFETY: none of these takes a pointer but waitpid, which fills
+    // `status`.
+    unsafe {
+        if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+            return failed();
+        }
+        // What the terminal sends its foreground group, and what a test
+        // sends, reaches the owner too. A handler, unlike ignoring, is not
+        // passed on to the program.
+        let handler = pass as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        for signal in [
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGTSTP,
+            libc::SIGTERM,
+            libc::SIGHUP,
+        ] {
+            libc::signal(signal, handler);
+        }
+        let program = libc::fork();
+        if program < 0 {
+            return failed();
+        }
+        if program == 0 {
+            return Ok(());
+        }
+        // The owner keeps the terminal and nothing else: not the pipe that
+        // tells the test that the program started, nor another test's
+        // terminal.
+        for fd in 3..libc::getdtablesize() {
+            libc::close(fd);
+        }
+        let mut status = 0;
+        while libc::waitpid(program, &mut status, 0) < 0 && interrupted() {}
+        // The program may have left the owner in the background, where
+        // waiting for the terminal would stop it.
+        libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+        while libc::tcdrain(0) < 0 && interrupted() {}
+        if libc::WIFSIGNALED(status) {
+            libc::signal(libc::WTERMSIG(status), libc::SIG_DFL);
+            libc::kill(libc::getpid(), libc::WTERMSIG(status));
+        }
+        libc::_exit(libc::WEXITSTATUS(status))
+    }
 }
 
 fn nonzero(n: u16) -> std::num::NonZeroU16 {
@@ -626,7 +695,7 @@ fn mode(master: &File) -> Mode {
 impl Drop for Session {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
+            self.signal(libc::SIGKILL);
             let _ = self.child.wait();
         }
     }
@@ -2126,8 +2195,7 @@ fn sigterm_and_sighup_give_the_terminal_back() {
         s.shows("· idle");
         s.send("half typed");
         s.shows("half typed");
-        // SAFETY: kill takes no pointers; the child is not reaped yet.
-        unsafe { libc::kill(s.child.id() as libc::pid_t, signal) };
+        s.signal(signal);
         let (code, _) = s.end();
         // It dies of the signal, as without the box.
         assert_eq!(code, -1, "signal {signal}");
