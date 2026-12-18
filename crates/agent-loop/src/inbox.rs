@@ -68,16 +68,20 @@ impl Inbox {
         taken
     }
 
-    /// Drops every stop queued before the first message.
-    pub(crate) fn drop_stale_stops(&self) {
-        let mut q = lock(&self.0.0);
-        let first = q.iter().position(|i| matches!(i, InboxItem::Message(_)));
-        let first = first.unwrap_or(q.len());
-        let mut k = 0;
-        q.retain(|i| {
-            k += 1;
-            k > first || *i != InboxItem::Stop
+    /// Takes every message, in order, and drops every stop queued before
+    /// the first of them: it came after the last turn ended. In one step,
+    /// so a stop and a message sent together are never split.
+    pub(crate) fn take_messages(&self) -> Vec<String> {
+        let mut messages = Vec::new();
+        lock(&self.0.0).retain_mut(|i| match i {
+            InboxItem::Message(text) => {
+                messages.push(std::mem::take(text));
+                false
+            }
+            InboxItem::Stop => !messages.is_empty(),
+            _ => true,
         });
+        messages
     }
 
     /// Whether a stop is waiting.
@@ -120,4 +124,35 @@ impl Inbox {
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn a_stop_sent_before_a_message_is_never_left_for_its_turn() {
+        let inbox = Inbox::default();
+        let sender = inbox.clone();
+        let (taken, wait) = mpsc::channel();
+        let sends = thread::spawn(move || {
+            // A stop and a message, then the next two once the message is taken.
+            while wait.recv().is_ok() {
+                sender.send(InboxItem::Stop);
+                sender.send(InboxItem::Message("Go.".into()));
+            }
+        });
+        for _ in 0..20_000 {
+            taken.send(()).unwrap();
+            while inbox.take_messages().is_empty() {
+                thread::yield_now();
+            }
+            assert!(!inbox.stopping());
+        }
+        drop(taken);
+        sends.join().unwrap();
+    }
 }

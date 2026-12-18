@@ -327,11 +327,7 @@ impl AgentLoop {
                 // Wake: the queued messages open the turn. A message not
                 // logged goes back to the inbox. A stop before them came
                 // after the last turn ended.
-                inbox.drop_stale_stops();
-                let messages = inbox.take_map(|i| match i {
-                    InboxItem::Message(text) => Some(text.clone()),
-                    _ => None,
-                });
+                let messages = inbox.take_messages();
                 let mut open = None;
                 for (k, text) in messages.iter().enumerate() {
                     match self.wake(c, text) {
