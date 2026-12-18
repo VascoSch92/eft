@@ -221,7 +221,9 @@ fn context_basic_builds_the_chat_from_a_log_made_before_this_change() {
             tokens: Tokens {
                 input: 1,
                 output: 1,
+                reasoning: 0,
             },
+            reasoning: None,
         }),
     ));
     let (read, make, ls) = (put("a"), put("b"), put("c"));
@@ -324,7 +326,9 @@ fn context_basic_keeps_the_start_and_end_of_a_long_output_and_marks_the_cut() {
                 tokens: Tokens {
                     input: 1,
                     output: 1,
+                    reasoning: 0,
                 },
+                reasoning: None,
             }),
         ),
     ];

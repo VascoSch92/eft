@@ -81,7 +81,9 @@ fn build() -> (TempDir, JsonlStore, Fence) {
             tokens: Tokens {
                 input: 1,
                 output: 2,
+                reasoning: 0,
             },
+            reasoning: None,
         }),
     );
     blobs

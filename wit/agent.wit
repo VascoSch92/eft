@@ -39,6 +39,12 @@ interface wire-types {
     tool-calls: string,
     input-tokens: u32,
     output-tokens: u32,
+    /// Of the output tokens, those the model spent reasoning. 0 if the
+    /// provider doesn't say.
+    reasoning-tokens: u32,
+    /// The model's reasoning as text, for you to read. Empty if it gave
+    /// none or keeps it to itself. It is not sent back: `echo` is.
+    reasoning: string,
     /// JSON: what the adapter wants back with this reply in later requests
     /// to the same model, such as the model's reasoning. The log keeps it,
     /// and the messages builder passes it on unread. Empty for nothing.

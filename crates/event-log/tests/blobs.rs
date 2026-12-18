@@ -163,7 +163,9 @@ fn a_redacted_conversation_verifies_and_replay_reports_what_is_gone() {
             tokens: Tokens {
                 input: 10,
                 output: 5,
+                reasoning: 0,
             },
+            reasoning: None,
         })),
         fence,
     )

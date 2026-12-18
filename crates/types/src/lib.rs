@@ -242,6 +242,9 @@ pub struct ModelResponse {
     pub model: String,
     pub response: BlobRef,
     pub tokens: Tokens,
+    /// The model's reasoning as text, if it gave any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<BlobRef>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,6 +253,9 @@ pub struct Tokens {
     pub input: u64,
     #[serde(rename = "out")]
     pub output: u64,
+    /// Of `output`, those spent reasoning. 0 if the provider doesn't say.
+    #[serde(default)]
+    pub reasoning: u64,
 }
 
 /// Body of `call.proposed`: the model emitted a call.

@@ -10,6 +10,8 @@
 //!   model could misread them.
 //! - The token cap goes as `max_completion_tokens`: OpenAI's reasoning
 //!   models reject the older `max_tokens`.
+//! - The reasoning a reply has as text, in `reasoning_content` or
+//!   `reasoning`, is also returned for you to read.
 //! - The effort goes as `reasoning_effort`. From GPT-5.4 on, OpenAI refuses
 //!   tools with any but `none` here: `model-responses` is for that.
 //! - The tools are `[{"name", "description", "parameters"}]`, with the
@@ -140,6 +142,12 @@ impl Guest for ModelHttp {
             tool_calls: Value::from(calls).to_string(),
             input_tokens: tokens(&v["usage"]["prompt_tokens"]),
             output_tokens: tokens(&v["usage"]["completion_tokens"]),
+            reasoning_tokens: tokens(&v["usage"]["completion_tokens_details"]["reasoning_tokens"]),
+            reasoning: REASONING[..2]
+                .iter()
+                .find_map(|k| message[*k].as_str())
+                .unwrap_or("")
+                .into(),
             echo: if reasoning.is_empty() {
                 String::new()
             } else {
@@ -214,6 +222,34 @@ mod tests {
             .echo,
             ""
         );
+    }
+
+    #[test]
+    fn the_reasoning_text_and_its_tokens_are_returned() {
+        let decode = |message: Value, usage: Value| {
+            ModelHttp::decode(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: json!({"choices": [{"message": message}], "usage": usage})
+                    .to_string()
+                    .into_bytes(),
+            })
+            .unwrap()
+        };
+        let details = json!({"completion_tokens": 9,
+                             "completion_tokens_details": {"reasoning_tokens": 7}});
+        for field in ["reasoning_content", "reasoning"] {
+            let mut message = json!({"content": "hi"});
+            message[field] = "Think.".into();
+            let m = decode(message, details.clone());
+            assert_eq!((m.reasoning.as_str(), m.reasoning_tokens), ("Think.", 7));
+            assert_eq!(m.output_tokens, 9);
+        }
+        // Reasoning the provider keeps to itself still shows in the count.
+        let m = decode(json!({"content": "hi"}), details);
+        assert_eq!((m.reasoning.as_str(), m.reasoning_tokens), ("", 7));
+        let m = decode(json!({"content": "hi"}), json!({"completion_tokens": 9}));
+        assert_eq!((m.reasoning.as_str(), m.reasoning_tokens), ("", 0));
     }
 
     #[test]

@@ -616,7 +616,10 @@ impl Chat {
     fn show(&mut self, e: Event) {
         let Some(id) = e.call else {
             match e.body {
-                Body::ModelResponse(r) => self.model_text(&r.response),
+                Body::ModelResponse(r) => {
+                    self.thinking(&r);
+                    self.model_text(&r.response);
+                }
                 Body::TurnEnded(t) => {
                     let failure = self.failure.take();
                     let s = &mut self.screen;
@@ -744,6 +747,23 @@ impl Chat {
                 .unwrap_or_default();
             self.screen.say_line(Kind::Doing, &format!("  {word}{why}"));
         }
+    }
+
+    /// Says that the model reasoned, and shows what it thought if the
+    /// provider gave it.
+    fn thinking(&mut self, r: &types::ModelResponse) {
+        let mut text = match (r.tokens.reasoning, &r.reasoning) {
+            (0, None) => return,
+            (0, _) => "thinking".to_string(),
+            (n, _) => format!("thinking, {n} tokens"),
+        };
+        if let Some(blob) = &r.reasoning {
+            for line in clean(&self.text(blob)).trim().lines() {
+                text.push_str("\n  ");
+                text.push_str(line);
+            }
+        }
+        self.screen.say_line(Kind::Doing, &text);
     }
 
     fn model_text(&mut self, response: &BlobRef) {

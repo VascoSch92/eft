@@ -889,13 +889,19 @@ impl AgentLoop {
                 }
                 let text = text.to_string();
                 let output = self.blobs.put(text.as_bytes())?;
+                let reasoning = match reply.reasoning.as_str() {
+                    "" => None,
+                    text => Some(self.blobs.put(text.as_bytes())?),
+                };
                 let response = types::ModelResponse {
                     model: self.config.model.name.clone(),
                     response: output.clone(),
                     tokens: Tokens {
                         input: reply.input_tokens.into(),
                         output: reply.output_tokens.into(),
+                        reasoning: reply.reasoning_tokens.into(),
                     },
+                    reasoning,
                 };
                 run.reply = Some((response, parsed));
                 Ok(Ok(ToolOutput {

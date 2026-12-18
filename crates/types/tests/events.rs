@@ -22,6 +22,30 @@ fn blob(c: char, size: u64) -> BlobRef {
     }
 }
 
+/// A `model.response` logged before reasoning was recorded has neither
+/// field.
+#[test]
+fn a_model_response_without_reasoning_still_reads() {
+    let new = ModelResponse {
+        model: "m".into(),
+        response: blob('d', 1),
+        tokens: Tokens {
+            input: 1,
+            output: 2,
+            reasoning: 0,
+        },
+        reasoning: None,
+    };
+    let mut old = serde_json::to_value(&new).unwrap();
+    old["tokens"].as_object_mut().unwrap().remove("reasoning");
+    assert_eq!(
+        old,
+        serde_json::json!({"model": "m", "response": new.response,
+                                       "tokens": {"in": 1, "out": 2}})
+    );
+    assert_eq!(serde_json::from_value::<ModelResponse>(old).unwrap(), new);
+}
+
 fn plugin(name: &str) -> By {
     By::Plugin {
         plugin: name.into(),
@@ -88,7 +112,9 @@ fn examples() -> Vec<Event> {
                 tokens: Tokens {
                     input: 3812,
                     output: 402,
+                    reasoning: 96,
                 },
+                reasoning: Some(blob('9', 310)),
             }),
         ),
         event(
