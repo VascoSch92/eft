@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -524,6 +525,46 @@ fn stream_carries_a_commands_output_as_it_runs() {
 
     // With no turn running, a stream ends at once.
     assert_eq!(c.stream(&call).iter().count(), 0);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_stream_asked_for_late_has_all_the_call_put_out() {
+    let d = dirs();
+    let says = |word: &str| reply("", &[shell(&d.work, &format!("echo {word}"))]);
+    let (port, server) = serve(vec![
+        says("one"),
+        says("two"),
+        says("three"),
+        reply("done", &[]),
+        reply("again", &[]),
+    ]);
+    let h = harness(&d, port);
+    let c = h.start(ConversationSpec::new(&d.work)).unwrap();
+    let mut sub = c.subscribe(1).unwrap();
+    c.send("Print.").unwrap();
+    let one = until_ask(&mut sub);
+    c.answer(&one, UserAnswer::Allow).unwrap();
+    // The turn waits at the second command: the first is over, and nobody
+    // asked for its stream.
+    let two = until_ask(&mut sub);
+    let first = c.stream(&one);
+    c.answer(&two, UserAnswer::Allow).unwrap();
+    let three = until_ask(&mut sub);
+    c.answer(&three, UserAnswer::Allow).unwrap();
+    until_ended(&mut sub, |e| panic!("asked {e:?}"));
+    let all =
+        |stream: Receiver<Chunk>| -> Vec<u8> { stream.iter().flat_map(|c| c.bytes).collect() };
+    // Asked for while its turn ran: all of it, and it ends with the turn.
+    assert_eq!(all(first), b"one\n");
+    // Asked for after its turn: all of it, once.
+    assert_eq!(all(c.stream(&two)), b"two\n");
+    assert_eq!(all(c.stream(&two)), b"");
+    // Never asked for: gone when the next message is sent.
+    c.send("Again.").unwrap();
+    until_ended(&mut sub, |e| panic!("asked {e:?}"));
+    assert_eq!(all(c.stream(&three)), b"");
+    assert_eq!(server.join().unwrap(), 5);
 }
 
 #[test]
