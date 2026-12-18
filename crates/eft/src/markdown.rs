@@ -110,9 +110,9 @@ impl Markdown {
         let run = |of: fn(char) -> bool| text.len() - text.trim_start_matches(of).len();
         let ticks = run(|c| c == '`');
         if let Some(fence) = self.fence {
-            // As many backticks as opened the block, and nothing else,
-            // close it.
-            if ticks == text.len() {
+            // As many backticks as opened the block, and nothing after
+            // them but spaces, close it.
+            if ticks == text.trim_end_matches(' ').len() {
                 if !ended {
                     return false;
                 }
@@ -141,12 +141,15 @@ impl Markdown {
             usize::from(text.starts_with(['-', '*', '+']))
         };
         let (mark, after) = text.split_at(mark);
-        // Nothing yet, or a mark with nothing after it yet.
-        if after.is_empty() && !ended {
+        // Nothing yet, or a mark with nothing after it yet. And a fence
+        // is told by its whole line.
+        if !ended && (after.is_empty() || ticks >= 3) {
             return false;
         }
         self.kind = Line::Text;
-        if ticks >= 3 {
+        // A fence opens a code block, unless backticks come after it:
+        // then it is code in a line.
+        if ticks >= 3 && !after.contains('`') {
             (self.fence, self.kind) = (Some(ticks), Line::Fence);
             return true;
         }
@@ -335,6 +338,13 @@ mod tests {
             shown(&["so:\n```rust\nfn a() {\n    **b**\n}\n\n```\ndone"]),
             "so:\n[c^|  ][c|fn a() {]\n[c^|      ][c|**b**]\n[c^|  ][c|}]\n\ndone"
         );
+        // Spaces may follow the fence that closes, and three backticks
+        // with more after them are code in a line.
+        assert_eq!(shown(&["```\na\n```  \nb"]), "[c^|  ][c|a]\nb");
+        assert_eq!(
+            shown(&["```npm install``` runs it\nnext"]),
+            "[c|npm install] runs it\nnext"
+        );
         // A longer fence holds a shorter one, and an open block runs on.
         assert_eq!(
             shown(&["````\n```\n````\n```\nx"]),
@@ -390,7 +400,7 @@ mod tests {
 
     #[test]
     fn text_is_shown_the_same_however_it_is_cut() {
-        let text = "# A `b`\n\nSee **this *or* `that`**, 2 * 3, *.rs.\n*a*b, *c** and `d``e` f\n\n- one\n  1. two `x`\n\n```sh\nls *\n  ``\n```\n*end*";
+        let text = "# A `b`\n\nSee **this *or* `that`**, 2 * 3, *.rs.\n*a*b, *c** and `d``e` f\n\n- one\n  1. two `x`\n\n```sh\nls *\n  ``\n``` \n```x``` y\n*end*";
         let whole = shown(&[text]);
         for a in 0..=text.len() {
             for b in a..=text.len() {
