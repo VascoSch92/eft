@@ -1557,6 +1557,50 @@ fn a_line_of_1500_characters_is_sent_whole() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn the_status_line_moves_and_counts_the_seconds_while_a_turn_runs() {
+    let h = home();
+    let (first, release) = held(reply("Done.", &[]));
+    let (port, arrivals, _server) = serve(vec![first]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((20, 80)), false);
+    s.shows("· idle");
+    s.send("go\r");
+    arrivals.recv_timeout(WAIT).unwrap();
+    // The model has not answered: the mark moves and the seconds go up.
+    let status = |s: &Session, secs: &str| {
+        let shown = s.shows(&format!("{secs} · running, step 1 · Ctrl-C stops"));
+        shown.last_non_empty().to_string()
+    };
+    let at_0 = status(&s, " 0s");
+    let at_1 = status(&s, " 1s");
+    let mark = |line: &str| {
+        let before = line.split(" · running").next().unwrap();
+        before.chars().rev().find(|c| ('⠀'..='⣿').contains(c))
+    };
+    assert!(mark(&at_0).is_some(), "{at_0}");
+    let marks: std::collections::HashSet<_> = (0..20)
+        .map(|_| {
+            thread::sleep(Duration::from_millis(30));
+            mark(s.shows("running, step 1").last_non_empty())
+        })
+        .collect();
+    assert!(
+        marks.len() > 1 && !marks.contains(&None),
+        "{marks:?} {at_1}"
+    );
+    drop(release);
+    s.shows("Done.");
+    // At rest there is neither.
+    let shown = s.shows("· idle");
+    assert!(mark(shown.last_non_empty()).is_none(), "{shown:?}");
+    assert!(!shown.last_non_empty().contains("s · idle"), "{shown:?}");
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn a_message_typed_during_a_turn_is_sent_after_it() {
     let h = home();
     let (first, release) = held(reply("First.", &[]));
