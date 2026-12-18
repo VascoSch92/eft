@@ -49,7 +49,7 @@ struct Running {
     busy: bool,
     /// The handle is being dropped: start no more turns.
     closing: bool,
-    /// What the calls put out since the last message was sent.
+    /// The streams of the calls since the last message was sent.
     streams: HashMap<CallId, Feed>,
 }
 
@@ -111,13 +111,10 @@ impl Conversation {
     /// handle is dropped is lost.
     pub fn send(&self, text: &str) -> Result<(), Error> {
         let wake = self.worker()?;
-        {
-            // What the calls of the last turn put out is kept no longer.
-            let mut running = lock(&self.running);
-            if !running.busy {
-                running.streams.clear();
-            }
-        }
+        // What was kept for the streams nobody asked for is dropped.
+        lock(&self.running)
+            .streams
+            .retain(|_, feed| matches!(feed, Feed::Live(_)));
         self.inbox.send(InboxItem::Message(text.into()));
         let _ = wake.send(());
         Ok(())
