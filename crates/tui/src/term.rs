@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicU8, Ordering::SeqCst};
 
 use crate::Event;
-use crate::draw::{self, Colors, Style, View};
+use crate::draw::{self, Colors, Line, Row, Style, View};
 use crate::input::{Done, Input};
 use crate::keys::Decoder;
 
@@ -83,7 +83,7 @@ pub struct Tui {
     prompt_style: Style,
     status: String,
     /// What was printed after the last newline.
-    tail: Vec<(Style, String)>,
+    tail: Line,
     width: usize,
     height: usize,
     /// Readable when a signal came: a resize, or a return from Ctrl-Z.
@@ -135,7 +135,7 @@ impl Tui {
             prompt: "> ".into(),
             prompt_style: Style::Plain,
             status: String::new(),
-            tail: Vec::new(),
+            tail: Line::default(),
             width,
             height,
             signals,
@@ -144,46 +144,49 @@ impl Tui {
         Ok(tui)
     }
 
-    /// Prints `text` above the box, for good. A line not ended yet waits
-    /// just above the box for the rest.
+    /// Prints `text` above the box, for good, a column in. A line not
+    /// ended yet waits just above the box for the rest. One too long for
+    /// the screen is broken between words, and its other rows start under
+    /// its first word; of those, the full ones go up.
     pub fn print(&mut self, style: Style, text: &str) {
-        let mut done = String::new();
+        let mut done = Vec::new();
         let mut parts = text.split('\n').peekable();
         while let Some(part) = parts.next() {
-            if !part.is_empty() {
-                self.tail.push((style, part.to_string()));
-            }
+            done.extend(self.tail.push(style, part, self.width));
             if parts.peek().is_some() {
-                done.push_str(&draw::line(&self.tail, self.colors));
-                done.push_str("\r\n");
-                self.tail.clear();
+                done.extend(self.tail.end(self.width));
             }
         }
-        // Of a line longer than the screen is wide, the full rows go up.
-        let mut rows = draw::rows(&self.tail, self.width);
-        if let Some(last) = rows.pop()
-            && !rows.is_empty()
-        {
-            for row in &rows {
-                done.push_str(&draw::render(row, self.colors));
-                done.push_str("\r\n");
-            }
-            self.tail = last.into_iter().map(|c| (c.style, c.text)).collect();
-        }
-        self.draw(&done);
+        self.draw(&self.rendered(&done));
+    }
+
+    /// Prints `text`, which has no newline, as the start of a line: the
+    /// other rows of the line start under what comes after it.
+    pub fn lead(&mut self, style: Style, text: &str) {
+        self.print(style, text);
+        self.tail.lead();
     }
 
     /// Prints `text` on a line of its own, in the title's colours.
     pub fn title(&mut self, text: &str) {
-        let mut spans = std::mem::take(&mut self.tail);
-        spans.extend(draw::gradient(text));
-        let done = format!("{}\r\n", draw::line(&spans, self.colors));
-        self.draw(&done);
+        let mut done = Vec::new();
+        for (style, c) in draw::gradient(text) {
+            done.extend(self.tail.push(style, &c, self.width));
+        }
+        done.extend(self.tail.end(self.width));
+        self.draw(&self.rendered(&done));
     }
 
     /// Whether nothing waits above the box for the rest of its line.
     pub fn at_line_start(&self) -> bool {
         self.tail.is_empty()
+    }
+
+    /// `rows` as the bytes that print them for good.
+    fn rendered(&self, rows: &[Row]) -> String {
+        rows.iter()
+            .map(|row| format!("{}\r\n", draw::render(row, self.colors)))
+            .collect()
     }
 
     /// What the box starts with, `> ` at first.
@@ -307,9 +310,8 @@ impl Drop for Tui {
     /// Leaves a line not ended yet above, and gives the terminal back.
     fn drop(&mut self) {
         if !self.tail.is_empty() {
-            let done = format!("{}\r\n", draw::line(&self.tail, self.colors));
-            self.tail.clear();
-            self.draw(&done);
+            let done = self.tail.end(self.width);
+            self.draw(&self.rendered(&done));
         }
         restore();
     }

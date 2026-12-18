@@ -1007,27 +1007,29 @@ fn a_reply_is_shown_while_the_model_writes_it() {
     s.send("What is two and two?\r");
     // The model still writes: what it wrote so far is there.
     let shown = s.shows("Four, I");
-    let at = shown.iter().position(|r| r == "thinking").unwrap();
+    let at = shown.iter().position(|r| r == " thinking").unwrap();
     let so_far = [
-        "thinking",
-        "  Two and two.",
-        "  That makes four.",
-        "Four, I",
+        " thinking",
+        "   Two and two.",
+        "   That makes four.",
+        "",
+        " Four, I",
     ];
-    assert_eq!(shown[at..at + 4], so_far, "{shown:?}");
+    assert_eq!(shown[at..at + 5], so_far, "{shown:?}");
     assert!(shown.last_non_empty().contains("running, step 1"));
     drop(release);
     s.shows("Four, I think.");
     let shown = s.shows("· idle");
     // The whole reply is not shown again, and its reasoning was seen.
     let whole = [
-        "thinking",
-        "  Two and two.",
-        "  That makes four.",
-        "Four, I think.",
+        " thinking",
+        "   Two and two.",
+        "   That makes four.",
+        "",
+        " Four, I think.",
     ];
-    assert_eq!(shown[at..at + 4], whole, "{shown:?}");
-    assert!(shown[at + 4].starts_with('╭'), "{shown:?}");
+    assert_eq!(shown[at..at + 5], whole, "{shown:?}");
+    assert!(shown[at + 5].starts_with('╭'), "{shown:?}");
     assert!(!shown.iter().any(|r| r.contains("tokens")), "{shown:?}");
     s.send("Sure?\r");
     s.shows("Yes.");
@@ -1056,6 +1058,70 @@ fn a_reply_is_shown_while_the_model_writes_it() {
         said["reasoning_content"],
         "\nTwo and two.\nThat makes four.\n\n"
     );
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn the_models_text_is_shown_as_the_markdown_it_is() {
+    let h = home();
+    let text = "## Status\n\nAll **is** well, `truly`.\n\n\
+        - one that is long enough to need a second row of its own\n- two\n\n```sh\necho hi\n```\n\n\
+        Try *.rs";
+    // Once as the model writes it, cut inside its marks, and once whole.
+    let pieces: Vec<Value> = [&text[..1], &text[1..19], &text[19..]]
+        .iter()
+        .map(|piece| chunk(json!({"content": piece})))
+        .collect();
+    let (first, _) = streamed(&pieces, &[usage(0)]);
+    let (port, _, server) = serve(vec![first, now(reply(text, &[]))]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((40, 40)), false);
+    s.shows("· idle");
+    for turn in 1..=2 {
+        s.send("How is it?\r");
+        let shown = s.until("the reply, and the turn's end", |screen| {
+            let r = rows(screen);
+            r.iter().filter(|r| *r == " Try *.rs").count() == turn
+                && r.iter().any(|r| r.ends_with(" · idle"))
+        });
+        println!("{}", shown.join("\n"));
+        let at = shown.iter().rposition(|r| r == " Status").unwrap();
+        // No marks, a bullet for a list item, and the rows of a long line
+        // under its first word. What only looks like a mark is as written.
+        assert_eq!(
+            shown[at - 2..at + 11],
+            [
+                " > How is it?",
+                "",
+                " Status",
+                "",
+                " All is well, truly.",
+                "",
+                "   • one that is long enough to need a",
+                "     second row of its own",
+                "   • two",
+                "",
+                "   echo hi",
+                "",
+                " Try *.rs",
+            ],
+            "turn {turn}"
+        );
+        assert!(shown[at + 11].starts_with('╭'), "turn {turn}: {shown:?}");
+        let s_ = s.screen.0.lock().unwrap();
+        let cell = |row: usize, col| s_.term.screen().cell(row as u16, col).unwrap().clone();
+        let code = vt100::Color::Rgb(86, 182, 194);
+        // The heading and `is` are bold; `truly` and the block are code.
+        assert!(cell(at, 1).bold(), "turn {turn}");
+        assert!(!cell(at + 2, 1).bold() && cell(at + 2, 5).bold() && !cell(at + 2, 8).bold());
+        assert_eq!(cell(at + 2, 8).fgcolor(), vt100::Color::Default);
+        assert_eq!(cell(at + 2, 14).fgcolor(), code, "turn {turn}");
+        assert_eq!(cell(at + 8, 3).fgcolor(), code, "turn {turn}");
+    }
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    assert_eq!(server.join().unwrap().len(), 2);
 }
 
 #[test]
@@ -1575,8 +1641,8 @@ fn the_box_at_start_and_ctrl_d_gives_the_terminal_back() {
     assert_eq!(
         shown[..6],
         [
-            "eft".to_string(),
-            "model: scripted · /help for help".into(),
+            " eft".to_string(),
+            " model: scripted · /help for help".into(),
             top(64),
             inside(64, ">  "),
             bottom(64),
@@ -1589,12 +1655,12 @@ fn the_box_at_start_and_ctrl_d_gives_the_terminal_back() {
         let screen = s_.term.screen();
         let fg = |row, col| screen.cell(row, col).unwrap().fgcolor();
         use vt100::Color::Rgb;
-        // The title's gradient: green, teal, blue.
-        assert_eq!(fg(0, 0), Rgb(152, 230, 140));
-        assert_eq!(fg(0, 1), Rgb(64, 200, 180));
-        assert_eq!(fg(0, 2), Rgb(90, 150, 245));
+        // The title's gradient, after the margin: green, teal, blue.
+        assert_eq!(fg(0, 1), Rgb(152, 230, 140));
+        assert_eq!(fg(0, 2), Rgb(64, 200, 180));
+        assert_eq!(fg(0, 3), Rgb(90, 150, 245));
         // Grey for the model line, the border and the status line.
-        assert_eq!(fg(1, 0), Rgb(138, 138, 138));
+        assert_eq!(fg(1, 1), Rgb(138, 138, 138));
         assert_eq!(fg(2, 0), Rgb(98, 98, 98));
         assert_eq!(fg(5, 0), Rgb(138, 138, 138));
         // What you type, and the cursor: a block after `> `.
@@ -1612,8 +1678,8 @@ fn the_box_at_start_and_ctrl_d_gives_the_terminal_back() {
     assert_eq!(
         s.history(),
         [
-            "eft".to_string(),
-            "model: scripted · /help for help".into(),
+            " eft".to_string(),
+            " model: scripted · /help for help".into(),
             format!("to go on: eft run --resume {id}"),
         ]
     );
@@ -1637,9 +1703,9 @@ fn the_colours_follow_colorterm_and_no_color() {
     {
         let s_ = s.screen.0.lock().unwrap();
         let fg = |row, col| s_.term.screen().cell(row, col).unwrap().fgcolor();
-        assert_eq!([fg(0, 0), fg(0, 1), fg(0, 2)], [Idx(114), Idx(79), Idx(69)]);
+        assert_eq!([fg(0, 1), fg(0, 2), fg(0, 3)], [Idx(114), Idx(79), Idx(69)]);
         assert_eq!(
-            [fg(1, 0), fg(2, 0), fg(5, 0)],
+            [fg(1, 1), fg(2, 0), fg(5, 0)],
             [Idx(245), Idx(241), Idx(245)]
         );
     }
@@ -1681,7 +1747,7 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
     ]);
     source(&h, port, 60_000);
 
-    let cols = 120;
+    let cols = 130;
     let mut s = Session::spawn(boxed(&h, &[]), Some((36, cols as u16)), false);
     s.shows("· idle");
     s.send("Copy a.txt to b.txt, in capitals.\r");
@@ -1693,22 +1759,26 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
     });
     println!("{}", shown.join("\n"));
     let at = shown.iter().position(|r| r.starts_with('╭')).unwrap();
-    let ask = shown.iter().position(|r| r.starts_with("ask: ")).unwrap();
+    let ask = shown.iter().position(|r| r.starts_with(" ask: ")).unwrap();
+    // A column in, and an empty line between what is of another kind.
     assert_eq!(
         shown[..at - 1],
         [
-            "eft".to_string(),
-            "model: scripted · /help for help".into(),
-            "> Copy a.txt to b.txt, in capitals.".into(),
-            format!("- fs read {}", a.display()),
-            format!("- fs write {}", b.display()),
-            format!("ask: fs would write {}, a new file, 6 bytes:", b.display()),
-            "    HELLO".into(),
-            format!("  claims: writes file:{}; reversible", b.display()),
+            " eft".to_string(),
+            " model: scripted · /help for help".into(),
+            String::new(),
+            " > Copy a.txt to b.txt, in capitals.".into(),
+            String::new(),
+            format!(" - fs read {}", a.display()),
+            format!(" - fs write {}", b.display()),
+            String::new(),
+            format!(" ask: fs would write {}, a new file, 6 bytes:", b.display()),
+            "     HELLO".into(),
+            format!("   claims: writes file:{}; reversible", b.display()),
         ]
     );
     assert!(
-        shown[at - 1].starts_with("  expires in "),
+        shown[at - 1].starts_with("   expires in "),
         "{}",
         shown[at - 1]
     );
@@ -1717,21 +1787,21 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
     assert!(shown[at + 3].ends_with(" · waiting for your answer"));
     {
         let s_ = s.screen.0.lock().unwrap();
-        let fg = |row: usize| s_.term.screen().cell(row as u16, 0).unwrap().fgcolor();
+        let fg = |row: usize| s_.term.screen().cell(row as u16, 1).unwrap().fgcolor();
         // What the agent does is grey; the ask has its own colour.
-        assert_eq!(fg(3), vt100::Color::Rgb(138, 138, 138));
+        assert_eq!(fg(5), vt100::Color::Rgb(138, 138, 138));
         assert_eq!(fg(ask), vt100::Color::Rgb(229, 192, 123));
-        assert_eq!(fg(2), vt100::Color::Default);
+        assert_eq!(fg(3), vt100::Color::Default);
     }
 
     s.send("allow\r");
     let shown = s.until("the reply, and the box under it", |screen| {
         let r = rows(screen);
-        r.iter().any(|r| r == "I wrote b.txt.") && r.iter().any(|r| r.ends_with(" · idle"))
+        r.iter().any(|r| r == " I wrote b.txt.") && r.iter().any(|r| r.ends_with(" · idle"))
     });
     println!("{}", shown.join("\n"));
-    let k = shown.iter().position(|r| r == "I wrote b.txt.").unwrap();
-    assert_eq!(shown[k - 1], format!("{CHOOSE}allow"));
+    let k = shown.iter().position(|r| r == " I wrote b.txt.").unwrap();
+    assert_eq!(shown[k - 2..k], [format!(" {CHOOSE}allow"), String::new()]);
     assert_eq!(shown[k + 1], top(cols));
     assert_eq!(shown[k + 2], inside(cols, ">  "));
     assert_eq!(shown[k + 3], bottom(cols));
@@ -1770,8 +1840,11 @@ fn a_paste_of_three_lines_is_one_message() {
     s.send("\x04");
     assert_eq!(s.end().0, 0);
     let history = s.history();
-    let k = history.iter().position(|r| r == "> one").unwrap();
-    assert_eq!(history[k..k + 4], ["> one", "  two", "  three", "Got it."]);
+    let k = history.iter().position(|r| r == " > one").unwrap();
+    assert_eq!(
+        history[k..k + 5],
+        [" > one", "   two", "   three", "", " Got it."]
+    );
     let bodies = server.join().unwrap();
     assert_eq!(bodies.len(), 1);
     assert!(bodies[0].contains(r#""one\ntwo\nthree""#), "{}", bodies[0]);
@@ -1881,8 +1954,11 @@ fn a_message_typed_during_a_turn_is_sent_after_it() {
     s.send("\x04");
     assert_eq!(s.end().0, 0);
     let history = s.history();
-    let k = history.iter().position(|r| r == "> one").unwrap();
-    assert_eq!(history[k..k + 4], ["> one", "First.", "> two", "Second."]);
+    let k = history.iter().position(|r| r == " > one").unwrap();
+    assert_eq!(
+        history[k..k + 7],
+        [" > one", "", " First.", "", " > two", "", " Second."]
+    );
     let bodies = server.join().unwrap();
     assert!(bodies[1].contains("\"two\""), "{}", bodies[1]);
 }
@@ -1916,7 +1992,10 @@ fn help_lists_the_keys_and_other_commands_are_not_sent() {
         "At an ask, type allow, deny or edit; edit takes new arguments as JSON.",
         "Ctrl-C stops a turn, and a second one leaves at once.",
     ] {
-        assert!(shown.iter().any(|r| r == line), "{line:?} in {shown:?}");
+        assert!(
+            shown.iter().any(|r| r.strip_prefix(' ') == Some(line)),
+            "{line:?} in {shown:?}"
+        );
     }
     s.send("/nope and more\r");
     s.shows("/nope is not a command, so it was not sent; /help lists them");
@@ -1982,10 +2061,10 @@ fn ctrl_c_in_the_box_stops_the_turn_then_leaves() {
     s.shows("stopping... (Ctrl-C again leaves at once)");
     let shown = s.until("the turn stopped", |screen| {
         let r = rows(screen);
-        r.iter().any(|r| r == "stopped") && r.iter().any(|r| r.ends_with(" · idle"))
+        r.iter().any(|r| r == " stopped") && r.iter().any(|r| r.ends_with(" · idle"))
     });
     println!("{}", shown.join("\n"));
-    assert!(shown.iter().any(|r| r == "  cancelled"), "{shown:?}");
+    assert!(shown.iter().any(|r| r == "   cancelled"), "{shown:?}");
     let at = shown.iter().position(|r| r.starts_with('╭')).unwrap();
     assert_eq!(shown[at + 1], inside(100, ">  "));
     // Between turns, Ctrl-C leaves.
@@ -2123,12 +2202,15 @@ fn escape_sequences_in_the_box_come_out_escaped() {
     s.shows("Done.");
     let shown = s.shows("· idle");
     println!("{}", shown.join("\n"));
-    assert_eq!(shown[0], "eft", "the screen was not cleared");
+    assert_eq!(shown[0], " eft", "the screen was not cleared");
     for text in [
         r"\x1b[2J\x1b]0;pwned\x07 hi \u{202e}txt\x0dX",
         r"\x1b[31mred\x1b[0m",
     ] {
-        assert!(shown.iter().any(|r| r == text), "{text} in {shown:?}");
+        assert!(
+            shown.iter().any(|r| r.strip_prefix(' ') == Some(text)),
+            "{text} in {shown:?}"
+        );
     }
     s.send("\x04");
     assert_eq!(s.end().0, 0);

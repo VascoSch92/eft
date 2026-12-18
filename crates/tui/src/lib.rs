@@ -3,7 +3,8 @@
 //!
 //! It is inline, not full screen: what is printed stays in the terminal's
 //! own scrollback, and only the box and the status line, at the bottom, are
-//! drawn again. The cursor you see is drawn in the box; the terminal's own
+//! drawn again. What is printed starts a column in, and a line too long
+//! for the screen is broken between words. The cursor you see is drawn in the box; the terminal's own
 //! is hidden and kept at the top left of the box, so the box can be drawn
 //! again from there, after a resize too.
 //!

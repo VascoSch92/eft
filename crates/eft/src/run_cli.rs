@@ -7,6 +7,11 @@
 //! agent does, its asks, the prompts and the errors. The conversation is
 //! the same either way; only [`Screen`] differs.
 //!
+//! Above the box, an empty line sets apart what you sent, what the model
+//! thought, what it said and what the agent did, and the model's text is
+//! shown as the Markdown it is ([`Markdown`]). With lines it is left as the
+//! model wrote it.
+//!
 //! Text from the model, tools and files is escaped before it is shown, so
 //! it can't move the cursor, hide text or draw an ask of its own.
 //!
@@ -38,6 +43,7 @@ use types::{
 };
 
 use crate::exit_codes;
+use crate::markdown::{Markdown, Piece};
 
 /// The exit code when you leave with Ctrl-C.
 const STOPPED: i32 = 3;
@@ -165,8 +171,8 @@ fn chat(args: RunArgs) -> Result<(), String> {
     if !args.plain && chat.tty && boxable() {
         let tui = Tui::start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
         BOXED.store(true, SeqCst);
-        chat.screen = Screen::Boxed(tui);
-        if let Screen::Boxed(tui) = &mut chat.screen {
+        chat.screen = Screen::Boxed(Box::new(tui), None);
+        if let Screen::Boxed(tui, _) = &mut chat.screen {
             tui.title("eft");
         }
         let about = format!("model: {} · /help for help\n", clean(&model.name));
@@ -226,15 +232,21 @@ enum Screen {
     /// Lines, as the terminal shows them: the model's text on stdout, the
     /// rest on stderr, and what you type echoed by the terminal.
     Lines,
-    /// The box, under the conversation.
-    Boxed(Tui),
+    /// The box, under the conversation, and the kind of what the last
+    /// line above it started with.
+    Boxed(Box<Tui>, Option<Kind>),
 }
 
-/// What a piece of text is: in the box, each looks its own way.
-#[derive(Clone, Copy)]
+/// What a piece of text is: in the box, each looks its own way, and an
+/// empty line sets apart what is of another kind.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// The model's text, and yours.
+    /// The model's text.
     Plain,
+    /// What you sent.
+    You,
+    /// What the model thought.
+    Thought,
     /// What the agent does.
     Doing,
     Ask,
@@ -244,28 +256,63 @@ enum Kind {
 impl Screen {
     /// Shows `text`: on stderr, or above the box.
     fn say(&mut self, kind: Kind, text: &str) {
+        self.put(kind, None, text, false);
+    }
+
+    /// Shows `text` as the start of a line. In the box, the other rows of
+    /// the line start under what comes after it.
+    fn lead(&mut self, kind: Kind, text: &str) {
+        self.put(kind, None, text, true);
+    }
+
+    /// Shows the model's text above the box, as the Markdown it is.
+    fn show(&mut self, pieces: Vec<Piece>) {
+        for p in pieces {
+            self.put(Kind::Plain, Some(p.style), &p.text, p.lead);
+        }
+    }
+
+    fn put(&mut self, kind: Kind, style: Option<Style>, text: &str, lead: bool) {
         if text.is_empty() {
             return;
         }
-        match self {
-            Screen::Lines => say(text),
-            Screen::Boxed(tui) => {
-                let style = match kind {
-                    Kind::Plain => Style::Plain,
-                    Kind::Doing => Style::Dim,
-                    Kind::Ask => Style::Ask,
-                    Kind::Error => Style::Error,
-                };
-                tui.print(style, text);
+        let (tui, last) = match self {
+            Screen::Lines => return say(text),
+            Screen::Boxed(tui, last) => (tui, last),
+        };
+        // A line of another kind than the last: an empty one sets it
+        // apart. A line's end starts no line.
+        if tui.at_line_start() && !text.trim_matches('\n').is_empty() {
+            if last.is_some_and(|last| last != kind) {
+                tui.print(Style::Plain, "\n");
             }
+            *last = Some(kind);
+        }
+        let style = style.unwrap_or(match kind {
+            Kind::Plain | Kind::You => Style::Plain,
+            Kind::Thought | Kind::Doing => Style::Dim,
+            Kind::Ask => Style::Ask,
+            Kind::Error => Style::Error,
+        });
+        if lead {
+            tui.lead(style, text);
+        } else {
+            tui.print(style, text);
         }
     }
 
     /// Shows `text` on a line of its own.
     fn say_line(&mut self, kind: Kind, text: &str) {
+        self.item(kind, "", text);
+    }
+
+    /// Shows `mark` and `text` on a line of their own, the text's other
+    /// rows under its first.
+    fn item(&mut self, kind: Kind, mark: &str, text: &str) {
         if !self.fresh() {
             self.say(kind, "\n");
         }
+        self.lead(kind, mark);
         self.say(kind, text);
         self.say(kind, "\n");
     }
@@ -274,7 +321,7 @@ impl Screen {
     fn fresh(&self) -> bool {
         match self {
             Screen::Lines => FRESH.load(SeqCst),
-            Screen::Boxed(tui) => tui.at_line_start(),
+            Screen::Boxed(tui, _) => tui.at_line_start(),
         }
     }
 
@@ -282,7 +329,7 @@ impl Screen {
     fn prompt(&mut self, text: &str) {
         match self {
             Screen::Lines => say(text),
-            Screen::Boxed(tui) => tui.set_prompt(text, Style::Ask),
+            Screen::Boxed(tui, _) => tui.set_prompt(text, Style::Ask),
         }
     }
 }
@@ -314,6 +361,8 @@ struct Stream {
     /// Some reasoning was shown, and some text.
     thought: bool,
     said: bool,
+    /// Reads the text as the Markdown it is, for the box.
+    markdown: Markdown,
 }
 
 /// An ask that waits for your answer.
@@ -421,11 +470,10 @@ impl Chat {
 
     /// Sends `text` and shows the turn it opens, until it ends.
     fn turn(&mut self, text: &str) -> Result<(), String> {
-        if let Screen::Boxed(_) = self.screen {
+        if let Screen::Boxed(..) = self.screen {
             // What you sent, above the box, as a terminal would echo it.
             let shown = clean(text).replace('\n', "\n  ");
-            self.screen
-                .say_line(Kind::Plain, &format!("{PROMPT}{shown}"));
+            self.screen.item(Kind::You, PROMPT, &shown);
         }
         INTERRUPTS.store(0, SeqCst);
         TURN.store(true, SeqCst);
@@ -472,7 +520,7 @@ impl Chat {
     fn wait(&mut self) -> Result<(), String> {
         let (typing, signals) = match &self.screen {
             Screen::Lines => (self.asking.is_some() && self.tty && !self.eof, -1),
-            Screen::Boxed(tui) => (!self.eof, tui.signal_fd()),
+            Screen::Boxed(tui, _) => (!self.eof, tui.signal_fd()),
         };
         let pollfd = |fd| libc::pollfd {
             fd,
@@ -484,7 +532,7 @@ impl Chat {
         let mut fds = [pollfd(self.woken), pollfd(stdin), pollfd(signals)];
         let timeout = if self.calls.values().any(|c| c.running) {
             REFRESH_MS
-        } else if self.working && matches!(self.screen, Screen::Boxed(_)) {
+        } else if self.working && matches!(self.screen, Screen::Boxed(..)) {
             MARK_MS
         } else {
             -1
@@ -505,7 +553,7 @@ impl Chat {
             let text = "stopping... (Ctrl-C again leaves at once)";
             self.screen.say_line(Kind::Doing, text);
         }
-        if let Screen::Boxed(tui) = &mut self.screen
+        if let Screen::Boxed(tui, _) = &mut self.screen
             && fds[2].revents != 0
         {
             tui.signaled();
@@ -524,7 +572,7 @@ impl Chat {
 
     /// A line you typed, or `None` at the end of input.
     fn read_line(&mut self) -> Result<Option<String>, String> {
-        if let Screen::Boxed(_) = self.screen {
+        if let Screen::Boxed(..) = self.screen {
             loop {
                 if let Some(line) = self.queued.pop_front() {
                     return Ok(Some(line));
@@ -547,7 +595,7 @@ impl Chat {
     }
 
     fn take_line(&mut self) -> Option<String> {
-        if let Screen::Boxed(_) = self.screen {
+        if let Screen::Boxed(..) = self.screen {
             return self.answers.pop_front();
         }
         let end = match self.typed.iter().position(|&b| b == b'\n') {
@@ -566,7 +614,7 @@ impl Chat {
 
     /// Reads what stdin has, waiting for it.
     fn fill(&mut self) -> Result<(), String> {
-        if let Screen::Boxed(tui) = &mut self.screen {
+        if let Screen::Boxed(tui, _) = &mut self.screen {
             for event in tui.read().map_err(|e| format!("stdin: {e}"))? {
                 match event {
                     tui::Event::Line(line) => self.entered(line),
@@ -620,7 +668,7 @@ impl Chat {
 
     /// Shows in the status line what the conversation does, and what waits.
     fn status(&mut self) {
-        let Screen::Boxed(tui) = &mut self.screen else {
+        let Screen::Boxed(tui, _) = &mut self.screen else {
             return;
         };
         let mut status = self.place.clone();
@@ -650,7 +698,7 @@ impl Chat {
     fn end_ask(&mut self) {
         self.asking = None;
         self.answers.clear();
-        if let Screen::Boxed(tui) = &mut self.screen {
+        if let Screen::Boxed(tui, _) = &mut self.screen {
             tui.set_prompt(PROMPT, Style::Plain);
             if let Some(draft) = self.draft.take() {
                 tui.set_text(&draft);
@@ -708,8 +756,8 @@ impl Chat {
             Body::CallProposed(p) => {
                 let args = self.text(&p.args);
                 if p.tool != agent_loop::MODEL_TOOL {
-                    let text = format!("- {}", summary(&p.tool, &args));
-                    self.screen.say_line(Kind::Doing, &text);
+                    let text = summary(&p.tool, &args);
+                    self.screen.item(Kind::Doing, "- ", &text);
                 }
                 let call = Call {
                     tool: p.tool,
@@ -738,6 +786,7 @@ impl Chat {
                             held: String::new(),
                             thought: false,
                             said: false,
+                            markdown: Markdown::default(),
                         },
                     );
                 }
@@ -774,7 +823,7 @@ impl Chat {
             print_stream(&mut self.screen, &mut s);
             let rest = clean(&String::from_utf8_lossy(&s.cut));
             self.screen.say(Kind::Doing, &rest);
-            end_part(&mut self.screen, &s);
+            end_part(&mut self.screen, &mut s);
             self.streamed = (s.thought, s.said);
         }
         if self.asking.as_ref().is_some_and(|a| a.call == *id) {
@@ -822,7 +871,7 @@ impl Chat {
                 text.push_str(line);
             }
         }
-        self.screen.say_line(Kind::Doing, &text);
+        self.screen.say_line(Kind::Thought, &text);
     }
 
     fn model_text(&mut self, response: &BlobRef) {
@@ -835,8 +884,17 @@ impl Chat {
         if text.is_empty() {
             return;
         }
-        if let Screen::Boxed(_) = self.screen {
-            self.screen.say_line(Kind::Plain, &clean(text));
+        if let Screen::Boxed(..) = self.screen {
+            if !self.screen.fresh() {
+                self.screen.say(Kind::Plain, "\n");
+            }
+            let mut markdown = Markdown::default();
+            let mut pieces = markdown.push(&clean(text));
+            pieces.extend(markdown.end());
+            self.screen.show(pieces);
+            if !self.screen.fresh() {
+                self.screen.say(Kind::Plain, "\n");
+            }
             return;
         }
         if !FRESH.load(SeqCst) {
@@ -856,7 +914,7 @@ impl Chat {
                     self.typed.clear();
                 }
                 // What is in the box waits for the ask to be over.
-                Screen::Boxed(tui) => {
+                Screen::Boxed(tui, _) => {
                     tui.flush_input();
                     let draft = tui.take_text();
                     self.draft.get_or_insert(draft);
@@ -907,10 +965,10 @@ impl Chat {
             return;
         };
         let screen = &mut self.screen;
-        if let Screen::Boxed(_) = screen {
+        if let Screen::Boxed(..) = screen {
             // The question and your answer, above the box.
             screen.say(Kind::Ask, if ask.editing { EDIT } else { CHOOSE });
-            screen.say(Kind::Plain, &format!("{}\n", clean(line)));
+            screen.say(Kind::You, &format!("{}\n", clean(line)));
         }
         let line = line.trim();
         let reply = if ask.editing {
@@ -1011,8 +1069,8 @@ fn print_piece(screen: &mut Screen, s: &mut Stream, part: Pipe, piece: &str) {
             return;
         }
         if reasoning {
-            screen.say_line(Kind::Doing, "thinking");
-            screen.say(Kind::Doing, "  ");
+            screen.say_line(Kind::Thought, "thinking");
+            screen.say(Kind::Thought, "  ");
         } else if !screen.fresh() {
             screen.say(Kind::Doing, "\n");
         }
@@ -1021,24 +1079,27 @@ fn print_piece(screen: &mut Screen, s: &mut Stream, part: Pipe, piece: &str) {
     let text = clean(text);
     if reasoning {
         s.thought = true;
-        screen.say(Kind::Doing, &text.replace('\n', "\n  "));
+        screen.say(Kind::Thought, &text.replace('\n', "\n  "));
     } else {
         s.said = true;
         match *screen {
-            Screen::Boxed(_) => screen.say(Kind::Plain, &text),
+            Screen::Boxed(..) => screen.show(s.markdown.push(&text)),
             Screen::Lines => answer(&text),
         }
     }
 }
 
 /// Ends the line of the part of the model's reply that was shown last.
-fn end_part(screen: &mut Screen, s: &Stream) {
+fn end_part(screen: &mut Screen, s: &mut Stream) {
     if !s.shown {
         return;
     }
     if s.part == Some(Pipe::Text) && matches!(*screen, Screen::Lines) {
-        answer("\n");
-    } else if !screen.fresh() {
+        return answer("\n");
+    }
+    // What the Markdown held back, since no more of the text comes.
+    screen.show(s.markdown.end());
+    if !screen.fresh() {
         screen.say(Kind::Doing, "\n");
     }
 }
