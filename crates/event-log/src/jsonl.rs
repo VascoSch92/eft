@@ -55,7 +55,7 @@ struct Slot {
 /// The state of a conversation this store holds the lease on.
 struct Writer {
     /// Open and locked for as long as the lease is held.
-    lease: File,
+    _lease: Lease,
     /// False once the lease is released or an append failed; appends that
     /// were already waiting for this writer then fail.
     live: bool,
@@ -68,12 +68,15 @@ struct Writer {
     last_hash: Option<Digest>,
 }
 
-impl Drop for Writer {
+/// A conversation's `lease` file, locked. Dropping it unlocks the file:
+/// closing it does not give the lock up while a child that this process
+/// forked, and that has not called exec yet, holds a copy of it, and the
+/// next `acquire` would find the lease taken.
+struct Lease(File);
+
+impl Drop for Lease {
     fn drop(&mut self) {
-        // Closing the file does not give the lock up while a child that
-        // this process forked, and that has not called exec yet, holds a
-        // copy of it. Then the next `acquire` would find the lease taken.
-        let _ = self.lease.unlock();
+        let _ = self.0.unlock();
     }
 }
 
@@ -402,7 +405,7 @@ impl LogStore for JsonlStore {
         sync_dir(&dir)?;
         sync_dir(&self.root.join("conversations"))?;
 
-        let mut lease = OpenOptions::new()
+        let lease = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -413,8 +416,9 @@ impl LogStore for JsonlStore {
             Err(TryLockError::WouldBlock) => return Err(Error::Leased),
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
+        let mut lease = Lease(lease);
         let mut text = String::new();
-        lease.read_to_string(&mut text)?;
+        lease.0.read_to_string(&mut text)?;
         let last: u64 = match text.trim() {
             "" => 0,
             t => t
@@ -422,10 +426,10 @@ impl LogStore for JsonlStore {
                 .map_err(|_| Error::Corrupt(format!("lease token `{t}`")))?,
         };
         let fence = Fence(last + 1);
-        lease.set_len(0)?;
-        lease.seek(SeekFrom::Start(0))?;
-        lease.write_all(format!("{}\n", fence.0).as_bytes())?;
-        lease.sync_all()?;
+        lease.0.set_len(0)?;
+        lease.0.seek(SeekFrom::Start(0))?;
+        lease.0.write_all(format!("{}\n", fence.0).as_bytes())?;
+        lease.0.sync_all()?;
 
         let writer = Arc::new(Mutex::new(recover(lease, dir, &log_dir)?));
         self.slots()
@@ -494,7 +498,7 @@ fn rotate(w: &mut Writer, first: Seq) -> Result<()> {
 
 /// Cut off an incomplete last line, rebuild `.idx` files, rewrite the head
 /// file, and open the last segment for appending.
-fn recover(lease: File, dir: PathBuf, log_dir: &Path) -> Result<Writer> {
+fn recover(lease: Lease, dir: PathBuf, log_dir: &Path) -> Result<Writer> {
     let mut segments = segments(log_dir)?;
     rebuild_indexes(log_dir, &segments)?;
     let (first, path, scan) = loop {
@@ -533,7 +537,7 @@ fn recover(lease: File, dir: PathBuf, log_dir: &Path) -> Result<Writer> {
         write_head(&dir, last_seq, Some(hash), true)?;
     }
     Ok(Writer {
-        lease,
+        _lease: lease,
         live: true,
         dir,
         segment: OpenOptions::new().append(true).open(&path)?,
