@@ -55,7 +55,7 @@ struct Slot {
 /// The state of a conversation this store holds the lease on.
 struct Writer {
     /// Open and locked for as long as the lease is held.
-    _lease: File,
+    lease: File,
     /// False once the lease is released or an append failed; appends that
     /// were already waiting for this writer then fail.
     live: bool,
@@ -66,6 +66,15 @@ struct Writer {
     index: Option<File>,
     last_seq: Seq,
     last_hash: Option<Digest>,
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        // Closing the file does not give the lock up while a child that
+        // this process forked, and that has not called exec yet, holds a
+        // copy of it. Then the next `acquire` would find the lease taken.
+        let _ = self.lease.unlock();
+    }
 }
 
 /// The result of [`JsonlStore::verify`].
@@ -524,7 +533,7 @@ fn recover(lease: File, dir: PathBuf, log_dir: &Path) -> Result<Writer> {
         write_head(&dir, last_seq, Some(hash), true)?;
     }
     Ok(Writer {
-        _lease: lease,
+        lease,
         live: true,
         dir,
         segment: OpenOptions::new().append(true).open(&path)?,

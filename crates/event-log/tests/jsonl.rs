@@ -669,3 +669,37 @@ fn anchored_is_the_seq_the_head_file_names() {
     assert_eq!(read_all(&store).len(), 4);
     assert_eq!(store.anchored(&conv()).unwrap(), 3);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_released_lease_is_free_while_a_forked_child_holds_its_file() {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+    use std::time::Duration;
+
+    let dir = TempDir::new().unwrap();
+    let store = store(&dir);
+    let fence = store.acquire(&conv()).unwrap();
+
+    // A child that waits between fork and exec, where it holds a copy of
+    // every open file, as one does for a moment whenever this process
+    // starts a command.
+    let (mut forked, said) = std::io::pipe().unwrap();
+    let mut cmd = Command::new("true");
+    // SAFETY: write and sleep are async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            (&said).write_all(b"x")?;
+            std::thread::sleep(Duration::from_millis(500));
+            Ok(())
+        });
+    }
+    let child = std::thread::spawn(move || cmd.status());
+    forked.read_exact(&mut [0]).unwrap();
+
+    store.release(&conv(), fence).unwrap();
+    let again = store.acquire(&conv());
+    assert!(child.join().unwrap().unwrap().success());
+    assert!(again.unwrap() > fence);
+}
