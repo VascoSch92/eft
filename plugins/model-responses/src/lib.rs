@@ -9,6 +9,8 @@
 //!   them gets them; another gets the text and the calls.
 //! - The `call_id`, name and arguments of a call stay out of the `echo`:
 //!   the message has them, with the id its result answers.
+//! - What a reasoning item has as text, its summary or its content, is
+//!   also returned for you to read. OpenAI sends none unless asked.
 //! - A reply that was cut, as at the token cap, is an error: its last call
 //!   may be half written.
 //! - The tools are `[{"name", "description", "parameters"}]`, with the
@@ -88,6 +90,16 @@ fn text(item: &Value) -> Result<String, String> {
         .ok_or("response: a message part without text".into())
 }
 
+/// What a reasoning item has as text.
+fn thought(item: &Value) -> Vec<String> {
+    let parts = ["summary", "content"].map(|k| item[k].as_array().into_iter().flatten());
+    let texts = parts
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["text"].as_str());
+    texts.map(str::to_string).collect()
+}
+
 /// One proposed call, `{"id", "tool", "args"}`, taken out of its item.
 fn call(item: &mut Value) -> Result<Value, String> {
     let mut s = |field: &str| match item.as_object_mut().and_then(|o| o.remove(field)) {
@@ -150,10 +162,11 @@ impl Guest for ModelResponses {
             _ => return Err(format!("response: {} {}", v["status"], v["error"])),
         }
         let output = v["output"].as_array_mut().ok_or("response: no output")?;
-        let (mut texts, mut calls) = (Vec::new(), Vec::new());
+        let (mut texts, mut calls, mut thoughts) = (Vec::new(), Vec::new(), Vec::new());
         for item in &mut *output {
             match item["type"].as_str() {
                 Some("message") => texts.push(text(item)?),
+                Some("reasoning") => thoughts.extend(thought(item)),
                 Some("function_call") => calls.push(call(item)?),
                 _ => {}
             }
@@ -165,6 +178,8 @@ impl Guest for ModelResponses {
             // These count the cached and the reasoning tokens too.
             input_tokens: tokens(&v["usage"]["input_tokens"]),
             output_tokens: tokens(&v["usage"]["output_tokens"]),
+            reasoning_tokens: tokens(&v["usage"]["output_tokens_details"]["reasoning_tokens"]),
+            reasoning: thoughts.join("\n\n"),
         })
     }
 }
@@ -241,6 +256,33 @@ mod tests {
         assert_eq!(m.content, "Reading it.\n\nNo.");
         assert_eq!(m.tool_calls, "[]");
         assert_eq!((m.input_tokens, m.output_tokens), (12, 3));
+    }
+
+    #[test]
+    fn the_reasoning_a_reply_shows_and_its_tokens_are_returned() {
+        let usage = json!({"output_tokens": 9, "output_tokens_details": {"reasoning_tokens": 7}});
+        let m = decode(
+            200,
+            json!({"status": "completed", "usage": usage, "output": [
+                {"type": "reasoning", "encrypted_content": "sealed",
+                 "summary": [{"type": "summary_text", "text": "Read it."}]},
+                {"type": "reasoning",
+                 "content": [{"type": "reasoning_text", "text": "Then answer."}]},
+                {"type": "message", "content": [{"type": "output_text", "text": "hi"}]},
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(m.reasoning, "Read it.\n\nThen answer.");
+        assert_eq!((m.reasoning_tokens, m.output_tokens), (7, 9));
+        assert_eq!(m.content, "hi");
+        // What OpenAI sends unless asked for a summary: nothing to read.
+        let m = decode(
+            200,
+            json!({"status": "completed", "usage": usage, "output": [
+                {"type": "reasoning", "summary": [], "encrypted_content": "sealed"}]}),
+        )
+        .unwrap();
+        assert_eq!((m.reasoning.as_str(), m.reasoning_tokens), ("", 7));
     }
 
     #[test]

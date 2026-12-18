@@ -269,7 +269,8 @@ fn openai_source(h: &Home, port: u16) {
 /// A reply of the Responses API.
 fn response(status: &str, output: Value) -> String {
     json!({"id": "resp_1", "status": status, "output": output,
-           "usage": {"input_tokens": 10, "output_tokens": 5}})
+           "usage": {"input_tokens": 10, "output_tokens": 5,
+                     "output_tokens_details": {"reasoning_tokens": 4}}})
     .to_string()
 }
 
@@ -838,6 +839,12 @@ fn openai_gets_its_reasoning_back_and_each_request_continues_the_last() {
     let out = piped(eft(&h, &[]), "Compare a.txt and b.txt.\n");
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.stdout, b"Reading both.\nThey differ.\n", "{stderr}");
+    // OpenAI keeps the reasoning to itself: only its tokens show.
+    assert_eq!(
+        stderr.matches("thinking, 4 tokens\n").count(),
+        2,
+        "{stderr}"
+    );
     let store = h.home.join(".eft/store/conversations");
     let id = fs::read_dir(store).unwrap().next().unwrap().unwrap();
     let id = id.file_name().into_string().unwrap();
@@ -880,6 +887,59 @@ fn openai_gets_its_reasoning_back_and_each_request_continues_the_last() {
     assert_eq!(before, inputs[1]);
     assert_eq!(new[..2], last);
     assert_eq!(new[2..], [json!({"role": "user", "content": "Thanks."})]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn the_models_thinking_is_shown_before_its_answer_and_logged() {
+    let h = home();
+    let thought = "Two and two.\nThat makes four.";
+    let reply = |content: &str, thought: Option<&str>, tokens: u32| {
+        let mut message = json!({"content": content});
+        if let Some(t) = thought {
+            message["reasoning_content"] = t.into();
+        }
+        json!({"choices": [{"message": message}],
+               "usage": {"prompt_tokens": 10, "completion_tokens": 9,
+                         "completion_tokens_details": {"reasoning_tokens": tokens}}})
+        .to_string()
+    };
+    let (port, _, server) = serve(vec![
+        now(reply("Four.", Some(thought), 7)),
+        // The provider keeps this reasoning to itself.
+        now(reply("Still four.", None, 3)),
+        now(reply("Yes.", None, 0)),
+    ]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::start(&h, &["--plain"]);
+    s.expect("> ");
+    s.send("What is two and two?\n");
+    s.expect("thinking, 7 tokens\n  Two and two.\n  That makes four.\nFour.\n");
+    s.expect("> ");
+    s.send("Sure?\n");
+    s.expect("thinking, 3 tokens\nStill four.\n");
+    s.expect("> ");
+    s.send("Really?\n");
+    s.expect("Yes.\n");
+    s.expect("> ");
+    s.send("\x04");
+    let (code, screen) = s.end();
+    assert_eq!(code, 0, "{screen}");
+    assert_eq!(screen.matches("thinking").count(), 2, "{screen}");
+
+    let store = h.home.join(".eft/store/conversations");
+    let id = fs::read_dir(store).unwrap().next().unwrap().unwrap();
+    let id = id.file_name().into_string().unwrap();
+    let logged = h.log(&["show", &id, "--kind", "model.response", "--inline-blobs"]);
+    let lines: Vec<&str> = logged.lines().collect();
+    assert!(lines[0].contains(r#""reasoning":7"#), "{logged}");
+    assert!(lines[0].contains("That makes four."), "{logged}");
+    assert!(lines[1].contains(r#""reasoning":3"#), "{logged}");
+    assert!(lines[2].contains(r#""reasoning":0"#), "{logged}");
+    // The text goes back once, as the provider sent it.
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies[1].matches("That makes four.").count(), 1);
 }
 
 #[test]
