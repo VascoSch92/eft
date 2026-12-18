@@ -13,7 +13,7 @@
 #![cfg(unix)]
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
@@ -363,7 +363,30 @@ struct Shown {
     bytes: Vec<u8>,
     /// The program has closed the terminal.
     closed: bool,
-    term: vt100::Parser,
+    term: vt100::Parser<Frames>,
+}
+
+/// Whether the program is in the middle of a frame: it has started a
+/// synchronized update and not ended it. A terminal shows nothing of a
+/// frame until it is whole, and macOS hands one over in pieces.
+#[derive(Default)]
+struct Frames {
+    drawing: bool,
+}
+
+impl vt100::Callbacks for Frames {
+    fn unhandled_csi(
+        &mut self,
+        _: &mut vt100::Screen,
+        private: Option<u8>,
+        _: Option<u8>,
+        params: &[&[u16]],
+        set: char,
+    ) {
+        if private == Some(b'?') && params == [[2026]] {
+            self.drawing = set == 'h';
+        }
+    }
 }
 
 type Screen = Arc<(Mutex<Shown>, Condvar)>;
@@ -378,6 +401,8 @@ struct Mode {
 /// `eft run` in a pseudo-terminal, as you would use it. Dropping it kills
 /// the program if it still runs, as after a failed test.
 struct Session {
+    /// The owner of the terminal's session, which ends as the program did;
+    /// see [`under_an_owner`].
     child: Child,
     master: File,
     screen: Screen,
@@ -429,24 +454,23 @@ impl Session {
         if piped {
             cmd.stdout(Stdio::piped());
         }
-        // SAFETY: setsid and ioctl are async-signal-safe. The terminal
-        // becomes the child's, so Ctrl-C typed into it is SIGINT.
+        // SAFETY: it calls only what is async-signal-safe.
         unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            cmd.pre_exec(|| under_an_owner());
         }
         let child = cmd.spawn().unwrap();
-        // The child's copies of the terminal are the only ones left, so it
-        // reads as closed once the child is gone.
+        // The owner's and the program's copies of the terminal are the only
+        // ones left, so it reads as closed once both are gone.
         drop(cmd);
         let shown = Shown {
             bytes: Vec::new(),
             closed: false,
-            term: vt100::Parser::new(nonzero(rows), nonzero(cols), 10_000),
+            term: vt100::Parser::new_with_callbacks(
+                nonzero(rows),
+                nonzero(cols),
+                10_000,
+                Frames::default(),
+            ),
         };
         let screen: Screen = Arc::new((Mutex::new(shown), Condvar::new()));
         let (shown, mut reader) = (screen.clone(), master.try_clone().unwrap());
@@ -521,11 +545,12 @@ impl Session {
     }
 
     /// Waits until the screen is as `ready` wants, and returns its rows.
+    /// It looks at whole frames only.
     fn until(&self, what: &str, ready: impl Fn(&vt100::Screen) -> bool) -> Vec<String> {
         let deadline = Instant::now() + WAIT;
         let mut s = self.screen.0.lock().unwrap();
         loop {
-            if ready(s.term.screen()) {
+            if !s.term.callbacks().drawing && ready(s.term.screen()) {
                 return rows(s.term.screen());
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -586,6 +611,79 @@ impl Session {
     fn mode(&self) -> Mode {
         mode(&self.master)
     }
+
+    /// Sends `signal` to the program. The owner gets it too, and lets it
+    /// pass.
+    fn signal(&self, signal: libc::c_int) {
+        // SAFETY: kill takes no pointers; the owner is not reaped yet, and
+        // its process group is the program's.
+        unsafe { libc::kill(-(self.child.id() as libc::pid_t), signal) };
+    }
+}
+
+/// Runs in the child that `pre_exec` forks, where the terminal is already
+/// stdin. Makes it the owner of a new session with that terminal, as your
+/// shell is, and returns in a child of it, which becomes the program: so
+/// Ctrl-C typed into the terminal is SIGINT for the program. The owner
+/// waits for the program, then until all that the terminal holds is read,
+/// and ends as the program did.
+///
+/// Without the owner, the program owns the session and holds the terminal's
+/// last copies. When such a process exits, macOS drops what nobody has read
+/// within about half a second, so a test whose reader is that late sees a
+/// screen that is cut off.
+///
+/// # Safety
+///
+/// Only for `pre_exec`. It calls only what is async-signal-safe.
+unsafe fn under_an_owner() -> std::io::Result<()> {
+    extern "C" fn pass(_: libc::c_int) {}
+    let failed = || Err(std::io::Error::last_os_error());
+    let interrupted = || std::io::Error::last_os_error().kind() == ErrorKind::Interrupted;
+    // SAFETY: none of these takes a pointer but waitpid, which fills
+    // `status`.
+    unsafe {
+        if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+            return failed();
+        }
+        // What the terminal sends its foreground group, and what a test
+        // sends, reaches the owner too. A handler, unlike ignoring, is not
+        // passed on to the program.
+        let handler = pass as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        for signal in [
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGTSTP,
+            libc::SIGTERM,
+            libc::SIGHUP,
+        ] {
+            libc::signal(signal, handler);
+        }
+        let program = libc::fork();
+        if program < 0 {
+            return failed();
+        }
+        if program == 0 {
+            return Ok(());
+        }
+        // The owner keeps the terminal and nothing else: not the pipe that
+        // tells the test that the program started, nor another test's
+        // terminal.
+        for fd in 3..libc::getdtablesize() {
+            libc::close(fd);
+        }
+        let mut status = 0;
+        while libc::waitpid(program, &mut status, 0) < 0 && interrupted() {}
+        // The program may have left the owner in the background, where
+        // waiting for the terminal would stop it.
+        libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+        while libc::tcdrain(0) < 0 && interrupted() {}
+        if libc::WIFSIGNALED(status) {
+            libc::signal(libc::WTERMSIG(status), libc::SIG_DFL);
+            libc::kill(libc::getpid(), libc::WTERMSIG(status));
+        }
+        libc::_exit(libc::WEXITSTATUS(status))
+    }
 }
 
 fn nonzero(n: u16) -> std::num::NonZeroU16 {
@@ -626,7 +724,7 @@ fn mode(master: &File) -> Mode {
 impl Drop for Session {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
+            self.signal(libc::SIGKILL);
             let _ = self.child.wait();
         }
     }
@@ -1895,32 +1993,30 @@ fn the_status_line_moves_and_counts_the_seconds_while_a_turn_runs() {
     s.send("go\r");
     arrivals.recv_timeout(WAIT).unwrap();
     // The model has not answered: the mark moves and the seconds go up.
-    let status = |s: &Session, secs: &str| {
-        let shown = s.shows(&format!("{secs} · running, step 1 · Ctrl-C stops"));
-        shown.last_non_empty().to_string()
+    let is_mark = |c: char| ('⠀'..='⣿').contains(&c);
+    let status = |rows: &Vec<String>| -> Option<(char, u32)> {
+        let running = "s · running, step 1 · Ctrl-C stops";
+        let (before, _) = rows.last_non_empty().split_once(running)?;
+        let mut words = before.rsplit(' ');
+        let seconds = words.next()?.parse().ok()?;
+        let mark = words.next()?.chars().next().filter(|&c| is_mark(c))?;
+        Some((mark, seconds))
     };
-    let at_0 = status(&s, " 0s");
-    let at_1 = status(&s, " 1s");
-    let mark = |line: &str| {
-        let before = line.split(" · running").next().unwrap();
-        before.chars().rev().find(|c| ('⠀'..='⣿').contains(c))
-    };
-    assert!(mark(&at_0).is_some(), "{at_0}");
-    let marks: std::collections::HashSet<_> = (0..20)
-        .map(|_| {
-            thread::sleep(Duration::from_millis(30));
-            mark(s.shows("running, step 1").last_non_empty())
-        })
-        .collect();
-    assert!(
-        marks.len() > 1 && !marks.contains(&None),
-        "{marks:?} {at_1}"
-    );
+    let shown = s.until("the mark and the seconds", |screen| {
+        status(&rows(screen)).is_some()
+    });
+    let (mark, seconds) = status(&shown).unwrap();
+    s.until("another mark", |screen| {
+        status(&rows(screen)).is_some_and(|(m, _)| m != mark)
+    });
+    s.until("more seconds", |screen| {
+        status(&rows(screen)).is_some_and(|(_, n)| n > seconds)
+    });
     drop(release);
     s.shows("Done.");
     // At rest there is neither.
     let shown = s.shows("· idle");
-    assert!(mark(shown.last_non_empty()).is_none(), "{shown:?}");
+    assert!(!shown.last_non_empty().contains(is_mark), "{shown:?}");
     assert!(!shown.last_non_empty().contains("s · idle"), "{shown:?}");
     s.send("\x04");
     assert_eq!(s.end().0, 0);
@@ -2126,8 +2222,7 @@ fn sigterm_and_sighup_give_the_terminal_back() {
         s.shows("· idle");
         s.send("half typed");
         s.shows("half typed");
-        // SAFETY: kill takes no pointers; the child is not reaped yet.
-        unsafe { libc::kill(s.child.id() as libc::pid_t, signal) };
+        s.signal(signal);
         let (code, _) = s.end();
         // It dies of the signal, as without the box.
         assert_eq!(code, -1, "signal {signal}");
