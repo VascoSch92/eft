@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 
 /// The default plugins, by name. Each is built as `<name>.wasm`, with `_`
 /// for `-`.
-const NAMES: [&str; 5] = [
+const NAMES: [&str; 6] = [
     "context-basic",
     "policy-base",
     "tool-fs",
     "tool-shell",
     "model-http",
+    "model-responses",
 ];
 
 fn main() {

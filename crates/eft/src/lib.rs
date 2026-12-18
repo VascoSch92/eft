@@ -24,14 +24,16 @@
 //! context = []                   # each adds text to the system prompt
 //! policies = ["policy-base"]
 //! tools = ["tool-fs", "tool-shell"]
-//! models = ["model-http"]
+//! models = ["model-http"]        # or "model-responses", OpenAI's Responses API
 //!
 //! [model]
 //! adapter = "model-http"         # one of plugins.models
-//! name = "gpt-4o-mini"           # the model's name at the provider
+//! name = "gpt-oss:20b"           # the model's name at the provider
 //! url = "http://localhost:11434/v1/chat/completions"  # optional: a server with the same API
 //! max_tokens = 4096
 //! context_tokens = 32000         # the token budget of the messages
+//! effort = "high"                # optional: how hard the model reasons, by the provider's name
+//!                                # (at OpenAI, use model-responses with it)
 //! key = { secret = "openai", header = "authorization", prefix = "Bearer " }  # optional
 //!
 //! [budget]                       # what one turn may spend

@@ -187,7 +187,7 @@ fn model_adapter(world: &str, looping: bool) -> Vec<u8> {
         (data (i32.const 128) "POSTu")
         (data (i32.const 64) "\01\00\00\00\a0\00\00\00\02\00\00\00")
         (data (i32.const 160) "no")
-        (func (export "encode") (param i32 i32 i32 i32 i32 i32 i32) (result i32) {encode})
+        (func (export "encode") (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) {encode})
         (func (export "decode") (param i32 i32 i32 i32 i32) (result i32) (i32.const 64))"#
     );
     component(world, &body)
@@ -255,6 +255,7 @@ fn request() -> ModelRequest {
         messages: "[]".into(),
         tools: "[]".into(),
         max_tokens: 1,
+        effort: None,
     }
 }
 

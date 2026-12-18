@@ -12,13 +12,10 @@ use crate::exit_codes;
 /// built them when eft was built. See `build.rs`.
 const PLUGINS: Option<&[(&str, &[u8])]> = include!(concat!(env!("OUT_DIR"), "/plugins.rs"));
 
-/// The model, unless `--model` names another. eft sends tools over chat
-/// completions, and from GPT-5.4 on OpenAI allows that only with reasoning
-/// effort `none`. That is this model's default; newer ones default to more
-/// or refuse `none`.
-/// <https://developers.openai.com/api/docs/guides/migrate-to-responses>
-/// <https://developers.openai.com/api/docs/models/gpt-5.4>
-const MODEL: &str = "gpt-5.4";
+/// The model, unless `--model` names another: the one OpenAI suggests for
+/// everyday work, coding included.
+/// <https://developers.openai.com/api/docs/models>
+const MODEL: &str = "gpt-6.2-sol";
 
 /// The key's secret, when the model needs one.
 const SECRET: &str = "openai";
@@ -31,13 +28,13 @@ const SECRET: &str = "openai";
     exit_codes!()
 ))]
 pub struct InitArgs {
-    /// The model's name at the provider. It must take tool calls over chat
-    /// completions, which OpenAI's newest models don't.
+    /// The model's name at the provider.
     #[arg(long, value_name = "NAME", default_value = MODEL)]
     model: String,
-    /// The full chat-completions URL of an OpenAI-compatible server
-    /// [default: OpenAI's]. `http` only to this machine, which needs no key.
-    #[arg(long, value_name = "URL", value_parser = parse_url)]
+    /// The full chat-completions URL of an OpenAI-compatible server, which
+    /// needs --model too. Without it, eft uses OpenAI's Responses API.
+    /// `http` only to this machine, which needs no key.
+    #[arg(long, value_name = "URL", value_parser = parse_url, requires = "model")]
     url: Option<Url>,
     /// Where conversations are logged [default: ~/.eft/store]. Secrets stay
     /// in ~/.eft/secrets.toml.
@@ -202,12 +199,16 @@ fn manifest(args: &InitArgs, store: Option<&Path>) -> String {
         ),
         None => String::new(),
     };
-    let url = match &args.url {
-        Some(u) => format!(
-            "{:<34} # the chat-completions URL\n",
-            format!("url = {}", quote(&u.url))
+    let (adapter, speaks, url) = match &args.url {
+        Some(u) => (
+            "model-http",
+            "OpenAI-compatible chat completions",
+            format!(
+                "{:<34} # the chat-completions URL\n",
+                format!("url = {}", quote(&u.url))
+            ),
         ),
-        None => String::new(),
+        None => ("model-responses", "OpenAI's Responses API", String::new()),
     };
     let key = match &args.url {
         Some(u) if u.local => String::new(),
@@ -226,19 +227,22 @@ messages = "context-basic"         # what the model sees: the chat, from the log
 context = []                       # plugins that add text to the system prompt
 policies = ["policy-base"]         # allows reads in the workspace, asks you about the rest
 tools = ["tool-fs", "tool-shell"]  # read and write files, run commands
-models = ["model-http"]            # OpenAI-compatible chat completions
+{models:<34} # {speaks}
 
 [model]
-adapter = "model-http"             # one of plugins.models
+{adapter:<34} # one of plugins.models
 {name:<34} # the model's name at the provider
-{url}max_tokens = 16000                 # the most one reply may use, reasoning included
+{url}max_tokens = 25000                 # the most one reply may use, reasoning included
 context_tokens = 64000             # the most of the conversation sent with each request
+# effort = "high"                  # how hard the model reasons, if not its default
 {key}
 [budget]                           # what one turn may spend before it stops
 model_calls = 50                   # requests to the model
-tokens = 4000000                   # tokens in and out: each request counts all it sends again
+tokens = 4500000                   # tokens in and out: each request counts all it sends again
 wall_ms = 1800000                  # 30 minutes, waiting for your answers included
 "#,
+        models = format!("models = [\"{adapter}\"]"),
+        adapter = format!("adapter = \"{adapter}\""),
         name = format!("name = {}", quote(&args.model)),
     )
 }

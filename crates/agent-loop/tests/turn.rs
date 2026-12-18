@@ -281,6 +281,7 @@ fn try_agent(root: &Path, port: u16, s: Setup) -> Result<Agent, Error> {
             adapter: s.adapter.into(),
             name: "scripted".into(),
             max_tokens: 256,
+            effort: None,
             key: Some(ModelKey {
                 secret: "model".into(),
                 header: "authorization".into(),

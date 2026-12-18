@@ -1,4 +1,4 @@
-//! The five default plugins load in the host and do what they declare.
+//! The default plugins load in the host and do what they declare.
 //! They are built by `plugins/build.sh`, which the plugins CI job runs
 //! before these tests.
 
@@ -801,6 +801,7 @@ fn model_http_translates_chat_completions() {
         messages: r#"[{"role":"user","content":"hi"}]"#.into(),
         tools: r#"[{"name":"fs","description":"d","parameters":"{\"type\":\"object\"}"}]"#.into(),
         max_tokens: 64,
+        effort: None,
     };
     let http = a.encode(&req).unwrap().unwrap();
     assert_eq!(http.method, "POST");

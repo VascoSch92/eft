@@ -28,6 +28,9 @@ interface wire-types {
     /// JSON: tool specs visible to this request.
     tools: string,
     max-tokens: u32,
+    /// How hard the model reasons, as the provider names it, such as
+    /// `high`. None is the model's default.
+    effort: option<string>,
   }
 
   record model-response {

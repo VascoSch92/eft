@@ -93,6 +93,8 @@ pub struct Model {
     /// Its name at the provider.
     pub name: String,
     pub max_tokens: u32,
+    /// How hard it reasons, as the provider names it. `None` is its default.
+    pub effort: Option<String>,
     /// Where the gateway finds the provider's key. `None` for a server
     /// that takes none, as one on this machine.
     pub key: Option<ModelKey>,
@@ -596,6 +598,7 @@ impl AgentLoop {
             messages,
             tools: self.tool_list.clone(),
             max_tokens: m.max_tokens,
+            effort: m.effort.clone(),
         };
         let name = &adapter.name;
         let mut http: HttpRequest = match adapter.plugin.encode(&req) {
@@ -624,6 +627,7 @@ impl AgentLoop {
             "messages": req.messages,
             "tools": req.tools,
             "max_tokens": req.max_tokens,
+            "effort": req.effort,
         })
         .to_string();
         let claims = Claims {

@@ -6,6 +6,7 @@ members = [
     "bindings-check",
     "context-basic",
     "model-http",
+    "model-responses",
     "policy-base",
     "tool-fs",
     "tool-shell",
