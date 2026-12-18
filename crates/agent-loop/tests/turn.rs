@@ -282,6 +282,7 @@ fn try_agent(root: &Path, port: u16, s: Setup) -> Result<Agent, Error> {
             name: "scripted".into(),
             max_tokens: 256,
             effort: None,
+            stream: false,
             key: Some(ModelKey {
                 secret: "model".into(),
                 header: "authorization".into(),

@@ -797,6 +797,27 @@ fn tool_shell_claims_to_write_the_workspace() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn model_http_reads_a_long_streamed_reply_within_its_limits() {
+    let (_d, _s, host) = host();
+    let a = host.model_adapter(&wasm("model_http")).unwrap();
+    let chunk = r#"{"id":"c","object":"chat.completion.chunk","created":1,"model":"m",
+        "choices":[{"index":0,"delta":{"content":"word "},"logprobs":null}],"usage":null}"#;
+    let piece = a.piece(&[chunk.into()]).unwrap().unwrap();
+    assert_eq!(piece.content, "word ");
+    // The worst case: each chunk of a long reply came alone, so each has
+    // a line of its own in what was kept.
+    let chunks = 60_000;
+    let resp = host::HttpResponse {
+        status: 200,
+        headers: vec![("content-type".into(), "text/event-stream".into())],
+        body: format!("{}\n", piece.keep).repeat(chunks).into_bytes(),
+    };
+    let reply = a.decode(&resp).unwrap().unwrap();
+    assert_eq!(reply.content.len(), "word ".len() * chunks);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn model_http_translates_chat_completions() {
     let (_d, _s, host) = host();
     let a = host.model_adapter(&wasm("model_http")).unwrap();
@@ -806,6 +827,7 @@ fn model_http_translates_chat_completions() {
         tools: r#"[{"name":"fs","description":"d","parameters":"{\"type\":\"object\"}"}]"#.into(),
         max_tokens: 64,
         effort: None,
+        streaming: false,
     };
     let http = a.encode(&req).unwrap().unwrap();
     assert_eq!(http.method, "POST");

@@ -137,6 +137,10 @@ pub mod model_adapter {
         fn decode(_resp: HttpResponse) -> Result<ModelResponse, String> {
             Err(String::new())
         }
+
+        fn piece(_events: Vec<String>) -> Result<ModelPiece, String> {
+            Err(String::new())
+        }
     }
 
     export!(Stub);

@@ -31,6 +31,9 @@ interface wire-types {
     /// How hard the model reasons, as the provider names it, such as
     /// `high`. None is the model's default.
     effort: option<string>,
+    /// Ask for the reply as an event stream, so that it can be shown
+    /// while the model writes it.
+    streaming: bool,
   }
 
   record model-response {
@@ -49,6 +52,17 @@ interface wire-types {
     /// to the same model, such as the model's reasoning. The log keeps it,
     /// and the messages builder passes it on unread. Empty for nothing.
     echo: string,
+  }
+
+  /// What a model adapter makes of some events of a reply that is still
+  /// being written.
+  record model-piece {
+    /// The text they add, to show now.
+    content: string,
+    /// The reasoning they add, to show now.
+    reasoning: string,
+    /// What `decode` needs of them, on one line. Empty for nothing.
+    keep: string,
   }
 }
 
@@ -209,9 +223,16 @@ world driver {
 /// Model adapter: translates between the normalized request and one provider's
 /// HTTP format. Imports nothing: the kernel sends the request and holds the key.
 world model-adapter {
-  use wire-types.{http-request, http-response, model-request, model-response};
+  use wire-types.{http-request, http-response, model-request, model-response, model-piece};
   export encode: func(req: model-request) -> result<http-request, string>;
+  /// The model's reply in `resp`. If it came as an event stream
+  /// (`content-type: text/event-stream`), the body is not what the
+  /// provider sent: it is what `piece` kept of it, one line per call.
   export decode: func(resp: http-response) -> result<model-response, string>;
+  /// Some events of a reply that comes as an event stream: the `data` of
+  /// each, in order. It is called as they arrive, and remembers nothing
+  /// between calls.
+  export piece: func(events: list<string>) -> result<model-piece, string>;
 }
 
 /// Verifier: judges the step from the log. Running a test suite is a tool call.

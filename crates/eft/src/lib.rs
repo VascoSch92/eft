@@ -34,6 +34,8 @@
 //! context_tokens = 32000         # the token budget of the messages
 //! effort = "high"                # optional: how hard the model reasons, by the provider's name
 //!                                # (at OpenAI, use model-responses with it)
+//! stream = false                 # optional: wait for each reply whole. By default a reply
+//!                                # is asked for as a stream, and shown as it is written
 //! key = { secret = "openai", header = "authorization", prefix = "Bearer " }  # optional
 //!
 //! [budget]                       # what one turn may spend

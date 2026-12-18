@@ -36,10 +36,17 @@ const CHOOSE: &str = "allow, deny or edit? ";
 struct Step {
     reply: String,
     hold: Option<Receiver<()>>,
+    /// The reply is an event stream: `reply` goes first, and this after
+    /// the hold.
+    rest: Option<String>,
 }
 
 fn now(reply: String) -> Step {
-    Step { reply, hold: None }
+    Step {
+        reply,
+        hold: None,
+        rest: None,
+    }
 }
 
 /// A reply that waits until the returned sender sends or is dropped.
@@ -48,8 +55,35 @@ fn held(reply: String) -> (Step, Sender<()>) {
     let step = Step {
         reply,
         hold: Some(hold),
+        rest: None,
     };
     (step, release)
+}
+
+/// A reply that comes as an event stream: the events of `first` at once,
+/// and those of `rest` once the returned sender sends or is dropped.
+fn streamed(first: &[Value], rest: &[Value]) -> (Step, Sender<()>) {
+    let events =
+        |events: &[Value]| -> String { events.iter().map(|e| format!("data: {e}\n\n")).collect() };
+    let (release, hold) = mpsc::channel();
+    let step = Step {
+        reply: format!(": a comment\n\n{}", events(first)),
+        hold: Some(hold),
+        rest: Some(events(rest) + "data: [DONE]\n\n"),
+    };
+    (step, release)
+}
+
+/// A chunk of a streamed chat completion that adds `delta`.
+fn chunk(delta: Value) -> Value {
+    json!({"choices": [{"index": 0, "delta": delta}], "usage": null})
+}
+
+/// The chunk that ends a streamed chat completion, with its usage.
+fn usage(reasoning_tokens: u32) -> Value {
+    json!({"choices": [],
+           "usage": {"prompt_tokens": 10, "completion_tokens": 9,
+                     "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}}})
 }
 
 /// A scripted model: serves one chat completion per request, in order.
@@ -82,6 +116,16 @@ fn serve(steps: Vec<Step>) -> (u16, Receiver<()>, JoinHandle<Vec<String>>) {
             stream.read_exact(&mut body).unwrap();
             bodies.push(String::from_utf8(body).unwrap());
             let _ = arrived.send(());
+            if let Some(rest) = step.rest {
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                            connection: close\r\n\r\n";
+                let _ = stream.write_all((head.to_string() + &step.reply).as_bytes());
+                if let Some(hold) = step.hold {
+                    let _ = hold.recv();
+                }
+                let _ = stream.write_all(rest.as_bytes());
+                continue;
+            }
             if let Some(hold) = step.hold {
                 let _ = hold.recv();
             }
@@ -940,6 +984,216 @@ fn the_models_thinking_is_shown_before_its_answer_and_logged() {
     // The text goes back once, as the provider sent it.
     let bodies = server.join().unwrap();
     assert_eq!(bodies[1].matches("That makes four.").count(), 1);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_reply_is_shown_while_the_model_writes_it() {
+    let h = home();
+    let (first, release) = streamed(
+        &[
+            chunk(json!({"role": "assistant", "content": ""})),
+            chunk(json!({"reasoning_content": "\nTwo and two.\nThat "})),
+            chunk(json!({"reasoning_content": "makes four.\n\n"})),
+            chunk(json!({"content": "Four, I"})),
+        ],
+        &[chunk(json!({"content": " think.\n"})), usage(7)],
+    );
+    let (port, _, server) = serve(vec![first, now(reply("Yes.", &[]))]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((20, 64)), false);
+    s.shows("· idle");
+    s.send("What is two and two?\r");
+    // The model still writes: what it wrote so far is there.
+    let shown = s.shows("Four, I");
+    let at = shown.iter().position(|r| r == "thinking").unwrap();
+    let so_far = [
+        "thinking",
+        "  Two and two.",
+        "  That makes four.",
+        "Four, I",
+    ];
+    assert_eq!(shown[at..at + 4], so_far, "{shown:?}");
+    assert!(shown.last_non_empty().contains("running, step 1"));
+    drop(release);
+    s.shows("Four, I think.");
+    let shown = s.shows("· idle");
+    // The whole reply is not shown again, and its reasoning was seen.
+    let whole = [
+        "thinking",
+        "  Two and two.",
+        "  That makes four.",
+        "Four, I think.",
+    ];
+    assert_eq!(shown[at..at + 4], whole, "{shown:?}");
+    assert!(shown[at + 4].starts_with('╭'), "{shown:?}");
+    assert!(!shown.iter().any(|r| r.contains("tokens")), "{shown:?}");
+    s.send("Sure?\r");
+    s.shows("Yes.");
+    s.shows("· idle");
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+
+    // The log has the reply whole, as one that was not streamed.
+    let store = h.home.join(".eft/store/conversations");
+    let id = fs::read_dir(store).unwrap().next().unwrap().unwrap();
+    let id = id.file_name().into_string().unwrap();
+    let logged = h.log(&["show", &id, "--kind", "model.response", "--inline-blobs"]);
+    let first = logged.lines().next().unwrap();
+    assert!(first.contains(r#""reasoning":7"#), "{logged}");
+    assert!(first.contains(r"Four, I think.\\n"), "{logged}");
+    assert!(first.contains("That makes four."), "{logged}");
+    let bodies = server.join().unwrap();
+    let asked: Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert_eq!(asked["stream"], true);
+    assert_eq!(asked["stream_options"], json!({"include_usage": true}));
+    // And it goes back to the model as one.
+    let next: Value = serde_json::from_str(&bodies[1]).unwrap();
+    let said = &next["messages"][2];
+    assert_eq!(said["content"], "Four, I think.\n");
+    assert_eq!(
+        said["reasoning_content"],
+        "\nTwo and two.\nThat makes four.\n\n"
+    );
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_streamed_reply_runs_its_calls_and_says_how_much_the_model_thought() {
+    let h = home();
+    fs::write(h.work.join("a.txt"), "hi\n").unwrap();
+    let args = read(&h.work.join("a.txt")).1.to_string();
+    let (half, rest) = args.split_at(args.len() / 2);
+    let call = |f: Value| chunk(json!({"tool_calls": [{"index": 0, "function": f}]}));
+    let (first, _) = streamed(
+        &[
+            chunk(json!({"content": "Reading "})),
+            chunk(json!({"content": "it."})),
+            chunk(
+                json!({"tool_calls": [{"index": 0, "id": "x0", "type": "function",
+                "function": {"name": "fs", "arguments": ""}}]}),
+            ),
+            call(json!({"arguments": half})),
+            call(json!({"arguments": rest})),
+        ],
+        // The provider keeps this reasoning to itself.
+        &[usage(1024)],
+    );
+    let (port, _, server) = serve(vec![first, now(reply("It says hi.", &[]))]);
+    source(&h, port, 60_000);
+
+    let out = piped(eft(&h, &[]), "What does a.txt say?\n");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.stdout, b"Reading it.\nIt says hi.\n", "{stderr}");
+    assert_eq!(
+        stderr.matches("thought for 1024 tokens\n").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(!stderr.contains("thinking"), "{stderr}");
+    let bodies = server.join().unwrap();
+    let next: Value = serde_json::from_str(&bodies[1]).unwrap();
+    let id = &next["messages"][2]["tool_calls"][0]["id"];
+    assert!(id.is_string(), "{next}");
+    assert_eq!(next["messages"][3]["role"], "tool");
+    assert_eq!(&next["messages"][3]["tool_call_id"], id);
+    assert!(next["messages"][3]["content"].to_string().contains("hi"));
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_streamed_reply_that_breaks_off_fails_the_turn() {
+    let h = home();
+    let broke = json!({"error": {"code": 502, "message": "Provider disconnected"},
+        "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "error"}]});
+    let (first, _) = streamed(&[chunk(json!({"content": "Half an ans"})), broke], &[]);
+    let (port, _, _server) = serve(vec![first]);
+    source(&h, port, 60_000);
+
+    let out = piped(eft(&h, &[]), "Go.\n");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    // What came before it broke stays, on a line of its own.
+    assert_eq!(out.stdout, b"Half an ans\n", "{stderr}");
+    assert!(
+        stderr.contains("the turn failed: the reply broke off: "),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Provider disconnected"), "{stderr}");
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_source_can_turn_streaming_off() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("Whole.", &[]))]);
+    source(&h, port, 60_000);
+    let source = h.home.join(".eft/source");
+    let path = source.join("eft.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    fs::write(
+        path,
+        manifest.replace("max_tokens = 256", "max_tokens = 256\nstream = false"),
+    )
+    .unwrap();
+    git(&source, &["commit", "-q", "-a", "-m", "no stream"]);
+
+    let out = piped(eft(&h, &[]), "Go.\n");
+    assert_eq!(out.stdout, b"Whole.\n");
+    let asked: Value = serde_json::from_str(&server.join().unwrap()[0]).unwrap();
+    assert!(asked.get("stream").is_none() && asked.get("stream_options").is_none());
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn openai_streams_its_reply_and_gets_its_reasoning_back() {
+    let h = home();
+    let output = json!([
+        {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "sealed"},
+        {"type": "message", "id": "msg_1",
+         "content": [{"type": "output_text", "text": "Hello there."}]}]);
+    let done: Value = serde_json::from_str(&response("completed", output)).unwrap();
+    let delta = |text: &str| json!({"type": "response.output_text.delta", "delta": text});
+    let (first, _) = streamed(
+        &[
+            json!({"type": "response.created", "response": {"status": "in_progress"}}),
+            delta("Hello "),
+            delta("there."),
+            json!({"type": "response.output_text.done", "text": "Hello there."}),
+        ],
+        &[json!({"type": "response.completed", "response": done})],
+    );
+    let again = response(
+        "completed",
+        json!([{"type": "message", "content": [{"type": "output_text", "text": "Again."}]}]),
+    );
+    let (port, _, server) = serve(vec![first, now(again)]);
+    openai_source(&h, port);
+
+    let out = piped(eft(&h, &[]), "Hi.\nAnd again.\n");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.stdout, b"Hello there.\nAgain.\n", "{stderr}");
+    // The first was shown as it came, so its count comes after it.
+    assert_eq!(
+        stderr.matches("thought for 4 tokens\n").count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("thinking, 4 tokens\n").count(),
+        1,
+        "{stderr}"
+    );
+    let bodies = server.join().unwrap();
+    let asked: Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert_eq!(asked["stream"], true);
+    let next: Value = serde_json::from_str(&bodies[1]).unwrap();
+    let input = next["input"].as_array().unwrap();
+    assert!(
+        input.iter().any(|i| i["encrypted_content"] == "sealed"),
+        "{next}"
+    );
+    assert!(input.iter().any(|i| i["id"] == "msg_1"), "{next}");
 }
 
 #[test]

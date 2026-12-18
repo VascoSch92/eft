@@ -38,7 +38,7 @@ use wasmtime::{CallHook, Config, Engine, ResourceLimiter, Store, Trap, UpdateDea
 pub use bindings::Grant;
 pub use bindings::tool::harness::api::plugin_types::ToolSpec;
 pub use bindings::tool::harness::api::wire_types::{
-    HttpRequest, HttpResponse, ModelRequest, ModelResponse,
+    HttpRequest, HttpResponse, ModelPiece, ModelRequest, ModelResponse,
 };
 
 /// How often the host checks the time limit.
@@ -349,7 +349,7 @@ impl Host {
         self.load(
             wasm,
             &[WIRE_TYPES],
-            &["encode", "decode"],
+            &["encode", "decode", "piece"],
             |l| AdapterWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c),
             ModelAdapterPre::new,
         )
@@ -653,6 +653,15 @@ impl ModelAdapter {
     pub fn decode(&self, resp: &HttpResponse) -> Result<Result<ModelResponse, String>, Crash> {
         self.shared.run(&self.limits, None, |store| {
             self.pre.instantiate(&mut *store)?.call_decode(store, resp)
+        })
+    }
+
+    /// What the adapter shows and keeps of `events`, some events of a
+    /// reply that comes as an event stream. `Ok(Err(..))` is an error the
+    /// adapter returned; `Err` is a crash.
+    pub fn piece(&self, events: &[String]) -> Result<Result<ModelPiece, String>, Crash> {
+        self.shared.run(&self.limits, None, |store| {
+            self.pre.instantiate(&mut *store)?.call_piece(store, events)
         })
     }
 }

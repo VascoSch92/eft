@@ -17,7 +17,8 @@ use crate::harness::Shared;
 /// Events read from the log at a time.
 const PAGE: u32 = 1024;
 
-/// A piece of what a running command printed.
+/// A piece of what a call puts out while it runs: what a command prints,
+/// or the text and the reasoning a model writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chunk {
     pub pipe: Pipe,
@@ -163,10 +164,12 @@ impl Conversation {
         state_at(&*self.shared.log, &self.id, head)
     }
 
-    /// What a command of `call` prints from now on, as it prints it. The
-    /// log keeps only the whole output, so this is all you see of it live.
-    /// It ends when the call's turn ends, and at once unless this handle
-    /// runs a turn. A command that gets a secret is not streamed.
+    /// What `call` puts out from now on, as it does: what its command
+    /// prints, or what the model writes if it is a model call whose reply
+    /// comes as a stream. The log keeps only the whole output, so this is
+    /// all you see of it live. It ends when the call's turn ends, and at
+    /// once unless this handle runs a turn. A command that gets a secret
+    /// is not streamed.
     pub fn stream(&self, call: &CallId) -> Receiver<Chunk> {
         let (tx, rx) = mpsc::channel();
         let mut running = lock(&self.running);

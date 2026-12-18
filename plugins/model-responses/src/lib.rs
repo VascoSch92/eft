@@ -11,6 +11,9 @@
 //!   the message has them, with the id its result answers.
 //! - What a reasoning item has as text, its summary or its content, is
 //!   also returned for you to read. OpenAI sends none unless asked.
+//! - A streamed reply ends with an event that holds the whole response:
+//!   `piece` keeps that one, and `decode` reads it as a reply that was
+//!   not streamed. The text and reasoning deltas are only shown.
 //! - A reply that was cut, as at the token cap, is an error: its last call
 //!   may be half written.
 //! - The tools are `[{"name", "description", "parameters"}]`, with the
@@ -90,6 +93,15 @@ fn text(item: &Value) -> Result<String, String> {
         .ok_or("response: a message part without text".into())
 }
 
+/// Whether `resp` came as an event stream: its body is then what `piece`
+/// kept of it.
+fn streamed(resp: &HttpResponse) -> bool {
+    let is = |(n, v): &(String, String)| {
+        n.eq_ignore_ascii_case("content-type") && v.starts_with("text/event-stream")
+    };
+    resp.headers.iter().any(is)
+}
+
 /// What a reasoning item has as text.
 fn thought(item: &Value) -> Vec<String> {
     let parts = ["summary", "content"].map(|k| item[k].as_array().into_iter().flatten());
@@ -134,6 +146,9 @@ impl Guest for ModelResponses {
         if let Some(effort) = req.effort {
             body["reasoning"] = json!({"effort": effort});
         }
+        if req.streaming {
+            body["stream"] = true.into();
+        }
         Ok(HttpRequest {
             method: "POST".into(),
             url: URL.into(),
@@ -147,7 +162,19 @@ impl Guest for ModelResponses {
         if !(200..300).contains(&resp.status) {
             return Err(format!("status {}: {body}", resp.status));
         }
-        let mut v = parse("response", &body)?;
+        let mut v = if streamed(&resp) {
+            let last = body
+                .lines()
+                .last()
+                .ok_or("response: the stream was empty")?;
+            let mut event = parse("response", last)?;
+            if event["type"] == "error" {
+                return Err(format!("the reply broke off: {event}"));
+            }
+            event["response"].take()
+        } else {
+            parse("response", &body)?
+        };
         match v["status"].as_str() {
             Some("completed") => {}
             Some("incomplete") => {
@@ -182,6 +209,32 @@ impl Guest for ModelResponses {
             reasoning: thoughts.join("\n\n"),
         })
     }
+
+    fn piece(events: Vec<String>) -> Result<ModelPiece, String> {
+        let (mut content, mut reasoning, mut keep) = (String::new(), String::new(), String::new());
+        // Some servers end a stream with this mark, as chat completions do.
+        for event in events.iter().filter(|e| *e != "[DONE]") {
+            let v = parse("stream", event)?;
+            let delta = v["delta"].as_str().unwrap_or("");
+            match v["type"].as_str() {
+                Some("response.output_text.delta" | "response.refusal.delta") => {
+                    content.push_str(delta)
+                }
+                Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
+                    reasoning.push_str(delta)
+                }
+                Some(
+                    "response.completed" | "response.incomplete" | "response.failed" | "error",
+                ) => keep = v.to_string(),
+                _ => {}
+            }
+        }
+        Ok(ModelPiece {
+            content,
+            reasoning,
+            keep,
+        })
+    }
 }
 
 export!(ModelResponses);
@@ -198,6 +251,7 @@ mod tests {
             tools: "[]".into(),
             max_tokens: 64,
             effort: None,
+            streaming: false,
         };
         let http = ModelResponses::encode(req).unwrap();
         assert_eq!(http.url, "https://api.openai.com/v1/responses");
@@ -210,6 +264,149 @@ mod tests {
             headers: vec![],
             body: body.to_string().into_bytes(),
         })
+    }
+
+    /// The reply a stream of `events` makes, read in batches cut at
+    /// `cuts`, and what was shown of it meanwhile: its text and reasoning.
+    fn streamed(
+        events: &[Value],
+        cuts: &[usize],
+    ) -> (Result<ModelResponse, String>, String, String) {
+        let text = |e: &Value| e.as_str().map_or(e.to_string(), str::to_string);
+        let events: Vec<String> = events.iter().map(text).collect();
+        let (mut body, mut content, mut reasoning) = (String::new(), String::new(), String::new());
+        let mut start = 0;
+        for end in cuts.iter().copied().chain([events.len()]) {
+            let piece = ModelResponses::piece(events[start..end].to_vec()).unwrap();
+            start = end;
+            content.push_str(&piece.content);
+            reasoning.push_str(&piece.reasoning);
+            assert!(!piece.keep.contains('\n'));
+            // As the gateway does: what is kept, a line each.
+            if !piece.keep.is_empty() {
+                body.push_str(&piece.keep);
+                body.push('\n');
+            }
+        }
+        let resp = HttpResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: body.into_bytes(),
+        };
+        (ModelResponses::decode(resp), content, reasoning)
+    }
+
+    #[test]
+    fn a_stream_is_asked_for_only_when_told() {
+        let sent = |streaming| {
+            let req = ModelRequest {
+                model: "m".into(),
+                messages: "[]".into(),
+                tools: "[]".into(),
+                max_tokens: 64,
+                effort: None,
+                streaming,
+            };
+            serde_json::from_slice::<Value>(&ModelResponses::encode(req).unwrap().body).unwrap()
+        };
+        assert_eq!(sent(true)["stream"], true);
+        assert!(sent(false).get("stream").is_none());
+    }
+
+    #[test]
+    fn a_streamed_reply_is_the_reply_its_last_event_holds_however_its_events_are_cut() {
+        let response = json!({"id": "resp_1", "status": "completed",
+            "usage": {"input_tokens": 11, "output_tokens": 9,
+                      "output_tokens_details": {"reasoning_tokens": 4}},
+            "output": [
+                {"type": "reasoning", "id": "rs_1", "encrypted_content": "sealed",
+                 "summary": [{"type": "summary_text", "text": "Two files."}]},
+                {"type": "message", "id": "msg_1", "content": [
+                    {"type": "output_text", "text": "I'll read both."},
+                    {"type": "refusal", "text": "No."}]},
+                {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "fs",
+                 "arguments": "{}"}]});
+        let whole = decode(200, response.clone()).unwrap();
+        let delta = |kind: &str, text: &str| json!({"type": kind, "delta": text, "item_id": "x"});
+        let events = [
+            json!({"type": "response.created", "response": {"status": "in_progress"}}),
+            json!({"type": "response.output_item.added", "item": {"type": "reasoning"}}),
+            delta("response.reasoning_summary_text.delta", "Two "),
+            delta("response.reasoning_summary_text.delta", "files."),
+            delta("response.output_text.delta", "I'll read "),
+            delta("response.output_text.delta", "both."),
+            json!({"type": "response.output_text.done", "text": "I'll read both."}),
+            delta("response.refusal.delta", "No."),
+            delta("response.function_call_arguments.delta", "{}"),
+            json!({"type": "response.completed", "response": response}),
+            json!("[DONE]"),
+        ];
+        let n = events.len();
+        let mut cuts: Vec<Vec<usize>> = vec![vec![], (1..n).collect()];
+        cuts.extend((1..n).map(|a| vec![a]));
+        for cuts in cuts {
+            let (reply, content, reasoning) = streamed(&events, &cuts);
+            let reply = reply.unwrap();
+            assert_eq!(reply.content, whole.content);
+            assert_eq!(
+                (&reply.tool_calls, &reply.echo),
+                (&whole.tool_calls, &whole.echo)
+            );
+            assert_eq!(reply.reasoning, "Two files.");
+            assert_eq!(
+                (
+                    reply.input_tokens,
+                    reply.output_tokens,
+                    reply.reasoning_tokens
+                ),
+                (11, 9, 4)
+            );
+            // Shown meanwhile: the deltas of text and of reasoning, and no other.
+            assert_eq!(
+                (&*content, &*reasoning),
+                ("I'll read both.No.", "Two files."),
+                "{cuts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stream_that_was_cut_failed_or_never_ended_is_an_error() {
+        let text = json!({"type": "response.output_text.delta", "delta": "Half"});
+        let ended = |status: &str, more: Value| {
+            let mut response = json!({"status": status, "output": []});
+            response
+                .as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            let kind = format!("response.{status}");
+            streamed(
+                &[text.clone(), json!({"type": kind, "response": response})],
+                &[1],
+            )
+        };
+        let (reply, content, _) = ended(
+            "incomplete",
+            json!({"incomplete_details": {"reason": "max_output_tokens"}}),
+        );
+        assert!(reply.unwrap_err().contains("cut at max_tokens"));
+        assert_eq!(content, "Half");
+        let (reply, ..) = ended("failed", json!({"error": {"message": "server_error"}}));
+        assert!(reply.unwrap_err().contains("server_error"));
+
+        let error = json!({"type": "error", "code": "rate_limit", "message": "Slow down."});
+        let (reply, ..) = streamed(&[text.clone(), error], &[]);
+        let e = reply.unwrap_err();
+        assert!(
+            e.starts_with("the reply broke off: ") && e.contains("Slow down."),
+            "{e}"
+        );
+
+        // The stream ended, but no event said how the reply did.
+        let (reply, ..) = streamed(&[text], &[]);
+        assert_eq!(reply.unwrap_err(), "response: the stream was empty");
+        let e = ModelResponses::piece(vec!["not json".into()]).unwrap_err();
+        assert!(e.starts_with("stream: "), "{e}");
     }
 
     #[test]
