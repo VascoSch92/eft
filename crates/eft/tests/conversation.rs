@@ -23,7 +23,7 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use eft::{Chunk, ConversationSpec, Error, Harness, Pipe, UserAnswer};
-use event_log::{Subscription, SubscriptionItem};
+use event_log::{BlobStore, Content, LocalBlobStore, Subscription, SubscriptionItem};
 use gateway::{Secret, Secrets};
 use serde_json::{Value, json};
 use types::{Body, CallId, CallState, Commit, ConversationId, ConversationState, EndReason, Event};
@@ -463,6 +463,133 @@ fn a_read_inside_the_workspace_does_not_ask() {
     let done = |(call, state): &&(CallId, CallState)| *state == CallState::Done && call != env_call;
     // The two model calls and the read of `a.txt`.
     assert_eq!(states.iter().filter(done).count(), 3, "{states:?}");
+    assert_eq!(server.join().unwrap(), 2);
+}
+
+fn fs_list(path: &Path) -> (&'static str, Value) {
+    ("fs", json!({"op": "list_dir", "path": path}))
+}
+
+fn fs_search(path: &Path, text: &str) -> (&'static str, Value) {
+    (
+        "fs",
+        json!({"op": "search_text", "path": path, "text": text}),
+    )
+}
+
+/// What each call of the `fs` tool that ran returned, in order.
+fn fs_outputs(d: &Dirs, events: &[Event]) -> Vec<String> {
+    let blobs = LocalBlobStore::new(d.source.parent().unwrap().join("store"));
+    let by_fs = |call: &Option<CallId>| {
+        events
+            .iter()
+            .any(|e| e.call == *call && matches!(&e.body, Body::CallDeclared(c) if c.tool == "fs"))
+    };
+    events
+        .iter()
+        .filter_map(|e| match &e.body {
+            Body::CallResult(r) if r.state == CallState::Done && by_fs(&e.call) => {
+                match blobs.get(&r.output.blob).unwrap() {
+                    Content::Present(bytes) => Some(String::from_utf8(bytes).unwrap()),
+                    _ => panic!("no output for {e:?}"),
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_listing_and_a_search_inside_the_workspace_do_not_ask() {
+    let d = dirs();
+    let outside = d.work.parent().unwrap().join("outside");
+    fs::create_dir(d.work.join("src")).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(d.work.join("src/a.rs"), "one\nlet needle = 1;\n").unwrap();
+    // A file that often holds secrets, and two links that lead out.
+    fs::write(d.work.join(".env"), "KEY=needle\n").unwrap();
+    fs::write(outside.join("far.txt"), "needle\n").unwrap();
+    std::os::unix::fs::symlink(outside.join("far.txt"), d.work.join("far.txt")).unwrap();
+    std::os::unix::fs::symlink(&outside, d.work.join("out")).unwrap();
+    let (port, server) = serve(vec![
+        reply("", &[fs_list(&d.work), fs_search(&d.work, "needle")]),
+        reply("done", &[]),
+    ]);
+    let h = harness(&d, port);
+    let c = h.start(ConversationSpec::new(&d.work)).unwrap();
+    let mut sub = c.subscribe(1).unwrap();
+    c.send("Look around.").unwrap();
+    let events = until_ended(&mut sub, |e| panic!("asked {e:?}"));
+    assert_eq!(ended(&events), [EndReason::Completed]);
+    let work = d.work.to_str().unwrap();
+    // Neither result has `.env` or what the links lead to.
+    assert_eq!(
+        fs_outputs(&d, &events),
+        [
+            format!(
+                "{work}: 3 entries.\n\
+                 Not shown: 1 entry with a name that often holds secrets.\n\
+                 A name that ends with @ is a link, which fs does not follow.\n\
+                 -----\n\
+                 far.txt@\nout@\nsrc/\n"
+            ),
+            format!(
+                "{work}: 1 match for \"needle\" in 1 file.\n\
+                 Not searched: 1 entry with a name that often holds secrets.\n\
+                 -----\n\
+                 {work}/src/a.rs\n2: let needle = 1;\n"
+            ),
+        ]
+    );
+    assert_eq!(server.join().unwrap(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_directory_outside_the_workspace_asks() {
+    let d = dirs();
+    let outside = d.work.parent().unwrap().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("far.txt"), "needle\n").unwrap();
+    let (port, server) = serve(vec![
+        reply("", &[fs_list(&outside), fs_search(&outside, "needle")]),
+        reply("done", &[]),
+    ]);
+    let h = harness(&d, port);
+    let c = h.start(ConversationSpec::new(&d.work)).unwrap();
+    let mut sub = c.subscribe(1).unwrap();
+    c.send("Look outside.").unwrap();
+    let mut asked = Vec::new();
+    let events = until_ended(&mut sub, |e| {
+        let call = e.call.clone().unwrap();
+        // Yes to the listing, no to the search.
+        let answer = match asked.len() {
+            0 => UserAnswer::Allow,
+            _ => UserAnswer::Deny,
+        };
+        c.answer(&call, answer).unwrap();
+        asked.push(call);
+    });
+    let [list, search] = &asked[..] else {
+        panic!("{asked:?}");
+    };
+    let states = final_states(&events);
+    assert!(
+        states.contains(&(list.clone(), CallState::Done)),
+        "{states:?}"
+    );
+    assert!(
+        states.contains(&(search.clone(), CallState::Refused)),
+        "{states:?}"
+    );
+    assert_eq!(
+        fs_outputs(&d, &events),
+        [format!(
+            "{}: 1 entry.\n-----\nfar.txt\n",
+            outside.to_str().unwrap()
+        )]
+    );
     assert_eq!(server.join().unwrap(), 2);
 }
 

@@ -51,17 +51,8 @@ fn claims(reads: &[&str], writes: &[&str], risk: Risk) -> Claims {
     }
 }
 
-#[test]
-#[ignore = "needs the components from plugins/build.sh"]
-fn policy_base_allows_reads_inside_the_workspace_and_asks_about_the_rest() {
-    let (_d, store, host) = host();
-    let p = host.policy(&wasm("policy_base")).unwrap();
-    let vote = |c: Claims| p.vote(&conv(), &CallId("1".into()), "t", "{}", &c).vote;
-    let read_only = Risk::ReadOnly;
-    assert_eq!(vote(claims(&[], &[], read_only)), Vote::Allow);
-    // The log doesn't name a workspace, so every read asks (P1).
-    assert_eq!(vote(claims(&["file:/w/a"], &[], read_only)), Vote::Ask);
-
+/// Starts the conversation in the workspace `/w`.
+fn start_in_w(store: &JsonlStore) {
     let fence = store.acquire(&conv()).unwrap();
     let started = EventDraft {
         ts: Timestamp::from_ms(1),
@@ -73,6 +64,20 @@ fn policy_base_allows_reads_inside_the_workspace_and_asks_about_the_rest() {
         }),
     };
     store.append(&conv(), started, fence).unwrap();
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn policy_base_allows_reads_inside_the_workspace_and_asks_about_the_rest() {
+    let (_d, store, host) = host();
+    let p = host.policy(&wasm("policy_base")).unwrap();
+    let vote = |c: Claims| p.vote(&conv(), &CallId("1".into()), "t", "{}", &c).vote;
+    let read_only = Risk::ReadOnly;
+    assert_eq!(vote(claims(&[], &[], read_only)), Vote::Allow);
+    // The log doesn't name a workspace, so every read asks (P1).
+    assert_eq!(vote(claims(&["file:/w/a"], &[], read_only)), Vote::Ask);
+
+    start_in_w(&store);
     let reads = |keys: &[&str]| vote(claims(keys, &[], read_only));
     assert_eq!(reads(&["file:/w/a", "file:/w/src/b"]), Vote::Allow);
     // Each file must be inside: one that is not makes the call ask.
@@ -104,6 +109,41 @@ fn policy_base_allows_reads_inside_the_workspace_and_asks_about_the_rest() {
         vote(claims(&["file:/w/a"], &[], Risk::Destructive)),
         Vote::Ask
     );
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn policy_base_allows_a_directory_read_inside_the_workspace_and_asks_outside_it() {
+    let (_d, store, host) = host();
+    let p = host.policy(&wasm("policy_base")).unwrap();
+    let vote = |c: Claims| p.vote(&conv(), &CallId("1".into()), "t", "{}", &c).vote;
+    let reads = |keys: &[&str]| vote(claims(keys, &[], Risk::ReadOnly));
+    // The log doesn't name a workspace yet, so the read asks (P1).
+    assert_eq!(reads(&["dir:/w/"]), Vote::Ask);
+
+    start_in_w(&store);
+    for key in ["dir:/w/", "dir:/w", "dir:/w/src/", "dir:/w/.github/"] {
+        assert_eq!(reads(&[key]), Vote::Allow, "{key}");
+    }
+    assert_eq!(reads(&["dir:/w/src/", "file:/w/a"]), Vote::Allow);
+    for key in [
+        // Outside the workspace, or not plainly inside it.
+        "dir:/",
+        "dir:/w2/",
+        "dir:/home/u/",
+        "dir:/w/../etc/",
+        "dir:/w//",
+        "dir:/w/./src/",
+        // A directory that often holds secrets.
+        "dir:/w/.git/",
+        "dir:/w/.ssh/",
+        "dir:/w/app/secrets/",
+    ] {
+        assert_eq!(reads(&[key]), Vote::Ask, "{key}");
+    }
+    assert_eq!(reads(&["dir:/w/", "dir:/home/u/"]), Vote::Ask);
+    // A write to a directory asks, as every write does.
+    assert_eq!(vote(claims(&[], &["dir:/w/"], Risk::Reversible)), Vote::Ask);
 }
 
 /// Appends events to the conversation, each with its call id, if any.
@@ -399,6 +439,38 @@ fn tool_fs_claims_exactly_its_file() {
         t.declare(&conv(), r#"{"op":"delete"}"#).unwrap(),
         claims(&[], &["*"], Risk::Destructive)
     );
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn tool_fs_claims_to_read_its_directory_so_two_searches_run_together() {
+    let (_d, _s, host) = host();
+    let t = host.tool(&wasm("tool_fs")).unwrap();
+    let declare = |args: &str| t.declare(&conv(), args).unwrap();
+    let list = r#"{"op":"list_dir","path":"/w/src"}"#;
+    let search = r#"{"op":"search_text","path":"/w/","text":"x"}"#;
+    assert_eq!(declare(list), claims(&["dir:/w/src/"], &[], Risk::ReadOnly));
+    assert_eq!(declare(search), claims(&["dir:/w/"], &[], Risk::ReadOnly));
+    assert_eq!(
+        declare(r#"{"op":"list_dir","path":"/"}"#),
+        claims(&["dir:/"], &[], Risk::ReadOnly)
+    );
+
+    // `schedule` puts the two searches in one group, with the listing and
+    // a read. An edit below a searched directory waits for them.
+    let calls: Vec<Option<Claims>> = [
+        search,
+        r#"{"op":"search_text","path":"/w/src","text":"y"}"#,
+        list,
+        r#"{"op":"read_file","path":"/w/src/a.rs"}"#,
+        r#"{"op":"edit_file","path":"/w/src/a.rs","old_text":"x","new_text":"y"}"#,
+    ]
+    .iter()
+    .map(|args| Some(declare(args)))
+    .collect();
+    let s = kernel::schedule(&calls, &[]);
+    assert_eq!(s.groups, [vec![0, 1, 2, 3], vec![4]]);
+    assert!(s.refused.is_empty());
 }
 
 /// A grant for one call with `claims`, minted by a real turn, and the
@@ -774,6 +846,150 @@ fn tool_fs_reads_an_empty_file_and_refuses_past_the_end_or_not_utf8() {
     let edit = json!({"op": "edit_file", "path": latin1, "old_text": "caf", "new_text": "CAF"});
     assert_eq!(run(&t, &edit), Err(not_text));
     assert_eq!(fs::read(&latin1).unwrap(), latin1_bytes);
+}
+
+const SECRETS_NOTE: &str = "with names that often hold secrets";
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn tool_fs_lists_a_directory_without_its_secrets_and_follows_no_link() {
+    let (_d, _s, host) = host();
+    let t = host.tool(&wasm("tool_fs")).unwrap();
+    let (_w, work) = work();
+    let (_o, outside) = self::work();
+    fs::create_dir(work.join("src")).unwrap();
+    fs::write(work.join("a.txt"), "a\n").unwrap();
+    fs::write(work.join(".env"), "KEY=1\n").unwrap();
+    fs::write(work.join("server.pem"), "key\n").unwrap();
+    fs::write(outside.join("far.txt"), "far\n").unwrap();
+    std::os::unix::fs::symlink(&outside, work.join("out")).unwrap();
+    let w = work.to_str().unwrap();
+
+    let list = |path: &Path| run(&t, &json!({"op": "list_dir", "path": path}));
+    assert_eq!(
+        list(&work).unwrap(),
+        format!(
+            "{w}: 3 entries.\n\
+             Not shown: 2 entries {SECRETS_NOTE}.\n\
+             A name that ends with @ is a link, which fs does not follow.\n\
+             -----\n\
+             a.txt\nout@\nsrc/\n"
+        )
+    );
+    assert_eq!(
+        list(&work.join("src")).unwrap(),
+        format!("{w}/src: no entries.\n-----\n")
+    );
+    // The link is not a way in: a path through it is not canonical.
+    let refused = list(&work.join("out")).unwrap_err();
+    assert!(refused.starts_with("not granted: "), "{refused}");
+    // A file is not a directory.
+    let failed = list(&work.join("a.txt")).unwrap_err();
+    assert!(failed.starts_with("failed: "), "{failed}");
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn tool_fs_searches_below_a_directory_without_its_secrets_and_follows_no_link() {
+    let (_d, _s, host) = host();
+    let t = host.tool(&wasm("tool_fs")).unwrap();
+    let (_w, work) = work();
+    let (_o, outside) = self::work();
+    for dir in ["src/deep", ".git", "target"] {
+        fs::create_dir_all(work.join(dir)).unwrap();
+    }
+    for (path, content) in [
+        ("src/a.rs", "one\nlet needle = 1;\nthree\nneedle();\n"),
+        ("src/deep/b.rs", "// a Needle\n// the needle\n"),
+        // Names that often hold secrets, a file and a directory.
+        (".env", "KEY=needle\n"),
+        (".git/config", "needle\n"),
+        // What .gitignore names.
+        (".gitignore", "target/\n"),
+        ("target/out.txt", "needle\n"),
+        // A binary file.
+        ("data.bin", "\0needle\n"),
+    ] {
+        fs::write(work.join(path), content).unwrap();
+    }
+    // Links out of the directory, to a file and to a directory.
+    fs::write(outside.join("far.txt"), "needle\n").unwrap();
+    std::os::unix::fs::symlink(outside.join("far.txt"), work.join("far.txt")).unwrap();
+    std::os::unix::fs::symlink(&outside, work.join("out")).unwrap();
+    let w = work.to_str().unwrap();
+
+    let search = |path: &Path, text: &str| {
+        run(
+            &t,
+            &json!({"op": "search_text", "path": path, "text": text}),
+        )
+    };
+    assert_eq!(
+        search(&work, "needle").unwrap(),
+        format!(
+            "{w}: 3 matches for \"needle\" in 2 files.\n\
+             Not searched: 2 entries {SECRETS_NOTE}.\n\
+             -----\n\
+             {w}/src/a.rs\n2: let needle = 1;\n4: needle();\n\
+             {w}/src/deep/b.rs\n2: // the needle\n"
+        )
+    );
+    assert_eq!(
+        search(&work.join("src/deep"), "absent").unwrap(),
+        format!("{w}/src/deep: no match for \"absent\".\n-----\n")
+    );
+    let refused = search(&work.join("out"), "needle").unwrap_err();
+    assert!(refused.starts_with("not granted: "), "{refused}");
+    let long = "x".repeat((1 << 10) + 1);
+    for (text, problem) in [
+        ("", "text is empty"),
+        ("a\nb", "text has a line end"),
+        (&long[..], "text is longer than 1024 bytes"),
+    ] {
+        let e = search(&work, text).unwrap_err();
+        assert!(e.starts_with(problem), "{e}");
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn tool_fs_cuts_a_long_listing_and_a_long_search_and_says_so() {
+    let (_d, _s, host) = host();
+    let t = host.tool(&wasm("tool_fs")).unwrap();
+    let (_w, work) = work();
+    let w = work.to_str().unwrap();
+    for i in 0..1200 {
+        fs::write(work.join(format!("f{i:04}")), "").unwrap();
+    }
+    let lines: String = (1..=300).map(|i| format!("needle {i}\n")).collect();
+    fs::write(work.join("many.txt"), lines).unwrap();
+
+    let listed = run(&t, &json!({"op": "list_dir", "path": work})).unwrap();
+    let (notes, names) = notes_and_text(&listed);
+    assert_eq!(
+        notes,
+        format!("{w}: the first 1000 of 1201 entries, by name. fs can't list the rest.")
+    );
+    assert_eq!(names.lines().count(), 1000);
+    assert!(names.starts_with("f0000\nf0001\n") && names.ends_with("f0999\n"));
+
+    let found = run(
+        &t,
+        &json!({"op": "search_text", "path": work, "text": "needle"}),
+    )
+    .unwrap();
+    let (notes, matches) = notes_and_text(&found);
+    assert_eq!(
+        notes,
+        format!(
+            "{w}: the first 200 matches for \"needle\", in 1 file; there are more. \
+             To narrow the search, use a longer text or a directory below this one."
+        )
+    );
+    // The file's path, then its matches.
+    assert_eq!(matches.lines().count(), 201);
+    assert!(matches.starts_with(&format!("{w}/many.txt\n1: needle 1\n")));
+    assert!(matches.ends_with("\n200: needle 200\n"));
 }
 
 #[test]

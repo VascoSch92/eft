@@ -263,6 +263,30 @@ fn spellings_of_one_resource_conflict() {
     ));
 }
 
+/// A listing or a search reads a directory and writes nothing, so any
+/// number of them share a group, whichever directories they read. A write
+/// at or below one of the directories waits for them.
+#[test]
+fn two_searches_share_a_group() {
+    let search = |dir: &str| Some(claim(&[dir], &[]));
+    let calls = [search("dir:/w/"), search("dir:/w/src/"), search("dir:/w/")];
+    assert_eq!(schedule(&calls, &[]).groups, [[0, 1, 2]]);
+
+    let read = Some(claim(&["file:/w/src/a.rs"], &[]));
+    let edit = Some(claim(&[], &["file:/w/src/a.rs"]));
+    let elsewhere = Some(claim(&[], &["file:/v/b.rs"]));
+    let calls = [
+        search("dir:/w/"),
+        search("dir:/w/src/"),
+        read,
+        edit,
+        elsewhere,
+    ];
+    let s = schedule(&calls, &[]);
+    assert_eq!(s.groups, [vec![0, 1, 2, 4], vec![3]]);
+    assert!(s.refused.is_empty());
+}
+
 /// `no_exemption_deadlocks`: a call holds `workspace:*` and starts a subagent
 /// whose call writes the workspace too. Without the ancestor exemption the
 /// child waits for the parent's claim, and the parent waits for the child.
