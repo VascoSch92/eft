@@ -216,6 +216,12 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
         if let Some(warning) = warning {
             chat.screen.say(Kind::Error, &warning);
         }
+        // An empty line under the header. It sets apart what comes next
+        // too, so that adds none of its own.
+        if let Screen::Boxed(tui, last) = &mut chat.screen {
+            tui.print(Style::Plain, "\n");
+            *last = None;
+        }
         chat.place = format!("{} · {id}", clean(&home_short(&workspace)));
         chat.status();
     } else {
@@ -337,7 +343,8 @@ impl Screen {
             *last = Some(kind);
         }
         let style = style.unwrap_or(match kind {
-            Kind::Plain | Kind::You => Style::Plain,
+            Kind::Plain => Style::Plain,
+            Kind::You => Style::You,
             Kind::Thought | Kind::Doing => Style::Dim,
             Kind::Ask => Style::Ask,
             Kind::Error => Style::Error,

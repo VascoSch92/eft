@@ -16,6 +16,8 @@ pub enum Style {
     Dim,
     /// The box's border.
     Border,
+    /// What you sent.
+    You,
     /// An ask.
     Ask,
     /// An error or a warning.
@@ -37,6 +39,7 @@ impl Style {
             Style::Code => Some((86, 182, 194)),
             Style::Dim => Some((138, 138, 138)),
             Style::Border => Some((98, 98, 98)),
+            Style::You => Some((198, 120, 221)),
             Style::Ask => Some((229, 192, 123)),
             Style::Error => Some((232, 112, 112)),
             Style::Rgb(r, g, b) => Some((r, g, b)),
