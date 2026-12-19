@@ -11,6 +11,7 @@ pub enum Key {
     /// was the rest of a paste that held an end mark of its own.
     PasteEnd,
     Enter,
+    Tab,
     /// Ctrl-J or Alt-Enter: starts a new line, and sends nothing.
     Newline,
     Backspace,
@@ -125,6 +126,7 @@ fn parse(bytes: &[u8]) -> Parsed {
         b'\r' => key(Key::Enter),
         // Ctrl-J. Enter is `\r`: the box's mode keeps the two apart.
         b'\n' => key(Key::Newline),
+        b'\t' => key(Key::Tab),
         0x7f | 0x08 => key(Key::Backspace),
         0x01 => key(Key::Home),
         0x05 => key(Key::End),
@@ -301,6 +303,11 @@ mod tests {
         let mut d = Decoder::default();
         assert_eq!(d.feed(b"a\x1b"), [Key::Char('a')]);
         assert_eq!(d.feed(b"\rb"), [Key::Newline, Key::Char('b')]);
+    }
+
+    #[test]
+    fn tab_is_a_key() {
+        assert_eq!(keys(b"/\t\r"), [Key::Char('/'), Key::Tab, Key::Enter]);
     }
 
     #[test]

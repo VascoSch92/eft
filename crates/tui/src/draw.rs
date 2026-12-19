@@ -238,7 +238,8 @@ fn wrap(items: Vec<Item>, width: usize, indent: usize) -> Vec<Row> {
 }
 
 /// What the live part of the screen shows: the start of a line printed
-/// above the box, the box, and the status line.
+/// above the box, an empty row, the box, the status line, and the menu of
+/// commands while there is one.
 pub struct View<'a> {
     /// What was printed after the last newline.
     pub tail: &'a Line,
@@ -256,6 +257,8 @@ pub fn frame(view: &View, width: usize, height: usize) -> Vec<Row> {
     if !view.tail.is_empty() {
         rows.extend(view.tail.rows(width));
     }
+    // What is printed does not touch the box.
+    rows.push(Row::new());
     let boxed = width >= 5;
     let inner = if boxed { width - 4 } else { width };
     let content = text_rows(view, inner);
@@ -277,6 +280,8 @@ pub fn frame(view: &View, width: usize, height: usize) -> Vec<Row> {
         rows.extend(content);
     }
     rows.push(status(view.status, width));
+    let room = height.saturating_sub(rows.len());
+    rows.extend(menu(view.input, width, room));
     let cursor = rows
         .iter()
         .position(|r| r.iter().any(|c| c.cursor))
@@ -356,6 +361,43 @@ fn status(text: &str, width: usize) -> Row {
         row.insert(0, cell("…", Style::Dim));
     }
     row
+}
+
+/// The menu of commands, if there is one, in at most `room` rows: always
+/// the chosen one, and under them the keys, if there is room.
+fn menu(input: &Input, width: usize, room: usize) -> Vec<Row> {
+    let (items, chosen) = input.menu();
+    if items.is_empty() || room == 0 {
+        return Vec::new();
+    }
+    // As wide as the widest command, so nothing moves while you type.
+    let wide = input.commands.iter().map(|(name, _)| name.width()).max();
+    let wide = wide.unwrap_or(0);
+    let row = |text: &str, style| -> Row {
+        let mut used = 0;
+        line(&[(style, text.to_string())])
+            .take_while(|c| {
+                used += c.width;
+                used <= width
+            })
+            .collect()
+    };
+    let mut rows: Vec<Row> = items
+        .iter()
+        .enumerate()
+        .skip((chosen + 1).saturating_sub(room))
+        .take(room)
+        .map(|(k, (name, what))| {
+            let style = if k == chosen { Style::Bold } else { Style::Dim };
+            let gap = " ".repeat(wide.saturating_sub(name.width()));
+            row(&format!(" {name}{gap}  ·  {what}"), style)
+        })
+        .collect();
+    if rows.len() < room {
+        let keys = " ↑↓ to select  ·  tab to complete  ·  enter to run";
+        rows.push(row(keys, Style::Dim));
+    }
+    rows
 }
 
 /// The text of `row`, without its look.
@@ -631,6 +673,7 @@ mod tests {
         assert_eq!(
             texts(&rows),
             [
+                "",
                 "╭──────────────────╮",
                 "│ ❯ █              │",
                 "╰──────────────────╯",
@@ -650,6 +693,7 @@ mod tests {
         assert_eq!(
             texts(&rows),
             [
+                "",
                 "╭────────────╮",
                 "│ ❯ one two  │",
                 "│   three fo │",
@@ -664,7 +708,7 @@ mod tests {
     fn newlines_break_rows_and_the_cursor_can_sit_on_one() {
         let i = input("ab\ncd", 3);
         assert_eq!(
-            texts(&frame(&view(&i, ""), 12, 10))[1..4],
+            texts(&frame(&view(&i, ""), 12, 10))[2..5],
             ["│ ❯ ab█    │", "│   cd     │", "╰──────────╯"]
         );
     }
@@ -675,7 +719,7 @@ mod tests {
         let i = input("中文中文e\u{301}", 1);
         let rows = frame(&view(&i, ""), 12, 10);
         assert_eq!(
-            texts(&rows)[1..4],
+            texts(&rows)[2..5],
             ["│ ❯ 中文中 │", "│   文[e\u{301}]    │", "╰──────────╯"]
         );
         for row in &rows {
@@ -686,7 +730,7 @@ mod tests {
         for (text, width) in [("❤\u{fe0f}", 2), ("👨\u{200d}👩", 2), ("中", 2)] {
             let i = input(text, 1);
             let rows = frame(&view(&i, ""), 12, 10);
-            let cell = rows[1].iter().find(|c| c.cursor).unwrap();
+            let cell = rows[2].iter().find(|c| c.cursor).unwrap();
             assert_eq!((cell.text.as_str(), cell.width), (text, width));
         }
     }
@@ -706,6 +750,7 @@ mod tests {
             texts(&frame(&v, 40, 10)),
             [
                 " \\x1b[2J\\x0d\\u{202e}x",
+                "",
                 "╭──────────────────────────────────────╮",
                 "│ \\x07? a    b█                        │",
                 "╰──────────────────────────────────────╯",
@@ -736,6 +781,72 @@ mod tests {
             texts(&frame(&view(&i, "s"), 12, 2)),
             ["│    text█ │", "╰──────────╯"]
         );
+    }
+
+    const MENU: &[crate::input::Command] =
+        &[("/help", "Keys"), ("/no", "None"), ("/quit", "Leave")];
+
+    #[test]
+    fn the_menu_is_under_the_status_line_with_the_chosen_command_bold() {
+        let mut i = input("/", 0);
+        i.set_commands(MENU);
+        i.key(Key::Down);
+        let rows = frame(&view(&i, "idle"), 60, 20);
+        assert_eq!(
+            texts(&rows)[4..],
+            [
+                "idle",
+                " /help  ·  Keys",
+                " /no    ·  None",
+                " /quit  ·  Leave",
+                " ↑↓ to select  ·  tab to complete  ·  enter to run",
+            ]
+        );
+        let style = |k: usize| rows[k][0].style;
+        assert_eq!(
+            [5, 6, 7, 8].map(style),
+            [Style::Dim, Style::Bold, Style::Dim, Style::Dim]
+        );
+        // One command left keeps its columns; none, and no menu.
+        for (text, under) in [
+            ("/n", vec![" /no    ·  None"]),
+            ("/x", vec![]),
+            ("a/", vec![]),
+        ] {
+            i.set(text);
+            let rows = texts(&frame(&view(&i, "idle"), 60, 20));
+            assert_eq!(rows[5..].iter().take(1).collect::<Vec<_>>(), under);
+        }
+    }
+
+    #[test]
+    fn the_menu_takes_only_the_room_there_is_and_keeps_the_chosen_command() {
+        let mut i = input("/", 0);
+        i.set_commands(MENU);
+        i.key(Key::Up);
+        // The box as it is, then the last command alone.
+        assert_eq!(
+            texts(&frame(&view(&i, "s"), 12, 6)),
+            [
+                "",
+                "╭──────────╮",
+                "│ ❯ /█     │",
+                "╰──────────╯",
+                "s",
+                " /quit  ·  L"
+            ]
+        );
+        for width in 0..20 {
+            for height in 0..12 {
+                let rows = frame(&view(&i, "status"), width, height);
+                assert!(rows.len() <= height.max(1), "{width}x{height}");
+                assert!(rows.iter().any(|r| r.iter().any(|c| c.cursor)));
+                for row in &rows {
+                    let used: usize = row.iter().map(|c| c.width).sum();
+                    assert!(used <= width.max(1), "{width}x{height}: {row:?}");
+                }
+            }
+        }
     }
 
     #[test]

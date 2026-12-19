@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicI32, AtomicU8, Ordering::SeqCst};
 
 use crate::Event;
 use crate::draw::{self, Colors, Line, Row, Style, View};
-use crate::input::{Done, Input};
+use crate::input::{Command, Done, Input};
 use crate::keys::Decoder;
 
 const IN: RawFd = libc::STDIN_FILENO;
@@ -202,6 +202,13 @@ impl Tui {
             self.status = status.into();
             self.draw("");
         }
+    }
+
+    /// Offers `commands` in a menu under the status line, while what you
+    /// type starts one.
+    pub fn set_commands(&mut self, commands: &'static [Command]) {
+        self.input.set_commands(commands);
+        self.draw("");
     }
 
     /// Puts `text` in the box, with the cursor at its end.

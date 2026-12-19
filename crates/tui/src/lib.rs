@@ -1,5 +1,5 @@
 //! A small terminal UI: text printed above an input box, and a status line
-//! under it.
+//! under it, with a menu of commands while you type one.
 //!
 //! It is inline, not full screen: what is printed stays in the terminal's
 //! own scrollback, and only the box and the status line, at the bottom, are
@@ -24,6 +24,7 @@ pub mod keys;
 mod term;
 
 pub use draw::{Colors, Style};
+pub use input::Command;
 #[cfg(unix)]
 pub use term::{Tui, restore};
 

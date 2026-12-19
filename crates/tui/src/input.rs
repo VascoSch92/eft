@@ -15,6 +15,9 @@ pub enum Done {
     PasteDropped,
 }
 
+/// A command you can type, with its `/`, and what it does.
+pub type Command = (&'static str, &'static str);
+
 /// The text in the box and the cursor, a byte index into it. The cursor is
 /// always between two clusters: a character and the marks that join it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -30,6 +33,10 @@ pub struct Input {
     /// What the box held before that, with its cursor and what Up had
     /// brought back: it comes back after.
     aside: Option<(String, usize, Option<Back>)>,
+    /// What the menu offers while you type a `/`.
+    pub(crate) commands: &'static [Command],
+    /// Which command of the menu is chosen.
+    chosen: usize,
 }
 
 /// A message Up brought back: which one, and what was in the box before.
@@ -44,9 +51,36 @@ impl Input {
         self.cursor
     }
 
+    /// Offers `commands` in a menu while what is typed starts one.
+    pub fn set_commands(&mut self, commands: &'static [Command]) {
+        self.commands = commands;
+        self.chosen = 0;
+    }
+
+    /// The menu: the commands that start with what is typed, and which of
+    /// them is chosen. Empty when there is none, or when an answer must be
+    /// typed.
+    pub fn menu(&self) -> (Vec<Command>, usize) {
+        if self.typed_only || !self.text.starts_with('/') {
+            return (Vec::new(), 0);
+        }
+        let starts = |(name, _): &&Command| name.starts_with(&self.text);
+        let menu = self.commands.iter().filter(starts).copied().collect();
+        (menu, self.chosen)
+    }
+
+    /// Puts the menu's chosen command in the box, if there is a menu.
+    fn complete(&mut self) {
+        let (menu, chosen) = self.menu();
+        if let Some((name, _)) = menu.get(chosen) {
+            self.set(name);
+        }
+    }
+
     /// Takes the text out, and leaves the box empty.
     pub fn take(&mut self) -> String {
         self.cursor = 0;
+        self.chosen = 0;
         self.back = None;
         std::mem::take(&mut self.text)
     }
@@ -59,6 +93,7 @@ impl Input {
             .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
             .collect();
         self.cursor = self.text.len();
+        self.chosen = 0;
         self.back = None;
     }
 
@@ -101,7 +136,10 @@ impl Input {
                 return Some(Done::PasteDropped);
             }
             Key::PasteEnd => {}
+            Key::Tab => self.complete(),
             Key::Enter => {
+                // With a menu, its chosen command is what you send.
+                self.complete();
                 let line = self.take();
                 // Up may be the next key, so a message is remembered here:
                 // not an answer, which is typed, nor a /command, nor
@@ -118,6 +156,14 @@ impl Input {
             Key::Left => self.cursor = self.before(self.cursor),
             Key::Right => self.cursor = self.after(self.cursor),
             Key::Up | Key::Down if self.typed_only => {}
+            Key::Up | Key::Down if !self.menu().0.is_empty() => {
+                let last = self.menu().0.len() - 1;
+                self.chosen = match key {
+                    Key::Up => self.chosen.checked_sub(1).unwrap_or(last),
+                    _ if self.chosen == last => 0,
+                    _ => self.chosen + 1,
+                };
+            }
             Key::Up => {
                 let at = self.back.as_ref().map_or(self.sent.len(), |(at, _)| *at);
                 if at > 0 {
@@ -163,11 +209,13 @@ impl Input {
             .collect();
         self.text.insert_str(self.cursor, &text);
         self.cursor += text.len();
+        self.chosen = 0;
     }
 
     fn delete(&mut self, from: usize, to: usize) {
         self.text.replace_range(from..to, "");
         self.cursor = from;
+        self.chosen = 0;
     }
 
     /// Where the cluster before `at` starts.
@@ -251,6 +299,89 @@ mod tests {
         let mut s = input.text().to_string();
         s.insert(input.cursor(), '|');
         s
+    }
+
+    /// An empty box that offers three commands.
+    fn offering() -> Input {
+        let mut i = Input::default();
+        i.set_commands(&[("/help", "Keys"), ("/hop", "Hop"), ("/quit", "Leave")]);
+        i
+    }
+
+    /// The names in the menu, the chosen one in brackets.
+    fn menu(input: &Input) -> String {
+        let (items, chosen) = input.menu();
+        let name = |(k, (name, _)): (usize, &Command)| match k == chosen {
+            true => format!("[{name}]"),
+            false => name.to_string(),
+        };
+        let names: Vec<String> = items.iter().enumerate().map(name).collect();
+        names.join(" ")
+    }
+
+    #[test]
+    fn a_slash_opens_the_menu_and_typing_narrows_it() {
+        let mut i = offering();
+        assert_eq!(menu(&i), "");
+        typed(&mut i, "/");
+        assert_eq!(menu(&i), "[/help] /hop /quit");
+        i.key(Key::Down);
+        assert_eq!(menu(&i), "/help [/hop] /quit");
+        // What is typed chooses the first again.
+        typed(&mut i, "h");
+        assert_eq!(menu(&i), "[/help] /hop");
+        i.key(Key::Up);
+        assert_eq!(menu(&i), "/help [/hop]");
+        i.key(Key::Down);
+        assert_eq!(menu(&i), "[/help] /hop");
+        i.key(Key::Backspace);
+        i.key(Key::Backspace);
+        assert_eq!(menu(&i), "");
+        for other in ["hi /", "/x", "/help me", "/help\n"] {
+            i.set(other);
+            assert_eq!(menu(&i), "", "{other:?}");
+        }
+    }
+
+    #[test]
+    fn tab_completes_and_enter_runs_the_chosen_command() {
+        let mut i = offering();
+        typed(&mut i, "/");
+        i.key(Key::Down);
+        assert_eq!(i.key(Key::Tab), None);
+        assert_eq!(shown(&i), "/hop|");
+        assert_eq!(i.key(Key::Enter), Some(Done::Line("/hop".into())));
+        typed(&mut i, "/q");
+        assert_eq!(i.key(Key::Enter), Some(Done::Line("/quit".into())));
+        // The next menu starts at its first command.
+        typed(&mut i, "/");
+        assert_eq!(menu(&i), "[/help] /hop /quit");
+        // With no menu, Tab does nothing and Enter sends what is typed.
+        for text in ["/x", "hi"] {
+            i.set(text);
+            i.key(Key::Tab);
+            assert_eq!(i.key(Key::Enter), Some(Done::Line(text.into())));
+        }
+    }
+
+    #[test]
+    fn the_menu_leaves_sent_messages_to_up_and_is_closed_at_an_ask() {
+        let mut i = offering();
+        sent(&mut i, "one");
+        i.key(Key::Up);
+        assert_eq!(shown(&i), "one|");
+        i.key(Key::Down);
+        typed(&mut i, "/");
+        i.key(Key::Up);
+        assert_eq!(shown(&i), "/|");
+        assert_eq!(menu(&i), "/help /hop [/quit]");
+        // An answer is what is typed, and the menu comes back after it.
+        i.only_typed(true);
+        typed(&mut i, "/");
+        assert_eq!(menu(&i), "");
+        assert_eq!(i.key(Key::Enter), Some(Done::Line("/".into())));
+        i.only_typed(false);
+        assert_eq!(menu(&i), "[/help] /hop /quit");
     }
 
     #[test]
