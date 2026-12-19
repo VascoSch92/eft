@@ -48,9 +48,10 @@
 //! from the [`Secrets`](gateway::Secrets) given to [`Harness::load`], such
 //! as [`FileSecrets`], which reads `~/.eft/secrets.toml`. With no key, as
 //! for a server on this machine, no header is added and no secret is read.
-//! Everything is read from the source's `HEAD` commit with the `git`
-//! command, so [`Harness::version`] names exactly what runs; a source that
-//! is not a git repo is refused.
+//! Everything is read from one commit of the source with the `git`
+//! command, its `HEAD` unless [`Harness::load`] is given another, so
+//! [`Harness::version`] names exactly what runs; a source that is not a
+//! git repo is refused.
 
 mod conversation;
 mod harness;
@@ -61,7 +62,7 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-use types::{CallId, Commit, ConversationId};
+use types::{CallId, ConversationId};
 
 pub use agent_loop::{Model, UserAnswer};
 pub use conversation::{Chunk, Conversation, Watch};
@@ -72,12 +73,11 @@ pub use secrets::{FileSecrets, default_secrets};
 
 #[derive(Debug)]
 pub enum Error {
-    /// The source can't be read: it is not a git repo, or git failed.
+    /// The source can't be read: it is not a git repo, a name is no commit
+    /// of it, or git failed.
     Source(String),
     /// `eft.toml` is not valid.
     Manifest(String),
-    /// Loading a commit other than `HEAD` comes later.
-    NotHead(Commit),
     /// The engine plugins run on could not start.
     Host(String),
     /// The plugin with this name failed to load.
@@ -102,9 +102,6 @@ impl fmt::Display for Error {
         match self {
             Error::Source(why) => write!(f, "the source: {why}"),
             Error::Manifest(why) => write!(f, "eft.toml: {why}"),
-            Error::NotHead(c) => {
-                write!(f, "commit {} is not HEAD; only HEAD can be loaded yet", c.0)
-            }
             Error::Host(why) => write!(f, "the plugin host: {why}"),
             Error::Plugin(name, e) => {
                 write!(f, "plugin `{name}`: {e}")?;
@@ -169,6 +166,16 @@ impl From<agent_loop::Error> for Error {
         match e {
             agent_loop::Error::Log(e) => e.into(),
             e => Error::Loop(e),
+        }
+    }
+}
+
+impl From<versions::Error> for Error {
+    fn from(e: versions::Error) -> Self {
+        match e {
+            versions::Error::Source(why) => Error::Source(why),
+            versions::Error::Manifest(why) => Error::Manifest(why),
+            versions::Error::Plugin(name, e) => Error::Plugin(name, e),
         }
     }
 }

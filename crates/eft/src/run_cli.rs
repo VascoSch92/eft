@@ -48,8 +48,8 @@ use gateway::{Pipe, Secrets};
 use serde_json::Value;
 use tui::{Colors, Style, Tui};
 use types::{
-    BlobRef, Body, CallId, CallState, Claims, ConversationId, ConversationState, EndReason, Event,
-    Risk, Timestamp,
+    BlobRef, Body, CallId, CallState, Claims, Commit, ConversationId, ConversationState, EndReason,
+    Event, Risk, Timestamp,
 };
 
 use crate::exit_codes;
@@ -122,6 +122,10 @@ pub struct RunArgs {
     /// Go on with a conversation, in the workspace it started in.
     #[arg(long, value_name = "ID", conflicts_with = "workspace")]
     resume: Option<String>,
+    /// Run this version of the agent: a commit of its source, by any name
+    /// git has for it [default: the latest].
+    #[arg(long, value_name = "COMMIT")]
+    version: Option<String>,
     /// Read whole lines, as the terminal gives them, without the box.
     #[arg(long)]
     plain: bool,
@@ -169,7 +173,9 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     }
     let path = eft::default_secrets().ok_or("HOME is not set")?;
     let secrets = Arc::new(FileSecrets::open(&path).map_err(|e| e.to_string())?);
-    let harness = Harness::load(&source, None, secrets.clone()).map_err(|e| e.to_string())?;
+    let version = args.version.map(Commit);
+    let harness =
+        Harness::load(&source, version.as_ref(), secrets.clone()).map_err(|e| e.to_string())?;
     let model = harness.model();
     if let Some(key) = &model.key
         && secrets.resolve(&key.secret).is_none()
