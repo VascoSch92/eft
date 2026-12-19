@@ -234,6 +234,59 @@ impl wit_gateway::Host for Ctx {
         Ok(written.map_err(wit_error))
     }
 
+    fn list_dir(
+        &mut self,
+        g: Resource<Grant>,
+        path: String,
+        limit: u32,
+    ) -> wasmtime::Result<Result<wit_gateway::DirListing, wit_gateway::GatewayError>> {
+        let Some((gateway, live, grant)) = self.effect(&g)? else {
+            return Ok(Err(outside_invoke()));
+        };
+        let entry = |e: gateway::DirEntry| wit_gateway::DirEntry {
+            name: e.name,
+            kind: match e.kind {
+                gateway::EntryKind::File => wit_gateway::EntryKind::File,
+                gateway::EntryKind::Dir => wit_gateway::EntryKind::Dir,
+                gateway::EntryKind::Symlink => wit_gateway::EntryKind::Symlink,
+                gateway::EntryKind::Other => wit_gateway::EntryKind::Other,
+            },
+        };
+        Ok(gateway
+            .list_dir(live, grant, &path, limit)
+            .map(|l| wit_gateway::DirListing {
+                entries: l.entries.into_iter().map(entry).collect(),
+                more: l.more,
+                hidden: l.hidden,
+            })
+            .map_err(wit_error))
+    }
+
+    fn search_text(
+        &mut self,
+        g: Resource<Grant>,
+        path: String,
+        text: String,
+        limit: u32,
+    ) -> wasmtime::Result<Result<wit_gateway::TextMatches, wit_gateway::GatewayError>> {
+        let Some((gateway, live, grant)) = self.effect(&g)? else {
+            return Ok(Err(outside_invoke()));
+        };
+        let line = |m: gateway::Match| wit_gateway::TextMatch {
+            path: m.path,
+            line: m.line,
+            text: m.text,
+        };
+        Ok(gateway
+            .search_text(live, grant, &path, &text, limit)
+            .map(|m| wit_gateway::TextMatches {
+                matches: m.matches.into_iter().map(line).collect(),
+                cut: m.cut,
+                hidden: m.hidden,
+            })
+            .map_err(wit_error))
+    }
+
     fn exec(
         &mut self,
         g: Resource<Grant>,

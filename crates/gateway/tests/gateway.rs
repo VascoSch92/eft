@@ -1,21 +1,24 @@
 //! The gateway against the issue's "done when": writes outside the claims
 //! are refused, a stale write fails loudly, and no secret value appears in
-//! any event or blob.
+//! any event or blob. Also: a listing and a search stay in the directory
+//! they claim, and a claim to a directory reads no name that often holds
+//! secrets.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
 use gateway::{
-    CUT, CUT_HEADER, Command, Gateway, GatewayError, HttpRequest, ModelKey, OUTPUT_LIMIT, Piece,
-    Pipe, Secret, Secrets, UnconfinedBackend,
+    CUT, CUT_HEADER, Command, DirEntry, EntryKind, Gateway, GatewayError, HttpRequest, LINE_LIMIT,
+    Listing, Live, Match, ModelKey, OUTPUT_LIMIT, Piece, Pipe, Secret, Secrets, UnconfinedBackend,
 };
 use kernel::{Action, Budget, Grant, Proposal, ToolOutput, Turn, TurnInput};
 use types::{BlobRef, By, CallId, Claims, ConversationId, Decision, Digest, Retention, Risk};
@@ -169,6 +172,676 @@ fn reads_outside_the_claims_are_refused() {
     // A write claim covers a read.
     let (turn, g) = grant(claims(&[], &[&file(&b)]));
     assert_eq!(gw.read_file(&turn, &g, s(&b)).unwrap().0, b"b");
+}
+
+fn dir_key(p: &Path) -> String {
+    format!("dir:{}/", s(p))
+}
+
+fn entry(name: &str, kind: EntryKind) -> DirEntry {
+    DirEntry {
+        name: name.into(),
+        kind,
+    }
+}
+
+fn found(path: &str, line: u64, text: &str) -> Match {
+    Match {
+        path: path.into(),
+        line,
+        text: text.into(),
+    }
+}
+
+#[test]
+fn a_listing_and_a_search_need_a_claim_to_read_their_directory() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let sub = dir.join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("a"), "needle\n").unwrap();
+
+    // No claim, or one on a file in it, a directory beside it or below it.
+    for claim in [
+        claims(&[], &[]),
+        claims(&[&file(&sub.join("a"))], &[]),
+        claims(&[&dir_key(&dir.join("other"))], &[]),
+        claims(&[&dir_key(&sub.join("deep"))], &[]),
+    ] {
+        let (turn, g) = grant(claim.clone());
+        assert!(not_granted(gw.list_dir(&turn, &g, s(&sub), 9)), "{claim:?}");
+        let searched = gw.search_text(&turn, &g, s(&sub), "needle", 9);
+        assert!(not_granted(searched), "{claim:?}");
+    }
+    // A claim on the directory or on one above it, to read or to write.
+    for claim in [
+        claims(&[&dir_key(&sub)], &[]),
+        claims(&[&dir_key(&dir)], &[]),
+        claims(&[], &[&dir_key(&sub)]),
+        claims(&[], &["workspace:*"]),
+    ] {
+        let (turn, g) = grant(claim.clone());
+        let listed = gw.list_dir(&turn, &g, s(&sub), 9).unwrap();
+        assert_eq!(listed.entries, [entry("a", EntryKind::File)], "{claim:?}");
+        let searched = gw.search_text(&turn, &g, s(&sub), "needle", 9).unwrap();
+        assert_eq!(searched.matches, [found("a", 1, "needle")], "{claim:?}");
+    }
+    // After its call finished.
+    let (mut turn, g) = grant(claims(&[&dir_key(&sub)], &[]));
+    turn.on(TurnInput::Finished(g.call().clone(), Err("done".into())))
+        .unwrap();
+    assert!(not_granted(gw.list_dir(&turn, &g, s(&sub), 9)));
+    assert!(not_granted(gw.search_text(&turn, &g, s(&sub), "needle", 9)));
+}
+
+#[test]
+fn a_listing_leaves_out_secrets_and_names_a_link_without_following_it() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let (_o, outside) = self::dir();
+    fs::create_dir(dir.join("a")).unwrap();
+    fs::write(outside.join("far"), "far").unwrap();
+    for name in ["b.txt", ".env", "ID_RSA", "tls.pem"] {
+        fs::write(dir.join(name), "x").unwrap();
+    }
+    std::os::unix::fs::symlink(&outside, dir.join("out")).unwrap();
+    std::os::unix::fs::symlink(outside.join("far"), dir.join("far")).unwrap();
+
+    let (turn, g) = grant(claims(&[&dir_key(&dir)], &[]));
+    let all = [
+        entry("a", EntryKind::Dir),
+        entry("b.txt", EntryKind::File),
+        entry("far", EntryKind::Symlink),
+        entry("out", EntryKind::Symlink),
+    ];
+    let listed = |path: &str, limit| gw.list_dir(&turn, &g, path, limit);
+    assert_eq!(
+        listed(s(&dir), 9).unwrap(),
+        Listing {
+            entries: all.to_vec(),
+            more: 0,
+            hidden: 3
+        }
+    );
+    // A `/` at its end names the same directory.
+    assert_eq!(listed(&format!("{}/", s(&dir)), 9).unwrap().entries, all);
+    // The first by name, and how many come after them.
+    assert_eq!(
+        listed(s(&dir), 1).unwrap(),
+        Listing {
+            entries: all[..1].to_vec(),
+            more: 3,
+            hidden: 3
+        }
+    );
+    // No path leads through a link, or anywhere that is not canonical.
+    let (turn, g) = grant(claims(&[], &["workspace:*"]));
+    for path in [
+        s(&dir.join("out")).to_string(),
+        format!("{}/a/..", s(&dir)),
+        format!("{}/./a", s(&dir)),
+        format!("{}//a", s(&dir)),
+        "a".to_string(),
+    ] {
+        assert!(not_granted(gw.list_dir(&turn, &g, &path, 9)), "{path}");
+        let searched = gw.search_text(&turn, &g, &path, "far", 9);
+        assert!(not_granted(searched), "{path}");
+    }
+    // A file is not a directory, and nothing is not one either.
+    for path in [dir.join("b.txt"), dir.join("none")] {
+        let listed = gw.list_dir(&turn, &g, s(&path), 9);
+        assert!(matches!(listed, Err(GatewayError::Failed(_))), "{path:?}");
+    }
+}
+
+#[test]
+fn a_search_stays_in_its_directory_and_skips_secrets_and_binary_files() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let (_o, outside) = self::dir();
+    for sub in ["sub", ".ssh", "sub/secrets"] {
+        fs::create_dir(dir.join(sub)).unwrap();
+    }
+    let long = "x".repeat(LINE_LIMIT - 1);
+    let files: [(&str, &[u8]); 9] = [
+        ("a.txt", b"needle one\nnothing\nthe needle"),
+        ("sub/b.txt", b"x\r\ntwo needles: needle\r\n"),
+        // Not UTF-8, and a line too long to return whole.
+        ("sub/c.txt", b"caf\xe9 needle\n"),
+        (
+            "sub/d.txt",
+            &[long.as_bytes(), "\u{e9} needle\n".as_bytes()].concat(),
+        ),
+        // Binary: a NUL near its start.
+        ("e.bin", b"\0needle\n"),
+        // Names that often hold secrets, a file and what is in a directory.
+        (".env", b"needle\n"),
+        (".ssh/config", b"needle\n"),
+        ("sub/secrets/x.txt", b"needle\n"),
+        ("sub/server.KEY", b"needle\n"),
+    ];
+    for (path, content) in files {
+        fs::write(dir.join(path), content).unwrap();
+    }
+    // Links to a file and to a directory outside, and to a `.gitignore`
+    // there that would hide `a.txt`.
+    fs::write(outside.join("far.txt"), "needle\n").unwrap();
+    fs::write(outside.join("ignore"), "a.txt\n").unwrap();
+    std::os::unix::fs::symlink(outside.join("far.txt"), dir.join("far.txt")).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("sub/out")).unwrap();
+    std::os::unix::fs::symlink(outside.join("ignore"), dir.join(".gitignore")).unwrap();
+
+    let (turn, g) = grant(claims(&[&dir_key(&dir)], &[]));
+    let all = [
+        found("a.txt", 1, "needle one"),
+        found("a.txt", 3, "the needle"),
+        found("sub/b.txt", 2, "two needles: needle"),
+        found("sub/c.txt", 1, "caf\u{fffd} needle"),
+        // Cut before the character that doesn't fit whole.
+        found("sub/d.txt", 1, &long),
+    ];
+    let search = |text: &str, limit| gw.search_text(&turn, &g, s(&dir), text, limit);
+    let m = search("needle", 9).unwrap();
+    assert_eq!(m.matches, all);
+    assert_eq!((m.cut, m.hidden), (false, 4));
+    // Case counts, and the text is no pattern.
+    assert_eq!(search("Needle", 9).unwrap().matches, []);
+    assert_eq!(search(".eedle", 9).unwrap().matches, []);
+    // At the limit the search stops and says there is more.
+    let m = search("needle", 2).unwrap();
+    assert_eq!(m.matches, all[..2]);
+    assert!(m.cut);
+    assert!(!search("needle", 5).unwrap().cut);
+    // Below a directory, paths are given from it.
+    let (turn, g) = grant(claims(&[&dir_key(&dir.join("sub"))], &[]));
+    let m = gw.search_text(&turn, &g, s(&dir.join("sub")), "two", 9);
+    assert_eq!(
+        m.unwrap().matches,
+        [found("b.txt", 2, "two needles: needle")]
+    );
+    for text in ["", "a\nb"] {
+        let m = gw.search_text(&turn, &g, s(&dir.join("sub")), text, 9);
+        assert!(matches!(m, Err(GatewayError::Failed(_))), "{text:?}");
+    }
+}
+
+/// What git prints for `args` in `dir`, given `input`, with no settings
+/// but the repository's own, and with `core.ignoreCase` off: git turns it
+/// on where the file system ignores case, and a search never ignores it.
+fn git(dir: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
+    let mut child = process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "core.excludesFile=", "-c", "core.ignoreCase=false"])
+        .args(args)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(process::Stdio::piped())
+        .stdout(process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    // `check-ignore` exits with 1 when it names nothing.
+    assert!(
+        matches!(out.status.code(), Some(0 | 1)),
+        "{args:?}: {out:?}"
+    );
+    out.stdout
+}
+
+#[test]
+fn a_search_skips_what_gitignore_names_as_git_does() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let ignores = [
+        (
+            ".gitignore",
+            "# a comment\n\
+             *.log\n!keep.log\n\
+             build/\n!build/keep.txt\nonly_dir/\n\
+             /doc/*.txt\n\
+             tmp[0-9]\ntmp[!0-9A-Z]\nfile?.dat\n*.py[co]\n[]x]y\n\
+             a\\ b\n\\#hash\n\\!bang\ntrail.txt   \n   \n\
+             deep/**/leaf\nvendor/**\nfoo/**/baz\n**/three.txt\nq**z\n\
+             src/gen/*\n!src/gen/keep.rs\n\
+             mid/dle\n",
+        ),
+        ("sub/.gitignore", "!b.log\n/c.tmp\n*.md\n"),
+        ("sub/inner/.gitignore", "!keep.md\n"),
+    ];
+    let files = [
+        "a.log",
+        "keep.log",
+        "b.txt",
+        "build/keep.txt",
+        "build/out.txt",
+        "src/build/x.rs",
+        "only_dir",
+        "nested/only_dir/f",
+        "doc/a.txt",
+        "doc/sub/a.txt",
+        "x/doc/a.txt",
+        "tmp1",
+        "tmpA",
+        "tmp-",
+        "file1.dat",
+        "file10.dat",
+        "lib/x.py",
+        "lib/x.pyc",
+        "lib/x.pyo",
+        "]y",
+        "xy",
+        "zy",
+        "a b",
+        "#hash",
+        "!bang",
+        "trail.txt",
+        "deep/leaf",
+        "deep/a/b/c/leaf",
+        "other/deep/leaf",
+        "vendor/x/y",
+        "foo/baz",
+        "foo/bar/baz",
+        "bar/baz",
+        "one/three.txt",
+        "one/two/three.txt",
+        "qqz",
+        "q/z",
+        "src/main.rs",
+        "src/gen/a.rs",
+        "src/gen/keep.rs",
+        "src/gen/deep/b.rs",
+        "mid/dle",
+        "up/mid/dle",
+        "sub/a.log",
+        "sub/b.log",
+        "sub/c.tmp",
+        "sub/a.md",
+        "sub/inner/c.tmp",
+        "sub/inner/a.md",
+        "sub/inner/keep.md",
+    ];
+    for path in files {
+        fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+        fs::write(dir.join(path), "needle\n").unwrap();
+    }
+    for (path, lines) in ignores {
+        fs::write(dir.join(path), lines).unwrap();
+    }
+    git(&dir, &["init", "-q"], b"");
+    let ignored = git(
+        &dir,
+        &["check-ignore", "--no-index", "-z", "--stdin"],
+        files.join("\0").as_bytes(),
+    );
+    let ignored: BTreeSet<&str> = std::str::from_utf8(&ignored)
+        .unwrap()
+        .split_terminator('\0')
+        .collect();
+    let kept: BTreeSet<&str> = files.into_iter().filter(|f| !ignored.contains(f)).collect();
+    // git ignores some of them and keeps the others.
+    assert!(ignored.len() > 20 && kept.len() > 15, "{ignored:?}");
+
+    let (turn, g) = grant(claims(&[&dir_key(&dir)], &[]));
+    let m = gw.search_text(&turn, &g, s(&dir), "needle", 99).unwrap();
+    let searched: BTreeSet<&str> = m.matches.iter().map(|m| m.path.as_str()).collect();
+    assert_eq!(searched, kept);
+    // `.git` is not searched, for its name.
+    assert_eq!((m.cut, m.hidden), (false, 1));
+
+    // A `.gitignore` above the directory searched is not read: the claim
+    // doesn't cover it.
+    let (turn, g) = grant(claims(&[&dir_key(&dir.join("lib"))], &[]));
+    let m = gw.search_text(&turn, &g, s(&dir.join("lib")), "needle", 99);
+    let searched: Vec<String> = m.unwrap().matches.into_iter().map(|m| m.path).collect();
+    assert_eq!(searched, ["x.py", "x.pyc", "x.pyo"]);
+}
+
+#[test]
+fn a_claim_to_a_directory_reads_no_name_that_often_holds_secrets() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    for sub in ["sub", ".ssh"] {
+        fs::create_dir(dir.join(sub)).unwrap();
+    }
+    for path in ["a", ".env", "sub/.env", ".ssh/config", ".ssh/id_rsa"] {
+        fs::write(dir.join(path), path).unwrap();
+    }
+    let at = |path: &str| dir.join(path);
+    let read = |claim: Claims, path: &str| {
+        let (turn, g) = grant(claim);
+        gw.read_file(&turn, &g, s(&at(path))).map(|(data, _)| data)
+    };
+
+    // A claim to the directory, to read or to write it: its plain files.
+    for claim in [
+        claims(&[&dir_key(&dir)], &[]),
+        claims(&[], &[&dir_key(&dir)]),
+        claims(&[&dir_key(&dir), &file(&at("a"))], &[]),
+    ] {
+        assert_eq!(read(claim.clone(), "a").unwrap(), b"a");
+        for path in [".env", "sub/.env", ".ssh/config", ".ssh/id_rsa"] {
+            assert!(not_granted(read(claim.clone(), path)), "{claim:?} {path}");
+        }
+        // Nor is such a directory listed or searched.
+        let (turn, g) = grant(claim);
+        assert!(not_granted(gw.list_dir(&turn, &g, s(&at(".ssh")), 9)));
+        let searched = gw.search_text(&turn, &g, s(&at(".ssh")), "config", 9);
+        assert!(not_granted(searched));
+    }
+    // A claim that names the file, or everything, reads it as before.
+    for claim in [
+        claims(&[&file(&at(".env"))], &[]),
+        claims(&[&dir_key(&dir), &file(&at(".env"))], &[]),
+        claims(&[], &["workspace:*"]),
+    ] {
+        assert_eq!(read(claim, ".env").unwrap(), b".env");
+    }
+    // A claim that names the directory reads what is in it, but for the
+    // names in it that often hold secrets.
+    let ssh = claims(&[&dir_key(&at(".ssh"))], &[]);
+    assert_eq!(read(ssh.clone(), ".ssh/config").unwrap(), b".ssh/config");
+    assert!(not_granted(read(ssh.clone(), ".ssh/id_rsa")));
+    let (turn, g) = grant(ssh);
+    assert_eq!(
+        gw.list_dir(&turn, &g, s(&at(".ssh")), 9).unwrap(),
+        Listing {
+            entries: vec![entry("config", EntryKind::File)],
+            more: 0,
+            hidden: 1
+        }
+    );
+}
+
+/// A grant that is live for its first checks only, as if its call was
+/// stopped then.
+struct LiveFor {
+    checks: usize,
+    made: AtomicUsize,
+}
+
+impl Live for LiveFor {
+    fn live(&self, _: &Grant) -> bool {
+        self.made.fetch_add(1, Ordering::SeqCst) < self.checks
+    }
+}
+
+#[test]
+fn a_search_ends_when_its_call_stops() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    for i in 0..20 {
+        fs::write(dir.join(format!("f{i:02}")), "needle\n").unwrap();
+    }
+    let (_turn, g) = grant(claims(&[&dir_key(&dir)], &[]));
+    let search = |checks| {
+        let live = LiveFor {
+            checks,
+            made: AtomicUsize::new(0),
+        };
+        gw.search_text(&live, &g, s(&dir), "needle", 99)
+    };
+    assert_eq!(search(99).unwrap().matches.len(), 20);
+    assert!(not_granted(search(5)));
+}
+
+/// A grant that stays live and does `act` at one of its checks: something
+/// that happens to the files while a search runs.
+struct Meanwhile<F> {
+    at: usize,
+    made: AtomicUsize,
+    act: F,
+}
+
+impl<F: Fn() + Send + Sync> Live for Meanwhile<F> {
+    fn live(&self, _: &Grant) -> bool {
+        if self.made.fetch_add(1, Ordering::SeqCst) + 1 == self.at {
+            (self.act)();
+        }
+        true
+    }
+}
+
+/// What a search of `dir` for "needle" finds if `act` happens at its last
+/// check of the grant: after the last entry was listed as what it was,
+/// and before it is opened.
+fn search_while(gw: &Gateway, dir: &Path, act: impl Fn() + Send + Sync) -> Vec<Match> {
+    let (_turn, g) = grant(claims(&[&dir_key(dir)], &[]));
+    let count = Meanwhile {
+        at: 0,
+        made: AtomicUsize::new(0),
+        act: || (),
+    };
+    gw.search_text(&count, &g, s(dir), "needle", 99).unwrap();
+    let live = Meanwhile {
+        at: count.made.load(Ordering::SeqCst),
+        made: AtomicUsize::new(0),
+        act,
+    };
+    let found = gw.search_text(&live, &g, s(dir), "needle", 99).unwrap();
+    assert!(live.made.load(Ordering::SeqCst) >= live.at, "it happened");
+    found.matches
+}
+
+#[test]
+fn a_search_follows_no_link_put_there_while_it_runs() {
+    let gw = gateway();
+    let (_o, outside) = self::dir();
+    fs::write(outside.join("far.txt"), "needle outside\n").unwrap();
+    fs::write(outside.join("2.txt"), "needle outside\n").unwrap();
+    let link = |to: &Path, at: &Path| std::os::unix::fs::symlink(to, at).unwrap();
+
+    // A directory is replaced by a link to one outside.
+    let (_d, dir) = self::dir();
+    for sub in ["a", "z"] {
+        fs::create_dir(dir.join(sub)).unwrap();
+    }
+    fs::write(dir.join("a/x.txt"), "needle inside\n").unwrap();
+    let found = search_while(&gw, &dir, || {
+        fs::remove_dir(dir.join("z")).unwrap();
+        link(&outside, &dir.join("z"));
+    });
+    assert_eq!(found, [self::found("a/x.txt", 1, "needle inside")]);
+
+    // A file is replaced by a link to one outside.
+    let (_d, dir) = self::dir();
+    for name in ["a.txt", "b.txt"] {
+        fs::write(dir.join(name), "needle inside\n").unwrap();
+    }
+    let found = search_while(&gw, &dir, || {
+        fs::remove_file(dir.join("b.txt")).unwrap();
+        link(&outside.join("far.txt"), &dir.join("b.txt"));
+    });
+    assert_eq!(found, [self::found("a.txt", 1, "needle inside")]);
+
+    // The directory being read is moved away, and a link to one outside
+    // takes its place: the rest of it is still read where it is.
+    let (_d, dir) = self::dir();
+    fs::create_dir(dir.join("a")).unwrap();
+    for name in ["1.txt", "2.txt"] {
+        fs::write(dir.join("a").join(name), "needle inside\n").unwrap();
+    }
+    let found = search_while(&gw, &dir, || {
+        fs::rename(dir.join("a"), dir.join("moved")).unwrap();
+        link(&outside, &dir.join("a"));
+    });
+    assert_eq!(
+        found,
+        [
+            self::found("a/1.txt", 1, "needle inside"),
+            self::found("a/2.txt", 1, "needle inside")
+        ]
+    );
+}
+
+#[test]
+fn a_search_does_not_wait_for_a_fifo_put_there_while_it_runs() {
+    let (_d, dir) = dir();
+    for name in ["a.txt", "b.txt"] {
+        fs::write(dir.join(name), "needle inside\n").unwrap();
+    }
+    let fifo = dir.join("b.txt");
+    let (tx, rx) = mpsc::channel();
+    let searching = {
+        let (dir, fifo) = (dir.clone(), fifo.clone());
+        thread::spawn(move || {
+            let found = search_while(&gateway(), &dir, || {
+                fs::remove_file(&fifo).unwrap();
+                let made = process::Command::new("mkfifo").arg(&fifo).status();
+                assert!(made.unwrap().success());
+            });
+            tx.send(found).unwrap();
+        })
+    };
+    let found = rx.recv_timeout(Duration::from_secs(10));
+    if found.is_err() {
+        // Opening it to write lets the search go on, so the test can end.
+        fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    }
+    searching.join().unwrap();
+    assert_eq!(
+        found.expect("the search waited for a writer"),
+        [self::found("a.txt", 1, "needle inside")]
+    );
+}
+
+#[test]
+fn a_search_goes_a_hundred_directories_deep_and_no_deeper() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let deep = |levels: usize| dir.join(vec!["d"; levels].join("/"));
+    fs::create_dir_all(deep(101)).unwrap();
+    for levels in [100, 101] {
+        fs::write(deep(levels).join("f"), "needle\n").unwrap();
+    }
+    let (turn, g) = grant(claims(&[&dir_key(&dir)], &[]));
+    let m = gw.search_text(&turn, &g, s(&dir), "needle", 9).unwrap();
+    let at_100 = format!("{}/f", vec!["d"; 100].join("/"));
+    assert_eq!(m.matches, [found(&at_100, 1, "needle")]);
+}
+
+#[test]
+fn a_path_no_claim_covers_is_refused_the_same_whether_it_is_there_or_not() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let (_o, other) = self::dir();
+    fs::write(other.join("file"), "x").unwrap();
+    std::os::unix::fs::symlink(&other, other.join("link")).unwrap();
+    for claim in [claims(&[], &[]), claims(&[&dir_key(&dir)], &[])] {
+        let (turn, g) = grant(claim.clone());
+        for path in [
+            other.clone(),
+            other.join("file"),
+            other.join("link"),
+            other.join("none"),
+            PathBuf::from("/no/such/dir"),
+        ] {
+            // The answer names the key and says nothing of what is there.
+            let no = Err(GatewayError::NotGranted(dir_key(&path)));
+            let listed = gw.list_dir(&turn, &g, s(&path), 9);
+            assert_eq!(listed, no.clone().map(|()| Listing::default()));
+            let searched = gw.search_text(&turn, &g, s(&path), "x", 9);
+            assert_eq!(searched.map(|m| m.matches), no.map(|()| vec![]));
+        }
+    }
+}
+
+#[test]
+fn a_search_ends_inside_a_file_when_its_call_stops() {
+    let gw = gateway();
+    let (_d, small) = dir();
+    let (_b, big) = self::dir();
+    fs::write(small.join("f"), "x\n").unwrap();
+    fs::write(big.join("f"), "x\n".repeat(2 << 20)).unwrap();
+    let search = |dir: &Path, checks| {
+        let (_turn, g) = grant(claims(&[&dir_key(dir)], &[]));
+        let live = LiveFor {
+            checks,
+            made: AtomicUsize::new(0),
+        };
+        let found = gw.search_text(&live, &g, s(dir), "needle", 9);
+        (found, live.made.load(Ordering::SeqCst))
+    };
+    // A search of one small file checks the grant this many times.
+    let (found, checks) = search(&small, 99);
+    assert!(found.is_ok());
+    // One of a file of 4 MB checks it again while it reads the file.
+    let (found, made) = search(&big, checks);
+    assert!(not_granted(found), "after {made} checks");
+}
+
+#[test]
+fn a_search_text_has_a_longest_length() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let longest = "x".repeat(1 << 10);
+    fs::write(dir.join("f"), format!("a {longest} b\n")).unwrap();
+    let (turn, g) = grant(claims(&[&dir_key(&dir)], &[]));
+    let m = gw.search_text(&turn, &g, s(&dir), &longest, 9).unwrap();
+    assert_eq!(m.matches.len(), 1);
+    let longer = gw.search_text(&turn, &g, s(&dir), &format!("{longest}x"), 9);
+    assert!(matches!(longer, Err(GatewayError::Failed(_))), "{longer:?}");
+}
+
+#[test]
+fn a_line_longer_than_a_piece_is_searched_whole_and_shown_from_its_start() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let piece = 1 << 20;
+    let run = |c: char, n: usize| c.to_string().repeat(n);
+    let lines = [
+        // The text is in the third piece of the line.
+        format!("{}needle", run('a', 2 * piece + 10)),
+        // It lies across two pieces.
+        format!("{}needle", run('b', piece - 3)),
+        // A character lies across two pieces, before the text.
+        format!("{}\u{e9}needle", run('c', piece - 1)),
+        // After long lines, the line numbers are still right.
+        "a short needle".to_string(),
+        // Twice in one line, in two pieces: found once.
+        format!("needle{}needle", run('d', piece)),
+        "another short needle".to_string(),
+        // What is shown ends before a character that doesn't fit whole.
+        format!(
+            "{}\u{10348}{}needle",
+            run('e', LINE_LIMIT - 3),
+            run('f', piece)
+        ),
+    ];
+    fs::write(dir.join("f"), lines.join("\n")).unwrap();
+    let (turn, g) = grant(claims(&[&dir_key(&dir)], &[]));
+    let m = gw.search_text(&turn, &g, s(&dir), "needle", 9).unwrap();
+    let shown: Vec<(u64, &str)> = m.matches.iter().map(|m| (m.line, &m.text[..])).collect();
+    assert_eq!(
+        shown,
+        [
+            (1, &run('a', LINE_LIMIT)[..]),
+            (2, &run('b', LINE_LIMIT)[..]),
+            (3, &run('c', LINE_LIMIT)[..]),
+            (4, "a short needle"),
+            (5, &format!("needle{}", run('d', LINE_LIMIT - 6))[..]),
+            (6, "another short needle"),
+            (7, &run('e', LINE_LIMIT - 3)[..]),
+        ]
+    );
+}
+
+#[test]
+fn a_limit_too_high_counts_as_the_most_the_gateway_returns() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    for i in 0..10_001 {
+        fs::write(dir.join(format!("f{i:05}")), "").unwrap();
+    }
+    fs::write(dir.join("many"), "needle\n".repeat(1_001)).unwrap();
+    let (turn, g) = grant(claims(&[&dir_key(&dir)], &[]));
+    let listed = gw.list_dir(&turn, &g, s(&dir), u32::MAX).unwrap();
+    assert_eq!((listed.entries.len(), listed.more), (10_000, 2));
+    let m = gw.search_text(&turn, &g, s(&dir), "needle", u32::MAX);
+    let m = m.unwrap();
+    assert_eq!((m.matches.len(), m.cut), (1_000, true));
 }
 
 #[test]

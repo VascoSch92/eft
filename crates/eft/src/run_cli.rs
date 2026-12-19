@@ -1168,10 +1168,23 @@ fn end_part(screen: &mut Screen, s: &mut Stream) {
 fn summary(tool: &str, args: &str) -> String {
     let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
     let s = |key: &str| v[key].as_str().map(clean);
-    match (tool, v["op"].as_str(), s("path"), s("command"), s("cwd")) {
+    // A path or a search text stays on this line, whatever is in it.
+    let line = |key: &str| s(key).map(|text| text.replace('\n', "\\n"));
+    match (
+        tool,
+        v["op"].as_str(),
+        line("path"),
+        s("command"),
+        line("cwd"),
+    ) {
         ("fs", Some("read_file"), Some(path), ..) => format!("fs read {path}"),
         ("fs", Some("edit_file"), Some(path), ..) => format!("fs edit {path}"),
         ("fs", Some("write_file"), Some(path), ..) => format!("fs write {path}"),
+        ("fs", Some("list_dir"), Some(path), ..) => format!("fs list {path}"),
+        ("fs", Some("search_text"), Some(path), ..) => {
+            let text = line("text").unwrap_or_default();
+            format!("fs search {path} for {}", cut(&text, SUMMARY_CHARS))
+        }
         ("shell", _, _, Some(command), Some(cwd)) => {
             let first = command.lines().next().unwrap_or("");
             let more = if first.len() < command.len() {
@@ -1189,13 +1202,17 @@ fn summary(tool: &str, args: &str) -> String {
 fn describe(call: &Call) -> String {
     let v: Value = serde_json::from_str(&call.args).unwrap_or(Value::Null);
     let s = |key: &str| v[key].as_str().map(clean);
+    // A path, a search text or a key stays on its line, whatever is in
+    // it: a line end in one can't add a line that looks like the ask's.
+    let one_line = |text: String| text.replace('\n', "\\n");
+    let line = |key: &str| s(key).map(one_line);
     let tool = clean(&call.tool);
     let mut text = match (
         call.tool.as_str(),
         v["op"].as_str(),
-        s("path"),
+        line("path"),
         s("command"),
-        s("cwd"),
+        line("cwd"),
     ) {
         ("shell", _, _, Some(command), Some(cwd)) => {
             format!(
@@ -1227,6 +1244,14 @@ fn describe(call: &Call) -> String {
             )
         }
         ("fs", Some("read_file"), Some(path), ..) => format!("ask: {tool} would read {path}\n"),
+        ("fs", Some("list_dir"), Some(path), ..) => format!("ask: {tool} would list {path}\n"),
+        ("fs", Some("search_text"), Some(path), ..) => {
+            let text = line("text").unwrap_or_default();
+            format!(
+                "ask: {tool} would search {path} for this text:\n{}",
+                indent(&shorten(&text))
+            )
+        }
         _ => {
             let args = match v {
                 Value::Null => call.args.clone(),
@@ -1239,7 +1264,7 @@ fn describe(call: &Call) -> String {
         }
     };
     text.push_str(&match &call.claims {
-        Some(c) => format!("  claims: {}\n", claims(c)),
+        Some(c) => format!("  claims: {}\n", one_line(claims(c))),
         None => "  claims: none declared, so it may touch anything\n".into(),
     });
     text

@@ -1,21 +1,26 @@
 //! Default policy: allows a call that touches nothing, or that only reads
-//! files inside the workspace, and asks about everything else: a write, a
-//! command, the network, a secret, a read anywhere else.
+//! files and directories inside the workspace, and asks about everything
+//! else: a write, a command, the network, a secret, a read anywhere else.
 //!
 //! The workspace's root is in the log, in the `conversation.started` event.
 //! A log that doesn't start with one has no known root, so every read asks
 //! (P1). The gateway keeps a read to the files it claims, whatever the
 //! sandbox, and follows no symlink, so an allowed read can't leave the
 //! workspace. What a read returns goes to the model's provider, so a file
-//! that often holds secrets, such as `.env`, asks too.
+//! that often holds secrets, such as `.env`, asks too. A read of a
+//! directory needs no ask for the secrets below it: on a claim to a
+//! directory the gateway reads no such name.
 
 // The generated glue for `vote-on` passes a flattened proposal.
 #![allow(clippy::too_many_arguments)]
 
 wit_bindgen::generate!({ path: "../../wit", world: "harness:api/policy" });
 
+mod secret_names;
+
 use harness::api::log_read;
 use harness::api::types::{Decision, Risk};
+use secret_names::may_hold_secret;
 
 struct PolicyBase;
 
@@ -43,43 +48,27 @@ fn workspace() -> Option<String> {
     Some(body["workspace"].as_str()?.into())
 }
 
-/// Whether `key` is one file below `root` that is not likely to hold a
-/// secret. A root of `/` has no file below it here, so the whole disk asks.
+/// Whether `key` is one file below `root`, or `root` or one directory
+/// below it, and no name below `root` is likely to hold a secret. A root
+/// of `/` has nothing below it here, so the whole disk asks.
 fn may_read(key: &str, root: &str) -> bool {
-    let path = key
-        .strip_prefix("file:")
-        .and_then(|p| p.strip_prefix(root))
-        .and_then(|p| p.strip_prefix('/'));
-    path.is_some_and(|p| {
-        p.split('/')
-            .all(|name| !matches!(name, "" | "." | "..") && !may_hold_secret(name))
-    })
-}
-
-/// Whether a file or directory with this name often holds secrets.
-fn may_hold_secret(name: &str) -> bool {
-    const NAMES: [&str; 7] = [
-        ".aws",
-        ".git",
-        ".git-credentials",
-        ".gnupg",
-        ".netrc",
-        ".npmrc",
-        ".ssh",
-    ];
-    const STARTS: [&str; 6] = [
-        ".env",
-        "credentials",
-        "id_ecdsa",
-        "id_ed25519",
-        "id_rsa",
-        "secrets",
-    ];
-    const ENDS: [&str; 4] = [".key", ".p12", ".pem", ".pfx"];
-    let name = name.to_lowercase();
-    NAMES.contains(&name.as_str())
-        || STARTS.iter().any(|s| name.starts_with(s))
-        || ENDS.iter().any(|e| name.ends_with(e))
+    let below = |p: &str| {
+        let names = p.strip_prefix(root).and_then(|p| p.strip_prefix('/'));
+        names.is_some_and(|names| {
+            names
+                .split('/')
+                .all(|name| !matches!(name, "" | "." | "..") && !may_hold_secret(name))
+        })
+    };
+    if let Some(p) = key.strip_prefix("file:") {
+        below(p)
+    } else if let Some(p) = key.strip_prefix("dir:") {
+        // `dir:/w` and `dir:/w/` are one key.
+        let p = p.strip_suffix('/').unwrap_or(p);
+        p == root || below(p)
+    } else {
+        false
+    }
 }
 
 export!(PolicyBase);
@@ -101,7 +90,6 @@ mod tests {
             "file:/w/../etc/passwd",
             "file:/w/./a",
             "file:/w//a",
-            "dir:/w/",
             "workspace:*",
             "host:example.com",
             "secret:api",
@@ -110,6 +98,28 @@ mod tests {
             assert!(!may_read(key, "/w"), "{key}");
         }
         assert!(!may_read("file:/etc/passwd", "/"));
+    }
+
+    #[test]
+    fn only_plain_directories_at_or_below_the_root_may_be_read() {
+        for key in ["dir:/w/", "dir:/w", "dir:/w/src/", "dir:/w/src/deep"] {
+            assert!(may_read(key, "/w"), "{key}");
+        }
+        for key in [
+            "dir:/",
+            "dir:",
+            "dir:/w2/",
+            "dir:/etc/",
+            "dir:/w/../etc/",
+            "dir:/w/./src/",
+            "dir:/w//",
+            "dir:/w//src/",
+            "dir:w/",
+        ] {
+            assert!(!may_read(key, "/w"), "{key}");
+        }
+        assert!(!may_read("dir:/", "/"));
+        assert!(!may_read("dir:/etc/", "/"));
     }
 
     #[test]
@@ -129,6 +139,10 @@ mod tests {
             "id_ed25519",
         ] {
             assert!(!may_read(&format!("file:/w/{path}"), "/w"), "{path}");
+        }
+        // Nor a directory that does, or one below it.
+        for path in [".git", ".ssh/", "app/secrets/", ".aws/sso/cache/"] {
+            assert!(!may_read(&format!("dir:/w/{path}"), "/w"), "{path}");
         }
     }
 }

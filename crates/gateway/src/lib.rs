@@ -9,9 +9,27 @@
 //! |---|---|---|
 //! | `read_file(path)` | `file:<path>` | read |
 //! | `write_file(path)` | `file:<path>` | write |
+//! | `list_dir(path)`, `search_text(path)` | `dir:<path>/` | read |
 //! | `exec` | `workspace:*` | write |
 //! | `exec` with a secret | `secret:<name>`, for each one | read |
 //! | `fetch`, `model` | `host:<the URL's host>` | read |
+//!
+//! The file effects take no path through a symlink: the path must be
+//! canonical. A listing and a search also open their directory, and from
+//! its descriptor everything below it, without following a link, even one
+//! put there while they run. A gap stays between the check of a path and
+//! its open: a directory on the path that is replaced by a link in between
+//! is followed, and so is a link put in place of a file before `read_file`
+//! opens it. For a listing or a search, only a directory above theirs is
+//! on that path. A command is not bound by any of this: what it reaches is
+//! up to the sandbox backend.
+//!
+//! A claim to a directory reads what is below it, but no name
+//! that often holds secrets, such as `.env`: a listing and a search leave
+//! it out, and `read_file` refuses it. Only a claim that names it reads it:
+//! the file itself, or a directory at or below it. What these effects
+//! return goes to the model's provider, so a policy can allow a directory
+//! read without asking and still ask about each such file.
 //!
 //! Secrets are passed by name and resolved inside the effect, and a command
 //! gets only the secrets its call claims. Their values are also masked in
@@ -21,6 +39,15 @@
 //! response, is cut at [`OUTPUT_LIMIT`] bytes. A [`Tap`] sees what a
 //! command prints while it runs, unless the command gets a secret, and
 //! what a model writes while it writes it, with the provider's key masked.
+
+// One list for the gateway and the policy, which is another workspace.
+#[path = "../../../plugins/policy-base/src/secret_names.rs"]
+mod secret_names;
+
+#[cfg(unix)]
+mod ignore;
+#[cfg(unix)]
+mod walk;
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -39,6 +66,8 @@ use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 use sha2::{Digest, Sha256};
 use types::{CallId, Claims};
+
+use crate::secret_names::may_hold_secret;
 
 /// Why the gateway refused or failed an effect, as `gateway-error` in the WIT.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +167,56 @@ pub struct ExecReport {
     pub stderr: Vec<u8>,
 }
 
+/// What an entry of a directory is. A symlink is named, never followed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: String,
+    pub kind: EntryKind,
+}
+
+/// What a listing found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    /// The first entries by name, at most the limit asked for.
+    pub entries: Vec<DirEntry>,
+    /// How many entries come after them.
+    pub more: u32,
+    /// How many entries are left out because their names often hold secrets.
+    pub hidden: u32,
+}
+
+/// A line that contains the text searched for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Match {
+    /// The file, relative to the directory searched.
+    pub path: String,
+    /// The line's number, from 1.
+    pub line: u64,
+    /// The line without its end, as lossy UTF-8, cut at [`LINE_LIMIT`].
+    pub text: String,
+}
+
+/// What a search found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Matches {
+    /// File by file, each directory's entries taken by name: at most the
+    /// limit asked for.
+    pub matches: Vec<Match>,
+    /// The search stopped at the limit: there are more matches.
+    pub cut: bool,
+    /// How many files and directories were not searched because their
+    /// names often hold secrets.
+    pub hidden: u32,
+}
+
 /// Asked while a command runs: why to kill it now, if it should be.
 pub type Stop<'a> = &'a dyn Fn() -> Option<String>;
 
@@ -212,6 +291,21 @@ pub const CUT: &str = "\n[eft cut the output here]\n";
 /// [`OUTPUT_LIMIT`], set to the limit. Nothing is added to the body, which
 /// may be JSON or binary.
 pub const CUT_HEADER: &str = "eft-cut";
+
+/// How many bytes of a matched line a search returns: its first ones.
+pub const LINE_LIMIT: usize = 4 << 10;
+
+/// How many entries a listing returns at most, and how many matches a
+/// search does. A higher limit counts as this one, so a plugin can't make
+/// the host hold more.
+pub const ENTRY_LIMIT: u32 = 10_000;
+pub const MATCH_LIMIT: u32 = 1_000;
+
+/// How many bytes the text of a search has at most. A search checks its
+/// grant once for each megabyte it reads, and matching a megabyte takes
+/// time in proportion to the text's length: with this limit a stop is
+/// seen within a fraction of a second.
+pub const TEXT_LIMIT: usize = 1 << 10;
 
 /// The `none` backend, for development: it confines nothing. So the
 /// gateway lets a command run only on a grant that writes `workspace:*`,
@@ -442,10 +536,59 @@ impl Gateway {
     /// The file at `path` and its version.
     pub fn read_file(&self, live: &dyn Live, g: &Grant, path: &str) -> Result<(Vec<u8>, u64)> {
         alive(live, g)?;
-        covers(g, &file_key(path)?, false)?;
+        reads(g, &file_key(path)?, path)?;
         let data = fs::read(path).map_err(failed)?;
         let v = version(&data);
         Ok((data, v))
+    }
+
+    /// The entries of the directory at `path`, not of those below it: the
+    /// first `limit` by name, and at most [`ENTRY_LIMIT`]. A name that
+    /// often holds secrets is left out, and a symlink is named, not
+    /// followed.
+    pub fn list_dir(&self, live: &dyn Live, g: &Grant, path: &str, limit: u32) -> Result<Listing> {
+        alive(live, g)?;
+        reads_dir(g, path)?;
+        #[cfg(unix)]
+        return walk::list(path, limit.min(ENTRY_LIMIT) as usize);
+        #[cfg(not(unix))]
+        Err(failed("a listing needs a Unix system"))
+    }
+
+    /// The lines that contain `text`, exactly as written, in the files
+    /// below the directory at `path`: the first `limit`, and at most
+    /// [`MATCH_LIMIT`]. `text` is not empty, has no line end and is at most
+    /// [`TEXT_LIMIT`] bytes long. The search follows no symlink, and skips
+    /// binary files, names that often hold secrets, what a `.gitignore` at
+    /// or below `path` names, and what lies more than 100 directories
+    /// deep. A `.gitignore` above `path` is not read: the claim doesn't
+    /// cover it. The search ends once the grant is no longer live, as when
+    /// its call is stopped (V5).
+    pub fn search_text(
+        &self,
+        live: &dyn Live,
+        g: &Grant,
+        path: &str,
+        text: &str,
+        limit: u32,
+    ) -> Result<Matches> {
+        alive(live, g)?;
+        reads_dir(g, path)?;
+        if text.is_empty() || text.contains('\n') || text.len() > TEXT_LIMIT {
+            return Err(failed(format!(
+                "the text to search for is empty, has a line end or is longer than {TEXT_LIMIT} bytes"
+            )));
+        }
+        #[cfg(unix)]
+        return walk::search(
+            live,
+            g,
+            path,
+            text.as_bytes(),
+            limit.min(MATCH_LIMIT) as usize,
+        );
+        #[cfg(not(unix))]
+        Err(failed("a search needs a Unix system"))
     }
 
     /// Writes `data` to `path` if the file is still at version `read`, or
@@ -767,6 +910,57 @@ fn covers(g: &Grant, key: &str, write: bool) -> Result<()> {
     } else {
         Err(GatewayError::NotGranted(key.into()))
     }
+}
+
+/// Whether the grant reads `key`, the key of the file or directory at
+/// `path`. A claim to a directory does not read a name below it that often
+/// holds secrets: only a claim that names it does, the file itself or a
+/// directory at or below it. `workspace:*` reads everything, as before.
+fn reads(g: &Grant, key: &str, path: &str) -> Result<()> {
+    covers(g, key, false)?;
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let claims = g.claims();
+    let named = claims.reads.iter().chain(&claims.writes).any(|claim| {
+        if let Some(dir) = claim.strip_prefix("dir:") {
+            // The names of `path` below the directory, if it is there.
+            let dir = dir.strip_suffix('/').unwrap_or(dir);
+            let below = match path.strip_prefix(dir) {
+                Some("") => Some(""),
+                Some(rest) => rest.strip_prefix('/'),
+                None => None,
+            };
+            below.is_some_and(|names| !names.split('/').any(may_hold_secret))
+        } else {
+            claim == "workspace:*" || claim.strip_prefix("file:") == Some(path)
+        }
+    });
+    if named {
+        Ok(())
+    } else {
+        Err(GatewayError::NotGranted(format!(
+            "{key}: a claim to a directory does not read a name that often holds secrets"
+        )))
+    }
+}
+
+/// Checks that the grant reads `dir:<path>/`, and then that `path` is
+/// absolute and canonical: no symlink, `.` or `..` in it, so the key names
+/// the directory that is read. The claim comes first, on the path as it is
+/// given: a path that no claim covers is refused the same way whether
+/// something is there or not.
+fn reads_dir(g: &Grant, path: &str) -> Result<()> {
+    let key = match path.ends_with('/') {
+        true => format!("dir:{path}"),
+        false => format!("dir:{path}/"),
+    };
+    reads(g, &key, path)?;
+    let p = Path::new(path);
+    if !p.is_absolute() || fs::canonicalize(p).map_err(failed)? != p {
+        return Err(GatewayError::NotGranted(format!(
+            "dir:{path} is not an absolute, canonical path"
+        )));
+    }
+    Ok(())
 }
 
 /// `file:<path>`, if `path` is absolute and canonical: no symlink, `.` or
