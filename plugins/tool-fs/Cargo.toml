@@ -1,6 +1,6 @@
 [package]
 name = "tool-fs"
-description = "File tool: reads, edits and writes one text file, claiming exactly its file: key."
+description = "File tool: reads, edits and writes one text file, lists a directory and searches below one, claiming exactly its file: or dir: key."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

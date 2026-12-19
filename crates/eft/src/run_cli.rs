@@ -1112,6 +1112,12 @@ fn summary(tool: &str, args: &str) -> String {
         ("fs", Some("read_file"), Some(path), ..) => format!("fs read {path}"),
         ("fs", Some("edit_file"), Some(path), ..) => format!("fs edit {path}"),
         ("fs", Some("write_file"), Some(path), ..) => format!("fs write {path}"),
+        ("fs", Some("list_dir"), Some(path), ..) => format!("fs list {path}"),
+        ("fs", Some("search_text"), Some(path), ..) => {
+            let text = s("text").unwrap_or_default();
+            let first = text.lines().next().unwrap_or("");
+            format!("fs search {path} for {}", cut(first, SUMMARY_CHARS))
+        }
         ("shell", _, _, Some(command), Some(cwd)) => {
             let first = command.lines().next().unwrap_or("");
             let more = if first.len() < command.len() {
@@ -1167,6 +1173,14 @@ fn describe(call: &Call) -> String {
             )
         }
         ("fs", Some("read_file"), Some(path), ..) => format!("ask: {tool} would read {path}\n"),
+        ("fs", Some("list_dir"), Some(path), ..) => format!("ask: {tool} would list {path}\n"),
+        ("fs", Some("search_text"), Some(path), ..) => {
+            let text = s("text").unwrap_or_default();
+            format!(
+                "ask: {tool} would search {path} for this text:\n{}",
+                indent(&shorten(&text))
+            )
+        }
         _ => {
             let args = match v {
                 Value::Null => call.args.clone(),

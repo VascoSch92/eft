@@ -68,6 +68,12 @@ interface wire-types {
 
 /// The only way to touch the world (I3). Every call re-checks the grant
 /// against the call's claims: this is where wrong declarations get caught (ENFORCE).
+///
+/// No function follows a symlink. A claim to read a directory reads what is
+/// below it, but not a name that often holds secrets, such as `.env`:
+/// `list-dir` and `search-text` leave it out and `read-file` refuses it. Only
+/// a claim that names it reads it: the file itself, or a directory at or
+/// below it.
 interface gateway {
   use types.{grant};
   use wire-types.{http-request, http-response};
@@ -88,8 +94,54 @@ interface gateway {
     stderr: list<u8>,
   }
 
+  enum entry-kind { file, dir, symlink, other }
+
+  /// One entry of a directory. A symlink is named, never followed.
+  record dir-entry {
+    name: string,
+    kind: entry-kind,
+  }
+
+  record dir-listing {
+    /// The first entries by name, at most the `limit` asked for.
+    entries: list<dir-entry>,
+    /// How many entries come after them.
+    more: u32,
+    /// How many entries are left out because their names often hold secrets.
+    hidden: u32,
+  }
+
+  /// A line that contains the text searched for.
+  record text-match {
+    /// The file, relative to the directory searched.
+    path: string,
+    /// The line's number, from 1.
+    line: u64,
+    /// The line without its end, as lossy UTF-8. One over 4 KB is cut there.
+    text: string,
+  }
+
+  record text-matches {
+    /// File by file, each directory's entries taken by name: at most the
+    /// `limit` asked for.
+    matches: list<text-match>,
+    /// The search stopped at the limit: there are more matches.
+    cut: bool,
+    /// How many files and directories were not searched because their
+    /// names often hold secrets.
+    hidden: u32,
+  }
+
   read-file: func(g: borrow<grant>, path: string) -> result<tuple<list<u8>, u64>, gateway-error>;
   write-file: func(g: borrow<grant>, path: string, data: list<u8>, read-version: option<u64>) -> result<u64, gateway-error>;
+  /// The entries of the directory `path`, not of those below it. Needs a
+  /// claim to read `dir:<path>/`.
+  list-dir: func(g: borrow<grant>, path: string, limit: u32) -> result<dir-listing, gateway-error>;
+  /// The lines that contain `text`, exactly as written, in the files below
+  /// the directory `path`. Needs a claim to read `dir:<path>/`. Binary files
+  /// are skipped, and so is what a `.gitignore` at or below `path` names.
+  /// `text` is not empty and has no line end.
+  search-text: func(g: borrow<grant>, path: string, text: string, limit: u32) -> result<text-matches, gateway-error>;
   /// `secrets` maps environment variable names to secret names; the gateway
   /// resolves them inside the sandbox, so a value never reaches the plugin or the log.
   exec: func(g: borrow<grant>, argv: list<string>, cwd: string, stdin: list<u8>, secrets: list<tuple<string, string>>) -> result<exec-report, gateway-error>;

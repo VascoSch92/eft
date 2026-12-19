@@ -179,6 +179,17 @@ fn edit(path: &Path, old: &str, new: &str) -> (&'static str, Value) {
     )
 }
 
+fn list(path: &Path) -> (&'static str, Value) {
+    ("fs", json!({"op": "list_dir", "path": path}))
+}
+
+fn search(path: &Path, text: &str) -> (&'static str, Value) {
+    (
+        "fs",
+        json!({"op": "search_text", "path": path, "text": text}),
+    )
+}
+
 fn shell(work: &Path, command: &str) -> (&'static str, Value) {
     ("shell", json!({"command": command, "cwd": work}))
 }
@@ -779,6 +790,63 @@ fn a_file_is_read_then_written_after_you_allow_it() {
     let bodies = server.join().unwrap();
     // The model saw what the read returned.
     assert!(bodies[1].contains("hello"), "{}", bodies[1]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_listing_and_a_search_ask_only_outside_the_workspace() {
+    let h = home();
+    let outside = h.work.parent().unwrap().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(h.work.join("a.txt"), "the needle\n").unwrap();
+    fs::write(h.work.join(".env"), "KEY=needle\n").unwrap();
+    fs::write(outside.join("far.txt"), "a far needle\n").unwrap();
+    let (port, _, server) = serve(vec![
+        now(reply("", &[list(&h.work), search(&h.work, "needle")])),
+        now(reply("", &[list(&outside)])),
+        now(reply("", &[search(&outside, "needle")])),
+        now(reply("Done.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::start(&h, &["--plain"]);
+    s.expect("> ");
+    s.send("Look around.\n");
+    // Inside the workspace neither asks: the model's next reply comes.
+    s.expect(&format!("- fs list {}\n", h.work.display()));
+    s.expect(&format!("- fs search {} for needle\n", h.work.display()));
+    s.expect(&format!("- fs list {}\n", outside.display()));
+    s.expect(&format!("ask: fs would list {}\n", outside.display()));
+    s.expect(&format!(
+        "  claims: reads dir:{}/; read-only\n",
+        outside.display()
+    ));
+    s.expect(CHOOSE);
+    s.send("allow\n");
+    s.expect(&format!("- fs search {} for needle\n", outside.display()));
+    s.expect(&format!(
+        "ask: fs would search {} for this text:\n    needle\n",
+        outside.display()
+    ));
+    s.expect(CHOOSE);
+    s.send("deny\n");
+    s.expect("Done.\n");
+    s.expect("> ");
+    s.send("\x04");
+    let (code, screen) = s.end();
+    assert_eq!(code, 0, "{screen}");
+    assert_eq!(screen.matches("ask: ").count(), 2, "{screen}");
+    let bodies = server.join().unwrap();
+    // The model saw the listing and the line found, and after your yes
+    // the listing outside. It never saw what `.env` holds, or the search
+    // you refused.
+    for seen in ["a.txt\\n", "1: the needle\\n", "Not shown: 1 entry"] {
+        assert!(bodies[1].contains(seen), "{seen} in {}", bodies[1]);
+    }
+    assert!(bodies[2].contains("far.txt\\n"), "{}", bodies[2]);
+    for body in &bodies {
+        assert!(!body.contains("KEY=") && !body.contains("a far needle"));
+    }
 }
 
 #[test]
