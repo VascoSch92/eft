@@ -198,6 +198,27 @@ impl JsonlStore {
         })
     }
 
+    /// The conversations the store has a directory for, sorted by id.
+    pub fn conversations(&self) -> Result<Vec<ConversationId>> {
+        let entries = match fs::read_dir(self.root.join("conversations")) {
+            Ok(entries) => entries,
+            // No conversation was started here yet.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let id = ConversationId(entry.file_name().to_string_lossy().into_owned());
+            // A file, or a name that is no id, is no conversation.
+            if entry.file_type()?.is_dir() && self.conversation_dir(&id).is_ok() {
+                ids.push(id);
+            }
+        }
+        ids.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(ids)
+    }
+
     /// Whether the store has a directory for this conversation, even an empty one.
     pub fn exists(&self, conversation: &ConversationId) -> Result<bool> {
         Ok(self.conversation_dir(conversation)?.is_dir())
