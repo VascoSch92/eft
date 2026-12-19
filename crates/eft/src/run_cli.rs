@@ -77,7 +77,7 @@ const SHOWN_CHARS: usize = 4000;
 /// What a line about a call shows of a command or arguments, at most.
 const SUMMARY_CHARS: usize = 100;
 
-const PROMPT: &str = "> ";
+const PROMPT: &str = "❯ ";
 const CHOOSE: &str = "allow, deny or edit? ";
 const EDIT: &str = "new arguments, as JSON on one line (empty to go back): ";
 /// What the box says when it drops a paste at an ask.

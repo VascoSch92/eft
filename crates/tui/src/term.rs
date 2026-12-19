@@ -132,7 +132,7 @@ impl Tui {
             colors,
             input: Input::default(),
             keys: Decoder::default(),
-            prompt: "> ".into(),
+            prompt: "❯ ".into(),
             prompt_style: Style::Plain,
             status: String::new(),
             tail: Line::default(),
@@ -189,7 +189,7 @@ impl Tui {
             .collect()
     }
 
-    /// What the box starts with, `> ` at first.
+    /// What the box starts with, `❯ ` at first.
     pub fn set_prompt(&mut self, prompt: &str, style: Style) {
         self.prompt = prompt.into();
         self.prompt_style = style;
