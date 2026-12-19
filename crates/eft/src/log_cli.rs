@@ -384,13 +384,15 @@ fn encode(e: serde_json::Error) -> Failure {
     Failure::Message(e.to_string())
 }
 
-/// `s` with its control characters escaped, so a log can't move the
-/// cursor or change the terminal's colours. The body is JSON, already
-/// escaped.
+/// `s` with its control characters escaped, and those that change the
+/// direction of text, so a log can't move the cursor, change the
+/// terminal's colours or show a line in another order. The body is JSON,
+/// already escaped.
 pub(crate) fn clean(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if c.is_control() {
+        let turns = matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        if c.is_control() || turns {
             out.extend(c.escape_default());
         } else {
             out.push(c);

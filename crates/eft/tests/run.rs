@@ -348,6 +348,11 @@ fn piped(mut cmd: Command, input: &str) -> Output {
         .unwrap()
         .write_all(input.as_bytes())
         .unwrap();
+    ended(child)
+}
+
+/// What `child` put out, once it has ended. Kills it if it does not end.
+fn ended(child: Child) -> Output {
     let pid = child.id() as libc::pid_t;
     let (done, output) = mpsc::channel();
     thread::spawn(move || done.send(child.wait_with_output().unwrap()));
@@ -1079,6 +1084,199 @@ fn ctrl_c_stops_the_turn_of_a_prompt_and_the_exit_code_says_so() {
     assert_eq!(code, 3, "{screen}");
     assert!(!h.work.join("never.txt").exists());
     assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_prompt_whose_turn_cannot_run_ends_with_the_error() {
+    use event_log::{BlobStore, JsonlStore, LocalBlobStore, LogStore};
+
+    let h = home();
+    let (port, _, _server) = serve(vec![now(reply("Never asked.", &[]))]);
+    source(&h, port, 60_000);
+    // The prompt's text was redacted in another conversation, so it can't
+    // be stored: the turn ends before it logs anything.
+    let root = h.home.join(".eft/store");
+    let (store, blobs) = (JsonlStore::new(&root), LocalBlobStore::new(&root));
+    let other = types::ConversationId("conv_other".into());
+    let fence = store.acquire(&other).unwrap();
+    let prompt = blobs.put(b"Hello.").unwrap();
+    let ts = "2026-12-03T10:15:02.123Z".parse().unwrap();
+    blobs
+        .redact(&store, &other, fence, ts, &prompt.blob, "a secret")
+        .unwrap();
+    drop(store);
+
+    let out = piped(eft(&h, &["-p", "Hello."]), "");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("eft: "), "{stderr}");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_closed_stdout_does_not_end_a_prompt_before_its_turn_ends() {
+    use std::io::{BufRead, BufReader};
+
+    let h = home();
+    // A reply that makes the turn fail.
+    let (late, release) = held("{}".into());
+    let (port, arrivals, server) = serve(vec![late]);
+    source(&h, port, 60_000);
+
+    let mut child = eft(&h, &["-p", "Hello.", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // As `| head -1` does: it reads one line and closes stdout.
+    let mut first = String::new();
+    let mut lines = BufReader::new(child.stdout.take().unwrap());
+    lines.read_line(&mut first).unwrap();
+    drop(lines);
+    arrivals.recv_timeout(WAIT).unwrap();
+    drop(release);
+    let out = ended(child);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    // The exit code it would have had, and a log that is closed, which
+    // `Home` checks.
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(first.contains(r#""kind":"input.user""#), "{first}");
+    assert!(stderr.contains("the turn failed: "), "{stderr}");
+    assert!(
+        stderr.contains("to go on: eft run --resume conv_"),
+        "{stderr}"
+    );
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_prompt_after_a_crash_puts_only_its_own_turn_on_stdout() {
+    for json in [false, true] {
+        let h = home();
+        let (lost, release) = held(reply("Lost.", &[]));
+        let (port, arrivals, server) =
+            serve(vec![lost, now(reply("Old.", &[])), now(reply("New.", &[]))]);
+        source(&h, port, 60_000);
+
+        // eft is killed while the model writes its first reply.
+        let mut first = eft(&h, &["-p", "First."])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        arrivals.recv_timeout(WAIT).unwrap();
+        first.kill().unwrap();
+        let said = String::from_utf8(first.wait_with_output().unwrap().stderr).unwrap();
+        drop(release);
+        let id = said
+            .split_whitespace()
+            .find(|w| w.starts_with("conv_"))
+            .expect(&said);
+
+        // The turn that was left open runs first, and stdout has none of it.
+        let mut args = vec!["--resume", id, "-p", "Second."];
+        args.extend(json.then_some("--json"));
+        let out = piped(eft(&h, &args), "");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        if json {
+            let kinds: Vec<Value> = stdout
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap()["kind"].take())
+                .collect();
+            assert_eq!(kinds[0], "input.user", "{kinds:?}");
+            let ends = kinds.iter().filter(|k| *k == "turn.ended").count();
+            assert_eq!(ends, 1, "{kinds:?}");
+        } else {
+            assert_eq!(stdout, "New.\n");
+        }
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_prompt_with_json_keeps_the_lines_on_stderr_apart() {
+    let h = home();
+    // The command puts out a line with no end, and waits for the test.
+    let wait = "printf abc; while [ ! -e go ]; do sleep 0.05; done; exit 3";
+    let (port, _, server) = serve(vec![
+        now(reply("", &[shell(&h.work, wait)])),
+        now(reply("It failed.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    // A terminal to answer on, and stdout in a pipe.
+    let cmd = eft(&h, &["-p", "Run it.", "--json"]);
+    let mut s = Session::spawn(cmd, None, true);
+    let mut stdout = s.child.stdout.take().unwrap();
+    s.expect(CHOOSE);
+    s.send("allow\n");
+    // What the command put out is shown while it runs, and ends its line
+    // before the next one starts, whatever went to stdout in between.
+    s.expect("abc");
+    fs::write(h.work.join("go"), "").unwrap();
+    let (code, screen) = s.end();
+    assert_eq!(code, 0, "{screen}");
+    assert!(screen.contains("abc\n  exit code 3\n"), "{screen}");
+    let mut out = String::new();
+    stdout.read_to_string(&mut out).unwrap();
+    assert!(out.lines().count() > 1, "{out}");
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_prompt_with_json_puts_no_text_on_stdout_while_the_model_writes() {
+    let h = home();
+    let (written, release) = streamed(
+        &[
+            chunk(json!({"role": "assistant", "content": ""})),
+            chunk(json!({"content": "Four, I"})),
+        ],
+        &[chunk(json!({"content": " think.\n"})), usage(0)],
+    );
+    drop(release);
+    let (port, _, server) = serve(vec![written]);
+    source(&h, port, 60_000);
+
+    let out = piped(eft(&h, &["-p", "What is two and two?", "--json"]), "");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.lines().count() > 1, "{stdout}");
+    for line in stdout.lines() {
+        let event: Value = serde_json::from_str(line).expect(line);
+        assert!(event["kind"].is_string(), "{line}");
+    }
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_prompt_whose_budget_is_spent_exits_with_1() {
+    let h = home();
+    let a = h.work.join("a.txt");
+    fs::write(&a, "hello\n").unwrap();
+    // The budget of `source` is ten model calls, and each asks for more.
+    let again = || now(reply("", &[read(&a)]));
+    let (port, _, server) = serve((0..10).map(|_| again()).collect());
+    source(&h, port, 60_000);
+
+    let out = piped(eft(&h, &["-p", "Read a.txt for ever."]), "");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the turn ended: its budget is spent\n"),
+        "{stderr}"
+    );
+    assert_eq!(server.join().unwrap().len(), 10);
 }
 
 #[test]

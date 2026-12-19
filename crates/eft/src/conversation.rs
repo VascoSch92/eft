@@ -208,17 +208,19 @@ impl Conversation {
         rx
     }
 
+    /// The error the worker stopped on, if it did: returned once. A turn
+    /// that stops this way logs no end, so who waits for one asks here.
+    pub fn failure(&self) -> Option<Error> {
+        stopped(&mut lock(&self.worker))
+    }
+
     /// The worker, started if it is not running: it takes the lease and
     /// recovers the conversation first. If it stopped on an error, returns
     /// that error once, and the next call starts it again.
     fn worker(&self) -> Result<Sender<()>, Error> {
         let mut slot = lock(&self.worker);
-        if let Some(w) = slot.take_if(|w| w.thread.is_finished()) {
-            match w.thread.join() {
-                Ok(Some(e)) => return Err(e.into()),
-                Ok(None) => {}
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
+        if let Some(e) = stopped(&mut slot) {
+            return Err(e);
         }
         if let Some(w) = slot.as_ref() {
             return Ok(w.wake.clone());
@@ -260,6 +262,15 @@ impl Conversation {
                 }
             }
         }
+    }
+}
+
+/// Takes a worker that has stopped out of `slot`, and returns its error.
+fn stopped(slot: &mut Option<Worker>) -> Option<Error> {
+    let w = slot.take_if(|w| w.thread.is_finished())?;
+    match w.thread.join() {
+        Ok(e) => e.map(Error::from),
+        Err(panic) => std::panic::resume_unwind(panic),
     }
 }
 

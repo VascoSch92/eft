@@ -56,6 +56,10 @@ const REFRESH_MS: i32 = 50;
 const MARKS: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const MARK_MS: i32 = 100;
 
+/// How often a turn that logs nothing is asked whether it stopped on an
+/// error, in milliseconds.
+const ALIVE_MS: i32 = 250;
+
 /// What an ask shows of a file's new content, at most.
 const SHOWN_LINES: usize = 40;
 const SHOWN_CHARS: usize = 4000;
@@ -213,6 +217,8 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     }
     if let Some(prompt) = &args.prompt {
         JSON.store(args.json, SeqCst);
+        // A turn that a crash left open runs first, and is not the prompt's.
+        WAITING.store(true, SeqCst);
         return Ok(match chat.turn(prompt)? {
             EndReason::Completed => ExitCode::SUCCESS,
             EndReason::StoppedByYou => ExitCode::from(STOPPED as u8),
@@ -511,7 +517,10 @@ impl Chat {
         let mut ours = false;
         loop {
             while let Some(e) = self.poll_event()? {
-                ours |= matches!(e.body, Body::InputUser(_));
+                if matches!(e.body, Body::InputUser(_)) {
+                    ours = true;
+                    WAITING.store(false, SeqCst);
+                }
                 let ended = match e.body {
                     Body::ConversationState(ConversationState::Ended { reason }) => Some(reason),
                     _ => None,
@@ -530,6 +539,11 @@ impl Chat {
                     self.status();
                     return Ok(reason);
                 }
+            }
+            // A turn that can't go on logs no end: its error is all there is.
+            if let Some(e) = self.conv.failure() {
+                TURN.store(false, SeqCst);
+                return Err(e.to_string());
             }
             self.print_streams();
             if self.working {
@@ -565,6 +579,8 @@ impl Chat {
             REFRESH_MS
         } else if self.working && matches!(self.screen, Screen::Boxed(..)) {
             MARK_MS
+        } else if TURN.load(SeqCst) {
+            ALIVE_MS
         } else {
             -1
         };
@@ -1370,6 +1386,10 @@ static SIGNALS: AtomicI32 = AtomicI32::new(-1);
 static FRESH: AtomicBool = AtomicBool::new(true);
 /// Stdout gets the events, as JSON, and not the model's text.
 static JSON: AtomicBool = AtomicBool::new(false);
+/// Stdout gets nothing yet: the turn of `-p` has not started.
+static WAITING: AtomicBool = AtomicBool::new(false);
+/// Stdout was closed, as by `| head`.
+static CLOSED: AtomicBool = AtomicBool::new(false);
 /// How to go on with the conversation, said on the way out.
 static HINT: OnceLock<String> = OnceLock::new();
 /// The conversation Ctrl-C stops.
@@ -1463,25 +1483,28 @@ fn raw_say(text: &str) {
 /// Writes the model's text to stdout, the only thing eft writes there
 /// when it does not draw the box, unless `--json` asked for the events.
 fn answer(text: &str) {
-    if !JSON.load(SeqCst) {
-        put(text);
+    if !JSON.load(SeqCst) && put(text) {
+        // On a terminal, what stderr says next goes on the same line.
+        FRESH.store(text.ends_with('\n'), SeqCst);
     }
 }
 
-/// Writes to stdout.
-fn put(text: &str) {
-    let mut out = io::stdout().lock();
-    if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-        // Stdout was closed, as by `| head`: leave quietly.
-        let code = if e.kind() == io::ErrorKind::BrokenPipe {
-            0
-        } else {
-            1
-        };
-        std::process::exit(code);
+/// Writes to stdout, and returns whether it did. Once stdout is closed,
+/// nothing more is written: the turn goes on, and eft exits as it would
+/// have.
+fn put(text: &str) -> bool {
+    if WAITING.load(SeqCst) || CLOSED.load(SeqCst) {
+        return false;
     }
-    // On a terminal, what stderr says next goes on the same line.
-    FRESH.store(text.ends_with('\n'), SeqCst);
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+            CLOSED.store(true, SeqCst);
+            false
+        }
+        Err(_) => std::process::exit(1),
+    }
 }
 
 /// Writes to stderr. A failed write is not worth stopping for.

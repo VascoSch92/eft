@@ -2,7 +2,7 @@
 //! `JsonlStore` in a temp dir.
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -182,7 +182,8 @@ fn a_store_that_is_not_there_is_an_error() {
 #[test]
 fn a_state_far_from_the_end_of_a_long_log_is_found() {
     let dir = TempDir::new().unwrap();
-    let store = JsonlStore::new(dir.path());
+    // In segments of a few events each.
+    let store = JsonlStore::new(dir.path()).with_segment_bytes(4096);
     let filler = |n: usize| (0..n).map(|_| started("/w")).collect::<Vec<_>>();
     // More events than one read takes, and only the second is a state.
     let mut first = vec![started("/w"), state(ConversationState::Running { step: 7 })];
@@ -216,13 +217,41 @@ fn a_log_that_cannot_be_read_is_named_and_the_others_are_listed() {
 }
 
 #[test]
+fn a_tie_is_listed_by_id_and_a_line_cut_short_is_not_read() {
+    let dir = TempDir::new().unwrap();
+    let store = JsonlStore::new(dir.path());
+    for id in ["conv_b", "conv_a"] {
+        log(&store, id, 7, vec![started("/w")]);
+    }
+    // What a crash in the middle of an append leaves.
+    let segment = dir
+        .path()
+        .join("conversations/conv_a/log/00000000000000000001.jsonl");
+    let mut file = fs::OpenOptions::new().append(true).open(segment).unwrap();
+    file.write_all(br#"{"v":1,"seq":2,"ts":"2026-12-03T23:0"#)
+        .unwrap();
+
+    let out = run(dir.path(), &["list"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    let lines = stdout(&out);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].starts_with("conv_a  idle  2026-12-03T07:00:00.000Z"));
+    assert!(lines[1].starts_with("conv_b  idle  2026-12-03T07:00:00.000Z"));
+}
+
+#[test]
 fn a_workspace_cannot_move_the_cursor_or_break_its_line() {
     let dir = TempDir::new().unwrap();
     let store = JsonlStore::new(dir.path());
-    log(&store, "conv_a", 1, vec![started("/w/\x1b[2J\nx")]);
+    // An escape sequence, a new line, and a turn of the text's direction.
+    log(&store, "conv_a", 1, vec![started("/w/\x1b[2J\n\u{202e}x")]);
     let lines = stdout(&run(dir.path(), &["list"]));
     assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].ends_with(r"  /w/\u{1b}[2J\nx"), "{lines:?}");
+    assert!(
+        lines[0].ends_with(r"  /w/\u{1b}[2J\n\u{202e}x"),
+        "{lines:?}"
+    );
 }
 
 #[test]
