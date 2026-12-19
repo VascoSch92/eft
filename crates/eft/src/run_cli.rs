@@ -83,6 +83,10 @@ const EDIT: &str = "new arguments, as JSON on one line (empty to go back): ";
 /// What the box says when it drops a paste at an ask.
 const NO_PASTE: &str = "a paste never answers an ask, so it was dropped: type your answer";
 
+/// What the box's menu offers when you type `/`. [`Chat::entered`] runs
+/// them.
+const COMMANDS: [tui::Command; 2] = [("/help", "Show the keys"), ("/quit", "Leave")];
+
 /// What `/help` says, in the box.
 const HELP: &str = "\
 Enter sends. Ctrl-J starts a new line without sending, and so does
@@ -91,6 +95,8 @@ A paste with several lines is one message.
 Left, Right, Home, End, Ctrl-A and Ctrl-E move; Backspace, Delete,
 Ctrl-U and Ctrl-W delete.
 Up brings back the messages you sent, and Down goes forward again.
+/ lists the commands: Up and Down choose one, Tab completes it, and
+Enter runs it.
 What you send while a turn runs is sent when it ends.
 At an ask, type allow, deny or edit; edit takes new arguments as JSON.
 A paste never answers an ask: only what you type does.
@@ -209,18 +215,13 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
         BOXED.store(true, SeqCst);
         chat.screen = Screen::Boxed(Box::new(tui), None);
         if let Screen::Boxed(tui, _) = &mut chat.screen {
+            tui.set_commands(&COMMANDS);
             tui.title("eft");
         }
         let about = format!("model: {} · /help for help\n", clean(&model.name));
-        chat.screen.say(Kind::Doing, &about);
+        chat.screen.say(Kind::Header, &about);
         if let Some(warning) = warning {
             chat.screen.say(Kind::Error, &warning);
-        }
-        // An empty line under the header. It sets apart what comes next
-        // too, so that adds none of its own.
-        if let Screen::Boxed(tui, last) = &mut chat.screen {
-            tui.print(Style::Plain, "\n");
-            *last = None;
         }
         chat.place = format!("{} · {id}", clean(&home_short(&workspace)));
         chat.status();
@@ -295,6 +296,8 @@ enum Screen {
 /// empty line sets apart what is of another kind.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    /// What the box starts with, under the title.
+    Header,
     /// The model's text.
     Plain,
     /// What you sent.
@@ -345,7 +348,7 @@ impl Screen {
         let style = style.unwrap_or(match kind {
             Kind::Plain => Style::Plain,
             Kind::You => Style::You,
-            Kind::Thought | Kind::Doing => Style::Dim,
+            Kind::Header | Kind::Thought | Kind::Doing => Style::Dim,
             Kind::Ask => Style::Ask,
             Kind::Error => Style::Error,
         });

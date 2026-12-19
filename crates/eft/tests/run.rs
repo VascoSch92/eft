@@ -1608,7 +1608,9 @@ fn a_reply_is_shown_while_the_model_writes_it() {
         " Four, I think.",
     ];
     assert_eq!(shown[at..at + 5], whole, "{shown:?}");
-    assert!(shown[at + 5].starts_with('╭'), "{shown:?}");
+    // And an empty line above the box.
+    assert_eq!(shown[at + 5], "", "{shown:?}");
+    assert!(shown[at + 6].starts_with('╭'), "{shown:?}");
     assert!(!shown.iter().any(|r| r.contains("tokens")), "{shown:?}");
     s.send("Sure?\r");
     s.shows("Yes.");
@@ -1687,7 +1689,8 @@ fn the_models_text_is_shown_as_the_markdown_it_is() {
             ],
             "turn {turn}"
         );
-        assert!(shown[at + 11].starts_with('╭'), "turn {turn}: {shown:?}");
+        assert_eq!(shown[at + 11], "", "turn {turn}: {shown:?}");
+        assert!(shown[at + 12].starts_with('╭'), "turn {turn}: {shown:?}");
         let s_ = s.screen.0.lock().unwrap();
         let cell = |row: usize, col| s_.term.screen().cell(row as u16, col).unwrap().clone();
         let code = vt100::Color::Rgb(86, 182, 194);
@@ -2261,7 +2264,6 @@ fn the_box_at_start_and_ctrl_d_gives_the_terminal_back() {
         [
             " eft".to_string(),
             " model: scripted · /help for help".into(),
-            String::new(),
             format!("to go on: eft run --resume {id}"),
         ]
     );
@@ -2344,7 +2346,7 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
     let ask = shown.iter().position(|r| r.starts_with(" ask: ")).unwrap();
     // A column in, and an empty line between what is of another kind.
     assert_eq!(
-        shown[..at - 1],
+        shown[..at - 2],
         [
             " eft".to_string(),
             " model: scripted · /help for help".into(),
@@ -2360,10 +2362,11 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
         ]
     );
     assert!(
-        shown[at - 1].starts_with("   expires in "),
+        shown[at - 2].starts_with("   expires in "),
         "{}",
-        shown[at - 1]
+        shown[at - 2]
     );
+    assert_eq!(shown[at - 1], "");
     assert_eq!(shown[at + 1], inside(cols, &format!("{CHOOSE} ")));
     assert_eq!(shown[at + 2], bottom(cols));
     assert!(shown[at + 3].ends_with(" · waiting for your answer"));
@@ -2393,10 +2396,11 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
         assert_eq!(fg(k, 1), vt100::Color::Default);
     }
     assert_eq!(shown[k - 2..k], [format!(" {CHOOSE}allow"), String::new()]);
-    assert_eq!(shown[k + 1], top(cols));
-    assert_eq!(shown[k + 2], inside(cols, "❯  "));
-    assert_eq!(shown[k + 3], bottom(cols));
-    assert!(shown[k + 4].ends_with(" · idle"), "{}", shown[k + 4]);
+    assert_eq!(shown[k + 1], "");
+    assert_eq!(shown[k + 2], top(cols));
+    assert_eq!(shown[k + 3], inside(cols, "❯  "));
+    assert_eq!(shown[k + 4], bottom(cols));
+    assert!(shown[k + 5].ends_with(" · idle"), "{}", shown[k + 5]);
     s.send("\x04");
     let (code, _) = s.end();
     assert_eq!(code, 0);
@@ -2966,6 +2970,45 @@ impl LastNonEmpty for Vec<String> {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn a_slash_shows_the_commands_and_enter_runs_the_chosen_one() {
+    let h = home();
+    let (port, _, server) = serve(vec![]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((30, 64)), false);
+    let before = s.shows("· idle");
+    s.send("/");
+    let shown = s.shows("enter to run");
+    println!("{}", shown.join("\n"));
+    let at = shown.iter().position(|r| r.contains(" · idle")).unwrap();
+    assert_eq!(
+        shown[at + 1..at + 4],
+        [
+            " /help  ·  Show the keys",
+            " /quit  ·  Leave",
+            " ↑↓ to select  ·  tab to complete  ·  enter to run",
+        ]
+    );
+    // Nothing above it moved, and it goes with the slash.
+    assert_eq!(shown[..at - 2], before[..at - 2]);
+    s.send("\x7f");
+    let gone = |screen: &vt100::Screen| !rows(screen).iter().any(|r| r.contains("enter to run"));
+    assert_eq!(s.until("the box without the menu", gone), before);
+
+    s.send("/h\t");
+    s.shows("❯ /help");
+    s.send("\r");
+    let shown = s.shows("Ctrl-D on an empty box, or /quit, leaves.");
+    assert!(!shown.iter().any(|r| r.contains("enter to run")));
+    // Down, then Enter: the second command, which leaves.
+    s.send("/\x1b[B\r");
+    assert_eq!(s.end().0, 0);
+    given_back(&s);
+    assert!(server.join().unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn help_lists_the_keys_and_other_commands_are_not_sent() {
     let h = home();
     let (port, _, server) = serve(vec![]);
@@ -2982,6 +3025,7 @@ fn help_lists_the_keys_and_other_commands_are_not_sent() {
         "A paste with several lines is one message.",
         "Left, Right, Home, End, Ctrl-A and Ctrl-E move; Backspace, Delete,",
         "Up brings back the messages you sent, and Down goes forward again.",
+        "/ lists the commands: Up and Down choose one, Tab completes it, and",
         "At an ask, type allow, deny or edit; edit takes new arguments as JSON.",
         "A paste never answers an ask: only what you type does.",
         "Ctrl-C stops a turn, and a second one leaves at once.",
@@ -3187,7 +3231,7 @@ fn escape_sequences_in_the_box_come_out_escaped() {
     ]);
     source(&h, port, 60_000);
 
-    let mut s = Session::spawn(boxed(&h, &[]), Some((24, 100)), false);
+    let mut s = Session::spawn(boxed(&h, &[]), Some((30, 100)), false);
     s.shows("· idle");
     s.send("Print something red.\r");
     s.shows("waiting for your answer");
