@@ -4,8 +4,12 @@
 //! `!` takes a name back, a `/` at the end names directories only, a `/`
 //! anywhere else ties the pattern to the file's directory, and `*`, `?`,
 //! `[a-z]` and `**` match as in git. A class such as `[[:alpha:]]` is not
-//! read. Matching takes time in proportion to the pattern times the path,
-//! whatever the pattern, so a file from the workspace can't stall a search.
+//! read. Case counts, as for git with `core.ignoreCase` off. Git turns
+//! that setting on in a repository it makes on a file system that ignores
+//! case, and then also ignores a name that differs from a pattern in case
+//! only: a search does not. Matching takes time in proportion to the
+//! pattern times the path, whatever the pattern, so a file from the
+//! workspace can't stall a search.
 
 /// The patterns of one `.gitignore`.
 pub(crate) struct Ignore {
@@ -186,6 +190,8 @@ mod tests {
         assert!(ignores("target", "target"));
         assert!(ignores("target", "a/b/target"));
         assert!(!ignores("target", "targets"));
+        // Case counts.
+        assert!(!ignores("target", "Target"));
         assert!(ignores("/target", "target"));
         assert!(!ignores("/target", "a/target"));
         assert!(ignores("doc/*.txt", "doc/a.txt"));

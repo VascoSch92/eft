@@ -366,7 +366,8 @@ fn a_search_stays_in_its_directory_and_skips_secrets_and_binary_files() {
 }
 
 /// What git prints for `args` in `dir`, given `input`, with no settings
-/// but the repository's own.
+/// but the repository's own, and with `core.ignoreCase` off: git turns it
+/// on where the file system ignores case, and a search never ignores it.
 fn git(dir: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
     let mut child = process::Command::new("git")
         .arg("-C")
@@ -584,6 +585,263 @@ fn a_search_ends_when_its_call_stops() {
     };
     assert_eq!(search(99).unwrap().matches.len(), 20);
     assert!(not_granted(search(5)));
+}
+
+/// A grant that stays live and does `act` at one of its checks: something
+/// that happens to the files while a search runs.
+struct Meanwhile<F> {
+    at: usize,
+    made: AtomicUsize,
+    act: F,
+}
+
+impl<F: Fn() + Send + Sync> Live for Meanwhile<F> {
+    fn live(&self, _: &Grant) -> bool {
+        if self.made.fetch_add(1, Ordering::SeqCst) + 1 == self.at {
+            (self.act)();
+        }
+        true
+    }
+}
+
+/// What a search of `dir` for "needle" finds if `act` happens at its last
+/// check of the grant: after the last entry was listed as what it was,
+/// and before it is opened.
+fn search_while(gw: &Gateway, dir: &Path, act: impl Fn() + Send + Sync) -> Vec<Match> {
+    let (_turn, g) = grant(claims(&[&dir_key(dir)], &[]));
+    let count = Meanwhile {
+        at: 0,
+        made: AtomicUsize::new(0),
+        act: || (),
+    };
+    gw.search_text(&count, &g, s(dir), "needle", 99).unwrap();
+    let live = Meanwhile {
+        at: count.made.load(Ordering::SeqCst),
+        made: AtomicUsize::new(0),
+        act,
+    };
+    let found = gw.search_text(&live, &g, s(dir), "needle", 99).unwrap();
+    assert!(live.made.load(Ordering::SeqCst) >= live.at, "it happened");
+    found.matches
+}
+
+#[test]
+fn a_search_follows_no_link_put_there_while_it_runs() {
+    let gw = gateway();
+    let (_o, outside) = self::dir();
+    fs::write(outside.join("far.txt"), "needle outside\n").unwrap();
+    fs::write(outside.join("2.txt"), "needle outside\n").unwrap();
+    let link = |to: &Path, at: &Path| std::os::unix::fs::symlink(to, at).unwrap();
+
+    // A directory is replaced by a link to one outside.
+    let (_d, dir) = self::dir();
+    for sub in ["a", "z"] {
+        fs::create_dir(dir.join(sub)).unwrap();
+    }
+    fs::write(dir.join("a/x.txt"), "needle inside\n").unwrap();
+    let found = search_while(&gw, &dir, || {
+        fs::remove_dir(dir.join("z")).unwrap();
+        link(&outside, &dir.join("z"));
+    });
+    assert_eq!(found, [self::found("a/x.txt", 1, "needle inside")]);
+
+    // A file is replaced by a link to one outside.
+    let (_d, dir) = self::dir();
+    for name in ["a.txt", "b.txt"] {
+        fs::write(dir.join(name), "needle inside\n").unwrap();
+    }
+    let found = search_while(&gw, &dir, || {
+        fs::remove_file(dir.join("b.txt")).unwrap();
+        link(&outside.join("far.txt"), &dir.join("b.txt"));
+    });
+    assert_eq!(found, [self::found("a.txt", 1, "needle inside")]);
+
+    // The directory being read is moved away, and a link to one outside
+    // takes its place: the rest of it is still read where it is.
+    let (_d, dir) = self::dir();
+    fs::create_dir(dir.join("a")).unwrap();
+    for name in ["1.txt", "2.txt"] {
+        fs::write(dir.join("a").join(name), "needle inside\n").unwrap();
+    }
+    let found = search_while(&gw, &dir, || {
+        fs::rename(dir.join("a"), dir.join("moved")).unwrap();
+        link(&outside, &dir.join("a"));
+    });
+    assert_eq!(
+        found,
+        [
+            self::found("a/1.txt", 1, "needle inside"),
+            self::found("a/2.txt", 1, "needle inside")
+        ]
+    );
+}
+
+#[test]
+fn a_search_does_not_wait_for_a_fifo_put_there_while_it_runs() {
+    let (_d, dir) = dir();
+    for name in ["a.txt", "b.txt"] {
+        fs::write(dir.join(name), "needle inside\n").unwrap();
+    }
+    let fifo = dir.join("b.txt");
+    let (tx, rx) = mpsc::channel();
+    let searching = {
+        let (dir, fifo) = (dir.clone(), fifo.clone());
+        thread::spawn(move || {
+            let found = search_while(&gateway(), &dir, || {
+                fs::remove_file(&fifo).unwrap();
+                let made = process::Command::new("mkfifo").arg(&fifo).status();
+                assert!(made.unwrap().success());
+            });
+            tx.send(found).unwrap();
+        })
+    };
+    let found = rx.recv_timeout(Duration::from_secs(10));
+    if found.is_err() {
+        // Opening it to write lets the search go on, so the test can end.
+        fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    }
+    searching.join().unwrap();
+    assert_eq!(
+        found.expect("the search waited for a writer"),
+        [self::found("a.txt", 1, "needle inside")]
+    );
+}
+
+#[test]
+fn a_search_goes_a_hundred_directories_deep_and_no_deeper() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let deep = |levels: usize| dir.join(vec!["d"; levels].join("/"));
+    fs::create_dir_all(deep(101)).unwrap();
+    for levels in [100, 101] {
+        fs::write(deep(levels).join("f"), "needle\n").unwrap();
+    }
+    let (turn, g) = grant(claims(&[&dir_key(&dir)], &[]));
+    let m = gw.search_text(&turn, &g, s(&dir), "needle", 9).unwrap();
+    let at_100 = format!("{}/f", vec!["d"; 100].join("/"));
+    assert_eq!(m.matches, [found(&at_100, 1, "needle")]);
+}
+
+#[test]
+fn a_path_no_claim_covers_is_refused_the_same_whether_it_is_there_or_not() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let (_o, other) = self::dir();
+    fs::write(other.join("file"), "x").unwrap();
+    std::os::unix::fs::symlink(&other, other.join("link")).unwrap();
+    for claim in [claims(&[], &[]), claims(&[&dir_key(&dir)], &[])] {
+        let (turn, g) = grant(claim.clone());
+        for path in [
+            other.clone(),
+            other.join("file"),
+            other.join("link"),
+            other.join("none"),
+            PathBuf::from("/no/such/dir"),
+        ] {
+            // The answer names the key and says nothing of what is there.
+            let no = Err(GatewayError::NotGranted(dir_key(&path)));
+            let listed = gw.list_dir(&turn, &g, s(&path), 9);
+            assert_eq!(listed, no.clone().map(|()| Listing::default()));
+            let searched = gw.search_text(&turn, &g, s(&path), "x", 9);
+            assert_eq!(searched.map(|m| m.matches), no.map(|()| vec![]));
+        }
+    }
+}
+
+#[test]
+fn a_search_ends_inside_a_file_when_its_call_stops() {
+    let gw = gateway();
+    let (_d, small) = dir();
+    let (_b, big) = self::dir();
+    fs::write(small.join("f"), "x\n").unwrap();
+    fs::write(big.join("f"), "x\n".repeat(2 << 20)).unwrap();
+    let search = |dir: &Path, checks| {
+        let (_turn, g) = grant(claims(&[&dir_key(dir)], &[]));
+        let live = LiveFor {
+            checks,
+            made: AtomicUsize::new(0),
+        };
+        let found = gw.search_text(&live, &g, s(dir), "needle", 9);
+        (found, live.made.load(Ordering::SeqCst))
+    };
+    // A search of one small file checks the grant this many times.
+    let (found, checks) = search(&small, 99);
+    assert!(found.is_ok());
+    // One of a file of 4 MB checks it again while it reads the file.
+    let (found, made) = search(&big, checks);
+    assert!(not_granted(found), "after {made} checks");
+}
+
+#[test]
+fn a_search_text_has_a_longest_length() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let longest = "x".repeat(1 << 10);
+    fs::write(dir.join("f"), format!("a {longest} b\n")).unwrap();
+    let (turn, g) = grant(claims(&[&dir_key(&dir)], &[]));
+    let m = gw.search_text(&turn, &g, s(&dir), &longest, 9).unwrap();
+    assert_eq!(m.matches.len(), 1);
+    let longer = gw.search_text(&turn, &g, s(&dir), &format!("{longest}x"), 9);
+    assert!(matches!(longer, Err(GatewayError::Failed(_))), "{longer:?}");
+}
+
+#[test]
+fn a_line_longer_than_a_piece_is_searched_whole_and_shown_from_its_start() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let piece = 1 << 20;
+    let run = |c: char, n: usize| c.to_string().repeat(n);
+    let lines = [
+        // The text is in the third piece of the line.
+        format!("{}needle", run('a', 2 * piece + 10)),
+        // It lies across two pieces.
+        format!("{}needle", run('b', piece - 3)),
+        // A character lies across two pieces, before the text.
+        format!("{}\u{e9}needle", run('c', piece - 1)),
+        // After long lines, the line numbers are still right.
+        "a short needle".to_string(),
+        // Twice in one line, in two pieces: found once.
+        format!("needle{}needle", run('d', piece)),
+        "another short needle".to_string(),
+        // What is shown ends before a character that doesn't fit whole.
+        format!(
+            "{}\u{10348}{}needle",
+            run('e', LINE_LIMIT - 3),
+            run('f', piece)
+        ),
+    ];
+    fs::write(dir.join("f"), lines.join("\n")).unwrap();
+    let (turn, g) = grant(claims(&[&dir_key(&dir)], &[]));
+    let m = gw.search_text(&turn, &g, s(&dir), "needle", 9).unwrap();
+    let shown: Vec<(u64, &str)> = m.matches.iter().map(|m| (m.line, &m.text[..])).collect();
+    assert_eq!(
+        shown,
+        [
+            (1, &run('a', LINE_LIMIT)[..]),
+            (2, &run('b', LINE_LIMIT)[..]),
+            (3, &run('c', LINE_LIMIT)[..]),
+            (4, "a short needle"),
+            (5, &format!("needle{}", run('d', LINE_LIMIT - 6))[..]),
+            (6, "another short needle"),
+            (7, &run('e', LINE_LIMIT - 3)[..]),
+        ]
+    );
+}
+
+#[test]
+fn a_limit_too_high_counts_as_the_most_the_gateway_returns() {
+    let gw = gateway();
+    let (_d, dir) = dir();
+    for i in 0..10_001 {
+        fs::write(dir.join(format!("f{i:05}")), "").unwrap();
+    }
+    fs::write(dir.join("many"), "needle\n".repeat(1_001)).unwrap();
+    let (turn, g) = grant(claims(&[&dir_key(&dir)], &[]));
+    let listed = gw.list_dir(&turn, &g, s(&dir), u32::MAX).unwrap();
+    assert_eq!((listed.entries.len(), listed.more), (10_000, 2));
+    let m = gw.search_text(&turn, &g, s(&dir), "needle", u32::MAX);
+    let m = m.unwrap();
+    assert_eq!((m.matches.len(), m.cut), (1_000, true));
 }
 
 #[test]

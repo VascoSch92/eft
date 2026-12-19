@@ -14,11 +14,13 @@
 //!   create a file.
 //! - `{"op": "list_dir", "path": "/abs"}`. The entries of one directory.
 //! - `{"op": "search_text", "path": "/abs", "text": "…"}`. The lines that
-//!   contain `text` in the files below a directory.
+//!   contain `text` in the files below a directory. `text` is on one line
+//!   and at most [`TEXT_BYTES`] long.
 //!
-//! A listing and a search show at most [`READ_BYTES`] too, and say so when
-//! there was more. The gateway follows no link and leaves out the names
-//! that often hold secrets, so neither shows what a read would ask about.
+//! After their notes, a listing and a search show at most [`READ_BYTES`]
+//! too, and the notes say when there was more. The gateway follows no link
+//! and leaves out the names that often hold secrets, so neither shows what
+//! a read would ask about.
 //!
 //! A read shows the file's text as it is, without line numbers, after
 //! notes that end with [`END_OF_NOTES`]. Only a read that shows the whole
@@ -51,7 +53,7 @@ const PARAMETERS: &str = r#"{
     "new_text": {"type": "string", "description": "edit_file: the text to put in its place."},
     "content": {"type": "string", "description": "write_file: the whole new file."},
     "version": {"type": "integer", "description": "write_file: the version from a read of the whole file. Leave it out to create a file."},
-    "text": {"type": "string", "description": "search_text: the text to find, on one line, exactly as written. Case counts."}
+    "text": {"type": "string", "description": "search_text: the text to find, on one line, exactly as written. Case counts. At most 1024 bytes."}
   },
   "required": ["op", "path"]
 }"#;
@@ -71,6 +73,9 @@ const SEARCH_MATCHES: u32 = 200;
 
 /// The most a search shows of one line.
 const LINE_BYTES: usize = 200;
+
+/// The longest text a search takes: the gateway's limit.
+const TEXT_BYTES: usize = 1 << 10;
 
 #[derive(Deserialize)]
 #[serde(tag = "op")]
@@ -454,6 +459,11 @@ impl Guest for ToolFs {
                 }
                 if text.contains('\n') {
                     return Err("text has a line end: search_text finds text on one line".into());
+                }
+                if text.len() > TEXT_BYTES {
+                    return Err(format!(
+                        "text is longer than {TEXT_BYTES} bytes: search for a shorter part of it"
+                    ));
                 }
                 let m = gateway::search_text(g, &path, &text, SEARCH_MATCHES).map_err(error)?;
                 Ok(ToolOutput {

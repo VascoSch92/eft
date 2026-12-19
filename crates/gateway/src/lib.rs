@@ -14,8 +14,17 @@
 //! | `exec` with a secret | `secret:<name>`, for each one | read |
 //! | `fetch`, `model` | `host:<the URL's host>` | read |
 //!
-//! No effect follows a symlink, so a listing or a search can't leave its
-//! directory. A claim to a directory reads what is below it, but no name
+//! The file effects take no path through a symlink: the path must be
+//! canonical. A listing and a search also open their directory, and from
+//! its descriptor everything below it, without following a link, even one
+//! put there while they run. A gap stays between the check of a path and
+//! its open: a directory on the path that is replaced by a link in between
+//! is followed, and so is a link put in place of a file before `read_file`
+//! opens it. For a listing or a search, only a directory above theirs is
+//! on that path. A command is not bound by any of this: what it reaches is
+//! up to the sandbox backend.
+//!
+//! A claim to a directory reads what is below it, but no name
 //! that often holds secrets, such as `.env`: a listing and a search leave
 //! it out, and `read_file` refuses it. Only a claim that names it reads it:
 //! the file itself, or a directory at or below it. What these effects
@@ -35,12 +44,14 @@
 #[path = "../../../plugins/policy-base/src/secret_names.rs"]
 mod secret_names;
 
+#[cfg(unix)]
 mod ignore;
+#[cfg(unix)]
+mod walk;
 
-use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -56,7 +67,6 @@ use reqwest::redirect::Policy;
 use sha2::{Digest, Sha256};
 use types::{CallId, Claims};
 
-use crate::ignore::Ignore;
 use crate::secret_names::may_hold_secret;
 
 /// Why the gateway refused or failed an effect, as `gateway-error` in the WIT.
@@ -282,15 +292,20 @@ pub const CUT: &str = "\n[eft cut the output here]\n";
 /// may be JSON or binary.
 pub const CUT_HEADER: &str = "eft-cut";
 
-/// How many bytes of a matched line a search returns.
+/// How many bytes of a matched line a search returns: its first ones.
 pub const LINE_LIMIT: usize = 4 << 10;
 
-/// How many bytes of one line a search holds at a time. A longer line is
-/// searched in pieces of this size, so a match across two pieces is missed.
-const LINE_PIECE: u64 = 1 << 20;
+/// How many entries a listing returns at most, and how many matches a
+/// search does. A higher limit counts as this one, so a plugin can't make
+/// the host hold more.
+pub const ENTRY_LIMIT: u32 = 10_000;
+pub const MATCH_LIMIT: u32 = 1_000;
 
-/// How many bytes of a `.gitignore` a search reads.
-const IGNORE_LIMIT: u64 = 1 << 20;
+/// How many bytes the text of a search has at most. A search checks its
+/// grant once for each megabyte it reads, and matching a megabyte takes
+/// time in proportion to the text's length: with this limit a stop is
+/// seen within a fraction of a second.
+pub const TEXT_LIMIT: usize = 1 << 10;
 
 /// The `none` backend, for development: it confines nothing. So the
 /// gateway lets a command run only on a grant that writes `workspace:*`,
@@ -528,31 +543,27 @@ impl Gateway {
     }
 
     /// The entries of the directory at `path`, not of those below it: the
-    /// first `limit` by name. A name that often holds secrets is left out,
-    /// and a symlink is named, not followed.
+    /// first `limit` by name, and at most [`ENTRY_LIMIT`]. A name that
+    /// often holds secrets is left out, and a symlink is named, not
+    /// followed.
     pub fn list_dir(&self, live: &dyn Live, g: &Grant, path: &str, limit: u32) -> Result<Listing> {
         alive(live, g)?;
-        reads(g, &dir_key(path)?, path)?;
-        let mut found = Listing::default();
-        for (name, kind) in entries(Path::new(path)).map_err(failed)? {
-            let name = name.to_string_lossy().into_owned();
-            if may_hold_secret(&name) {
-                found.hidden += 1;
-            } else if found.entries.len() < limit as usize {
-                found.entries.push(DirEntry { name, kind });
-            } else {
-                found.more += 1;
-            }
-        }
-        Ok(found)
+        reads_dir(g, path)?;
+        #[cfg(unix)]
+        return walk::list(path, limit.min(ENTRY_LIMIT) as usize);
+        #[cfg(not(unix))]
+        Err(failed("a listing needs a Unix system"))
     }
 
     /// The lines that contain `text`, exactly as written, in the files
-    /// below the directory at `path`: the first `limit`. It follows no
-    /// symlink, and skips binary files, names that often hold secrets, and
-    /// what a `.gitignore` at or below `path` names. One above `path` is
-    /// not read: the claim doesn't cover it. The search ends once the
-    /// grant is no longer live, as when its call is stopped (V5).
+    /// below the directory at `path`: the first `limit`, and at most
+    /// [`MATCH_LIMIT`]. `text` is not empty, has no line end and is at most
+    /// [`TEXT_LIMIT`] bytes long. The search follows no symlink, and skips
+    /// binary files, names that often hold secrets, what a `.gitignore` at
+    /// or below `path` names, and what lies more than 100 directories
+    /// deep. A `.gitignore` above `path` is not read: the claim doesn't
+    /// cover it. The search ends once the grant is no longer live, as when
+    /// its call is stopped (V5).
     pub fn search_text(
         &self,
         live: &dyn Live,
@@ -562,21 +573,22 @@ impl Gateway {
         limit: u32,
     ) -> Result<Matches> {
         alive(live, g)?;
-        reads(g, &dir_key(path)?, path)?;
-        if text.is_empty() || text.contains('\n') {
-            return Err(failed("the text to search for is empty or has a line end"));
+        reads_dir(g, path)?;
+        if text.is_empty() || text.contains('\n') || text.len() > TEXT_LIMIT {
+            return Err(failed(format!(
+                "the text to search for is empty, has a line end or is longer than {TEXT_LIMIT} bytes"
+            )));
         }
-        let mut search = Search {
+        #[cfg(unix)]
+        return walk::search(
             live,
             g,
-            text: text.as_bytes(),
-            limit: limit as usize,
-            ignores: Vec::new(),
-            found: Matches::default(),
-        };
-        let top = entries(Path::new(path)).map_err(failed)?;
-        search.dir(Path::new(path), "", top)?;
-        Ok(search.found)
+            path,
+            text.as_bytes(),
+            limit.min(MATCH_LIMIT) as usize,
+        );
+        #[cfg(not(unix))]
+        Err(failed("a search needs a Unix system"))
     }
 
     /// Writes `data` to `path` if the file is still at version `read`, or
@@ -876,150 +888,6 @@ impl EventStream {
     }
 }
 
-/// A search on its way down a tree.
-struct Search<'a> {
-    live: &'a dyn Live,
-    g: &'a Grant,
-    text: &'a [u8],
-    limit: usize,
-    /// The `.gitignore` of each directory from the one searched down to
-    /// the one being read, with that directory's path from the first:
-    /// empty, or ending in `/`.
-    ignores: Vec<(String, Ignore)>,
-    found: Matches,
-}
-
-impl Search<'_> {
-    /// Searches the directory `dir`, whose entries are `entries` and whose
-    /// path from the directory searched is `rel`. `Ok(false)` once the
-    /// limit is passed. What can't be read below it is skipped.
-    fn dir(&mut self, dir: &Path, rel: &str, entries: Vec<(OsString, EntryKind)>) -> Result<bool> {
-        let ignore = match entries.iter().find(|(name, _)| name == ".gitignore") {
-            Some((name, EntryKind::File)) => read_ignore(&dir.join(name)),
-            _ => Ignore::parse(""),
-        };
-        self.ignores.push((rel.into(), ignore));
-        let mut go_on = true;
-        for (name, kind) in entries {
-            alive(self.live, self.g)?;
-            let below = format!("{rel}{}", name.to_string_lossy());
-            if may_hold_secret(&name.to_string_lossy()) {
-                self.found.hidden += 1;
-                continue;
-            }
-            // Only files and directories: a symlink is not followed.
-            let is_dir = match kind {
-                EntryKind::Dir => true,
-                EntryKind::File => false,
-                EntryKind::Symlink | EntryKind::Other => continue,
-            };
-            if self.ignored(&below, is_dir) {
-                continue;
-            }
-            let path = dir.join(&name);
-            go_on = match (is_dir, self::entries(&path)) {
-                (true, Ok(inside)) => self.dir(&path, &format!("{below}/"), inside)?,
-                (true, Err(_)) => true,
-                (false, _) => self.file(&path, &below),
-            };
-            if !go_on {
-                break;
-            }
-        }
-        self.ignores.pop();
-        Ok(go_on)
-    }
-
-    /// Whether a `.gitignore` names `path`, given from the directory
-    /// searched. The file nearest to `path` that says something decides.
-    fn ignored(&self, path: &str, is_dir: bool) -> bool {
-        self.ignores
-            .iter()
-            .rev()
-            .find_map(|(dir, ignore)| ignore.names(&path[dir.len()..], is_dir))
-            .unwrap_or(false)
-    }
-
-    /// Searches the file at `path`, line by line. `false` once the limit
-    /// is passed. A file with a NUL in what is read of it first is binary,
-    /// as git tells it, and is skipped.
-    fn file(&mut self, path: &Path, rel: &str) -> bool {
-        let Ok(file) = File::open(path) else {
-            return true;
-        };
-        let mut file = BufReader::new(file);
-        if !file.fill_buf().is_ok_and(|head| !head.contains(&0)) {
-            return true;
-        }
-        let mut line = Vec::new();
-        let mut number = 1;
-        // The line being read has matched in a piece before this one.
-        let mut matched = false;
-        loop {
-            line.clear();
-            let piece = file.by_ref().take(LINE_PIECE).read_until(b'\n', &mut line);
-            if !piece.is_ok_and(|n| n > 0) {
-                return true;
-            }
-            if !matched && line.windows(self.text.len()).any(|w| w == self.text) {
-                if self.found.matches.len() == self.limit {
-                    self.found.cut = true;
-                    return false;
-                }
-                matched = true;
-                self.found.matches.push(Match {
-                    path: rel.into(),
-                    line: number,
-                    text: shown(&line),
-                });
-            }
-            if line.ends_with(b"\n") {
-                number += 1;
-                matched = false;
-            }
-        }
-    }
-}
-
-/// The entries of the directory at `dir`, by name, and what each one is,
-/// without following it.
-fn entries(dir: &Path) -> std::io::Result<Vec<(OsString, EntryKind)>> {
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let kind = match entry.file_type()? {
-            t if t.is_symlink() => EntryKind::Symlink,
-            t if t.is_dir() => EntryKind::Dir,
-            t if t.is_file() => EntryKind::File,
-            _ => EntryKind::Other,
-        };
-        entries.push((entry.file_name(), kind));
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(entries)
-}
-
-/// The patterns of the `.gitignore` at `path`: none if it can't be read.
-fn read_ignore(path: &Path) -> Ignore {
-    let mut text = Vec::new();
-    let _ = File::open(path).and_then(|f| f.take(IGNORE_LIMIT).read_to_end(&mut text));
-    Ignore::parse(&String::from_utf8_lossy(&text))
-}
-
-/// A matched line as a search returns it: without its end, as lossy UTF-8,
-/// cut at [`LINE_LIMIT`] before a character that doesn't fit whole.
-fn shown(line: &[u8]) -> String {
-    let line = line.strip_suffix(b"\n").unwrap_or(line);
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let mut text = String::from_utf8_lossy(line).into_owned();
-    let mut end = text.len().min(LINE_LIMIT);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
-    text
-}
-
 fn alive(live: &dyn Live, g: &Grant) -> Result<()> {
     if live.live(g) {
         Ok(())
@@ -1075,19 +943,24 @@ fn reads(g: &Grant, key: &str, path: &str) -> Result<()> {
     }
 }
 
-/// `dir:<path>/`, if `path` is absolute and canonical: no symlink, `.` or
-/// `..` in it. Then the key names the directory that is read.
-fn dir_key(path: &str) -> Result<String> {
+/// Checks that the grant reads `dir:<path>/`, and then that `path` is
+/// absolute and canonical: no symlink, `.` or `..` in it, so the key names
+/// the directory that is read. The claim comes first, on the path as it is
+/// given: a path that no claim covers is refused the same way whether
+/// something is there or not.
+fn reads_dir(g: &Grant, path: &str) -> Result<()> {
+    let key = match path.ends_with('/') {
+        true => format!("dir:{path}"),
+        false => format!("dir:{path}/"),
+    };
+    reads(g, &key, path)?;
     let p = Path::new(path);
     if !p.is_absolute() || fs::canonicalize(p).map_err(failed)? != p {
         return Err(GatewayError::NotGranted(format!(
             "dir:{path} is not an absolute, canonical path"
         )));
     }
-    Ok(match path.ends_with('/') {
-        true => format!("dir:{path}"),
-        false => format!("dir:{path}/"),
-    })
+    Ok(())
 }
 
 /// `file:<path>`, if `path` is absolute and canonical: no symlink, `.` or

@@ -940,7 +940,12 @@ fn tool_fs_searches_below_a_directory_without_its_secrets_and_follows_no_link() 
     );
     let refused = search(&work.join("out"), "needle").unwrap_err();
     assert!(refused.starts_with("not granted: "), "{refused}");
-    for (text, problem) in [("", "text is empty"), ("a\nb", "text has a line end")] {
+    let long = "x".repeat((1 << 10) + 1);
+    for (text, problem) in [
+        ("", "text is empty"),
+        ("a\nb", "text has a line end"),
+        (&long[..], "text is longer than 1024 bytes"),
+    ] {
         let e = search(&work, text).unwrap_err();
         assert!(e.starts_with(problem), "{e}");
     }
