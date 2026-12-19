@@ -23,11 +23,17 @@ pub struct Input {
     cursor: usize,
     /// The messages Up brings back, the oldest first.
     sent: Vec<String>,
-    /// Which of them is in the box, and what was in it before.
-    back: Option<(usize, String)>,
+    /// Which of them is in the box, if one is.
+    back: Option<Back>,
     /// Only what is typed goes in the box.
     typed_only: bool,
+    /// What the box held before that, with its cursor and what Up had
+    /// brought back: it comes back after.
+    aside: Option<(String, usize, Option<Back>)>,
 }
+
+/// A message Up brought back: which one, and what was in the box before.
+type Back = (usize, String);
 
 impl Input {
     pub fn text(&self) -> &str {
@@ -56,15 +62,31 @@ impl Input {
         self.back = None;
     }
 
-    /// Adds `text` to the messages Up brings back.
-    pub fn remember(&mut self, text: &str) {
-        self.sent.push(text.into());
-    }
-
     /// Whether only what is typed goes in the box: a paste is dropped, and
     /// Up and Down bring nothing back. For an answer that must be typed.
+    /// What the box holds waits meanwhile, and comes back as it was.
     pub fn only_typed(&mut self, on: bool) {
+        if on {
+            let held = (
+                std::mem::take(&mut self.text),
+                std::mem::take(&mut self.cursor),
+                self.back.take(),
+            );
+            self.aside.get_or_insert(held);
+        } else if let Some((text, cursor, back)) = self.aside.take() {
+            (self.text, self.cursor, self.back) = (text, cursor, back);
+        }
         self.typed_only = on;
+    }
+
+    /// How many of `keys`, which one read made, were pasted where only
+    /// what is typed goes: those before a paste's end mark that no paste
+    /// opened. The mark is not among them: it empties the box.
+    pub fn pasted(&self, keys: &[Key]) -> usize {
+        match keys.iter().rposition(|key| *key == Key::PasteEnd) {
+            Some(end) if self.typed_only => end,
+            _ => 0,
+        }
     }
 
     pub fn key(&mut self, key: Key) -> Option<Done> {
@@ -73,7 +95,23 @@ impl Input {
             Key::Char(_) => {}
             Key::Paste(_) if self.typed_only => return Some(Done::PasteDropped),
             Key::Paste(text) => self.insert(&text),
-            Key::Enter => return Some(Done::Line(self.take())),
+            // What is in the box came before the mark: it was pasted too.
+            Key::PasteEnd if self.typed_only => {
+                self.take();
+                return Some(Done::PasteDropped);
+            }
+            Key::PasteEnd => {}
+            Key::Enter => {
+                let line = self.take();
+                // Up may be the next key, so a message is remembered here:
+                // not an answer, which is typed, nor a /command, nor
+                // nothing.
+                let said = line.trim();
+                if !self.typed_only && !said.is_empty() && !said.starts_with('/') {
+                    self.sent.push(line.clone());
+                }
+                return Some(Done::Line(line));
+            }
             Key::Newline => self.insert("\n"),
             Key::Backspace => self.delete(self.before(self.cursor), self.cursor),
             Key::Delete => self.delete(self.cursor, self.after(self.cursor)),
@@ -202,6 +240,12 @@ mod tests {
         }
     }
 
+    /// Sends `text`: pasted, so that its new lines are not Enter.
+    fn sent(input: &mut Input, text: &str) {
+        input.key(Key::Paste(text.into()));
+        assert_eq!(input.key(Key::Enter), Some(Done::Line(text.into())));
+    }
+
     /// The text with `|` at the cursor.
     fn shown(input: &Input) -> String {
         let mut s = input.text().to_string();
@@ -280,8 +324,10 @@ mod tests {
         i.key(Key::Up);
         i.key(Key::Down);
         assert_eq!(shown(&i), "draft|");
-        i.remember("one");
-        i.remember("two\nlines");
+        i.key(Key::DeleteToStart);
+        sent(&mut i, "one");
+        sent(&mut i, "two\nlines");
+        typed(&mut i, "draft");
         i.key(Key::Left);
         i.key(Key::Up);
         assert_eq!(shown(&i), "two\nlines|");
@@ -302,8 +348,8 @@ mod tests {
     #[test]
     fn a_message_brought_back_can_be_changed_and_sent() {
         let mut i = Input::default();
-        i.remember("one");
-        i.remember("two");
+        sent(&mut i, "one");
+        sent(&mut i, "two");
         typed(&mut i, "draft");
         i.key(Key::Up);
         i.key(Key::Up);
@@ -313,7 +359,6 @@ mod tests {
         // starts from the last again.
         i.key(Key::Down);
         assert_eq!(shown(&i), "|");
-        i.remember("one!");
         i.key(Key::Up);
         assert_eq!(shown(&i), "one!|");
         // So does text put in the box, and text taken out of it.
@@ -329,7 +374,7 @@ mod tests {
     #[test]
     fn where_only_typed_text_goes_a_paste_and_up_bring_nothing() {
         let mut i = Input::default();
-        i.remember("allow");
+        sent(&mut i, "allow");
         i.only_typed(true);
         typed(&mut i, "al");
         assert_eq!(i.key(Key::Paste("low".into())), Some(Done::PasteDropped));
@@ -388,5 +433,89 @@ mod tests {
         i.key(Key::Paste("a\x1b[2J\tb\u{9b}".into()));
         i.set(&format!("{}\x07!", i.text()));
         assert_eq!(shown(&i), "a[2J\tb!|");
+    }
+
+    #[test]
+    fn up_right_after_enter_brings_back_what_enter_sent() {
+        let mut i = Input::default();
+        sent(&mut i, "first");
+        typed(&mut i, "second");
+        assert_eq!(i.key(Key::Enter), Some(Done::Line("second".into())));
+        i.key(Key::Up);
+        assert_eq!(shown(&i), "second|");
+        i.key(Key::Down);
+        // A command is not a message, nor is an empty line.
+        for line in ["/help", "  /quit", " \n"] {
+            sent(&mut i, line);
+            i.key(Key::Up);
+            assert_eq!(shown(&i), "second|", "after {line:?}");
+            i.key(Key::Down);
+        }
+        // Nor is an answer, which only typed text makes.
+        i.only_typed(true);
+        typed(&mut i, "allow");
+        assert_eq!(i.key(Key::Enter), Some(Done::Line("allow".into())));
+        i.only_typed(false);
+        i.key(Key::Up);
+        assert_eq!(shown(&i), "second|");
+        i.key(Key::Up);
+        assert_eq!(shown(&i), "first|");
+    }
+
+    #[test]
+    fn what_the_box_holds_waits_where_only_typed_text_goes_and_comes_back() {
+        let mut i = Input::default();
+        sent(&mut i, "one");
+        typed(&mut i, "my long draft");
+        i.key(Key::Up);
+        i.key(Key::Left);
+        assert_eq!(shown(&i), "on|e");
+        i.only_typed(true);
+        assert_eq!(shown(&i), "|");
+        typed(&mut i, "de");
+        // Asked again before an answer: what was typed for one is dropped,
+        // and what waits still does.
+        i.only_typed(true);
+        assert_eq!(shown(&i), "|");
+        typed(&mut i, "deny");
+        assert_eq!(i.key(Key::Enter), Some(Done::Line("deny".into())));
+        i.only_typed(false);
+        // As it was: the message Up brought back, the cursor, and what you
+        // were typing, which Down gives back.
+        assert_eq!(shown(&i), "on|e");
+        i.key(Key::Down);
+        assert_eq!(shown(&i), "my long draft|");
+        // With nothing waiting, what is in the box stays.
+        i.only_typed(false);
+        assert_eq!(shown(&i), "my long draft|");
+    }
+
+    #[test]
+    fn an_end_mark_with_no_paste_open_empties_the_box_where_only_typed_text_goes() {
+        let mut i = Input::default();
+        let rest = [
+            Key::Char('a'),
+            Key::Enter,
+            Key::PasteEnd,
+            Key::Char('b'),
+            Key::PasteEnd,
+            Key::Char('c'),
+        ];
+        // Elsewhere the mark does nothing, and what came before it stays.
+        assert_eq!(i.pasted(&rest), 0);
+        typed(&mut i, "draft");
+        assert_eq!(i.key(Key::PasteEnd), None);
+        assert_eq!(shown(&i), "draft|");
+        i.only_typed(true);
+        // What one read holds before the last mark was pasted.
+        assert_eq!(i.pasted(&rest), 4);
+        assert_eq!(i.pasted(&rest[..2]), 0);
+        // So was what the box holds when the mark comes.
+        typed(&mut i, "allow");
+        assert_eq!(i.key(Key::PasteEnd), Some(Done::PasteDropped));
+        assert_eq!(shown(&i), "|");
+        assert_eq!(i.key(Key::Enter), Some(Done::Line(String::new())));
+        i.only_typed(false);
+        assert_eq!(shown(&i), "draft|");
     }
 }

@@ -21,8 +21,13 @@
 //!
 //! Only a call that is asking takes an answer (V1): nothing typed or pasted
 //! before an ask is shown answers it. And an ask takes only what you type:
-//! the box can tell a paste from typing, and drops one at an ask. With
-//! lines, a paste comes as the lines you type do, and can't be told apart.
+//! the box drops a paste at an ask, with what came in the same read after
+//! it. It knows a paste by the marks the terminal puts around it. A
+//! terminal that lets a paste hold an end mark of its own sends the rest as
+//! typing: the box drops that too when it comes with the paste or with the
+//! terminal's own end mark, and can't tell it from typing when it comes in
+//! a later read without that mark. With lines, a paste comes as the lines
+//! you type do, and can't be told apart.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
@@ -76,7 +81,8 @@ const NO_PASTE: &str = "a paste never answers an ask, so it was dropped: type yo
 
 /// What `/help` says, in the box.
 const HELP: &str = "\
-Enter sends. Ctrl-J, or Alt-Enter, starts a new line without sending.
+Enter sends. Ctrl-J starts a new line without sending, and so does
+Alt-Enter in a terminal where Alt sends Escape.
 A paste with several lines is one message.
 Left, Right, Home, End, Ctrl-A and Ctrl-E move; Backspace, Delete,
 Ctrl-U and Ctrl-W delete.
@@ -409,8 +415,6 @@ struct Chat {
     queued: VecDeque<String>,
     /// Lines you sent while an ask waited.
     answers: VecDeque<String>,
-    /// What was in the box when an ask came, given back after it.
-    draft: Option<String>,
     /// The workspace and the conversation, for the status line.
     place: String,
     /// What the conversation does, for the status line.
@@ -444,7 +448,6 @@ impl Chat {
             screen: Screen::Lines,
             queued: VecDeque::new(),
             answers: VecDeque::new(),
-            draft: None,
             place: String::new(),
             state: "idle".into(),
             working: false,
@@ -673,9 +676,6 @@ impl Chat {
         if self.asking.is_some() {
             self.answers.push_back(line);
         } else if !command.is_empty() {
-            if let Screen::Boxed(tui, _) = &mut self.screen {
-                tui.remember(&line);
-            }
             self.queued.push_back(line);
         }
     }
@@ -715,9 +715,6 @@ impl Chat {
         if let Screen::Boxed(tui, _) = &mut self.screen {
             tui.only_typed(false);
             tui.set_prompt(PROMPT, Style::Plain);
-            if let Some(draft) = self.draft.take() {
-                tui.set_text(&draft);
-            }
         }
     }
 
@@ -933,8 +930,6 @@ impl Chat {
                 // a message you sent before.
                 Screen::Boxed(tui, _) => {
                     tui.flush_input();
-                    let draft = tui.take_text();
-                    self.draft.get_or_insert(draft);
                     self.answers.clear();
                     tui.only_typed(true);
                 }

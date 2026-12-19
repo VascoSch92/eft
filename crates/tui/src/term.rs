@@ -204,28 +204,20 @@ impl Tui {
         }
     }
 
-    /// Takes the text out of the box, and leaves it empty.
-    pub fn take_text(&mut self) -> String {
-        let text = self.input.take();
-        self.draw("");
-        text
-    }
-
     /// Puts `text` in the box, with the cursor at its end.
     pub fn set_text(&mut self, text: &str) {
         self.input.set(text);
         self.draw("");
     }
 
-    /// Adds `text` to the messages Up brings back.
-    pub fn remember(&mut self, text: &str) {
-        self.input.remember(text);
-    }
-
     /// Whether only what is typed goes in the box: a paste is dropped, and
     /// said as [`Event::PasteDropped`], and Up and Down bring nothing back.
+    /// So is what one read holds after a paste, or before an end mark that
+    /// no paste opened. What the box holds waits meanwhile, and comes back
+    /// as it was.
     pub fn only_typed(&mut self, on: bool) {
         self.input.only_typed(on);
+        self.draw("");
     }
 
     /// Drops what was typed and not read yet, and a key or paste half
@@ -279,12 +271,21 @@ impl Tui {
         if n == 0 {
             return Ok(vec![Event::Leave]);
         }
+        let keys = self.keys.feed(&buf[..n as usize]);
+        let pasted = self.input.pasted(&keys);
         let mut events = Vec::new();
-        for key in self.keys.feed(&buf[..n as usize]) {
+        for key in keys.into_iter().skip(pasted) {
             match self.input.key(key) {
                 Some(Done::Line(line)) => events.push(Event::Line(line)),
                 Some(Done::Leave) => events.push(Event::Leave),
-                Some(Done::PasteDropped) => events.push(Event::PasteDropped),
+                Some(Done::PasteDropped) => {
+                    events.push(Event::PasteDropped);
+                    // What came with the paste is not typed either: the
+                    // rest of this read, and what waits unread. A paste
+                    // may hold an end mark of its own.
+                    self.flush_input();
+                    break;
+                }
                 None => {}
             }
         }

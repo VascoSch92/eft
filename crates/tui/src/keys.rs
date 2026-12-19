@@ -4,8 +4,12 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Key {
     Char(char),
-    /// Text pasted at once, with its line ends as `\n`.
+    /// Text pasted at once, with its line ends as `\n`. Empty for a paste
+    /// that [`Decoder::clear`] cut in two: its text is dropped.
     Paste(String),
+    /// The end mark of a paste, with no paste open: what came before it
+    /// was the rest of a paste that held an end mark of its own.
+    PasteEnd,
     Enter,
     /// Ctrl-J or Alt-Enter: starts a new line, and sends nothing.
     Newline,
@@ -62,10 +66,10 @@ impl Decoder {
             let rest = &self.pending[at..];
             if let Some(paste) = &mut self.paste {
                 if let Some(k) = find(rest, PASTE_END) {
-                    paste.extend_from_slice(&rest[..k]);
                     if !std::mem::take(&mut self.dropping) {
-                        keys.push(Key::Paste(pasted(paste)));
+                        paste.extend_from_slice(&rest[..k]);
                     }
+                    keys.push(Key::Paste(pasted(paste)));
                     self.paste = None;
                     at += k + PASTE_END.len();
                     continue;
@@ -99,9 +103,9 @@ impl Decoder {
         keys
     }
 
-    /// Forgets what was not made into keys yet. A key or a paste cut in
-    /// two makes nothing when its rest comes: the rest of a paste must not
-    /// pass for what you type.
+    /// Forgets what was not made into keys yet. A key cut in two makes
+    /// nothing when its rest comes, and a paste cut in two an empty paste:
+    /// the rest of a paste must not pass for what you type.
     pub fn clear(&mut self) {
         if let Some(paste) = &mut self.paste {
             paste.clear();
@@ -190,6 +194,7 @@ fn csi(params: &[u8], last: u8, n: usize) -> Parsed {
         (b'~', b"4" | b"8") => Some(Key::End),
         (b'~', b"3") => Some(Key::Delete),
         (b'~', b"200") => return Parsed::PasteStart(n),
+        (b'~', b"201") => Some(Key::PasteEnd),
         _ => None,
     };
     Parsed::Key(key, n)
@@ -338,25 +343,45 @@ mod tests {
     #[test]
     fn clear_drops_the_rest_of_a_paste_on_its_way() {
         // Wherever the paste is cut, its start mark and its end mark too,
-        // its rest is not typed: only what follows it is.
+        // its rest is not typed: it ends as an empty paste, and only what
+        // follows it is typed.
         let all = b"\x1b[200~allow\rallow\r\x1b[201~";
+        let dropped = [Key::Paste(String::new())];
         for cut in 1..all.len() {
             let mut d = Decoder::default();
             assert_eq!(d.feed(&all[..cut]), [], "cut at {cut}");
             d.clear();
-            assert_eq!(d.feed(&all[cut..]), [], "cut at {cut}");
+            assert_eq!(d.feed(&all[cut..]), dropped, "cut at {cut}");
             assert_eq!(
                 d.feed(b"no\r"),
                 [Key::Char('n'), Key::Char('o'), Key::Enter]
             );
         }
-        // In pieces, with a clear between each: still nothing.
+        // In pieces, with a clear between each: still none of its text.
         let mut d = Decoder::default();
+        let mut keys = Vec::new();
         for piece in all.chunks(3) {
-            assert_eq!(d.feed(piece), []);
+            keys.extend(d.feed(piece));
             d.clear();
         }
+        assert_eq!(keys, dropped);
         assert_eq!(d.feed(b"x"), [Key::Char('x')]);
+    }
+
+    #[test]
+    fn an_end_mark_with_no_paste_open_is_a_key() {
+        // A paste that holds an end mark ends there, and its rest comes as
+        // keys, before the end mark the terminal added.
+        assert_eq!(
+            keys(b"\x1b[200~notes\x1b[201~no\r\x1b[201~"),
+            [
+                Key::Paste("notes".into()),
+                Key::Char('n'),
+                Key::Char('o'),
+                Key::Enter,
+                Key::PasteEnd,
+            ]
+        );
     }
 
     #[test]
