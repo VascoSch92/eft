@@ -614,7 +614,7 @@ mod tests {
     fn view<'a>(input: &'a Input, status: &'a str) -> View<'a> {
         View {
             tail: NOTHING,
-            prompt: "> ",
+            prompt: "❯ ",
             prompt_style: Style::Plain,
             input,
             status,
@@ -629,7 +629,7 @@ mod tests {
             texts(&rows),
             [
                 "╭──────────────────╮",
-                "│ > █              │",
+                "│ ❯ █              │",
                 "╰──────────────────╯",
                 "…app · conv_1 · idle",
             ]
@@ -648,7 +648,7 @@ mod tests {
             texts(&rows),
             [
                 "╭────────────╮",
-                "│ > one two  │",
+                "│ ❯ one two  │",
                 "│   three fo │",
                 "│   ur█      │",
                 "╰────────────╯",
@@ -662,7 +662,7 @@ mod tests {
         let i = input("ab\ncd", 3);
         assert_eq!(
             texts(&frame(&view(&i, ""), 12, 10))[1..4],
-            ["│ > ab█    │", "│   cd     │", "╰──────────╯"]
+            ["│ ❯ ab█    │", "│   cd     │", "╰──────────╯"]
         );
     }
 
@@ -673,7 +673,7 @@ mod tests {
         let rows = frame(&view(&i, ""), 12, 10);
         assert_eq!(
             texts(&rows)[1..4],
-            ["│ > 中文中 │", "│   文[e\u{301}]    │", "╰──────────╯"]
+            ["│ ❯ 中文中 │", "│   文[e\u{301}]    │", "╰──────────╯"]
         );
         for row in &rows {
             let width: usize = row.iter().map(|c| c.width).sum();

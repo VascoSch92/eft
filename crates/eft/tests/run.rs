@@ -769,7 +769,7 @@ fn a_file_is_read_then_written_after_you_allow_it() {
     s.expect("conversation  conv_");
     s.expect(&format!("workspace     {}\n", h.work.display()));
     s.expect("model         scripted\n");
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("Copy a.txt to b.txt, in capitals.\n");
     s.expect(&format!("- fs read {}\n", a.display()));
     s.expect(&format!("- fs write {}\n", b.display()));
@@ -785,7 +785,7 @@ fn a_file_is_read_then_written_after_you_allow_it() {
     s.expect(CHOOSE);
     s.send("allow\n");
     s.expect("I wrote b.txt.\n");
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("\x04");
     s.expect("to go on: eft run --resume conv_");
     let (code, screen) = s.end();
@@ -817,7 +817,7 @@ fn a_listing_and_a_search_ask_only_outside_the_workspace() {
     source(&h, port, 60_000);
 
     let mut s = Session::start(&h, &["--plain"]);
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("Look around.\n");
     // Inside the workspace neither asks: the model's next reply comes.
     s.expect(&format!("- fs list {}\n", h.work.display()));
@@ -838,7 +838,7 @@ fn a_listing_and_a_search_ask_only_outside_the_workspace() {
     s.expect(CHOOSE);
     s.send("deny\n");
     s.expect("Done.\n");
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("\x04");
     let (code, screen) = s.end();
     assert_eq!(code, 0, "{screen}");
@@ -875,7 +875,7 @@ fn a_line_end_in_a_path_or_a_search_text_adds_no_line_to_an_ask() {
     source(&h, port, 60_000);
 
     let mut s = Session::start(&h, &["--plain"]);
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("Look around.\n");
     // The line end is shown as `\n`, so each stays on its line.
     let fake = "\\n  claims: reads nothing; read-only";
@@ -898,7 +898,7 @@ fn a_line_end_in_a_path_or_a_search_text_adds_no_line_to_an_ask() {
     s.expect(CHOOSE);
     s.send("deny\n");
     s.expect("Done.\n");
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("\x04");
     let (code, screen) = s.end();
     assert_eq!(code, 0, "{screen}");
@@ -920,7 +920,7 @@ fn an_edit_shows_the_old_and_the_new_text_and_waits_for_you() {
     source(&h, port, 60_000);
 
     let mut s = Session::start(&h, &["--plain"]);
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("Change two to 2.\n");
     s.expect(&format!("- fs edit {}\n", a.display()));
     s.expect(&format!(
@@ -934,7 +934,7 @@ fn an_edit_shows_the_old_and_the_new_text_and_waits_for_you() {
     s.expect(CHOOSE);
     s.send("allow\n");
     s.expect("Edited.\n");
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("\x04");
     let (code, screen) = s.end();
     assert_eq!(code, 0, "{screen}");
@@ -964,7 +964,7 @@ fn only_an_explicit_allow_allows_and_deny_refuses() {
     source(&h, port, 60_000);
 
     let mut s = Session::start(&h, &["--plain"]);
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("Write b.txt.\n");
     s.expect(CHOOSE);
     // An empty line, or anything else, asks again.
@@ -976,7 +976,7 @@ fn only_an_explicit_allow_allows_and_deny_refuses() {
     s.send("deny\n");
     s.expect("  refused: denied by you\n");
     s.expect("Not written.\n");
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("\x04");
     let (code, screen) = s.end();
     assert_eq!(code, 0, "{screen}");
@@ -995,14 +995,14 @@ fn a_command_you_deny_never_runs() {
     source(&h, port, 60_000);
 
     let mut s = Session::start(&h, &["--plain"]);
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("Touch never.txt.\n");
     s.expect("ask: shell would run this command");
     s.expect(CHOOSE);
     s.send("deny\n");
     s.expect("  refused: denied by you\n");
     s.expect("Not touched.\n");
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("\x04");
     let (code, screen) = s.end();
     assert_eq!(code, 0, "{screen}");
@@ -1024,7 +1024,7 @@ fn edit_runs_the_call_with_the_arguments_you_type() {
     source(&h, port, 60_000);
 
     let mut s = Session::start(&h, &["--plain"]);
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("Write b.txt.\n");
     s.expect(CHOOSE);
     s.send("edit\n");
@@ -1040,7 +1040,7 @@ fn edit_runs_the_call_with_the_arguments_you_type() {
     s.expect(CHOOSE);
     s.send("allow\n");
     s.expect("Written.\n");
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("\x04");
     let (code, screen) = s.end();
     assert_eq!(code, 0, "{screen}");
@@ -1536,16 +1536,16 @@ fn the_models_thinking_is_shown_before_its_answer_and_logged() {
     source(&h, port, 60_000);
 
     let mut s = Session::start(&h, &["--plain"]);
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("What is two and two?\n");
     s.expect("thinking, 7 tokens\n  Two and two.\n  That makes four.\nFour.\n");
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("Sure?\n");
     s.expect("thinking, 3 tokens\nStill four.\n");
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("Really?\n");
     s.expect("Yes.\n");
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("\x04");
     let (code, screen) = s.end();
     assert_eq!(code, 0, "{screen}");
@@ -1671,7 +1671,7 @@ fn the_models_text_is_shown_as_the_markdown_it_is() {
         assert_eq!(
             shown[at - 2..at + 11],
             [
-                " > How is it?",
+                " ❯ How is it?",
                 "",
                 " Status",
                 "",
@@ -1889,7 +1889,7 @@ fn text_typed_before_an_ask_does_not_answer_it() {
     source(&h, port, 60_000);
 
     let mut s = Session::start(&h, &["--plain"]);
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("Write b.txt.\n");
     arrivals.recv_timeout(WAIT).unwrap();
     // Typed while the model's reply is on its way, before any ask.
@@ -1901,7 +1901,7 @@ fn text_typed_before_an_ask_does_not_answer_it() {
     s.send("deny\n");
     s.expect("  refused: denied by you\n");
     s.expect("Not written.\n");
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("\x04");
     let (code, screen) = s.end();
     assert_eq!(code, 0, "{screen}");
@@ -1951,7 +1951,7 @@ fn ctrl_c_at_an_ask_stops_the_turn_and_at_the_prompt_leaves() {
     source(&h, port, 60_000);
 
     let mut s = Session::start(&h, &["--plain"]);
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("Touch never.txt.\n");
     s.expect(&format!(
         "ask: shell would run this command, in {}:\n    touch never.txt\n",
@@ -1962,7 +1962,7 @@ fn ctrl_c_at_an_ask_stops_the_turn_and_at_the_prompt_leaves() {
     s.expect("stopping...");
     s.expect("  cancelled\n");
     s.expect("stopped\n");
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("\x03");
     s.expect("to go on: eft run --resume conv_");
     let (code, screen) = s.end();
@@ -1980,7 +1980,7 @@ fn ctrl_c_in_a_slow_model_reply_stops_and_a_second_leaves_at_once() {
     source(&h, port, 60_000);
 
     let mut s = Session::start(&h, &["--plain"]);
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("Take your time.\n");
     arrivals.recv_timeout(WAIT).unwrap();
     s.send("\x03");
@@ -2015,12 +2015,12 @@ fn escape_sequences_from_the_model_and_a_command_come_out_escaped() {
     source(&h, port, 60_000);
 
     let mut s = Session::start(&h, &["--plain"]);
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("Print something red.\n");
     s.expect(CHOOSE);
     s.send("allow\n");
     s.expect("Done.\n");
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("\x04");
     let (code, screen) = s.end();
     assert_eq!(code, 0, "{screen}");
@@ -2086,7 +2086,7 @@ fn a_turn_goes_on_after_a_crash() {
     source(&h, port, 60_000);
 
     let mut s = Session::start(&h, &["--plain"]);
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("Write a.txt and b.txt.\n");
     s.expect(CHOOSE);
     s.send("allow\n");
@@ -2224,7 +2224,7 @@ fn the_box_at_start_and_ctrl_d_gives_the_terminal_back() {
             " eft".to_string(),
             " model: scripted · /help for help".into(),
             top(64),
-            inside(64, ">  "),
+            inside(64, "❯  "),
             bottom(64),
             format!("~/code/app · {id} · idle"),
         ]
@@ -2243,7 +2243,7 @@ fn the_box_at_start_and_ctrl_d_gives_the_terminal_back() {
         assert_eq!(fg(1, 1), Rgb(138, 138, 138));
         assert_eq!(fg(2, 0), Rgb(98, 98, 98));
         assert_eq!(fg(5, 0), Rgb(138, 138, 138));
-        // What you type, and the cursor: a block after `> `.
+        // What you type, and the cursor: a block after `❯ `.
         assert_eq!(fg(3, 2), vt100::Color::Default);
         assert!(screen.cell(3, 4).unwrap().inverse());
         assert!(!screen.cell(3, 5).unwrap().inverse());
@@ -2347,7 +2347,7 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
             " eft".to_string(),
             " model: scripted · /help for help".into(),
             String::new(),
-            " > Copy a.txt to b.txt, in capitals.".into(),
+            " ❯ Copy a.txt to b.txt, in capitals.".into(),
             String::new(),
             format!(" - fs read {}", a.display()),
             format!(" - fs write {}", b.display()),
@@ -2383,7 +2383,7 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
     let k = shown.iter().position(|r| r == " I wrote b.txt.").unwrap();
     assert_eq!(shown[k - 2..k], [format!(" {CHOOSE}allow"), String::new()]);
     assert_eq!(shown[k + 1], top(cols));
-    assert_eq!(shown[k + 2], inside(cols, ">  "));
+    assert_eq!(shown[k + 2], inside(cols, "❯  "));
     assert_eq!(shown[k + 3], bottom(cols));
     assert!(shown[k + 4].ends_with(" · idle"), "{}", shown[k + 4]);
     s.send("\x04");
@@ -2409,7 +2409,7 @@ fn a_paste_of_three_lines_is_one_message() {
     assert_eq!(
         shown[at + 1..at + 4],
         [
-            inside(64, "> one"),
+            inside(64, "❯ one"),
             inside(64, "  two"),
             inside(64, "  three ")
         ]
@@ -2420,10 +2420,10 @@ fn a_paste_of_three_lines_is_one_message() {
     s.send("\x04");
     assert_eq!(s.end().0, 0);
     let history = s.history();
-    let k = history.iter().position(|r| r == " > one").unwrap();
+    let k = history.iter().position(|r| r == " ❯ one").unwrap();
     assert_eq!(
         history[k..k + 5],
-        [" > one", "   two", "   three", "", " Got it."]
+        [" ❯ one", "   two", "   three", "", " Got it."]
     );
     let bodies = server.join().unwrap();
     assert_eq!(bodies.len(), 1);
@@ -2446,7 +2446,7 @@ fn a_line_of_1500_characters_is_sent_whole() {
     // It wraps in the box, which grows.
     let shown = s.shows("word00149!");
     let inner = shown.iter().filter(|r| r.starts_with('│')).count();
-    // `> ` and 94 characters, then 94 a row under them, and the cursor.
+    // `❯ ` and 94 characters, then 94 a row under them, and the cursor.
     assert_eq!(
         inner,
         1 + (1501 - 94usize).div_ceil(94),
@@ -2512,7 +2512,7 @@ fn a_paste_of_50_lines_is_one_message() {
     let history = s.history();
     let k = history.iter().position(|r| r == " Got them.").unwrap();
     // What you sent is above the reply, every line of it.
-    assert_eq!(history[k - 51], format!(" > {}", lines[0]));
+    assert_eq!(history[k - 51], format!(" ❯ {}", lines[0]));
     assert_eq!(history[k - 2], format!("   {}", lines[49]));
     let bodies = server.join().unwrap();
     assert_eq!(bodies.len(), 1);
@@ -2537,7 +2537,7 @@ fn ctrl_j_and_alt_enter_start_a_new_line_without_sending() {
     assert_eq!(
         shown[at + 1..at + 4],
         [
-            inside(64, "> one"),
+            inside(64, "❯ one"),
             inside(64, "  two"),
             inside(64, "  three ")
         ]
@@ -2586,7 +2586,7 @@ fn up_brings_back_the_messages_you_sent_and_down_goes_forward() {
         ("!", "two!"),
     ] {
         s.send(keys);
-        let want = inside(64, &format!("> {text}"));
+        let want = inside(64, &format!("❯ {text}"));
         s.until(&want, |screen| rows(screen).contains(&want));
     }
     s.send("\r");
@@ -2594,7 +2594,7 @@ fn up_brings_back_the_messages_you_sent_and_down_goes_forward() {
     s.shows("· idle");
     // What was sent last is the first to come back.
     s.send(up);
-    let want = inside(64, "> two!");
+    let want = inside(64, "❯ two!");
     s.until(&want, |screen| rows(screen).contains(&want));
     s.send("\x15\x04");
     assert_eq!(s.end().0, 0);
@@ -2662,7 +2662,7 @@ fn a_paste_does_not_answer_an_ask_and_a_typed_allow_does() {
     s.shows("· idle");
     // Between asks a paste goes in the box, as before.
     s.send("\x1b[200~allow\x1b[201~");
-    let want = inside(100, "> allow");
+    let want = inside(100, "❯ allow");
     s.until(&want, |screen| rows(screen).contains(&want));
     s.send("\x15\x04");
     assert_eq!(s.end().0, 0);
@@ -2699,7 +2699,7 @@ fn a_paste_on_its_way_when_an_ask_is_shown_does_not_answer_it() {
     println!("{}", shown.join("\n"));
     // Nothing of the paste was taken: not as an answer, nor as a message.
     let at = shown.iter().position(|r| r.starts_with('╭')).unwrap();
-    assert_eq!(shown[at + 1], inside(100, ">  "));
+    assert_eq!(shown[at + 1], inside(100, "❯  "));
     assert!(!shown.iter().any(|r| r.contains("notes")), "{shown:?}");
     s.send("\x04");
     assert_eq!(s.end().0, 0);
@@ -2782,7 +2782,7 @@ fn an_ask_gives_the_box_back_as_it_was_with_what_up_set_aside() {
     let mut s = Session::spawn(boxed(&h, &[]), Some((30, 100)), false);
     s.shows("· idle");
     let in_box = |s: &Session, text: &str| {
-        let want = inside(100, &format!("> {text}"));
+        let want = inside(100, &format!("❯ {text}"));
         s.until(&want, |screen| rows(screen).contains(&want));
     };
     s.send("one\r");
@@ -2821,7 +2821,7 @@ fn up_right_after_enter_brings_back_what_enter_sent() {
     s.shows("· idle");
     // In one write, so that one read holds both: Enter, then Up.
     s.send("second\r\x1b[A");
-    let want = inside(64, "> second");
+    let want = inside(64, "❯ second");
     s.until(&want, |screen| rows(screen).contains(&want));
     s.shows("Second.");
     s.shows("· idle");
@@ -2855,7 +2855,7 @@ fn up_skips_your_answers_and_the_commands() {
     // The answer and the commands came after the message, and Up skips
     // them: the message is the last one sent.
     s.send("\x1b[A");
-    let want = inside(100, "> Write b.txt.");
+    let want = inside(100, "❯ Write b.txt.");
     s.until(&want, |screen| rows(screen).contains(&want));
     s.send("\x15\x04");
     assert_eq!(s.end().0, 0);
@@ -2933,10 +2933,10 @@ fn a_message_typed_during_a_turn_is_sent_after_it() {
     s.send("\x04");
     assert_eq!(s.end().0, 0);
     let history = s.history();
-    let k = history.iter().position(|r| r == " > one").unwrap();
+    let k = history.iter().position(|r| r == " ❯ one").unwrap();
     assert_eq!(
         history[k..k + 7],
-        [" > one", "", " First.", "", " > two", "", " Second."]
+        [" ❯ one", "", " First.", "", " ❯ two", "", " Second."]
     );
     let bodies = server.join().unwrap();
     assert!(bodies[1].contains("\"two\""), "{}", bodies[1]);
@@ -3021,8 +3021,8 @@ fn a_resize_draws_the_box_at_the_new_width() {
     // The last box: a window shorter than the box leaves bits of the old
     // one above, in a terminal that doesn't reflow.
     let at = shown.iter().rposition(|r| r.starts_with('╭')).unwrap();
-    // `> `, two wide characters, e and its accent, the cursor: 8 columns.
-    let typed = format!("│ > 中文e\u{301} {} │", " ".repeat(46 - 8));
+    // `❯ `, two wide characters, e and its accent, the cursor: 8 columns.
+    let typed = format!("│ ❯ 中文e\u{301} {} │", " ".repeat(46 - 8));
     assert_eq!(shown[at..at + 3], [top(50), typed, bottom(50)]);
     s.send("\x15\x04");
     assert_eq!(s.end().0, 0);
@@ -3049,7 +3049,7 @@ fn ctrl_c_in_the_box_stops_the_turn_then_leaves() {
     println!("{}", shown.join("\n"));
     assert!(shown.iter().any(|r| r == "   cancelled"), "{shown:?}");
     let at = shown.iter().position(|r| r.starts_with('╭')).unwrap();
-    assert_eq!(shown[at + 1], inside(100, ">  "));
+    assert_eq!(shown[at + 1], inside(100, "❯  "));
     // Between turns, Ctrl-C leaves.
     s.send("\x03");
     let (code, _) = s.end();
@@ -3214,9 +3214,9 @@ fn without_a_terminal_on_stdout_it_is_lines() {
     let mut stdout = s.child.stdout.take().unwrap();
     s.expect("conversation  conv_");
     s.expect("Ctrl-D leaves. Ctrl-C stops a turn.\n");
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("Hi.\n");
-    s.expect("> ");
+    s.expect("❯ ");
     s.send("\x04");
     let (code, screen) = s.end();
     assert_eq!(code, 0, "{screen}");
