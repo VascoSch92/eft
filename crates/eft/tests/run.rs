@@ -775,6 +775,8 @@ fn a_file_is_read_then_written_after_you_allow_it() {
     let (code, screen) = s.end();
     println!("{screen}");
     assert_eq!(code, 0, "{screen}");
+    // With lines, eft leaves the terminal's mode alone.
+    assert_eq!(s.mode(), s.before, "the terminal's mode");
     assert_eq!(fs::read_to_string(&b).unwrap(), "HELLO\n");
     let bodies = server.join().unwrap();
     // The model saw what the read returned.
@@ -1509,6 +1511,7 @@ fn ctrl_c_in_a_slow_model_reply_stops_and_a_second_leaves_at_once() {
     s.send("\x03");
     let (code, screen) = s.end();
     assert_eq!(code, 3, "{screen}");
+    assert_eq!(s.mode(), s.before, "the terminal's mode");
     assert!(
         screen.contains("to go on: eft run --resume conv_"),
         "{screen}"
@@ -1982,6 +1985,407 @@ fn a_line_of_1500_characters_is_sent_whole() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn a_line_of_10000_characters_is_sent_whole() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("Longer.", &[]))]);
+    source(&h, port, 60_000);
+
+    let long: String = (0..1000).map(|k| format!("word{k:05} ")).collect();
+    let long = long.trim_end().to_string() + "!";
+    assert_eq!(long.len(), 10_000);
+    let mut s = Session::spawn(boxed(&h, &[]), Some((30, 100)), false);
+    s.shows("· idle");
+    s.send(&long);
+    // The box is higher than the screen, which shows its end.
+    s.shows("word00999!");
+    s.send("\r");
+    s.shows("Longer.");
+    s.shows("· idle");
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    given_back(&s);
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains(&format!("\"{long}\"")), "{}", bodies[0]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_paste_of_50_lines_is_one_message() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("Got them.", &[]))]);
+    source(&h, port, 60_000);
+
+    // More than one read holds: 50 lines of 100 characters.
+    let lines: Vec<String> = (1..=50)
+        .map(|k| format!("line {k:02} {}", "x".repeat(92)))
+        .collect();
+    let mut s = Session::spawn(boxed(&h, &[]), Some((30, 120)), false);
+    s.shows("· idle");
+    s.send(&format!("\x1b[200~{}\x1b[201~", lines.join("\r")));
+    // The box is higher than the screen, which shows its end.
+    s.shows("line 50 ");
+    s.send("\r");
+    s.shows("Got them.");
+    s.shows("· idle");
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    let history = s.history();
+    let k = history.iter().position(|r| r == " Got them.").unwrap();
+    // What you sent is above the reply, every line of it.
+    assert_eq!(history[k - 51], format!(" > {}", lines[0]));
+    assert_eq!(history[k - 2], format!("   {}", lines[49]));
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 1);
+    let sent = serde_json::to_string(&lines.join("\n")).unwrap();
+    assert!(bodies[0].contains(&sent), "{}", bodies[0]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn ctrl_j_and_alt_enter_start_a_new_line_without_sending() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("Got it.", &[]))]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((20, 64)), false);
+    s.shows("· idle");
+    // Ctrl-J sends a line feed, and Alt-Enter an escape before Enter's
+    // carriage return.
+    s.send("one\ntwo\x1b\rthree");
+    let shown = s.shows("three");
+    let at = shown.iter().position(|r| r.starts_with('╭')).unwrap();
+    assert_eq!(
+        shown[at + 1..at + 4],
+        [
+            inside(64, "> one"),
+            inside(64, "  two"),
+            inside(64, "  three ")
+        ]
+    );
+    s.send("\r");
+    s.shows("Got it.");
+    s.shows("· idle");
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains(r#""one\ntwo\nthree""#), "{}", bodies[0]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn up_brings_back_the_messages_you_sent_and_down_goes_forward() {
+    let h = home();
+    let (port, _, server) = serve(vec![
+        now(reply("First.", &[])),
+        now(reply("Second.", &[])),
+        now(reply("Third.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((24, 64)), false);
+    s.shows("· idle");
+    for (message, reply) in [("one", "First."), ("two", "Second.")] {
+        s.send(&format!("{message}\r"));
+        s.shows(reply);
+        s.shows("· idle");
+    }
+    let (up, down) = ("\x1b[A", "\x1b[B");
+    // Each key, and what the box holds after it.
+    for (keys, text) in [
+        ("dra", "dra"),
+        (up, "two"),
+        (up, "one"),
+        // There is none before the first.
+        (up, "one"),
+        (down, "two"),
+        // After the last comes what you were typing.
+        (down, "dra"),
+        (down, "dra"),
+        (up, "two"),
+        ("!", "two!"),
+    ] {
+        s.send(keys);
+        let want = inside(64, &format!("> {text}"));
+        s.until(&want, |screen| rows(screen).contains(&want));
+    }
+    s.send("\r");
+    s.shows("Third.");
+    s.shows("· idle");
+    // What was sent last is the first to come back.
+    s.send(up);
+    let want = inside(64, "> two!");
+    s.until(&want, |screen| rows(screen).contains(&want));
+    s.send("\x15\x04");
+    assert_eq!(s.end().0, 0);
+    given_back(&s);
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[2].contains("\"two!\""), "{}", bodies[2]);
+}
+
+/// What the box says when it drops a paste at an ask.
+const NO_PASTE: &str = "a paste never answers an ask, so it was dropped: type your answer";
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_paste_does_not_answer_an_ask_and_a_typed_allow_does() {
+    let h = home();
+    let b = h.work.join("b.txt");
+    let (port, _, server) = serve(vec![
+        now(reply("", &[write(&b, "x")])),
+        now(reply("Written.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((36, 100)), false);
+    s.shows("· idle");
+    s.send("Write b.txt.\r");
+    s.shows("waiting for your answer");
+    // How many rows above the box start with `text`.
+    let count = |screen: &vt100::Screen, text: &str| {
+        let above = rows(screen);
+        above.iter().filter(|r| r.starts_with(text)).count()
+    };
+    // The word alone, with its own Enter, as a line among others, and after
+    // typed text.
+    let pastes = [
+        ("", "allow"),
+        ("", "allow\r"),
+        ("", "notes\rallow\rmore"),
+        ("al", "low"),
+    ];
+    for (k, (typed, paste)) in pastes.iter().enumerate() {
+        s.send(&format!("{typed}\x1b[200~{paste}\x1b[201~"));
+        s.until("the paste dropped", |screen| {
+            count(screen, &format!(" {NO_PASTE}")) == k + 1
+        });
+        // Enter sends what was typed, which is no answer: the ask is asked
+        // again.
+        s.send("\r");
+        let asked = format!(" {CHOOSE}{typed}");
+        let shown = s.until("the ask again", |screen| {
+            count(screen, &format!(" {}", CHOOSE.trim_end())) == k + 1
+                && rows(screen).iter().any(|r| r == asked.trim_end())
+        });
+        assert!(
+            shown
+                .last_non_empty()
+                .ends_with(" · waiting for your answer"),
+            "{shown:?}"
+        );
+        assert!(!b.exists(), "the paste {paste:?} allowed the call");
+    }
+    // Only a typed allow allows.
+    s.send("allow\r");
+    s.shows("Written.");
+    s.shows("· idle");
+    // Between asks a paste goes in the box, as before.
+    s.send("\x1b[200~allow\x1b[201~");
+    let want = inside(100, "> allow");
+    s.until(&want, |screen| rows(screen).contains(&want));
+    s.send("\x15\x04");
+    assert_eq!(s.end().0, 0);
+    given_back(&s);
+    assert_eq!(fs::read_to_string(&b).unwrap(), "x");
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_paste_on_its_way_when_an_ask_is_shown_does_not_answer_it() {
+    let h = home();
+    let b = h.work.join("b.txt");
+    let (first, release) = held(reply("", &[write(&b, "x")]));
+    let (port, arrivals, server) = serve(vec![first, now(reply("Not written.", &[]))]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((30, 100)), false);
+    s.shows("· idle");
+    s.send("Write b.txt.\r");
+    arrivals.recv_timeout(WAIT).unwrap();
+    // A paste starts while the model's reply is on its way, before any ask.
+    s.send("\x1b[200~some notes\r");
+    drop(release);
+    s.shows("waiting for your answer");
+    // Its rest comes once the ask is shown: it is not typed, so its line
+    // ends are not Enter. When it ends, the box says that it was dropped.
+    s.send("allow\rallow\r\x1b[201~");
+    s.shows(NO_PASTE);
+    s.send("deny\r");
+    s.shows("refused: denied by you");
+    s.shows("Not written.");
+    let shown = s.shows("· idle");
+    println!("{}", shown.join("\n"));
+    // Nothing of the paste was taken: not as an answer, nor as a message.
+    let at = shown.iter().position(|r| r.starts_with('╭')).unwrap();
+    assert_eq!(shown[at + 1], inside(100, ">  "));
+    assert!(!shown.iter().any(|r| r.contains("notes")), "{shown:?}");
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    assert!(!b.exists());
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 2);
+    let refused = "[The user refused this call. It did not run.]";
+    assert!(bodies[1].contains(refused), "{}", bodies[1]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_paste_that_holds_an_end_mark_does_not_answer_an_ask() {
+    let h = home();
+    let b = h.work.join("b.txt");
+    let (port, _, server) = serve(vec![
+        now(reply("", &[write(&b, "x")])),
+        now(reply("Not written.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((30, 100)), false);
+    s.shows("· idle");
+    s.send("Write b.txt.\r");
+    s.shows("waiting for your answer");
+    // How many rows above the box start with `text`.
+    let count = |screen: &vt100::Screen, text: &str| {
+        let above = rows(screen);
+        above.iter().filter(|r| r.starts_with(text)).count()
+    };
+    // From a terminal that lets a paste hold an end mark of its own: the
+    // paste ends there, and its rest looks typed. In one write, which one
+    // read takes, then with the rest in a write of its own, then with
+    // Enter typed after it.
+    let pastes = [
+        "\x1b[200~notes\x1b[201~allow\r\x1b[201~",
+        "allow\r\x1b[201~",
+        "allow\x1b[201~",
+    ];
+    for (k, paste) in pastes.iter().enumerate() {
+        s.send(paste);
+        s.until("the paste dropped", |screen| {
+            count(screen, &format!(" {NO_PASTE}")) == k + 1
+        });
+        assert!(!b.exists(), "the paste {paste:?} allowed the call");
+    }
+    // The box is empty, so Enter sends nothing: the ask is asked again.
+    s.send("\r");
+    let asked = format!(" {}", CHOOSE.trim_end());
+    let shown = s.until("the ask again", |screen| rows(screen).contains(&asked));
+    assert!(
+        shown
+            .last_non_empty()
+            .ends_with(" · waiting for your answer"),
+        "{shown:?}"
+    );
+    assert!(!b.exists(), "the rest of the paste allowed the call");
+    s.send("deny\r");
+    s.shows("refused: denied by you");
+    s.shows("Not written.");
+    s.shows("· idle");
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    assert!(!b.exists());
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 2);
+    let refused = "[The user refused this call. It did not run.]";
+    assert!(bodies[1].contains(refused), "{}", bodies[1]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn an_ask_gives_the_box_back_as_it_was_with_what_up_set_aside() {
+    let h = home();
+    let b = h.work.join("b.txt");
+    let (first, release) = held(reply("", &[write(&b, "x")]));
+    let (port, arrivals, server) = serve(vec![first, now(reply("Not written.", &[]))]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((30, 100)), false);
+    s.shows("· idle");
+    let in_box = |s: &Session, text: &str| {
+        let want = inside(100, &format!("> {text}"));
+        s.until(&want, |screen| rows(screen).contains(&want));
+    };
+    s.send("one\r");
+    arrivals.recv_timeout(WAIT).unwrap();
+    // While the model's reply is on its way: a draft, then Up.
+    s.send("my long draft");
+    in_box(&s, "my long draft");
+    s.send("\x1b[A");
+    in_box(&s, "one");
+    drop(release);
+    s.shows("waiting for your answer");
+    s.send("deny\r");
+    s.shows("Not written.");
+    s.shows("· idle");
+    // The box is as it was, and Down still gives the draft back.
+    in_box(&s, "one");
+    s.send("\x1b[B");
+    in_box(&s, "my long draft");
+    s.send("\x15\x04");
+    assert_eq!(s.end().0, 0);
+    assert!(!b.exists());
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn up_right_after_enter_brings_back_what_enter_sent() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("First.", &[])), now(reply("Second.", &[]))]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((24, 64)), false);
+    s.shows("· idle");
+    s.send("first\r");
+    s.shows("First.");
+    s.shows("· idle");
+    // In one write, so that one read holds both: Enter, then Up.
+    s.send("second\r\x1b[A");
+    let want = inside(64, "> second");
+    s.until(&want, |screen| rows(screen).contains(&want));
+    s.shows("Second.");
+    s.shows("· idle");
+    s.send("\x15\x04");
+    assert_eq!(s.end().0, 0);
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn up_skips_your_answers_and_the_commands() {
+    let h = home();
+    let b = h.work.join("b.txt");
+    let (port, _, server) = serve(vec![
+        now(reply("", &[write(&b, "x")])),
+        now(reply("Written.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((36, 100)), false);
+    s.shows("· idle");
+    s.send("Write b.txt.\r");
+    s.shows("waiting for your answer");
+    s.send("allow\r");
+    s.shows("Written.");
+    s.shows("· idle");
+    s.send("/help\r");
+    s.shows("Ctrl-D on an empty box, or /quit, leaves.");
+    s.send("/nope\r");
+    s.shows("/nope is not a command, so it was not sent; /help lists them");
+    // The answer and the commands came after the message, and Up skips
+    // them: the message is the last one sent.
+    s.send("\x1b[A");
+    let want = inside(100, "> Write b.txt.");
+    s.until(&want, |screen| rows(screen).contains(&want));
+    s.send("\x15\x04");
+    assert_eq!(s.end().0, 0);
+    assert_eq!(fs::read_to_string(&b).unwrap(), "x");
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn the_status_line_moves_and_counts_the_seconds_while_a_turn_runs() {
     let h = home();
     let (first, release) = held(reply("Done.", &[]));
@@ -2083,9 +2487,13 @@ fn help_lists_the_keys_and_other_commands_are_not_sent() {
     let shown = s.shows("Ctrl-D on an empty box, or /quit, leaves.");
     println!("{}", shown.join("\n"));
     for line in [
-        "Enter sends. A paste with several lines is one message.",
+        "Enter sends. Ctrl-J starts a new line without sending, and so does",
+        "Alt-Enter in a terminal where Alt sends Escape.",
+        "A paste with several lines is one message.",
         "Left, Right, Home, End, Ctrl-A and Ctrl-E move; Backspace, Delete,",
+        "Up brings back the messages you sent, and Down goes forward again.",
         "At an ask, type allow, deny or edit; edit takes new arguments as JSON.",
+        "A paste never answers an ask: only what you type does.",
         "Ctrl-C stops a turn, and a second one leaves at once.",
     ] {
         assert!(

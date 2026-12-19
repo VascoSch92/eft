@@ -4,13 +4,21 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Key {
     Char(char),
-    /// Text pasted at once, with its line ends as `\n`.
+    /// Text pasted at once, with its line ends as `\n`. Empty for a paste
+    /// that [`Decoder::clear`] cut in two: its text is dropped.
     Paste(String),
+    /// The end mark of a paste, with no paste open: what came before it
+    /// was the rest of a paste that held an end mark of its own.
+    PasteEnd,
     Enter,
+    /// Ctrl-J or Alt-Enter: starts a new line, and sends nothing.
+    Newline,
     Backspace,
     Delete,
     Left,
     Right,
+    Up,
+    Down,
     /// Home or Ctrl-A.
     Home,
     /// End or Ctrl-E.
@@ -33,6 +41,9 @@ pub struct Decoder {
     pending: Vec<u8>,
     /// In a paste: what it holds so far.
     paste: Option<Vec<u8>>,
+    /// The key or the paste that [`Decoder::clear`] cut in two is still on
+    /// its way, and makes nothing.
+    dropping: bool,
 }
 
 /// What the start of some bytes is.
@@ -55,7 +66,9 @@ impl Decoder {
             let rest = &self.pending[at..];
             if let Some(paste) = &mut self.paste {
                 if let Some(k) = find(rest, PASTE_END) {
-                    paste.extend_from_slice(&rest[..k]);
+                    if !std::mem::take(&mut self.dropping) {
+                        paste.extend_from_slice(&rest[..k]);
+                    }
                     keys.push(Key::Paste(pasted(paste)));
                     self.paste = None;
                     at += k + PASTE_END.len();
@@ -66,13 +79,17 @@ impl Decoder {
                     .rev()
                     .find(|&n| rest.ends_with(&PASTE_END[..n]))
                     .unwrap_or(0);
-                paste.extend_from_slice(&rest[..rest.len() - keep]);
+                if !self.dropping {
+                    paste.extend_from_slice(&rest[..rest.len() - keep]);
+                }
                 at += rest.len() - keep;
                 break;
             }
             match parse(rest) {
                 Parsed::Key(key, n) => {
-                    keys.extend(key);
+                    if !std::mem::take(&mut self.dropping) {
+                        keys.extend(key);
+                    }
                     at += n;
                 }
                 Parsed::PasteStart(n) => {
@@ -86,10 +103,14 @@ impl Decoder {
         keys
     }
 
-    /// Forgets what was not made into keys yet, a paste included.
+    /// Forgets what was not made into keys yet. A key cut in two makes
+    /// nothing when its rest comes, and a paste cut in two an empty paste:
+    /// the rest of a paste must not pass for what you type.
     pub fn clear(&mut self) {
-        self.pending.clear();
-        self.paste = None;
+        if let Some(paste) = &mut self.paste {
+            paste.clear();
+        }
+        self.dropping = self.paste.is_some() || !self.pending.is_empty();
     }
 }
 
@@ -101,7 +122,9 @@ fn parse(bytes: &[u8]) -> Parsed {
     let key = |key: Key| Parsed::Key(Some(key), 1);
     match first {
         0x1b => escape(bytes),
-        b'\r' | b'\n' => key(Key::Enter),
+        b'\r' => key(Key::Enter),
+        // Ctrl-J. Enter is `\r`: the box's mode keeps the two apart.
+        b'\n' => key(Key::Newline),
         0x7f | 0x08 => key(Key::Backspace),
         0x01 => key(Key::Home),
         0x05 => key(Key::End),
@@ -138,6 +161,8 @@ fn escape(bytes: &[u8]) -> Parsed {
             None => Parsed::Incomplete,
             Some(b) => {
                 let key = match b {
+                    b'A' => Some(Key::Up),
+                    b'B' => Some(Key::Down),
                     b'C' => Some(Key::Right),
                     b'D' => Some(Key::Left),
                     b'H' => Some(Key::Home),
@@ -147,7 +172,9 @@ fn escape(bytes: &[u8]) -> Parsed {
                 Parsed::Key(key, 3)
             }
         },
-        // Escape alone, or Alt with a key: the escape is dropped.
+        // Alt-Enter, where Alt sends an escape first.
+        Some(b'\r' | b'\n') => Parsed::Key(Some(Key::Newline), 2),
+        // Escape alone, or Alt with another key: the escape is dropped.
         Some(_) => Parsed::Key(None, 1),
     }
 }
@@ -157,6 +184,8 @@ fn csi(params: &[u8], last: u8, n: usize) -> Parsed {
     // Modifiers come after a `;`: Ctrl-Right is still Right.
     let first = params.split(|&b| b == b';').next().unwrap_or(&[]);
     let key = match (last, first) {
+        (b'A', _) => Some(Key::Up),
+        (b'B', _) => Some(Key::Down),
         (b'C', _) => Some(Key::Right),
         (b'D', _) => Some(Key::Left),
         (b'H', _) => Some(Key::Home),
@@ -165,6 +194,7 @@ fn csi(params: &[u8], last: u8, n: usize) -> Parsed {
         (b'~', b"4" | b"8") => Some(Key::End),
         (b'~', b"3") => Some(Key::Delete),
         (b'~', b"200") => return Parsed::PasteStart(n),
+        (b'~', b"201") => Some(Key::PasteEnd),
         _ => None,
     };
     Parsed::Key(key, n)
@@ -219,7 +249,7 @@ mod tests {
                 Key::Char('é'),
                 Key::Char('中'),
                 Key::Enter,
-                Key::Enter,
+                Key::Newline,
                 Key::Backspace,
                 Key::Backspace,
                 Key::Home,
@@ -233,11 +263,16 @@ mod tests {
 
     #[test]
     fn escape_sequences() {
-        let all =
-            b"\x1b[C\x1b[D\x1b[H\x1b[F\x1bOH\x1bOF\x1b[1~\x1b[4~\x1b[7~\x1b[8~\x1b[3~\x1b[1;5C";
+        let all = b"\x1b[A\x1b[B\x1bOA\x1bOB\x1b[1;5A\
+            \x1b[C\x1b[D\x1b[H\x1b[F\x1bOH\x1bOF\x1b[1~\x1b[4~\x1b[7~\x1b[8~\x1b[3~\x1b[1;5C";
         assert_eq!(
             keys(all),
             [
+                Key::Up,
+                Key::Down,
+                Key::Up,
+                Key::Down,
+                Key::Up,
                 Key::Right,
                 Key::Left,
                 Key::Home,
@@ -252,8 +287,20 @@ mod tests {
                 Key::Right,
             ]
         );
-        // Up, Down, F5 and Alt-x make nothing; the x is still typed.
-        assert_eq!(keys(b"\x1b[A\x1b[B\x1b[15~\x1bx"), [Key::Char('x')]);
+        // F5 and Alt-x make nothing; the x is still typed.
+        assert_eq!(keys(b"\x1b[15~\x1bx"), [Key::Char('x')]);
+    }
+
+    #[test]
+    fn ctrl_j_and_alt_enter_are_a_new_line_and_enter_is_not() {
+        assert_eq!(
+            keys(b"\n\x1b\r\x1b\n\r"),
+            [Key::Newline, Key::Newline, Key::Newline, Key::Enter]
+        );
+        // Alt-Enter cut in two is still one key.
+        let mut d = Decoder::default();
+        assert_eq!(d.feed(b"a\x1b"), [Key::Char('a')]);
+        assert_eq!(d.feed(b"\rb"), [Key::Newline, Key::Char('b')]);
     }
 
     #[test]
@@ -294,10 +341,61 @@ mod tests {
     }
 
     #[test]
-    fn clear_forgets_a_paste_on_its_way() {
+    fn clear_drops_the_rest_of_a_paste_on_its_way() {
+        // Wherever the paste is cut, its start mark and its end mark too,
+        // its rest is not typed: it ends as an empty paste, and only what
+        // follows it is typed.
+        let all = b"\x1b[200~allow\rallow\r\x1b[201~";
+        let dropped = [Key::Paste(String::new())];
+        for cut in 1..all.len() {
+            let mut d = Decoder::default();
+            assert_eq!(d.feed(&all[..cut]), [], "cut at {cut}");
+            d.clear();
+            assert_eq!(d.feed(&all[cut..]), dropped, "cut at {cut}");
+            assert_eq!(
+                d.feed(b"no\r"),
+                [Key::Char('n'), Key::Char('o'), Key::Enter]
+            );
+        }
+        // In pieces, with a clear between each: still none of its text.
         let mut d = Decoder::default();
-        assert_eq!(d.feed(b"\x1b[200~allow\r"), []);
+        let mut keys = Vec::new();
+        for piece in all.chunks(3) {
+            keys.extend(d.feed(piece));
+            d.clear();
+        }
+        assert_eq!(keys, dropped);
+        assert_eq!(d.feed(b"x"), [Key::Char('x')]);
+    }
+
+    #[test]
+    fn an_end_mark_with_no_paste_open_is_a_key() {
+        // A paste that holds an end mark ends there, and its rest comes as
+        // keys, before the end mark the terminal added.
+        assert_eq!(
+            keys(b"\x1b[200~notes\x1b[201~no\r\x1b[201~"),
+            [
+                Key::Paste("notes".into()),
+                Key::Char('n'),
+                Key::Char('o'),
+                Key::Enter,
+                Key::PasteEnd,
+            ]
+        );
+    }
+
+    #[test]
+    fn clear_drops_a_key_cut_in_two_and_nothing_else() {
+        let mut d = Decoder::default();
+        let e = "é".as_bytes();
+        for (start, rest) in [(&e[..1], &e[1..]), (b"\x1b[", b"3~"), (b"\x1b", b"\r")] {
+            assert_eq!(d.feed(start), []);
+            d.clear();
+            assert_eq!(d.feed(rest), []);
+            assert_eq!(d.feed(b"a\r"), [Key::Char('a'), Key::Enter]);
+        }
+        // With nothing cut, the next key is made.
         d.clear();
-        assert_eq!(d.feed(b"no\x1b[201~"), [Key::Char('n'), Key::Char('o')]);
+        assert_eq!(d.feed(b"\x1b[200~p\x1b[201~"), [Key::Paste("p".into())]);
     }
 }

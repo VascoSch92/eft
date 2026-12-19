@@ -18,6 +18,16 @@
 //! With lines, eft never changes the terminal's mode: it reads whole lines,
 //! as the terminal gives them. The box changes it, and gives it back
 //! however eft ends.
+//!
+//! Only a call that is asking takes an answer (V1): nothing typed or pasted
+//! before an ask is shown answers it. And an ask takes only what you type:
+//! the box drops a paste at an ask, with what came in the same read after
+//! it. It knows a paste by the marks the terminal puts around it. A
+//! terminal that lets a paste hold an end mark of its own sends the rest as
+//! typing: the box drops that too when it comes with the paste or with the
+//! terminal's own end mark, and can't tell it from typing when it comes in
+//! a later read without that mark. With lines, a paste comes as the lines
+//! you type do, and can't be told apart.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
@@ -66,14 +76,20 @@ const SUMMARY_CHARS: usize = 100;
 const PROMPT: &str = "> ";
 const CHOOSE: &str = "allow, deny or edit? ";
 const EDIT: &str = "new arguments, as JSON on one line (empty to go back): ";
+/// What the box says when it drops a paste at an ask.
+const NO_PASTE: &str = "a paste never answers an ask, so it was dropped: type your answer";
 
 /// What `/help` says, in the box.
 const HELP: &str = "\
-Enter sends. A paste with several lines is one message.
+Enter sends. Ctrl-J starts a new line without sending, and so does
+Alt-Enter in a terminal where Alt sends Escape.
+A paste with several lines is one message.
 Left, Right, Home, End, Ctrl-A and Ctrl-E move; Backspace, Delete,
 Ctrl-U and Ctrl-W delete.
+Up brings back the messages you sent, and Down goes forward again.
 What you send while a turn runs is sent when it ends.
 At an ask, type allow, deny or edit; edit takes new arguments as JSON.
+A paste never answers an ask: only what you type does.
 Ctrl-C stops a turn, and a second one leaves at once.
 Ctrl-D on an empty box, or /quit, leaves.
 ";
@@ -399,8 +415,6 @@ struct Chat {
     queued: VecDeque<String>,
     /// Lines you sent while an ask waited.
     answers: VecDeque<String>,
-    /// What was in the box when an ask came, given back after it.
-    draft: Option<String>,
     /// The workspace and the conversation, for the status line.
     place: String,
     /// What the conversation does, for the status line.
@@ -434,7 +448,6 @@ impl Chat {
             screen: Screen::Lines,
             queued: VecDeque::new(),
             answers: VecDeque::new(),
-            draft: None,
             place: String::new(),
             state: "idle".into(),
             working: false,
@@ -620,6 +633,7 @@ impl Chat {
                     tui::Event::Line(line) => self.entered(line),
                     tui::Event::Leave => self.eof = true,
                     tui::Event::Resize => {}
+                    tui::Event::PasteDropped => self.screen.say_line(Kind::Ask, NO_PASTE),
                 }
             }
             self.status();
@@ -699,10 +713,8 @@ impl Chat {
         self.asking = None;
         self.answers.clear();
         if let Screen::Boxed(tui, _) = &mut self.screen {
+            tui.only_typed(false);
             tui.set_prompt(PROMPT, Style::Plain);
-            if let Some(draft) = self.draft.take() {
-                tui.set_text(&draft);
-            }
         }
     }
 
@@ -913,12 +925,13 @@ impl Chat {
                     unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
                     self.typed.clear();
                 }
-                // What is in the box waits for the ask to be over.
+                // What is in the box waits for the ask to be over. Until
+                // then the box takes only what you type: not a paste, nor
+                // a message you sent before.
                 Screen::Boxed(tui, _) => {
                     tui.flush_input();
-                    let draft = tui.take_text();
-                    self.draft.get_or_insert(draft);
                     self.answers.clear();
+                    tui.only_typed(true);
                 }
             }
         }

@@ -36,4 +36,7 @@ pub enum Event {
     Leave,
     /// The window changed size; the box is drawn again at the new size.
     Resize,
+    /// A paste was dropped: the box takes only what is typed, as
+    /// [`Tui::only_typed`] said.
+    PasteDropped,
 }
