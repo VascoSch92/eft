@@ -670,6 +670,28 @@ fn anchored_is_the_seq_the_head_file_names() {
     assert_eq!(store.anchored(&conv()).unwrap(), 3);
 }
 
+#[test]
+fn the_store_lists_its_conversations() {
+    let dir = TempDir::new().unwrap();
+    let store = store(&dir);
+    assert_eq!(store.conversations().unwrap(), []);
+
+    for id in ["conv_b", "conv_a"] {
+        store.acquire(&ConversationId(id.into())).unwrap();
+    }
+    // Neither a file nor a name that is no id is a conversation.
+    let all = dir.path().join("conversations");
+    fs::write(all.join("notes.txt"), "x").unwrap();
+    fs::create_dir(all.join(".hidden")).unwrap();
+    let ids: Vec<String> = store
+        .conversations()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.0)
+        .collect();
+    assert_eq!(ids, ["conv_a", "conv_b"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_released_lease_is_free_while_a_forked_child_holds_its_file() {

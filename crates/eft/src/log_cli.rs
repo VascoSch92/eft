@@ -387,7 +387,7 @@ fn encode(e: serde_json::Error) -> Failure {
 /// `s` with its control characters escaped, so a log can't move the
 /// cursor or change the terminal's colours. The body is JSON, already
 /// escaped.
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if c.is_control() {

@@ -83,11 +83,16 @@ Ctrl-D on an empty box, or /quit, leaves.
     "Examples:\n",
     "  eft run\n",
     "  eft run --workspace ~/code/app\n",
-    "  eft run --resume conv_01JE7Q\n\n",
+    "  eft run --resume conv_01JE7Q\n",
+    "  eft run -p 'What does this repo do?'\n\n",
     "In a terminal, you type in a box under the conversation; /help lists\n",
     "the keys. With --plain, or without a terminal, it reads whole lines:\n",
     "the model's text goes to stdout, and the rest goes to stderr.\n",
     "Ctrl-D leaves. Ctrl-C stops a turn, and a second one exits at once.\n\n",
+    "With -p, it sends one message and exits when the turn ends: with 0 if\n",
+    "the turn completed, 1 if it failed or its budget was spent, and 3 if\n",
+    "you stopped it. Stdin is read only for your answer to an ask, in a\n",
+    "terminal: without one, an ask expires and the call is refused.\n\n",
     exit_codes!()
 ))]
 pub struct RunArgs {
@@ -100,6 +105,20 @@ pub struct RunArgs {
     /// Read whole lines, as the terminal gives them, without the box.
     #[arg(long)]
     plain: bool,
+    /// Send this one message, show its turn as --plain does, and exit.
+    #[arg(short, long, value_name = "PROMPT", value_parser = not_empty)]
+    prompt: Option<String>,
+    /// With -p, print each event of the turn as it is logged, one JSON
+    /// object per line, in place of the model's text.
+    #[arg(long, requires = "prompt")]
+    json: bool,
+}
+
+fn not_empty(prompt: &str) -> Result<String, String> {
+    if prompt.trim().is_empty() {
+        return Err("the prompt is empty".into());
+    }
+    Ok(prompt.into())
 }
 
 pub fn run(args: RunArgs) -> ExitCode {
@@ -117,13 +136,10 @@ pub fn run(args: RunArgs) -> ExitCode {
     if let Some(hint) = HINT.get() {
         say(hint);
     }
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
-    }
+    result.unwrap_or(ExitCode::FAILURE)
 }
 
-fn chat(args: RunArgs) -> Result<(), String> {
+fn chat(args: RunArgs) -> Result<ExitCode, String> {
     let source = eft::default_source().ok_or("HOME is not set")?;
     if !source.exists() {
         return Err(format!(
@@ -168,7 +184,7 @@ fn chat(args: RunArgs) -> Result<(), String> {
             source.display()
         )
     });
-    if !args.plain && chat.tty && boxable() {
+    if !args.plain && args.prompt.is_none() && chat.tty && boxable() {
         let tui = Tui::start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
         BOXED.store(true, SeqCst);
         chat.screen = Screen::Boxed(Box::new(tui), None);
@@ -191,14 +207,24 @@ fn chat(args: RunArgs) -> Result<(), String> {
         if let Some(warning) = warning {
             say(&warning);
         }
-        say("Ctrl-D leaves. Ctrl-C stops a turn.\n");
+        if args.prompt.is_none() {
+            say("Ctrl-D leaves. Ctrl-C stops a turn.\n");
+        }
+    }
+    if let Some(prompt) = &args.prompt {
+        JSON.store(args.json, SeqCst);
+        return Ok(match chat.turn(prompt)? {
+            EndReason::Completed => ExitCode::SUCCESS,
+            EndReason::StoppedByYou => ExitCode::from(STOPPED as u8),
+            EndReason::BudgetExhausted | EndReason::Failed => ExitCode::FAILURE,
+        });
     }
     loop {
         if chat.tty && matches!(chat.screen, Screen::Lines) {
             say(PROMPT);
         }
         let Some(line) = chat.read_line()? else {
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         };
         if !line.trim().is_empty() {
             chat.turn(&line)?;
@@ -468,8 +494,9 @@ impl Chat {
         }
     }
 
-    /// Sends `text` and shows the turn it opens, until it ends.
-    fn turn(&mut self, text: &str) -> Result<(), String> {
+    /// Sends `text` and shows the turn it opens, until it ends. Returns
+    /// why it ended.
+    fn turn(&mut self, text: &str) -> Result<EndReason, String> {
         if let Screen::Boxed(..) = self.screen {
             // What you sent, above the box, as a terminal would echo it.
             let shown = clean(text).replace('\n', "\n  ");
@@ -485,19 +512,23 @@ impl Chat {
         loop {
             while let Some(e) = self.poll_event()? {
                 ours |= matches!(e.body, Body::InputUser(_));
-                let ended = matches!(
-                    e.body,
-                    Body::ConversationState(ConversationState::Ended { .. })
-                );
+                let ended = match e.body {
+                    Body::ConversationState(ConversationState::Ended { reason }) => Some(reason),
+                    _ => None,
+                };
+                if JSON.load(SeqCst) {
+                    let line = serde_json::to_string(&e).map_err(|e| e.to_string())?;
+                    put(&format!("{line}\n"));
+                }
                 self.show(e);
-                if ours && ended {
+                if ours && let Some(reason) = ended {
                     TURN.store(false, SeqCst);
                     self.calls.clear();
                     self.streams.clear();
                     self.end_ask();
                     self.state = "idle".into();
                     self.status();
-                    return Ok(());
+                    return Ok(reason);
                 }
             }
             self.print_streams();
@@ -1337,6 +1368,8 @@ static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
 static SIGNALS: AtomicI32 = AtomicI32::new(-1);
 /// Stderr is at the start of a line.
 static FRESH: AtomicBool = AtomicBool::new(true);
+/// Stdout gets the events, as JSON, and not the model's text.
+static JSON: AtomicBool = AtomicBool::new(false);
 /// How to go on with the conversation, said on the way out.
 static HINT: OnceLock<String> = OnceLock::new();
 /// The conversation Ctrl-C stops.
@@ -1428,8 +1461,15 @@ fn raw_say(text: &str) {
 }
 
 /// Writes the model's text to stdout, the only thing eft writes there
-/// when it does not draw the box.
+/// when it does not draw the box, unless `--json` asked for the events.
 fn answer(text: &str) {
+    if !JSON.load(SeqCst) {
+        put(text);
+    }
+}
+
+/// Writes to stdout.
+fn put(text: &str) {
     let mut out = io::stdout().lock();
     if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         // Stdout was closed, as by `| head`: leave quietly.

@@ -939,6 +939,168 @@ fn a_failed_turn_shows_its_error() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn a_prompt_is_one_turn_and_its_reply_is_on_stdout() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("Hello to you.", &[]))]);
+    source(&h, port, 60_000);
+
+    // What stdin holds is not a message.
+    let out = piped(eft(&h, &["-p", "Hello."]), "Not sent.\n");
+    let (stdout, stderr) = (
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    );
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(stdout, "Hello to you.\n");
+    assert!(stderr.contains("conversation  conv_"), "{stderr}");
+    assert!(
+        stderr.contains("to go on: eft run --resume conv_"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Ctrl-D"), "{stderr}");
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains("Hello."), "{}", bodies[0]);
+    assert!(!bodies[0].contains("Not sent."), "{}", bodies[0]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_prompt_with_json_prints_each_event_of_its_turn_as_it_is_logged() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("One.", &[])), now(reply("Two.", &[]))]);
+    source(&h, port, 60_000);
+
+    let first = piped(eft(&h, &["-p", "First."]), "");
+    let id = resume_id(&String::from_utf8(first.stderr).unwrap());
+    let before = h.log(&["show", &id, "--json"]).lines().count();
+
+    let out = piped(eft(&h, &["--resume", &id, "-p", "Second.", "--json"]), "");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    // The lines the turn added to the log, byte for byte, and no other.
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let log = h.log(&["show", &id, "--json"]);
+    let added: Vec<&str> = log.lines().skip(before).collect();
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), added);
+    let events: Vec<Value> = added
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(events[0]["kind"], "input.user");
+    let last = events.last().unwrap();
+    assert_eq!(last["kind"], "conversation.state");
+    assert_eq!(
+        last["body"],
+        json!({"state": "Ended", "reason": "Completed"})
+    );
+    assert!(events.iter().all(|e| e["conversation"] == id.as_str()));
+    // The second request holds the first turn.
+    let bodies = server.join().unwrap();
+    assert!(bodies[1].contains("First.") && bodies[1].contains("Second."));
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_prompt_whose_turn_fails_exits_with_1() {
+    let h = home();
+    let (port, _, server) = serve(vec![now("{}".into())]);
+    source(&h, port, 60_000);
+
+    let out = piped(eft(&h, &["-p", "Hello."]), "");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("the turn failed: "), "{stderr}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_prompt_without_a_terminal_never_answers_an_ask() {
+    let h = home();
+    let b = h.work.join("b.txt");
+    let (port, _, server) = serve(vec![
+        now(reply("", &[write(&b, "x")])),
+        now(reply("Not written.", &[])),
+    ]);
+    source(&h, port, 1_000);
+
+    let out = piped(eft(&h, &["-p", "Write b.txt."]), "allow\n");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "Not written.\n");
+    assert!(stderr.contains("  refused: the ask expired\n"), "{stderr}");
+    assert!(!b.exists());
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_prompt_in_a_terminal_waits_for_your_answer_to_an_ask() {
+    let h = home();
+    let b = h.work.join("b.txt");
+    let (port, _, server) = serve(vec![
+        now(reply("", &[write(&b, "x")])),
+        now(reply("Written.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::start(&h, &["-p", "Write b.txt."]);
+    s.expect("ask: fs would write");
+    s.expect(CHOOSE);
+    s.send("allow\n");
+    s.expect("Written.\n");
+    let (code, screen) = s.end();
+    assert_eq!(code, 0, "{screen}");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "x");
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn ctrl_c_stops_the_turn_of_a_prompt_and_the_exit_code_says_so() {
+    let h = home();
+    // A stop acts at the next step, so the reply asks for one.
+    let (late, release) = held(reply("", &[shell(&h.work, "touch never.txt")]));
+    let (port, arrivals, server) = serve(vec![late]);
+    source(&h, port, 60_000);
+
+    // In a terminal, a prompt still draws no box.
+    let mut s = Session::start(&h, &["-p", "Touch never.txt."]);
+    s.expect("conversation  conv_");
+    arrivals.recv_timeout(WAIT).unwrap();
+    s.send("\x03");
+    s.expect("stopping...");
+    drop(release);
+    s.expect("stopped\n");
+    s.expect("to go on: eft run --resume conv_");
+    let (code, screen) = s.end();
+    assert_eq!(code, 3, "{screen}");
+    assert!(!h.work.join("never.txt").exists());
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+fn json_without_a_prompt_and_an_empty_prompt_are_usage_errors() {
+    let h = home();
+    for (args, said) in [
+        (&["--json"][..], "--prompt <PROMPT>"),
+        (&["-p", ""], "the prompt is empty"),
+        (&["-p", " \n"], "the prompt is empty"),
+    ] {
+        let out = piped(eft(&h, args), "");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains(said), "{said:?} in\n{stderr}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+    // Nothing was started.
+    assert!(!h.home.join(".eft").exists());
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn openai_gets_its_reasoning_back_and_each_request_continues_the_last() {
     let h = home();
     let (a, b) = (h.work.join("a.txt"), h.work.join("b.txt"));
