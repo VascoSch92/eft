@@ -204,24 +204,55 @@ impl Tui {
         }
     }
 
-    /// Takes the text out of the box, and leaves it empty.
-    pub fn take_text(&mut self) -> String {
-        let text = self.input.take();
-        self.draw("");
-        text
-    }
-
     /// Puts `text` in the box, with the cursor at its end.
     pub fn set_text(&mut self, text: &str) {
         self.input.set(text);
         self.draw("");
     }
 
+    /// Whether only what is typed goes in the box: a paste is dropped, and
+    /// said as [`Event::PasteDropped`], and Up and Down bring nothing back.
+    /// So is what one read holds after a paste, or before an end mark that
+    /// no paste opened. What the box holds waits meanwhile, and comes back
+    /// as it was.
+    pub fn only_typed(&mut self, on: bool) {
+        self.input.only_typed(on);
+        self.draw("");
+    }
+
     /// Drops what was typed and not read yet, and a key or paste half
-    /// read. What is in the box stays.
+    /// read, with its rest when that comes. What is in the box stays.
     pub fn flush_input(&mut self) {
-        // SAFETY: tcflush takes no pointers.
-        unsafe { libc::tcflush(IN, libc::TCIFLUSH) };
+        // Read, not flushed: a flush could drop a paste's start mark or its
+        // end mark, and the rest of the paste would pass for typing, or
+        // typing for the rest of the paste.
+        let interrupted = || io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut stdin = libc::pollfd {
+                fd: IN,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd; it returns at once.
+            let ready = unsafe { libc::poll(&mut stdin, 1, 0) };
+            if ready < 0 && interrupted() {
+                continue;
+            }
+            if ready <= 0 {
+                break;
+            }
+            // SAFETY: reads into a valid buffer.
+            let n = unsafe { libc::read(IN, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 && interrupted() {
+                continue;
+            }
+            if n <= 0 {
+                break;
+            }
+            // The keys these make are dropped.
+            self.keys.feed(&buf[..n as usize]);
+        }
         self.keys.clear();
     }
 
@@ -240,11 +271,21 @@ impl Tui {
         if n == 0 {
             return Ok(vec![Event::Leave]);
         }
+        let keys = self.keys.feed(&buf[..n as usize]);
+        let pasted = self.input.pasted(&keys);
         let mut events = Vec::new();
-        for key in self.keys.feed(&buf[..n as usize]) {
+        for key in keys.into_iter().skip(pasted) {
             match self.input.key(key) {
                 Some(Done::Line(line)) => events.push(Event::Line(line)),
                 Some(Done::Leave) => events.push(Event::Leave),
+                Some(Done::PasteDropped) => {
+                    events.push(Event::PasteDropped);
+                    // What came with the paste is not typed either: the
+                    // rest of this read, and what waits unread. A paste
+                    // may hold an end mark of its own.
+                    self.flush_input();
+                    break;
+                }
                 None => {}
             }
         }
