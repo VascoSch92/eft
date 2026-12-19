@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 mod init;
+mod list_cli;
 mod log_cli;
 #[cfg(unix)]
 mod markdown;
@@ -45,6 +46,8 @@ struct Cli {
 enum Command {
     /// Make the agent's source, ~/.eft/source, and the store.
     Init(init::InitArgs),
+    /// List the conversations.
+    List(list_cli::ListArgs),
     /// Show, verify and tail conversation logs.
     Log(log_cli::LogArgs),
     /// Chat with the agent in the terminal.
@@ -59,6 +62,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Init(args) => init::run(args),
+        Command::List(args) => list_cli::run(args),
         Command::Log(args) => log_cli::run(args),
         #[cfg(unix)]
         Command::Run(args) => run_cli::run(args),
