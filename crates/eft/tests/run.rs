@@ -2219,17 +2219,18 @@ fn the_box_at_start_and_ctrl_d_gives_the_terminal_back() {
     let id = status_id(&shown);
     assert!(id.starts_with("conv_"), "{id}");
     assert_eq!(
-        shown[..6],
+        shown[..7],
         [
             " eft".to_string(),
             " model: scripted · /help for help".into(),
+            String::new(),
             top(64),
             inside(64, "❯  "),
             bottom(64),
             format!("~/code/app · {id} · idle"),
         ]
     );
-    assert!(shown[6..].iter().all(String::is_empty), "{shown:?}");
+    assert!(shown[7..].iter().all(String::is_empty), "{shown:?}");
     {
         let s_ = s.screen.0.lock().unwrap();
         let screen = s_.term.screen();
@@ -2241,12 +2242,12 @@ fn the_box_at_start_and_ctrl_d_gives_the_terminal_back() {
         assert_eq!(fg(0, 3), Rgb(90, 150, 245));
         // Grey for the model line, the border and the status line.
         assert_eq!(fg(1, 1), Rgb(138, 138, 138));
-        assert_eq!(fg(2, 0), Rgb(98, 98, 98));
-        assert_eq!(fg(5, 0), Rgb(138, 138, 138));
+        assert_eq!(fg(3, 0), Rgb(98, 98, 98));
+        assert_eq!(fg(6, 0), Rgb(138, 138, 138));
         // What you type, and the cursor: a block after `❯ `.
-        assert_eq!(fg(3, 2), vt100::Color::Default);
-        assert!(screen.cell(3, 4).unwrap().inverse());
-        assert!(!screen.cell(3, 5).unwrap().inverse());
+        assert_eq!(fg(4, 2), vt100::Color::Default);
+        assert!(screen.cell(4, 4).unwrap().inverse());
+        assert!(!screen.cell(4, 5).unwrap().inverse());
         assert!(screen.hide_cursor());
         assert!(screen.bracketed_paste());
     }
@@ -2260,6 +2261,7 @@ fn the_box_at_start_and_ctrl_d_gives_the_terminal_back() {
         [
             " eft".to_string(),
             " model: scripted · /help for help".into(),
+            String::new(),
             format!("to go on: eft run --resume {id}"),
         ]
     );
@@ -2285,7 +2287,7 @@ fn the_colours_follow_colorterm_and_no_color() {
         let fg = |row, col| s_.term.screen().cell(row, col).unwrap().fgcolor();
         assert_eq!([fg(0, 1), fg(0, 2), fg(0, 3)], [Idx(114), Idx(79), Idx(69)]);
         assert_eq!(
-            [fg(1, 1), fg(2, 0), fg(5, 0)],
+            [fg(1, 1), fg(3, 0), fg(6, 0)],
             [Idx(245), Idx(241), Idx(245)]
         );
     }
@@ -2304,7 +2306,7 @@ fn the_colours_follow_colorterm_and_no_color() {
             for col in 0..64 {
                 let cell = screen.cell(row, col).unwrap();
                 assert_eq!(cell.fgcolor(), Default, "at {row}, {col}");
-                assert_eq!(cell.inverse(), (row, col) == (3, 4), "at {row}, {col}");
+                assert_eq!(cell.inverse(), (row, col) == (4, 4), "at {row}, {col}");
             }
         }
     }
@@ -2371,7 +2373,8 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
         // What the agent does is grey; the ask has its own colour.
         assert_eq!(fg(5), vt100::Color::Rgb(138, 138, 138));
         assert_eq!(fg(ask), vt100::Color::Rgb(229, 192, 123));
-        assert_eq!(fg(3), vt100::Color::Default);
+        // So has what you sent.
+        assert_eq!(fg(3), vt100::Color::Rgb(198, 120, 221));
     }
 
     s.send("allow\r");
@@ -2381,6 +2384,14 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
     });
     println!("{}", shown.join("\n"));
     let k = shown.iter().position(|r| r == " I wrote b.txt.").unwrap();
+    {
+        let s_ = s.screen.0.lock().unwrap();
+        let fg = |row: usize, col| s_.term.screen().cell(row as u16, col).unwrap().fgcolor();
+        // Your answer has the colour of what you sent; the reply has none.
+        let answer = 1 + CHOOSE.chars().count() as u16;
+        assert_eq!(fg(k - 2, answer), vt100::Color::Rgb(198, 120, 221));
+        assert_eq!(fg(k, 1), vt100::Color::Default);
+    }
     assert_eq!(shown[k - 2..k], [format!(" {CHOOSE}allow"), String::new()]);
     assert_eq!(shown[k + 1], top(cols));
     assert_eq!(shown[k + 2], inside(cols, "❯  "));
