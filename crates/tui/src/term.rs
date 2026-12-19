@@ -217,11 +217,50 @@ impl Tui {
         self.draw("");
     }
 
+    /// Adds `text` to the messages Up brings back.
+    pub fn remember(&mut self, text: &str) {
+        self.input.remember(text);
+    }
+
+    /// Whether only what is typed goes in the box: a paste is dropped, and
+    /// said as [`Event::PasteDropped`], and Up and Down bring nothing back.
+    pub fn only_typed(&mut self, on: bool) {
+        self.input.only_typed(on);
+    }
+
     /// Drops what was typed and not read yet, and a key or paste half
-    /// read. What is in the box stays.
+    /// read, with its rest when that comes. What is in the box stays.
     pub fn flush_input(&mut self) {
-        // SAFETY: tcflush takes no pointers.
-        unsafe { libc::tcflush(IN, libc::TCIFLUSH) };
+        // Read, not flushed: a flush could drop a paste's start mark or its
+        // end mark, and the rest of the paste would pass for typing, or
+        // typing for the rest of the paste.
+        let interrupted = || io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut stdin = libc::pollfd {
+                fd: IN,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd; it returns at once.
+            let ready = unsafe { libc::poll(&mut stdin, 1, 0) };
+            if ready < 0 && interrupted() {
+                continue;
+            }
+            if ready <= 0 {
+                break;
+            }
+            // SAFETY: reads into a valid buffer.
+            let n = unsafe { libc::read(IN, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 && interrupted() {
+                continue;
+            }
+            if n <= 0 {
+                break;
+            }
+            // The keys these make are dropped.
+            self.keys.feed(&buf[..n as usize]);
+        }
         self.keys.clear();
     }
 
@@ -245,6 +284,7 @@ impl Tui {
             match self.input.key(key) {
                 Some(Done::Line(line)) => events.push(Event::Line(line)),
                 Some(Done::Leave) => events.push(Event::Leave),
+                Some(Done::PasteDropped) => events.push(Event::PasteDropped),
                 None => {}
             }
         }

@@ -18,6 +18,11 @@
 //! With lines, eft never changes the terminal's mode: it reads whole lines,
 //! as the terminal gives them. The box changes it, and gives it back
 //! however eft ends.
+//!
+//! Only a call that is asking takes an answer (V1): nothing typed or pasted
+//! before an ask is shown answers it. And an ask takes only what you type:
+//! the box can tell a paste from typing, and drops one at an ask. With
+//! lines, a paste comes as the lines you type do, and can't be told apart.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
@@ -66,14 +71,19 @@ const SUMMARY_CHARS: usize = 100;
 const PROMPT: &str = "> ";
 const CHOOSE: &str = "allow, deny or edit? ";
 const EDIT: &str = "new arguments, as JSON on one line (empty to go back): ";
+/// What the box says when it drops a paste at an ask.
+const NO_PASTE: &str = "a paste never answers an ask, so it was dropped: type your answer";
 
 /// What `/help` says, in the box.
 const HELP: &str = "\
-Enter sends. A paste with several lines is one message.
+Enter sends. Ctrl-J, or Alt-Enter, starts a new line without sending.
+A paste with several lines is one message.
 Left, Right, Home, End, Ctrl-A and Ctrl-E move; Backspace, Delete,
 Ctrl-U and Ctrl-W delete.
+Up brings back the messages you sent, and Down goes forward again.
 What you send while a turn runs is sent when it ends.
 At an ask, type allow, deny or edit; edit takes new arguments as JSON.
+A paste never answers an ask: only what you type does.
 Ctrl-C stops a turn, and a second one leaves at once.
 Ctrl-D on an empty box, or /quit, leaves.
 ";
@@ -620,6 +630,7 @@ impl Chat {
                     tui::Event::Line(line) => self.entered(line),
                     tui::Event::Leave => self.eof = true,
                     tui::Event::Resize => {}
+                    tui::Event::PasteDropped => self.screen.say_line(Kind::Ask, NO_PASTE),
                 }
             }
             self.status();
@@ -662,6 +673,9 @@ impl Chat {
         if self.asking.is_some() {
             self.answers.push_back(line);
         } else if !command.is_empty() {
+            if let Screen::Boxed(tui, _) = &mut self.screen {
+                tui.remember(&line);
+            }
             self.queued.push_back(line);
         }
     }
@@ -699,6 +713,7 @@ impl Chat {
         self.asking = None;
         self.answers.clear();
         if let Screen::Boxed(tui, _) = &mut self.screen {
+            tui.only_typed(false);
             tui.set_prompt(PROMPT, Style::Plain);
             if let Some(draft) = self.draft.take() {
                 tui.set_text(&draft);
@@ -913,12 +928,15 @@ impl Chat {
                     unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
                     self.typed.clear();
                 }
-                // What is in the box waits for the ask to be over.
+                // What is in the box waits for the ask to be over. Until
+                // then the box takes only what you type: not a paste, nor
+                // a message you sent before.
                 Screen::Boxed(tui, _) => {
                     tui.flush_input();
                     let draft = tui.take_text();
                     self.draft.get_or_insert(draft);
                     self.answers.clear();
+                    tui.only_typed(true);
                 }
             }
         }
