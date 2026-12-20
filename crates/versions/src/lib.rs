@@ -6,15 +6,17 @@
 //! a commit with the `git` command, never from the files in the source, so
 //! what is not committed is not read.
 //!
-//! It asks one `git cat-file --batch` for everything, because starting git
-//! costs more than what it reads.
+//! Starting git costs more than what it reads, so the files of every
+//! commit come from one `git cat-file --batch`, which is asked only for
+//! whole hashes. A name that you give is another matter: git reads some
+//! names as it reads no hash, so each is resolved by a git of its own.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use agent_loop::{LoadedPlugin, Plugins};
 use host::Host;
@@ -117,21 +119,30 @@ pub struct BudgetEntry {
     pub wall_ms: Option<u64>,
 }
 
+/// What git says of a name that is no commit, when it says no more.
+const NO_COMMIT: &str = "fatal: Needed a single revision";
+
 /// The source, a git repo. Each of its commits is one version.
 pub struct Versions {
-    objects: Mutex<Objects>,
+    /// The source's `.git`. Git is given it and looks for no other, so a
+    /// `.git` that is no repo is never taken for a repo around it.
+    git_dir: PathBuf,
+    /// The git that reads files, started when one is first read.
+    objects: Mutex<Option<Objects>>,
 }
 
 impl Versions {
     /// Opens the source at `path`, which must be a git repo itself, not a
     /// directory inside one.
     pub fn open(path: &Path) -> Result<Versions, Error> {
-        if !path.join(".git").exists() {
+        let git_dir = path.join(".git");
+        if !git_dir.exists() {
             let why = format!("{} is not a git repo", path.display());
             return Err(Error::Source(why));
         }
         Ok(Versions {
-            objects: Mutex::new(Objects::start(path)?),
+            git_dir,
+            objects: Mutex::new(None),
         })
     }
 
@@ -143,9 +154,27 @@ impl Versions {
     /// The commit that `rev` names, as git reads a name: a hash or the
     /// start of one, a tag, a branch, `HEAD~2`.
     pub fn resolve(&self, rev: &str) -> Result<Commit, Error> {
-        match self.objects().get(&format!("{rev}^{{commit}}"))? {
-            Some(commit) => Ok(Commit(commit.hash)),
-            None => Err(Error::Source(format!("`{rev}` names no commit"))),
+        let none = |why: &str| Error::Source(format!("`{rev}` names no commit{why}"));
+        // A leading `-` would be an option of git, and no name holds a NUL.
+        if rev.starts_with('-') || rev.contains('\0') {
+            return Err(none(""));
+        }
+        let out = git(&self.git_dir)
+            .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
+            .output()
+            .map_err(|e| Error::Source(format!("git: {e}")))?;
+        if out.status.success() {
+            let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Ok(Commit(hash));
+        }
+        let said = String::from_utf8_lossy(&out.stderr);
+        if !said.contains(NO_COMMIT) {
+            return Err(Error::Source(format!("git rev-parse: {}", said.trim())));
+        }
+        // Git's reason, when it has one: two commits share a short hash.
+        match said.lines().find_map(|l| l.strip_prefix("error: ")) {
+            Some(why) => Err(none(&format!(": {why}"))),
+            None => Err(none("")),
         }
     }
 
@@ -172,7 +201,8 @@ impl Versions {
     pub fn plugins(&self, commit: &Commit, host: &Host) -> Result<Plugins, Error> {
         let s = self.manifest(commit)?.plugins;
         let load = |name: &String| -> Result<(Digest, Vec<u8>), Error> {
-            if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
+            let odd = |c: char| c == '/' || c == '\\' || c.is_control();
+            if name.is_empty() || name.starts_with('.') || name.contains(odd) {
                 return Err(Error::Manifest(format!("`{name}` is not a plugin name")));
             }
             let bytes = self.read(commit, &format!("plugins/{name}.wasm"))?;
@@ -216,88 +246,109 @@ impl Versions {
         Ok(plugins)
     }
 
-    /// The file at `path` in `commit`, byte for byte.
+    /// The file at `path` in `commit`, byte for byte. `commit` is a whole
+    /// hash, as [`resolve`](Versions::resolve) gives it.
     fn read(&self, commit: &Commit, path: &str) -> Result<Vec<u8>, Error> {
-        let mut objects = self.objects();
-        match objects.get(&format!("{}:{path}", commit.0))? {
+        let hash = &commit.0;
+        let none = || Error::Source(format!("`{hash}` names no commit"));
+        if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(none());
+        }
+        // `^{commit}`, so the hash of a directory is not read as a commit.
+        match self.object(&format!("{hash}^{{commit}}:{path}"))? {
             Some(file) if file.kind == "blob" => Ok(file.bytes),
             Some(_) => Err(Error::Source(format!("{path} is not a file"))),
-            None if objects.get(&format!("{}^{{commit}}", commit.0))?.is_none() => {
-                Err(Error::Source(format!("`{}` names no commit", commit.0)))
-            }
-            None => {
-                let short = &commit.0[..commit.0.len().min(12)];
-                Err(Error::Source(format!("commit {short} has no {path}")))
-            }
+            None if self.object(&format!("{hash}^{{commit}}"))?.is_none() => Err(none()),
+            None => Err(Error::Source(format!(
+                "commit {} has no {path}",
+                &hash[..12]
+            ))),
         }
     }
 
-    fn objects(&self) -> MutexGuard<'_, Objects> {
-        self.objects.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The object that `name` is, or `None` if it is none. A git that
+    /// stopped, as one that a Ctrl-C in the terminal reached, is started
+    /// again, once.
+    fn object(&self, name: &str) -> Result<Option<Object>, Error> {
+        let mut objects = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
+        for _ in 0..2 {
+            let git = match objects.as_mut() {
+                Some(git) => git,
+                None => objects.insert(Objects::start(&self.git_dir)?),
+            };
+            match git.get(name) {
+                Ok(object) => return Ok(object),
+                Err(Stopped) => *objects = None,
+            }
+        }
+        Err(Error::Source("git cat-file --batch stopped".into()))
     }
+}
+
+/// `git` on the repo at `git_dir`. It gets no `GIT_*` variable: in a git
+/// hook, `GIT_DIR` names another repo. It speaks English, so that what it
+/// says can be read.
+fn git(git_dir: &Path) -> Command {
+    let mut git = Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            git.env_remove(name);
+        }
+    }
+    git.env("LC_ALL", "C").arg("--git-dir").arg(git_dir);
+    git
 }
 
 /// What a name is in git: a commit, a file (`blob`), a directory (`tree`)
 /// or a tag.
 struct Object {
-    hash: String,
     kind: String,
     bytes: Vec<u8>,
 }
 
-/// One `git cat-file --batch` in the source. It reads a name on each line
-/// and answers with the object the name is, so a name is never one of its
-/// options.
+/// Git answers no more.
+struct Stopped;
+
+/// One `git cat-file --batch`. It reads a name on each line and answers
+/// with the object the name is, so a name is never one of its options.
 struct Objects {
     git: Child,
     answers: BufReader<ChildStdout>,
-    /// What git said before it stopped.
-    said: String,
 }
 
 impl Objects {
-    fn start(source: &Path) -> Result<Objects, Error> {
-        let mut git = Command::new("git");
-        // No `GIT_*` variable: in a git hook, `GIT_DIR` names another repo.
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("GIT_") {
-                git.env_remove(name);
-            }
-        }
-        let mut git = git
-            .arg("-C")
-            .arg(source)
+    fn start(git_dir: &Path) -> Result<Objects, Error> {
+        // What it says of a name that is no object is not read, so it
+        // goes nowhere: a pipe that nobody reads fills up.
+        let mut git = git(git_dir)
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| Error::Source(format!("git: {e}")))?;
         let answers = BufReader::new(git.stdout.take().expect("piped"));
-        Ok(Objects {
-            git,
-            answers,
-            said: String::new(),
-        })
+        Ok(Objects { git, answers })
     }
 
     /// The object that `name` is, or `None` if it is none.
-    fn get(&mut self, name: &str) -> Result<Option<Object>, Error> {
-        // A name is one line of what git reads.
-        if name.contains('\n') {
+    fn get(&mut self, name: &str) -> Result<Option<Object>, Stopped> {
+        // A name is one line of what git reads, and git cuts it at a NUL.
+        if name.contains(['\n', '\0']) {
             return Ok(None);
         }
         let ask = self.git.stdin.as_mut().expect("piped");
         let asked = writeln!(ask, "{name}").and_then(|()| ask.flush());
         let mut head = String::new();
         if asked.is_err() || !matches!(self.answers.read_line(&mut head), Ok(n) if n > 0) {
-            return Err(self.stopped());
+            return Err(Stopped);
         }
         // `<hash> <kind> <size>`. Anything else is the name and why it is
         // no object, which never ends in a number.
         let mut words = head.trim_end().rsplitn(3, ' ');
-        let (size, kind, hash) = (words.next(), words.next(), words.next());
-        let (Some(Ok(size)), Some(kind), Some(hash)) = (size.map(str::parse), kind, hash) else {
+        let (size, kind) = (words.next(), words.next());
+        let (Some(Ok(size)), Some(kind), Some(_)) = (size.map(str::parse), kind, words.next())
+        else {
             return Ok(None);
         };
         // The bytes, and the line end git puts after them.
@@ -308,28 +359,19 @@ impl Objects {
             .and_then(|()| self.answers.read_exact(&mut end))
             .is_err()
         {
-            return Err(self.stopped());
+            return Err(Stopped);
         }
         Ok(Some(Object {
-            hash: hash.into(),
             kind: kind.into(),
             bytes,
         }))
-    }
-
-    /// Why git answers no more.
-    fn stopped(&mut self) -> Error {
-        if let Some(mut err) = self.git.stderr.take() {
-            let _ = err.read_to_string(&mut self.said);
-        }
-        let said = self.said.trim();
-        Error::Source(format!("git cat-file --batch stopped: {said}"))
     }
 }
 
 impl Drop for Objects {
     fn drop(&mut self) {
-        // Closes what git reads, so it ends.
+        // It only reads, so it can be stopped at any point.
+        let _ = self.git.kill();
         let _ = self.git.wait();
     }
 }

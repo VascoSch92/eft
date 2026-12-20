@@ -204,7 +204,8 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
 
     let mut chat = Chat::new(conv)?;
     let workspace = chat.catch_up()?;
-    let warning = uncommitted(&source).then(|| {
+    // A version you named is run as it is, whatever is not committed.
+    let warning = (version.is_none() && uncommitted(&source)).then(|| {
         format!(
             "warning: {} has changes that are not committed; they are not used until you commit them\n",
             source.display()

@@ -1441,19 +1441,25 @@ fn a_version_runs_the_commit_it_names_and_the_log_says_which() {
     fs::write(&path, manifest.replace("\"scripted\"", "\"newer\"")).unwrap();
     git(&source, &["commit", "-q", "-a", "-m", "newer"]);
     let new = head();
+    // And a change that is not committed.
+    fs::write(&path, manifest.replace("\"scripted\"", "\"newest\"")).unwrap();
+    let warning = "has changes that are not committed";
 
     // A turn on the older commit, named by the start of its hash, then one
-    // on the latest, in the same conversation.
+    // on the latest, in the same conversation. Only the latest warns of
+    // what is not committed: a version you name is run as it is.
     let first = piped(eft(&h, &["--version", &old[..8], "-p", "Hi."]), "");
     let stderr = String::from_utf8(first.stderr).unwrap();
     assert_eq!(first.status.code(), Some(0), "{stderr}");
     assert_eq!(first.stdout, b"Old.\n");
     assert!(stderr.contains("model         scripted\n"), "{stderr}");
+    assert!(!stderr.contains(warning), "{stderr}");
     let id = resume_id(&stderr);
     let second = piped(eft(&h, &["--resume", &id, "-p", "Again."]), "");
     let stderr = String::from_utf8(second.stderr).unwrap();
     assert_eq!(second.stdout, b"New.\n", "{stderr}");
     assert!(stderr.contains("model         newer\n"), "{stderr}");
+    assert!(stderr.contains(warning), "{stderr}");
     let bodies = server.join().unwrap();
     assert!(bodies[0].contains("\"scripted\"") && bodies[1].contains("\"newer\""));
 

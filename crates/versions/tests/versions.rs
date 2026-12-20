@@ -6,8 +6,9 @@
 //! the plugins CI job runs before the tests that need them.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use event_log::{JsonlStore, LocalBlobStore, Log, line_digest};
@@ -76,17 +77,21 @@ fn only_a_git_repo_opens() {
     assert!(matches!(Versions::open(&inside), Err(Error::Source(_))));
     assert!(Versions::open(tmp.path()).is_ok());
 
-    // A `.git` that is no repo: git says so when it is first asked.
-    let other = tempfile::tempdir().unwrap();
-    fs::create_dir(other.path().join(".git")).unwrap();
-    let versions = Versions::open(other.path()).unwrap();
-    for _ in 0..2 {
-        let e = versions.head().err().unwrap();
-        assert!(
-            matches!(&e, Error::Source(why) if why.contains("stopped: fatal: not a git repo")),
-            "{e}"
-        );
-    }
+    // A `.git` that is a file, as in a worktree, is a repo.
+    let outer = commit(tmp.path(), "outer");
+    git(tmp.path(), &["worktree", "add", "-q", "--detach", "tree"]);
+    let tree = Versions::open(&tmp.path().join("tree")).unwrap();
+    assert_eq!(tree.head().unwrap(), outer);
+
+    // A `.git` that is no repo, in a directory of a repo: git says so, and
+    // the repo around it is not read in its place.
+    fs::create_dir(inside.join(".git")).unwrap();
+    let versions = Versions::open(&inside).unwrap();
+    let e = versions.head().err().unwrap();
+    assert!(
+        matches!(&e, Error::Source(why) if why.contains("not a git repository")),
+        "{e}"
+    );
 }
 
 #[test]
@@ -110,22 +115,64 @@ fn a_commit_has_many_names_and_what_is_no_commit_has_none() {
     for name in ["HEAD~1", "h/1", "cand/a", &one.0, &one.0[..7]] {
         assert_eq!(versions.resolve(name).unwrap(), one, "{name}");
     }
-    // A file of a commit is not a commit, and a leading `-` is never an
-    // option of git: it would read the last of these as one.
-    // Nor is a name with a line end two names.
+    // A leading `-` is never an option of git: it would read the last of
+    // these as one. Nor is a name with a line end two names, or a name
+    // one that ends at a NUL.
     let option = "--show-object-format=storage";
-    for name in [
-        "nope",
-        "",
-        "HEAD:eft.toml",
-        "-h",
-        "--all",
-        option,
-        "HEAD\nHEAD~1",
-    ] {
+    let odd = ["HEAD\nHEAD~1", "HEAD\0", "HEAD:eft.toml\0"];
+    let plain = ["nope", "", "HEAD:eft.toml", "-h", "--all", option];
+    for name in plain.into_iter().chain(odd) {
         let e = versions.resolve(name).err().unwrap().to_string();
         assert_eq!(e, format!("the source: `{name}` names no commit"));
+    }
+    // Git says why the hash of a directory is no commit.
+    let tree = git(&source, &["rev-parse", "HEAD^{tree}"]);
+    let e = versions.resolve(&tree).err().unwrap().to_string();
+    let start = format!("the source: `{tree}` names no commit: ");
+    assert!(
+        e.starts_with(&start) && e.contains("expected commit type"),
+        "{e}"
+    );
+    // A name git stops at leaves the next one answered.
+    for name in ["HEAD@{99}", "@{u}"] {
+        let e = versions.resolve(name).err().unwrap().to_string();
+        assert!(e.starts_with("the source: git rev-parse: fatal: "), "{e}");
         assert_eq!(versions.head().unwrap(), two);
+    }
+}
+
+#[test]
+fn a_short_hash_that_two_commits_share_names_neither() {
+    let (_tmp, source) = source();
+    // Enough commits for two of them to start with the same four digits.
+    let stream: String = (0..1500)
+        .map(|i| format!("commit refs/heads/many\ncommitter t <t@t> {i} +0000\ndata 0\n"))
+        .collect();
+    let mut import = Command::new("git")
+        .arg("-C")
+        .arg(&source)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = import.stdin.take().unwrap();
+    stdin.write_all(stream.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(import.wait().unwrap().success());
+    let mut hashes: Vec<String> = git(&source, &["rev-list", "many"])
+        .lines()
+        .map(str::to_string)
+        .collect();
+    hashes.sort();
+    let pair = hashes.windows(2).find(|w| w[0][..4] == w[1][..4]).unwrap();
+
+    let versions = Versions::open(&source).unwrap();
+    let short = &pair[0][..4];
+    let e = versions.resolve(short).err().unwrap().to_string();
+    let start = format!("the source: `{short}` names no commit: ");
+    assert!(e.starts_with(&start) && e.contains("ambiguous"), "{e}");
+    for hash in pair {
+        assert_eq!(versions.resolve(hash).unwrap().0, *hash);
     }
 }
 
@@ -158,10 +205,73 @@ fn the_manifest_is_the_one_of_the_commit() {
     git(&source, &["commit", "-q", "-m", "a directory"]);
     let e = versions.manifest(&versions.head().unwrap()).err().unwrap();
     assert_eq!(e.to_string(), "the source: eft.toml is not a file");
-    let e = versions.manifest(&Commit("nope".into())).err().unwrap();
-    assert!(matches!(e, Error::Source(_)), "{e}");
-    let e = versions.manifest(&Commit("-h".into())).err().unwrap();
-    assert_eq!(e.to_string(), "the source: `-h` names no commit");
+    // Only the whole hash of a commit is one: not a name, not the hash of
+    // a directory, not a hash of nothing.
+    let tree = git(&source, &["rev-parse", &format!("{}^{{tree}}", two.0)]);
+    for name in ["nope", "-h", "HEAD", &two.0[..12], &tree, &"0".repeat(40)] {
+        let e = versions.manifest(&Commit(name.into())).err().unwrap();
+        assert_eq!(
+            e.to_string(),
+            format!("the source: `{name}` names no commit")
+        );
+    }
+    assert!(versions.manifest(&two).is_ok());
+}
+
+/// Whether a git reads files for the source at `source`.
+#[cfg(unix)]
+fn reading(source: &Path) -> bool {
+    let pattern = format!("{}/.git cat-file", source.display());
+    let found = Command::new("pgrep")
+        .args(["-f", &pattern])
+        .output()
+        .unwrap();
+    !found.stdout.is_empty()
+}
+
+#[test]
+#[cfg(unix)]
+fn the_git_that_reads_files_never_fills_a_pipe_and_is_started_again() {
+    use std::time::{Duration, Instant};
+    let (_tmp, source) = source();
+    let one = commit(&source, &manifest("one", ""));
+    let tree = Commit(git(&source, &["rev-parse", "HEAD^{tree}"]));
+    let versions = Arc::new(Versions::open(&source).unwrap());
+    assert!(!reading(&source));
+
+    // Git says on stderr why each of these is no commit: more, in all,
+    // than a pipe holds. On a thread of its own, so that a git that waits
+    // for its stderr to be read fails the test and does not hang it.
+    let (done, wait) = std::sync::mpsc::channel();
+    let reader = {
+        let (versions, one) = (versions.clone(), one.clone());
+        std::thread::spawn(move || {
+            for _ in 0..2000 {
+                assert!(versions.manifest(&tree).is_err());
+            }
+            assert_eq!(versions.manifest(&one).unwrap().model.name, "one");
+            done.send(()).unwrap();
+        })
+    };
+    wait.recv_timeout(Duration::from_secs(30))
+        .expect("the reads did not end");
+    reader.join().unwrap();
+
+    // The git is killed, as by a Ctrl-C in the terminal. The next read
+    // starts another.
+    assert!(reading(&source));
+    let pattern = format!("{}/.git cat-file", source.display());
+    let killed = Command::new("pkill").args(["-f", &pattern]).status();
+    assert!(killed.unwrap().success());
+    let gone = Instant::now() + Duration::from_secs(10);
+    while reading(&source) {
+        assert!(Instant::now() < gone, "git is still there");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(versions.manifest(&one).unwrap().model.name, "one");
+    assert!(reading(&source));
+    drop(versions);
+    assert!(!reading(&source));
 }
 
 #[test]
@@ -239,7 +349,7 @@ fn the_plugins_are_those_of_the_commit() {
         matches!(&e, Error::Source(why) if why.contains("plugins/gone.wasm")),
         "{e}"
     );
-    for name in ["../eft", ".hidden", "a/b", ""] {
+    for name in ["../eft", ".hidden", "a/b", "", "tool\\u0000", "tool\\n"] {
         let tools = format!("\"{name}\"");
         let e = versions.plugins(&commit(&source, &manifest("m", &tools)), &host);
         let e = e.err().unwrap();
