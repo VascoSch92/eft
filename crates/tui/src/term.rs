@@ -160,6 +160,14 @@ impl Tui {
         self.draw(&self.rendered(&done));
     }
 
+    /// Puts `text`, which has no newline, in place of the line not ended
+    /// yet: a line that changes, as a count. What of that line went up
+    /// already stays.
+    pub fn replace_line(&mut self, style: Style, text: &str) {
+        self.tail = Line::default();
+        self.print(style, text);
+    }
+
     /// Prints `text`, which has no newline, as the start of a line: the
     /// other rows of the line start under what comes after it.
     pub fn lead(&mut self, style: Style, text: &str) {
@@ -296,6 +304,7 @@ impl Tui {
             match self.input.key(key) {
                 Some(Done::Line(line)) => events.push(Event::Line(line)),
                 Some(Done::Leave) => events.push(Event::Leave),
+                Some(Done::CtrlO) => events.push(Event::CtrlO),
                 Some(Done::PasteDropped) => {
                     events.push(Event::PasteDropped);
                     // What came with the paste is not typed either: the

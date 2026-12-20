@@ -40,4 +40,6 @@ pub enum Event {
     /// A paste was dropped: the box takes only what is typed, as
     /// [`Tui::only_typed`] said.
     PasteDropped,
+    /// Ctrl-O.
+    CtrlO,
 }

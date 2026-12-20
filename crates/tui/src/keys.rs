@@ -30,6 +30,8 @@ pub enum Key {
     DeleteWord,
     /// Ctrl-D.
     CtrlD,
+    /// Ctrl-O.
+    CtrlO,
 }
 
 /// Where a bracketed paste ends; it starts with `ESC [ 200 ~`.
@@ -133,6 +135,7 @@ fn parse(bytes: &[u8]) -> Parsed {
         0x15 => key(Key::DeleteToStart),
         0x17 => key(Key::DeleteWord),
         0x04 => key(Key::CtrlD),
+        0x0f => key(Key::CtrlO),
         0x00..=0x1f => Parsed::Key(None, 1),
         0x20..=0x7e => key(Key::Char(char::from(first))),
         _ => utf8(bytes),
@@ -303,6 +306,14 @@ mod tests {
         let mut d = Decoder::default();
         assert_eq!(d.feed(b"a\x1b"), [Key::Char('a')]);
         assert_eq!(d.feed(b"\rb"), [Key::Newline, Key::Char('b')]);
+    }
+
+    #[test]
+    fn ctrl_o_is_a_key() {
+        assert_eq!(
+            keys(b"a\x0fb"),
+            [Key::Char('a'), Key::CtrlO, Key::Char('b')]
+        );
     }
 
     #[test]

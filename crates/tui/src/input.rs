@@ -13,6 +13,8 @@ pub enum Done {
     Leave,
     /// A paste was dropped: only what is typed goes in the box now.
     PasteDropped,
+    /// Ctrl-O, which changes nothing in the box.
+    CtrlO,
 }
 
 /// A command you can type, with its `/`, and what it does.
@@ -191,6 +193,7 @@ impl Input {
             }
             Key::CtrlD if self.text.is_empty() => return Some(Done::Leave),
             Key::CtrlD => {}
+            Key::CtrlO => return Some(Done::CtrlO),
         }
         None
     }
@@ -382,6 +385,17 @@ mod tests {
         assert_eq!(i.key(Key::Enter), Some(Done::Line("/".into())));
         i.only_typed(false);
         assert_eq!(menu(&i), "[/help] /hop /quit");
+    }
+
+    #[test]
+    fn ctrl_o_is_said_and_changes_nothing_at_an_ask_too() {
+        let mut i = Input::default();
+        typed(&mut i, "ab");
+        assert_eq!(i.key(Key::CtrlO), Some(Done::CtrlO));
+        i.only_typed(true);
+        assert_eq!(i.key(Key::CtrlO), Some(Done::CtrlO));
+        i.only_typed(false);
+        assert_eq!(shown(&i), "ab|");
     }
 
     #[test]
