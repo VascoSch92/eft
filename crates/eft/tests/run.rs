@@ -2383,7 +2383,7 @@ fn the_colours_follow_colorterm_and_no_color() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn tool_calls_are_counted_on_one_line_and_ctrl_o_shows_them() {
+fn tool_calls_are_counted_on_one_line_and_ctrl_o_shows_them_all() {
     let h = home();
     let a = h.work.join("a.txt");
     fs::write(&a, "hello\nworld\n").unwrap();
@@ -2443,12 +2443,24 @@ fn tool_calls_are_counted_on_one_line_and_ctrl_o_shows_them() {
         "{rows:?}"
     );
 
-    // The next calls are a group of their own.
+    // The next calls count on a line of their own, and Ctrl-O shows them
+    // after the first, the first first.
     s.send("List.\r");
     s.shows("Listed.");
     s.shows("· idle");
     s.send("\x0f");
-    s.shows("╭ 1 tool call ");
+    let shown = s.shows("╭ 4 tool calls ");
+    let at = shown
+        .iter()
+        .rposition(|r| r.starts_with(" ╭ 4 tool calls "))
+        .unwrap();
+    let tools: Vec<&str> = shown[at + 1..]
+        .iter()
+        .take_while(|r| !r.starts_with(" ╰"))
+        .filter_map(|r| r.strip_prefix(" │ fs "))
+        .map(|r| &r[..4])
+        .collect();
+    assert_eq!(tools, ["read", "list", "read", "list"], "{shown:?}");
     s.send("\x04");
     assert_eq!(s.end().0, 0);
     let history = s.history();

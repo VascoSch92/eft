@@ -112,7 +112,7 @@ const HELP: [(&str, &str); 16] = [
     ("/help", "Show this"),
     ("/quit, Ctrl-D", "Leave (Ctrl-D only when the box is empty)"),
     ("Ctrl-C", "Stop a turn; a second one leaves at once"),
-    ("Ctrl-O", "Show the last tool calls in full"),
+    ("Ctrl-O", "Show every tool call in full"),
     (
         "During a turn",
         "What you send waits, and is sent when the turn ends",
@@ -517,8 +517,10 @@ struct Chat {
     /// Stdin has ended.
     eof: bool,
     calls: HashMap<CallId, Call>,
-    /// The last tool calls that came together, for Ctrl-O.
-    group: Vec<CallId>,
+    /// How many tool calls the line that counts them counts.
+    counted: usize,
+    /// Every tool call since eft run started, the first first, for Ctrl-O.
+    every: Vec<CallId>,
     streams: HashMap<CallId, Stream>,
     asking: Option<Ask>,
     /// Why the last call failed, for a turn that fails without saying why.
@@ -558,7 +560,8 @@ impl Chat {
             typed: Vec::new(),
             eof: false,
             calls: HashMap::new(),
-            group: Vec::new(),
+            counted: 0,
+            every: Vec::new(),
             streams: HashMap::new(),
             asking: None,
             failure: None,
@@ -631,9 +634,11 @@ impl Chat {
                 self.show(e);
                 if ours && let Some(reason) = ended {
                     TURN.store(false, SeqCst);
-                    // Ctrl-O shows the last ones after the turn too.
-                    let group = &self.group;
-                    self.calls.retain(|id, _| group.contains(id));
+                    // Ctrl-O shows the tool calls after the turn too.
+                    self.calls.retain(|_, c| c.tool != agent_loop::MODEL_TOOL);
+                    for call in self.calls.values_mut() {
+                        call.running = false;
+                    }
                     self.streams.clear();
                     self.end_ask();
                     self.state = "idle".into();
@@ -791,15 +796,15 @@ impl Chat {
         Ok(())
     }
 
-    /// Shows the last tool calls that came together in full: what each
-    /// did, how it ended, and what it gave.
+    /// Shows every tool call since eft run started in full, the first
+    /// first: what each did, how it ended, and what it gave.
     fn details(&mut self) {
-        if self.group.is_empty() {
+        if self.every.is_empty() {
             self.screen.say_line(Kind::Doing, "no tool calls yet");
             return;
         }
         let mut rows: Vec<(String, String)> = Vec::new();
-        for id in &self.group {
+        for id in &self.every {
             let Some(call) = self.calls.get(id) else {
                 continue;
             };
@@ -853,7 +858,7 @@ impl Chat {
                 rows.push((String::new(), more));
             }
         }
-        let n = self.group.len();
+        let n = self.every.len();
         let title = format!("{n} tool call{}", if n == 1 { "" } else { "s" });
         let rows: Vec<(&str, &str)> = rows.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         self.screen.table(&title, &rows);
@@ -972,14 +977,15 @@ impl Chat {
             Body::CallProposed(p) => {
                 let args = self.text(&p.args);
                 if p.tool != agent_loop::MODEL_TOOL {
+                    self.every.push(id.clone());
                     if let Screen::Boxed(..) = self.screen {
                         // One line counts the calls that come together;
-                        // Ctrl-O shows them.
+                        // Ctrl-O shows them all.
                         if !self.screen.counting() {
-                            self.group.clear();
+                            self.counted = 0;
                         }
-                        self.group.push(id.clone());
-                        self.screen.count_calls(self.group.len());
+                        self.counted += 1;
+                        self.screen.count_calls(self.counted);
                     } else {
                         let text = summary(&p.tool, &args);
                         self.screen.item(Kind::Doing, "- ", &text);
