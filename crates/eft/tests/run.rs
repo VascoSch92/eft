@@ -1420,6 +1420,69 @@ fn json_without_a_prompt_and_an_empty_prompt_are_usage_errors() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn a_version_runs_the_commit_it_names_and_the_log_says_which() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("Old.", &[])), now(reply("New.", &[]))]);
+    source(&h, port, 60_000);
+    let source = h.home.join(".eft/source");
+    let head = || {
+        let git = Command::new("git")
+            .arg("-C")
+            .arg(&source)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8(git.stdout).unwrap().trim().to_string()
+    };
+    let old = head();
+    // The next commit names another model.
+    let path = source.join("eft.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    fs::write(&path, manifest.replace("\"scripted\"", "\"newer\"")).unwrap();
+    git(&source, &["commit", "-q", "-a", "-m", "newer"]);
+    let new = head();
+    // And a change that is not committed.
+    fs::write(&path, manifest.replace("\"scripted\"", "\"newest\"")).unwrap();
+    let warning = "has changes that are not committed";
+
+    // A turn on the older commit, named by the start of its hash, then one
+    // on the latest, in the same conversation. Only the latest warns of
+    // what is not committed: a version you name is run as it is.
+    let first = piped(eft(&h, &["--version", &old[..8], "-p", "Hi."]), "");
+    let stderr = String::from_utf8(first.stderr).unwrap();
+    assert_eq!(first.status.code(), Some(0), "{stderr}");
+    assert_eq!(first.stdout, b"Old.\n");
+    assert!(stderr.contains("model         scripted\n"), "{stderr}");
+    assert!(!stderr.contains(warning), "{stderr}");
+    let id = resume_id(&stderr);
+    let second = piped(eft(&h, &["--resume", &id, "-p", "Again."]), "");
+    let stderr = String::from_utf8(second.stderr).unwrap();
+    assert_eq!(second.stdout, b"New.\n", "{stderr}");
+    assert!(stderr.contains("model         newer\n"), "{stderr}");
+    assert!(stderr.contains(warning), "{stderr}");
+    let bodies = server.join().unwrap();
+    assert!(bodies[0].contains("\"scripted\"") && bodies[1].contains("\"newer\""));
+
+    // Each turn's end names the commit it ran.
+    let log = h.log(&["show", &id, "--kind", "turn.ended", "--json"]);
+    let commit = |line: &str| {
+        let event: Value = serde_json::from_str(line).unwrap();
+        event["body"]["commit"].as_str().unwrap().to_string()
+    };
+    assert_eq!(log.lines().map(commit).collect::<Vec<_>>(), [old, new]);
+
+    // A name that is no commit starts nothing.
+    let out = piped(eft(&h, &["--version", "nope", "-p", "Hi."]), "");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "eft: the source: `nope` names no commit\n"
+    );
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn openai_gets_its_reasoning_back_and_each_request_continues_the_last() {
     let h = home();
     let (a, b) = (h.work.join("a.txt"), h.work.join("b.txt"));

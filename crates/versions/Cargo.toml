@@ -1,0 +1,18 @@
+[package]
+name = "versions"
+description = "The agent's source: its commits, and the eft.toml and plugins of each."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+agent-loop = { path = "../agent-loop" }
+event-log = { path = "../event-log" }
+host = { path = "../host" }
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+types = { path = "../types" }
+
+[dev-dependencies]
+tempfile = "3.27.0"

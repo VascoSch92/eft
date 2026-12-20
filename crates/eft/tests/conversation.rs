@@ -9,6 +9,7 @@
 //! runs before these tests. The model is a local HTTP server that replays
 //! chat completions, which `model-http` decodes.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -26,7 +27,10 @@ use eft::{Chunk, ConversationSpec, Error, Harness, Pipe, UserAnswer};
 use event_log::{BlobStore, Content, LocalBlobStore, Subscription, SubscriptionItem};
 use gateway::{Secret, Secrets};
 use serde_json::{Value, json};
-use types::{Body, CallId, CallState, Commit, ConversationId, ConversationState, EndReason, Event};
+use types::{
+    Body, By, CallId, CallState, Commit, ConversationId, ConversationState, Digest, EndReason,
+    Event,
+};
 
 /// How long an ask waits.
 const ASK_MS: u64 = 2_000;
@@ -822,29 +826,165 @@ fn a_secret_set_with_the_cli_is_used_and_never_shown() {
 }
 
 #[test]
-fn only_head_of_a_git_source_loads() {
+fn a_git_source_loads_at_a_commit_by_any_name() {
     let tmp = tempfile::tempdir().unwrap();
     let source = tmp.path().join("source");
     fs::create_dir_all(&source).unwrap();
-    let load = |v: Option<&Commit>| Harness::load(&source, v, Arc::new(Vault));
+    let load = |v: Option<&str>| {
+        let v = v.map(|v| Commit(v.into()));
+        Harness::load(&source, v.as_ref(), Arc::new(Vault))
+    };
     assert!(matches!(load(None), Err(Error::Source(_))));
 
+    // The first commit has an `eft.toml` that is not one, the second none.
     fs::write(source.join("eft.toml"), "nonsense = 1\n").unwrap();
     git(&source, &["init", "-q"]);
     git(&source, &["add", "."]);
     git(&source, &["commit", "-q", "-m", "one"]);
-    let first = Commit(git(&source, &["rev-parse", "HEAD"]));
-    git(&source, &["commit", "-q", "--allow-empty", "-m", "two"]);
-    assert!(matches!(load(Some(&first)), Err(Error::NotHead(_))));
-    assert!(matches!(
-        load(Some(&Commit("-h".into()))),
-        Err(Error::NotHead(_))
-    ));
-    // HEAD, by any name, gets as far as reading eft.toml.
-    for head in ["HEAD", &git(&source, &["rev-parse", "HEAD"])] {
-        let e = load(Some(&Commit(head.into()))).err().unwrap();
-        assert!(matches!(e, Error::Manifest(_)), "{e}");
+    let first = git(&source, &["rev-parse", "HEAD"]);
+    git(&source, &["branch", "old"]);
+    git(&source, &["rm", "-q", "eft.toml"]);
+    git(&source, &["commit", "-q", "-m", "two"]);
+    // The first commit, by any name, gets as far as reading its eft.toml.
+    for name in [&first[..], &first[..7], "old", "HEAD~1"] {
+        let e = load(Some(name)).err().unwrap();
+        assert!(matches!(e, Error::Manifest(_)), "{name}: {e}");
     }
+    // `HEAD`, by any name, has none to read.
+    for name in [None, Some("HEAD")] {
+        let e = load(name).err().unwrap();
+        assert!(
+            matches!(&e, Error::Source(why) if why.contains("eft.toml")),
+            "{e}"
+        );
+    }
+    // What names no commit is refused, and never read as an option of git.
+    for name in ["nope", "-h", "", "old:eft.toml"] {
+        let e = load(Some(name)).err().unwrap().to_string();
+        assert_eq!(e, format!("the source: `{name}` names no commit"));
+    }
+}
+
+/// A plugin built again: it does the same and is another artifact. A
+/// component may end with a custom section, here one named `v`.
+fn rebuilt(component: &[u8]) -> Vec<u8> {
+    [component, &[0, 3, 1, b'v', b'2']].concat()
+}
+
+/// Each plugin that wrote one of `events`, with its artifact.
+fn artifacts(events: &[Event]) -> BTreeMap<String, Digest> {
+    let by = |e: &Event| match &e.by {
+        By::Plugin { plugin, artifact } => Some((plugin.clone(), artifact.clone())),
+        By::Kernel => None,
+    };
+    events.iter().filter_map(by).collect()
+}
+
+/// The tools each model call of `events` offered the model.
+fn offered(d: &Dirs, events: &[Event]) -> Vec<Vec<String>> {
+    let blobs = LocalBlobStore::new(d.source.parent().unwrap().join("store"));
+    let tools = |e: &Event| {
+        let args = match &e.body {
+            Body::CallProposed(p) if p.tool == "model" => &p.args,
+            _ => return None,
+        };
+        let Content::Present(bytes) = blobs.get(&args.blob).unwrap() else {
+            panic!("no request for {e:?}");
+        };
+        // The list of tools is JSON inside the request's JSON.
+        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        let tools: Value = serde_json::from_str(request["tools"].as_str().unwrap()).unwrap();
+        let name = |t: &Value| t["name"].as_str().unwrap().to_string();
+        Some(tools.as_array().unwrap().iter().map(name).collect())
+    };
+    events.iter().filter_map(tools).collect()
+}
+
+/// Issue 25's "done when": two conversations on two commits replay on
+/// exactly the plugins they ran with.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn two_conversations_on_two_commits_replay_on_the_plugins_they_ran_with() {
+    let d = dirs();
+    let file = d.work.join("a.txt");
+    fs::write(&file, "x").unwrap();
+    let read = ("fs", json!({"op": "read_file", "path": file}));
+    // Four turns, each a read and an answer.
+    let turn = [reply("", &[read]), reply("done", &[])];
+    let (port, server) = serve([&turn[..], &turn[..], &turn[..], &turn[..]].concat());
+    // The plugins that write events. The messages come from one more.
+    let names = ["policy-base", "tool-fs", "model-http"];
+    let plugin = |name: &str| d.source.join(format!("plugins/{name}.wasm"));
+    let now = || -> BTreeMap<String, Digest> {
+        let digest = |name: &&str| {
+            let bytes = fs::read(plugin(name)).unwrap();
+            (name.to_string(), event_log::line_digest(&bytes))
+        };
+        names.iter().map(digest).collect()
+    };
+    // One turn, of a new conversation or after `events` of an old one:
+    // its id and the turn's events.
+    let run = |h: &Harness, old: Option<(&ConversationId, &[Event])>| {
+        let (c, from) = match old {
+            Some((id, events)) => (h.resume(id).unwrap(), events.last().unwrap().seq + 1),
+            None => (h.start(ConversationSpec::new(&d.work)).unwrap(), 1),
+        };
+        let mut sub = c.subscribe(from).unwrap();
+        c.send("Read a.txt.").unwrap();
+        let events = until_ended(&mut sub, |e| panic!("asked: {e:?}"));
+        watch_until(&mut c.watch().unwrap(), &ended_with(EndReason::Completed));
+        (c.id().clone(), events)
+    };
+    let commit_of = |events: &[Event]| match &events.last().unwrap().body {
+        Body::TurnEnded(t) => t.commit.clone(),
+        other => panic!("{other:?}"),
+    };
+
+    // The first conversation, on the first commit.
+    let one = harness(&d, port);
+    let built_one = now();
+    let (first, events_one) = run(&one, None);
+    assert_eq!(artifacts(&events_one), built_one);
+    assert_eq!(offered(&d, &events_one), [["fs", "shell"], ["fs", "shell"]]);
+
+    // The second commit: each plugin built again, and no shell. The second
+    // conversation runs on it.
+    for name in names.into_iter().chain(["context-basic"]) {
+        let bytes = fs::read(plugin(name)).unwrap();
+        fs::write(plugin(name), rebuilt(&bytes)).unwrap();
+    }
+    let manifest = fs::read_to_string(d.source.join("eft.toml")).unwrap();
+    let fewer = manifest.replace(r#"["tool-fs", "tool-shell"]"#, r#"["tool-fs"]"#);
+    assert_ne!(manifest, fewer);
+    fs::write(d.source.join("eft.toml"), fewer).unwrap();
+    git(&d.source, &["commit", "-q", "-a", "-m", "built again"]);
+    let two = Harness::load(&d.source, None, Arc::new(Vault)).unwrap();
+    let built_two = now();
+    let (second, events_two) = run(&two, None);
+    assert_eq!(artifacts(&events_two), built_two);
+    assert_eq!(offered(&d, &events_two), [["fs"], ["fs"]]);
+    for name in names {
+        assert_ne!(built_one[name], built_two[name], "{name}");
+    }
+    assert_ne!(one.version(), two.version());
+    drop((one, two));
+
+    // Each log names the commit its turn ran, and a turn more on that
+    // commit runs on the same plugins. `HEAD` is the second commit, and
+    // the files in the source are of neither.
+    for name in names {
+        fs::write(plugin(name), "not committed").unwrap();
+    }
+    for (id, events) in [(&first, &events_one), (&second, &events_two)] {
+        let commit = commit_of(events);
+        let h = Harness::load(&d.source, Some(&commit), Arc::new(Vault)).unwrap();
+        assert_eq!(*h.version(), commit);
+        let (_, again) = run(&h, Some((id, events)));
+        assert_eq!(artifacts(&again), artifacts(events));
+        assert_eq!(offered(&d, &again), offered(&d, events));
+        assert_eq!(commit_of(&again), commit);
+    }
+    assert_eq!(server.join().unwrap(), 8);
 }
 
 #[test]
