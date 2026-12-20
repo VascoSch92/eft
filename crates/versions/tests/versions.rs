@@ -13,6 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use event_log::{JsonlStore, LocalBlobStore, Log, line_digest};
 use host::{Host, Limits};
@@ -584,10 +585,9 @@ fn a_crate_is_not_built_without_the_interfaces_and_the_pin() {
     assert_eq!(files(&kept), []);
 }
 
-/// A built file in the commit is the plugin, and the crate of the same
-/// name is not built.
+/// A built file and a crate of one name: which is the plugin? Neither.
 #[test]
-fn a_built_file_is_used_before_a_crate() {
+fn a_built_file_and_a_crate_of_one_name_are_refused() {
     let (tmp, source) = source();
     let versions = Versions::open(&source).unwrap();
     let host = host(&tmp.path().join("store"));
@@ -595,17 +595,103 @@ fn a_built_file_is_used_before_a_crate() {
     interfaces(&source);
     bare(&source, "");
     fs::write(source.join("plugins/bare.wasm"), "no component").unwrap();
+    let both = commit(&source, BARE);
+    let e = versions.plugins(&both, &host, &kept).err().unwrap();
+    let why = format!(
+        "the source: commit {} has both plugins/bare.wasm and plugins/bare/",
+        &both.0[..12]
+    );
+    assert_eq!(e.to_string(), why);
+    // The crate was not built to find that out.
+    assert!(!kept.exists());
+
+    // The built file alone is the plugin, and a directory with its name is
+    // none.
+    fs::remove_dir_all(source.join("plugins/bare")).unwrap();
     let e = versions.plugins(&commit(&source, BARE), &host, &kept);
     assert!(matches!(e, Err(Error::Plugin(name, _)) if name == "bare"));
-    assert_eq!(files(&kept), []);
-    // A directory with the name of a built file is no plugin.
     fs::remove_file(source.join("plugins/bare.wasm")).unwrap();
     fs::create_dir(source.join("plugins/bare.wasm")).unwrap();
     fs::write(source.join("plugins/bare.wasm/x"), "x").unwrap();
     let e = versions.plugins(&commit(&source, BARE), &host, &kept);
     let e = e.err().unwrap();
     assert_eq!(e.to_string(), "the source: plugins/bare.wasm is not a file");
-    assert_eq!(files(&kept), []);
+    assert!(!kept.exists());
+}
+
+/// A crate is built in a directory of its own where its components are
+/// kept, not where the system keeps temporary files: cargo reads the
+/// configuration of every directory above a build, and anyone may write
+/// that of `/tmp`. What a build that was stopped left there is removed.
+#[test]
+fn a_crate_is_built_where_its_components_are_kept() {
+    let (tmp, source) = source();
+    let versions = Versions::open(&source).unwrap();
+    let host = host(&tmp.path().join("store"));
+    let kept = tmp.path().join("kept");
+    // Left by builds that were stopped: one two days ago, one just now.
+    // The third is no directory of a build.
+    let days = |n: u64| SystemTime::now() - Duration::from_secs(n * 24 * 60 * 60);
+    for (name, at) in [
+        (".build-old", days(2)),
+        (".build-new", days(0)),
+        ("old", days(2)),
+    ] {
+        let dir = kept.join(name);
+        fs::create_dir_all(dir.join("target")).unwrap();
+        fs::File::open(&dir).unwrap().set_modified(at).unwrap();
+    }
+
+    // The crate's build script says where it runs.
+    interfaces(&source);
+    bare(&source, "");
+    let dir = source.join("plugins/bare");
+    let script = "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+                  let made = format!(\"pub fn made() -> &'static str {{ {out:?} }}\");\n    \
+                  std::fs::write(format!(\"{out}/made.rs\"), made).unwrap();\n}\n";
+    fs::write(dir.join("build.rs"), script).unwrap();
+    let lib = "include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\n\n\
+               #[unsafe(no_mangle)]\npub extern \"C\" fn f() -> *const u8 {\n    \
+               made().as_ptr()\n}\n";
+    fs::write(dir.join("src/lib.rs"), lib).unwrap();
+    let e = versions.plugins(&commit(&source, BARE), &host, &kept);
+    assert!(matches!(e, Err(Error::Plugin(..))));
+
+    let mut left: Vec<_> = fs::read_dir(&kept).unwrap().map(|f| f.unwrap()).collect();
+    left.sort_by_key(|f| f.file_name());
+    // By name: a hash comes before `old`.
+    let [new, component, old] = &left[..] else {
+        panic!("{left:?}");
+    };
+    assert_eq!(new.file_name(), ".build-new");
+    assert_eq!(old.file_name(), "old");
+    let component = fs::read(component.path()).unwrap();
+    let here = fs::canonicalize(&kept).unwrap().join(".build-");
+    let here = here.to_str().unwrap().as_bytes();
+    assert!(component.windows(here.len()).any(|w| w == here));
+}
+
+/// A program in a crate is built under the library's name, so it is the
+/// library that is asked for.
+#[test]
+fn a_crate_with_a_program_is_built_as_its_library() {
+    let (tmp, source) = source();
+    let versions = Versions::open(&source).unwrap();
+    let host = host(&tmp.path().join("store"));
+    let kept = tmp.path().join("kept");
+    interfaces(&source);
+    bare(&source, "");
+    let dir = source.join("plugins/bare");
+    let lib = "#[unsafe(no_mangle)]\npub extern \"C\" fn only_the_library() {}\n";
+    fs::write(dir.join("src/lib.rs"), lib).unwrap();
+    fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let e = versions.plugins(&commit(&source, BARE), &host, &kept);
+    assert!(matches!(e, Err(Error::Plugin(..))));
+    let [(_, component)] = &files(&kept)[..] else {
+        panic!("not one file");
+    };
+    let name = b"only_the_library";
+    assert!(component.windows(name.len()).any(|w| w == name));
 }
 
 /// A link in a crate could name any file of yours, and `..` any place, so
@@ -640,33 +726,51 @@ fn only_the_plain_files_of_a_crate_are_built() {
     refused(&commit(&source, BARE), "secret.wit");
 
     // No git writes a directory named `..`, but a commit can hold one.
-    let tree = |entries: &str| {
+    // Each entry ends with a NUL, so a name is any bytes.
+    let tree = |entries: &[u8]| {
         let mut mktree = Command::new("git")
             .arg("-C")
             .arg(&source)
-            .arg("mktree")
+            .args(["mktree", "-z"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let mut stdin = mktree.stdin.take().unwrap();
-        stdin.write_all(entries.as_bytes()).unwrap();
+        stdin.write_all(entries).unwrap();
         drop(stdin);
         let out = mktree.wait_with_output().unwrap();
         assert!(out.status.success());
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
     let id = |path: &str| git(&source, &["rev-parse", &format!("{}:{path}", first.0)]);
-    let above = tree(&format!("100644 blob {}\tescaped\n", id("eft.toml")));
-    let bare = tree(&format!("040000 tree {above}\t..\n"));
-    let plugins = tree(&format!("040000 tree {bare}\tbare\n"));
-    let root = tree(&format!(
-        "100644 blob {}\teft.toml\n040000 tree {plugins}\tplugins\n\
-         100644 blob {}\trust-toolchain.toml\n040000 tree {}\twit\n",
-        id("eft.toml"),
-        id("rust-toolchain.toml"),
-        id("wit"),
-    ));
-    let odd = Commit(git(&source, &["commit-tree", &root, "-m", "odd"]));
-    refused(&odd, "../escaped");
+    // A commit whose crate is the directory `bare`.
+    let with = |bare: &str| {
+        let plugins = tree(format!("040000 tree {bare}\tbare\0").as_bytes());
+        let root = format!(
+            "100644 blob {}\teft.toml\0040000 tree {plugins}\tplugins\0\
+             100644 blob {}\trust-toolchain.toml\0040000 tree {}\twit\0",
+            id("eft.toml"),
+            id("rust-toolchain.toml"),
+            id("wit"),
+        );
+        let root = tree(root.as_bytes());
+        Commit(git(&source, &["commit-tree", &root, "-m", "odd"]))
+    };
+    let file = id("eft.toml");
+    let above = tree(format!("100644 blob {file}\tescaped\0").as_bytes());
+    let bare = tree(format!("040000 tree {above}\t..\0").as_bytes());
+    refused(&with(&bare), "../escaped");
+
+    // Two files that are written under one name: here two names that are
+    // no text, on a Mac also `A.rs` and `a.rs`. Neither is written over
+    // the other.
+    let entry = |name: &[u8]| [format!("100644 blob {file}\t").as_bytes(), name, b"\0"].concat();
+    let twice = tree(&[entry(b"\xfe.rs"), entry(b"\xff.rs")].concat());
+    let e = versions.plugins(&with(&twice), &host, &kept).err().unwrap();
+    assert!(
+        matches!(&e, Error::Build(name, why) if name == "bare" && why.contains("exists")),
+        "{e}"
+    );
+    assert_eq!(files(&kept), []);
 }

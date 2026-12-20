@@ -203,8 +203,8 @@ impl Versions {
     }
 
     /// The plugins that `commit` binds, loaded on `host`. Each name in its
-    /// `eft.toml` is `plugins/<name>.wasm` at that commit, or else the
-    /// crate at `plugins/<name>/`, which is built once and kept in `kept`.
+    /// `eft.toml` is `plugins/<name>.wasm` at that commit, or the crate at
+    /// `plugins/<name>/`, which is built once and kept in `kept`.
     pub fn plugins(&self, commit: &Commit, host: &Host, kept: &Path) -> Result<Plugins, Error> {
         let s = self.manifest(commit)?.plugins;
         let load = |name: &String| -> Result<(Digest, Vec<u8>), Error> {
@@ -213,17 +213,23 @@ impl Versions {
                 return Err(Error::Manifest(format!("`{name}` is not a plugin name")));
             }
             let file = format!("plugins/{name}.wasm");
-            let bytes = match self.at(commit, &file)? {
-                Some(built) if built.kind == "blob" => built.bytes,
-                Some(_) => return Err(Error::Source(format!("{file} is not a file"))),
-                None => match self.built(commit, name, kept)? {
-                    Some(component) => component,
-                    None => {
-                        let hash = &commit.0[..12];
-                        let why = format!("commit {hash} has no {file}, and no plugins/{name}/");
-                        return Err(Error::Source(why));
-                    }
-                },
+            let krate = self.at(commit, &format!("plugins/{name}"))?;
+            let krate = krate.filter(|dir| dir.kind == "tree");
+            let hash = &commit.0[..12];
+            let bytes = match (self.at(commit, &file)?, krate) {
+                // Which of the two would be the plugin? With the built
+                // file, a change to the crate would change nothing.
+                (Some(_), Some(_)) => {
+                    let why = format!("commit {hash} has both {file} and plugins/{name}/");
+                    return Err(Error::Source(why));
+                }
+                (Some(built), None) if built.kind == "blob" => built.bytes,
+                (Some(_), None) => return Err(Error::Source(format!("{file} is not a file"))),
+                (None, Some(krate)) => self.built(commit, name, &krate, kept)?,
+                (None, None) => {
+                    let why = format!("commit {hash} has no {file}, and no plugins/{name}/");
+                    return Err(Error::Source(why));
+                }
             };
             Ok((event_log::line_digest(&bytes), bytes))
         };

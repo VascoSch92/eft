@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle, Thread};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eft::{Chunk, ConversationSpec, Error, Harness, Pipe, UserAnswer};
 use event_log::{BlobStore, Content, LocalBlobStore, Subscription, SubscriptionItem};
@@ -1073,14 +1073,17 @@ fn a_crate_in_the_source_is_a_plugin_and_each_commit_has_its_build() {
     // What is built holds no path of this machine: `serde_json`, which
     // the crate depends on, is named by where cargo keeps it.
     let kept = d.source.parent().unwrap().join("store/artifacts");
-    let built = |kept: &Path| -> Vec<(Digest, Vec<u8>)> {
+    // Each file that is kept: its hash, its bytes and when it was written.
+    let built = |kept: &Path| -> Vec<(Digest, Vec<u8>, SystemTime)> {
         let file = |f: std::io::Result<fs::DirEntry>| {
-            let bytes = fs::read(f.unwrap().path()).unwrap();
-            (event_log::line_digest(&bytes), bytes)
+            let f = f.unwrap();
+            let bytes = fs::read(f.path()).unwrap();
+            let written = f.metadata().unwrap().modified().unwrap();
+            (event_log::line_digest(&bytes), bytes, written)
         };
         fs::read_dir(kept).unwrap().map(file).collect()
     };
-    let [(digest, component)] = &built(&kept)[..] else {
+    let [(digest, component, _)] = &built(&kept)[..] else {
         panic!("{:?}", fs::read_dir(&kept).unwrap().collect::<Vec<_>>());
     };
     assert_eq!(digest, built_one);

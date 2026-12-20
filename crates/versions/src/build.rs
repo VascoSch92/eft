@@ -10,15 +10,21 @@
 //! and those of every crate it depends on, as you and outside any sandbox,
 //! and it fetches the crates that the crate's `Cargo.lock` names. A crate
 //! is code that runs on your machine when you load a commit that binds it.
+//!
+//! Two things outside the commit can still change what is built, and are
+//! no part of the hash: your cargo's own configuration, and a cargo that
+//! is not rustup's, which does not read the pin. A file is written without
+//! its executable bit.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use types::Commit;
 
-use crate::{Error, Versions, git};
+use crate::{Error, Object, Versions, git};
 
 /// What a crate is built with, besides its own files.
 const WIT: &str = "wit";
@@ -31,20 +37,24 @@ const TARGET: &str = "wasm32-unknown-unknown";
 /// another way is taken for what this way builds.
 const RECIPE: &str = "eft build 1";
 
+/// The start of the name of a directory that a crate is built in.
+const BUILD: &str = ".build-";
+
+/// No build takes this long: a directory this old is of a build that was
+/// stopped.
+const STOPPED: Duration = Duration::from_secs(24 * 60 * 60);
+
 impl Versions {
-    /// The component of the crate at `plugins/<name>/` in `commit`, or
-    /// `None` if the commit has no such directory. It is built once and
-    /// kept in `kept`.
+    /// The component of `krate`, the directory `plugins/<name>/` of
+    /// `commit`. It is built once and kept in `kept`.
     pub(crate) fn built(
         &self,
         commit: &Commit,
         name: &str,
+        krate: &Object,
         kept: &Path,
-    ) -> Result<Option<Vec<u8>>, Error> {
+    ) -> Result<Vec<u8>, Error> {
         let path = format!("plugins/{name}");
-        let Some(krate) = self.at(commit, &path)?.filter(|o| o.kind == "tree") else {
-            return Ok(None);
-        };
         let failed = |why: String| Error::Build(name.into(), why);
         let need = |path: &str, kind: &str| match self.at(commit, path)? {
             Some(o) if o.kind == kind => Ok(o),
@@ -57,14 +67,22 @@ impl Versions {
         let key = event_log::line_digest(key.as_bytes()).0;
         let file = kept.join(format!("{}.wasm", key.trim_start_matches("sha256:")));
         if let Ok(component) = fs::read(&file) {
-            return Ok(Some(component));
+            return Ok(component);
         }
 
         let build = || -> Result<Vec<u8>, String> {
+            let keep = |e: std::io::Error| format!("{}: {e}", kept.display());
+            fs::create_dir_all(kept).map_err(keep)?;
+            sweep(kept);
             // A new directory each time, so nothing built before is used.
-            let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+            // It is in `kept`, not where the system keeps temporary files:
+            // cargo reads the `.cargo/config.toml` and the `Cargo.toml` of
+            // every directory above it, and anyone may write those of
+            // `/tmp`.
+            let dir = tempfile::Builder::new().prefix(BUILD).tempdir_in(kept);
+            let dir = dir.map_err(keep)?;
             // Cargo names files by their real path.
-            let root = fs::canonicalize(dir.path()).map_err(|e| e.to_string())?;
+            let root = fs::canonicalize(dir.path()).map_err(keep)?;
             write(&root.join(TOOLCHAIN), &toolchain.bytes)?;
             self.export(&wit.id, &root.join(WIT))?;
             self.export(&krate.id, &root.join(&path))?;
@@ -74,15 +92,15 @@ impl Versions {
                 .module(&module)
                 .and_then(|encoder| encoder.encode())
                 .map_err(|e| format!("{e:#}"))?;
-            // Written whole or not at all: another eft may be reading it.
-            let keep = |e: std::io::Error| format!("{}: {e}", kept.display());
-            fs::create_dir_all(kept).map_err(keep)?;
+            // Written whole or not at all: another eft may be reading it,
+            // and the machine may stop.
             let mut whole = tempfile::NamedTempFile::new_in(kept).map_err(keep)?;
             whole.write_all(&component).map_err(keep)?;
+            whole.as_file().sync_all().map_err(keep)?;
             whole.persist(&file).map_err(|e| keep(e.error))?;
             Ok(component)
         };
-        build().map(Some).map_err(failed)
+        build().map_err(failed)
     }
 
     /// Writes the files of the directory `tree` under `into`.
@@ -118,10 +136,30 @@ impl Versions {
     }
 }
 
-/// Writes a file and the directories above it.
+/// Removes from `kept` the directories of builds that were stopped.
+fn sweep(kept: &Path) {
+    let stopped = |dir: &fs::DirEntry| {
+        let age = dir
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed());
+        dir.file_name().to_string_lossy().starts_with(BUILD)
+            && matches!(age, Ok(Ok(age)) if age > STOPPED)
+    };
+    for dir in fs::read_dir(kept).into_iter().flatten().flatten() {
+        if stopped(&dir) {
+            let _ = fs::remove_dir_all(dir.path());
+        }
+    }
+}
+
+/// Writes a new file and the directories above it. A file that is there
+/// already is another of the commit that this file system gives the same
+/// name, as `A.rs` and `a.rs`: neither is written over the other.
 fn write(file: &Path, bytes: &[u8]) -> Result<(), String> {
     let wrote = fs::create_dir_all(file.parent().expect("a file in a directory"))
-        .and_then(|()| fs::write(file, bytes));
+        .and_then(|()| fs::File::create_new(file))
+        .and_then(|mut new| new.write_all(bytes));
     wrote.map_err(|e| format!("{}: {e}", file.display()))
 }
 
@@ -131,10 +169,14 @@ fn cargo(root: &Path, krate: &Path) -> Result<Vec<u8>, String> {
     let mut cargo = Command::new("cargo");
     // The commit decides the build, not what a cargo that runs eft set:
     // `RUSTUP_TOOLCHAIN` would be the compiler in place of the pinned one.
+    // Your proxy and your registries stay.
+    let decides = |n: &str| {
+        let starts = ["RUSTC", "CARGO_BUILD_", "CARGO_PROFILE_", "CARGO_TARGET_"];
+        matches!(n, "RUSTUP_TOOLCHAIN" | "RUSTFLAGS" | "CARGO_INCREMENTAL")
+            || starts.iter().any(|s| n.starts_with(s))
+    };
     for (name, _) in std::env::vars_os() {
-        let n = name.to_string_lossy();
-        let homes = n == "CARGO_HOME" || n == "RUSTUP_HOME";
-        if !homes && (n.starts_with("CARGO") || n.starts_with("RUST")) {
+        if decides(&name.to_string_lossy()) {
             cargo.env_remove(&name);
         }
     }
@@ -148,8 +190,10 @@ fn cargo(root: &Path, krate: &Path) -> Result<Vec<u8>, String> {
     }
     let target = root.join("target");
     let out = cargo
-        .args(["build", "--release", "--locked", "--target", TARGET])
-        .arg("--target-dir")
+        // The library only: a program in the crate is built under the
+        // library's name, and takes its place.
+        .args(["build", "--lib", "--release", "--locked"])
+        .args(["--target", TARGET, "--target-dir"])
         .arg(&target)
         .current_dir(krate)
         .env("CARGO_ENCODED_RUSTFLAGS", flags)

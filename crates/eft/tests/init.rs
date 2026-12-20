@@ -315,7 +315,17 @@ fn init_writes_what_a_crate_is_built_with() {
     assert_ne!(bound, manifest);
     fs::write(source.join("eft.toml"), bound).unwrap();
     git(&source, &["add", "."]);
-    git(&source, &["commit", "-q", "-m", "A crate"]);
+    // As on a machine where git knows no name of yours.
+    let me = ["-c", "user.name=t", "-c", "user.email=t@t"];
+    let commit = [
+        "-c",
+        "commit.gpgSign=false",
+        "commit",
+        "-q",
+        "-m",
+        "A crate",
+    ];
+    git(&source, &[&me[..], &commit].concat());
     let e = Harness::load(&source, None, Arc::new(NoSecrets))
         .err()
         .unwrap();
