@@ -177,6 +177,17 @@ impl Tui {
         self.draw(&self.rendered(&done));
     }
 
+    /// Prints `rows`, a name and what it means each, in a frame with a
+    /// title. A line not ended yet ends first.
+    pub fn table(&mut self, title: &str, rows: &[(&str, &str)]) {
+        let mut done = Vec::new();
+        if !self.tail.is_empty() {
+            done.extend(self.tail.end(self.width));
+        }
+        done.extend(draw::table(title, rows, self.width));
+        self.draw(&self.rendered(&done));
+    }
+
     /// Whether nothing waits above the box for the rest of its line.
     pub fn at_line_start(&self) -> bool {
         self.tail.is_empty()

@@ -2864,7 +2864,7 @@ fn up_skips_your_answers_and_the_commands() {
     s.shows("Written.");
     s.shows("· idle");
     s.send("/help\r");
-    s.shows("Ctrl-D on an empty box, or /quit, leaves.");
+    s.shows("Is one message, and never answers an ask");
     s.send("/nope\r");
     s.shows("/nope is not a command, so it was not sent; /help lists them");
     // The answer and the commands came after the message, and Up skips
@@ -2998,7 +2998,7 @@ fn a_slash_shows_the_commands_and_enter_runs_the_chosen_one() {
     s.send("/h\t");
     s.shows("❯ /help");
     s.send("\r");
-    let shown = s.shows("Ctrl-D on an empty box, or /quit, leaves.");
+    let shown = s.shows("Is one message, and never answers an ask");
     assert!(!shown.iter().any(|r| r.contains("enter to run")));
     // Down, then Enter: the second command, which leaves.
     s.send("/\x1b[B\r");
@@ -3009,39 +3009,55 @@ fn a_slash_shows_the_commands_and_enter_runs_the_chosen_one() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn help_lists_the_keys_and_other_commands_are_not_sent() {
+fn help_shows_the_keys_in_a_frame_and_other_commands_are_not_sent() {
     let h = home();
-    let (port, _, server) = serve(vec![]);
+    let (port, _, server) = serve(vec![now(reply("Hello.", &[]))]);
     source(&h, port, 60_000);
 
-    let mut s = Session::spawn(boxed(&h, &[]), Some((24, 80)), false);
+    let mut s = Session::spawn(boxed(&h, &[]), Some((50, 80)), false);
+    s.shows("· idle");
+    s.send("Hi.\r");
+    s.shows("Hello.");
     s.shows("· idle");
     s.send("/help\r");
-    let shown = s.shows("Ctrl-D on an empty box, or /quit, leaves.");
+    let shown = s.shows("Is one message, and never answers an ask");
     println!("{}", shown.join("\n"));
-    for line in [
-        "Enter sends. Ctrl-J starts a new line without sending, and so does",
-        "Alt-Enter in a terminal where Alt sends Escape.",
-        "A paste with several lines is one message.",
-        "Left, Right, Home, End, Ctrl-A and Ctrl-E move; Backspace, Delete,",
-        "Up brings back the messages you sent, and Down goes forward again.",
-        "/ lists the commands: Up and Down choose one, Tab completes it, and",
-        "At an ask, type allow, deny or edit; edit takes new arguments as JSON.",
-        "A paste never answers an ask: only what you type does.",
-        "Ctrl-C stops a turn, and a second one leaves at once.",
-    ] {
-        assert!(
-            shown.iter().any(|r| r.strip_prefix(' ') == Some(line)),
-            "{line:?} in {shown:?}"
-        );
-    }
+    let at = shown.iter().position(|r| r == " Hello.").unwrap();
+    // Set apart from the reply and the box, its columns lined up.
+    let help = [
+        "",
+        " ╭ help ──────────────────────────────────────────────────────────────────╮",
+        " │ Enter              Send the message                                    │",
+        " │ Ctrl-J, Alt-Enter  Start a new line (Alt-Enter where Alt sends Escape) │",
+    ];
+    assert_eq!(shown[at + 1..at + 5], help);
+    assert_eq!(
+        shown[at + 12],
+        " │ /quit, Ctrl-D      Leave (Ctrl-D only when the box is empty)           │"
+    );
+    assert!(shown[at + 18].starts_with(" ╰─") && shown[at + 18].ends_with("─╯"));
+    assert_eq!([&shown[at + 19], &shown[at + 20]], ["", &top(80)]);
+    let wide = |r: &String| r.chars().count();
+    assert!(
+        shown[at + 2..at + 19]
+            .iter()
+            .all(|r| wide(r) == wide(&shown[at + 2]))
+    );
+
     s.send("/nope and more\r");
     s.shows("/nope is not a command, so it was not sent; /help lists them");
+    // It is shown each time you ask.
+    s.send("/help\r");
+    let twice = |screen: &vt100::Screen| {
+        let frames = |r: &&String| r.starts_with(" ╭ help ");
+        rows(screen).iter().filter(frames).count() == 2
+    };
+    s.until("the help again", twice);
     s.send("/quit\r");
     let (code, _) = s.end();
     assert_eq!(code, 0);
     given_back(&s);
-    assert!(server.join().unwrap().is_empty());
+    assert_eq!(server.join().unwrap().len(), 1);
 }
 
 #[test]
