@@ -2383,6 +2383,94 @@ fn the_colours_follow_colorterm_and_no_color() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn tool_calls_are_counted_on_one_line_and_ctrl_o_shows_them_all() {
+    let h = home();
+    let a = h.work.join("a.txt");
+    fs::write(&a, "hello\nworld\n").unwrap();
+    let gone = h.work.join("gone.txt");
+    let (port, _, server) = serve(vec![
+        now(reply("", &[read(&a), list(&h.work), read(&gone)])),
+        now(reply("Read them.", &[])),
+        now(reply("", &[list(&h.work)])),
+        now(reply("Listed.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((60, 120)), false);
+    s.shows("· idle");
+    s.send("Read a.txt.\r");
+    s.shows("Read them.");
+    let shown = s.shows("· idle");
+    println!("{}", shown.join("\n"));
+    let at = shown.iter().position(|r| r == " ❯ Read a.txt.").unwrap();
+    // One line for the three calls, and nothing of each.
+    assert_eq!(
+        shown[at + 1..at + 5],
+        ["", " - 3 tool calls", "", " Read them."]
+    );
+
+    s.send("\x0f");
+    let shown = s.shows("╭ 3 tool calls ");
+    println!("{}", shown.join("\n"));
+    let at = shown
+        .iter()
+        .position(|r| r.starts_with(" ╭ 3 tool calls "))
+        .unwrap();
+    let rows: Vec<&str> = shown[at + 1..]
+        .iter()
+        .take_while(|r| !r.starts_with(" ╰"))
+        .map(|r| {
+            r.trim_start_matches(" │ ")
+                .trim_end_matches(" │")
+                .trim_end()
+        })
+        .collect();
+    println!("{rows:#?}");
+    let has = |want: &str| rows.contains(&want);
+    let work = h.work.display();
+    assert!(has(&format!("fs read  {}", a.display())), "{rows:?}");
+    assert!(has(&format!("fs list  {work}")), "{rows:?}");
+    assert!(has(&format!("fs read  {}", gone.display())), "{rows:?}");
+    assert!(has("         hello") && has("         world"), "{rows:?}");
+    assert!(
+        rows.iter()
+            .any(|r| r.starts_with("         failed: No such file")),
+        "{rows:?}"
+    );
+    assert_eq!(
+        rows.iter().filter(|r| **r == "         done").count(),
+        2,
+        "{rows:?}"
+    );
+
+    // The next calls count on a line of their own, and Ctrl-O shows them
+    // after the first, the first first.
+    s.send("List.\r");
+    s.shows("Listed.");
+    s.shows("· idle");
+    s.send("\x0f");
+    let shown = s.shows("╭ 4 tool calls ");
+    let at = shown
+        .iter()
+        .rposition(|r| r.starts_with(" ╭ 4 tool calls "))
+        .unwrap();
+    let tools: Vec<&str> = shown[at + 1..]
+        .iter()
+        .take_while(|r| !r.starts_with(" ╰"))
+        .filter_map(|r| r.strip_prefix(" │ fs "))
+        .map(|r| &r[..4])
+        .collect();
+    assert_eq!(tools, ["read", "list", "read", "list"], "{shown:?}");
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    let history = s.history();
+    let counts: Vec<&String> = history.iter().filter(|r| r.starts_with(" - ")).collect();
+    assert_eq!(counts, [" - 3 tool calls", " - 1 tool call"], "{history:?}");
+    assert_eq!(server.join().unwrap().len(), 4);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn a_turn_with_a_read_and_an_ask_in_the_box() {
     let h = home();
     let (a, b) = (h.work.join("a.txt"), h.work.join("b.txt"));
@@ -2416,8 +2504,7 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
             String::new(),
             " ❯ Copy a.txt to b.txt, in capitals.".into(),
             String::new(),
-            format!(" - fs read {}", a.display()),
-            format!(" - fs write {}", b.display()),
+            " - 2 tool calls".into(),
             String::new(),
             format!(" ask: fs would write {}, a new file, 6 bytes:", b.display()),
             "     HELLO".into(),
@@ -3098,11 +3185,11 @@ fn help_shows_the_keys_in_a_frame_and_other_commands_are_not_sent() {
         shown[at + 12],
         " │ /quit, Ctrl-D      Leave (Ctrl-D only when the box is empty)           │"
     );
-    assert!(shown[at + 18].starts_with(" ╰─") && shown[at + 18].ends_with("─╯"));
-    assert_eq!([&shown[at + 19], &shown[at + 20]], ["", &top(80)]);
+    assert!(shown[at + 19].starts_with(" ╰─") && shown[at + 19].ends_with("─╯"));
+    assert_eq!([&shown[at + 20], &shown[at + 21]], ["", &top(80)]);
     let wide = |r: &String| r.chars().count();
     assert!(
-        shown[at + 2..at + 19]
+        shown[at + 2..at + 20]
             .iter()
             .all(|r| wide(r) == wide(&shown[at + 2]))
     );
@@ -3316,7 +3403,10 @@ fn escape_sequences_in_the_box_come_out_escaped() {
     s.shows("waiting for your answer");
     s.send("allow\r");
     s.shows("Done.");
-    let shown = s.shows("· idle");
+    s.shows("· idle");
+    // What the command printed is in the details.
+    s.send("\x0f");
+    let shown = s.shows("╭ 1 tool call ");
     println!("{}", shown.join("\n"));
     assert_eq!(shown[0], " eft", "the screen was not cleared");
     for text in [
@@ -3324,7 +3414,7 @@ fn escape_sequences_in_the_box_come_out_escaped() {
         r"\x1b[31mred\x1b[0m",
     ] {
         assert!(
-            shown.iter().any(|r| r.strip_prefix(' ') == Some(text)),
+            shown.iter().any(|r| r.contains(text)),
             "{text} in {shown:?}"
         );
     }

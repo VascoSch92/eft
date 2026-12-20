@@ -77,6 +77,9 @@ const SHOWN_CHARS: usize = 4000;
 /// What a line about a call shows of a command or arguments, at most.
 const SUMMARY_CHARS: usize = 100;
 
+/// What Ctrl-O shows of a call's output, at most.
+const OUTPUT_LINES: usize = 20;
+
 const PROMPT: &str = "❯ ";
 const CHOOSE: &str = "allow, deny or edit? ";
 const EDIT: &str = "new arguments, as JSON on one line (empty to go back): ";
@@ -88,7 +91,7 @@ const NO_PASTE: &str = "a paste never answers an ask, so it was dropped: type yo
 const COMMANDS: [tui::Command; 2] = [("/help", "Show the keys"), ("/quit", "Leave")];
 
 /// What `/help` shows, in the box: a key or a word, and what it does.
-const HELP: [(&str, &str); 15] = [
+const HELP: [(&str, &str); 16] = [
     ("Enter", "Send the message"),
     (
         "Ctrl-J, Alt-Enter",
@@ -109,6 +112,7 @@ const HELP: [(&str, &str); 15] = [
     ("/help", "Show this"),
     ("/quit, Ctrl-D", "Leave (Ctrl-D only when the box is empty)"),
     ("Ctrl-C", "Stop a turn; a second one leaves at once"),
+    ("Ctrl-O", "Show every tool call in full"),
     (
         "During a turn",
         "What you send waits, and is sent when the turn ends",
@@ -234,8 +238,8 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     if !args.plain && args.prompt.is_none() && chat.tty && boxable() {
         let tui = Tui::start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
         BOXED.store(true, SeqCst);
-        chat.screen = Screen::Boxed(Box::new(tui), None);
-        if let Screen::Boxed(tui, _) = &mut chat.screen {
+        chat.screen = Screen::Boxed(Box::new(tui), None, false);
+        if let Screen::Boxed(tui, ..) = &mut chat.screen {
             tui.set_commands(&COMMANDS);
             tui.title("eft");
         }
@@ -308,9 +312,10 @@ enum Screen {
     /// Lines, as the terminal shows them: the model's text on stdout, the
     /// rest on stderr, and what you type echoed by the terminal.
     Lines,
-    /// The box, under the conversation, and the kind of what the last
-    /// line above it started with.
-    Boxed(Box<Tui>, Option<Kind>),
+    /// The box, under the conversation, the kind of what the last line
+    /// above it started with, and whether that line counts the tool calls
+    /// that run now: it changes while they come.
+    Boxed(Box<Tui>, Option<Kind>, bool),
 }
 
 /// What a piece of text is: in the box, each looks its own way, and an
@@ -354,10 +359,14 @@ impl Screen {
         if text.is_empty() {
             return;
         }
-        let (tui, last) = match self {
+        let (tui, last, counting) = match self {
             Screen::Lines => return say(text),
-            Screen::Boxed(tui, last) => (tui, last),
+            Screen::Boxed(tui, last, counting) => (tui, last, counting),
         };
+        // What comes after the count of the tool calls ends it.
+        if std::mem::take(counting) {
+            tui.print(Style::Plain, "\n");
+        }
         // A line of another kind than the last: an empty one sets it
         // apart. A line's end starts no line.
         if tui.at_line_start() && !text.trim_matches('\n').is_empty() {
@@ -380,17 +389,41 @@ impl Screen {
         }
     }
 
-    /// Shows the keys in a frame above the box, set apart from what is
-    /// around it.
-    fn help(&mut self) {
+    /// Shows `rows` in a frame with `title` above the box, set apart from
+    /// what is around it.
+    fn table(&mut self, title: &str, rows: &[(&str, &str)]) {
         if !self.fresh() {
             self.say(Kind::Header, "\n");
         }
-        if let Screen::Boxed(tui, last) = self {
+        if let Screen::Boxed(tui, last, counting) = self {
+            if std::mem::take(counting) {
+                tui.print(Style::Plain, "\n");
+            }
             tui.print(Style::Plain, "\n");
-            tui.table("help", &HELP);
+            tui.table(title, rows);
             *last = Some(Kind::Header);
         }
+    }
+
+    /// Shows how many tool calls ran since anything else was shown, on a
+    /// line that changes with each one. It ends when anything else comes.
+    fn count_calls(&mut self, n: usize) {
+        let text = format!("- {n} tool call{}", if n == 1 { "" } else { "s" });
+        if let Screen::Boxed(tui, _, true) = self {
+            return tui.replace_line(Style::Dim, &text);
+        }
+        if !self.fresh() {
+            self.say(Kind::Doing, "\n");
+        }
+        self.say(Kind::Doing, &text);
+        if let Screen::Boxed(_, _, counting) = self {
+            *counting = true;
+        }
+    }
+
+    /// Whether the line of the tool calls still counts them.
+    fn counting(&self) -> bool {
+        matches!(self, Screen::Boxed(_, _, true))
     }
 
     /// Shows `text` on a line of its own.
@@ -413,7 +446,7 @@ impl Screen {
     fn fresh(&self) -> bool {
         match self {
             Screen::Lines => FRESH.load(SeqCst),
-            Screen::Boxed(tui, _) => tui.at_line_start(),
+            Screen::Boxed(tui, _, counting) => *counting || tui.at_line_start(),
         }
     }
 
@@ -421,7 +454,7 @@ impl Screen {
     fn prompt(&mut self, text: &str) {
         match self {
             Screen::Lines => say(text),
-            Screen::Boxed(tui, _) => tui.set_prompt(text, Style::Ask),
+            Screen::Boxed(tui, ..) => tui.set_prompt(text, Style::Ask),
         }
     }
 }
@@ -434,6 +467,12 @@ struct Call {
     claims: Option<Claims>,
     /// Between Enforcing and its final state.
     running: bool,
+    /// You were asked about it.
+    asked: bool,
+    /// Its final state, why, and what it gave.
+    state: Option<CallState>,
+    reason: Option<String>,
+    output: Option<BlobRef>,
 }
 
 /// What a call puts out while it runs: a command's output, or the reply
@@ -478,6 +517,10 @@ struct Chat {
     /// Stdin has ended.
     eof: bool,
     calls: HashMap<CallId, Call>,
+    /// How many tool calls the line that counts them counts.
+    counted: usize,
+    /// Every tool call since eft run started, the first first, for Ctrl-O.
+    every: Vec<CallId>,
     streams: HashMap<CallId, Stream>,
     asking: Option<Ask>,
     /// Why the last call failed, for a turn that fails without saying why.
@@ -517,6 +560,8 @@ impl Chat {
             typed: Vec::new(),
             eof: false,
             calls: HashMap::new(),
+            counted: 0,
+            every: Vec::new(),
             streams: HashMap::new(),
             asking: None,
             failure: None,
@@ -589,7 +634,11 @@ impl Chat {
                 self.show(e);
                 if ours && let Some(reason) = ended {
                     TURN.store(false, SeqCst);
-                    self.calls.clear();
+                    // Ctrl-O shows the tool calls after the turn too.
+                    self.calls.retain(|_, c| c.tool != agent_loop::MODEL_TOOL);
+                    for call in self.calls.values_mut() {
+                        call.running = false;
+                    }
                     self.streams.clear();
                     self.end_ask();
                     self.state = "idle".into();
@@ -622,7 +671,7 @@ impl Chat {
     fn wait(&mut self) -> Result<(), String> {
         let (typing, signals) = match &self.screen {
             Screen::Lines => (self.asking.is_some() && self.tty && !self.eof, -1),
-            Screen::Boxed(tui, _) => (!self.eof, tui.signal_fd()),
+            Screen::Boxed(tui, ..) => (!self.eof, tui.signal_fd()),
         };
         let pollfd = |fd| libc::pollfd {
             fd,
@@ -657,7 +706,7 @@ impl Chat {
             let text = "stopping... (Ctrl-C again leaves at once)";
             self.screen.say_line(Kind::Doing, text);
         }
-        if let Screen::Boxed(tui, _) = &mut self.screen
+        if let Screen::Boxed(tui, ..) = &mut self.screen
             && fds[2].revents != 0
         {
             tui.signaled();
@@ -718,13 +767,14 @@ impl Chat {
 
     /// Reads what stdin has, waiting for it.
     fn fill(&mut self) -> Result<(), String> {
-        if let Screen::Boxed(tui, _) = &mut self.screen {
+        if let Screen::Boxed(tui, ..) = &mut self.screen {
             for event in tui.read().map_err(|e| format!("stdin: {e}"))? {
                 match event {
                     tui::Event::Line(line) => self.entered(line),
                     tui::Event::Leave => self.eof = true,
                     tui::Event::Resize => {}
                     tui::Event::PasteDropped => self.screen.say_line(Kind::Ask, NO_PASTE),
+                    tui::Event::CtrlO => self.details(),
                 }
             }
             self.status();
@@ -746,12 +796,80 @@ impl Chat {
         Ok(())
     }
 
+    /// Shows every tool call since eft run started in full, the first
+    /// first: what each did, how it ended, and what it gave.
+    fn details(&mut self) {
+        if self.every.is_empty() {
+            self.screen.say_line(Kind::Doing, "no tool calls yet");
+            return;
+        }
+        let mut rows: Vec<(String, String)> = Vec::new();
+        for id in &self.every {
+            let Some(call) = self.calls.get(id) else {
+                continue;
+            };
+            if !rows.is_empty() {
+                rows.push(Default::default());
+            }
+            // The tool, and for a file its operation, then what it is on.
+            let what = summary(&call.tool, &call.args);
+            let words = if call.tool == "fs" { 2 } else { 1 };
+            let at = what.match_indices(' ').nth(words - 1).map(|(k, _)| k);
+            let (tool, what) = at.map_or((what.as_str(), ""), |k| (&what[..k], &what[k + 1..]));
+            rows.push((tool.into(), what.into()));
+            let output = call.output.as_ref().map(|o| self.text(o));
+            let shell: Option<Value> = (call.tool == "shell")
+                .then(|| serde_json::from_str(output.as_deref().unwrap_or("")).ok())
+                .flatten();
+            let mut state = match call.state {
+                None if call.running => "running".to_string(),
+                None => "waiting".into(),
+                Some(CallState::Done) => "done".into(),
+                Some(CallState::Refused) => "refused".into(),
+                Some(CallState::Failed) => "failed".into(),
+                Some(CallState::Cancelled) => "cancelled".into(),
+                Some(other) => format!("{other:?}").to_lowercase(),
+            };
+            if let Some(why) = &call.reason {
+                // A reason may say the state already.
+                let why = clean(why);
+                state = match why.strip_prefix(&format!("{state}: ")) {
+                    Some(_) => why,
+                    None => format!("{state}: {why}"),
+                };
+            }
+            if let Some(code) = shell.as_ref().and_then(|v| v["exit_code"].as_i64()) {
+                state.push_str(&format!(" · exit code {code}"));
+            }
+            rows.push((String::new(), state));
+            let text = match &shell {
+                Some(v) => {
+                    let s = |key: &str| v[key].as_str().unwrap_or("").to_string();
+                    s("stdout") + &s("stderr")
+                }
+                None => output.unwrap_or_default(),
+            };
+            let lines: Vec<&str> = text.trim_end().lines().collect();
+            for line in lines.iter().take(OUTPUT_LINES) {
+                rows.push((String::new(), cut(&clean(line), SUMMARY_CHARS * 2)));
+            }
+            if lines.len() > OUTPUT_LINES {
+                let more = format!("… {} more lines", lines.len() - OUTPUT_LINES);
+                rows.push((String::new(), more));
+            }
+        }
+        let n = self.every.len();
+        let title = format!("{n} tool call{}", if n == 1 { "" } else { "s" });
+        let rows: Vec<(&str, &str)> = rows.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        self.screen.table(&title, &rows);
+    }
+
     /// Takes a line you sent in the box: a command, an answer, or a
     /// message to send.
     fn entered(&mut self, line: String) {
         let command = line.trim();
         if command == "/help" {
-            self.screen.help();
+            self.screen.table("help", &HELP);
             return;
         }
         if command == "/quit" {
@@ -773,7 +891,7 @@ impl Chat {
 
     /// Shows in the status line what the conversation does, and what waits.
     fn status(&mut self) {
-        let Screen::Boxed(tui, _) = &mut self.screen else {
+        let Screen::Boxed(tui, ..) = &mut self.screen else {
             return;
         };
         let mut status = self.place.clone();
@@ -803,7 +921,7 @@ impl Chat {
     fn end_ask(&mut self) {
         self.asking = None;
         self.answers.clear();
-        if let Screen::Boxed(tui, _) = &mut self.screen {
+        if let Screen::Boxed(tui, ..) = &mut self.screen {
             tui.only_typed(false);
             tui.set_prompt(PROMPT, Style::Plain);
         }
@@ -859,14 +977,29 @@ impl Chat {
             Body::CallProposed(p) => {
                 let args = self.text(&p.args);
                 if p.tool != agent_loop::MODEL_TOOL {
-                    let text = summary(&p.tool, &args);
-                    self.screen.item(Kind::Doing, "- ", &text);
+                    self.every.push(id.clone());
+                    if let Screen::Boxed(..) = self.screen {
+                        // One line counts the calls that come together;
+                        // Ctrl-O shows them all.
+                        if !self.screen.counting() {
+                            self.counted = 0;
+                        }
+                        self.counted += 1;
+                        self.screen.count_calls(self.counted);
+                    } else {
+                        let text = summary(&p.tool, &args);
+                        self.screen.item(Kind::Doing, "- ", &text);
+                    }
                 }
                 let call = Call {
                     tool: p.tool,
                     args,
                     claims: None,
                     running: false,
+                    asked: false,
+                    state: None,
+                    reason: None,
+                    output: None,
                 };
                 self.calls.insert(id, call);
             }
@@ -906,8 +1039,12 @@ impl Chat {
             },
             Body::CallResult(r) => {
                 self.finished(&id, r.state, None);
-                // A command that failed says how.
-                if self.calls.get(&id).is_some_and(|c| c.tool == "shell") {
+                if let Some(call) = self.calls.get_mut(&id) {
+                    call.output = Some(r.output.clone());
+                }
+                // A command that failed says how; in the box, Ctrl-O does.
+                let lines = matches!(self.screen, Screen::Lines);
+                if lines && self.calls.get(&id).is_some_and(|c| c.tool == "shell") {
                     let out: Option<Value> = serde_json::from_str(&self.text(&r.output)).ok();
                     let code = out.as_ref().and_then(|v| v["exit_code"].as_i64());
                     if let Some(code) = code.filter(|&c| c != 0) {
@@ -924,8 +1061,10 @@ impl Chat {
     fn finished(&mut self, id: &CallId, state: CallState, reason: Option<String>) {
         if let Some(mut s) = self.streams.remove(id) {
             print_stream(&mut self.screen, &mut s);
-            let rest = clean(&String::from_utf8_lossy(&s.cut));
-            self.screen.say(Kind::Doing, &rest);
+            if let Screen::Lines = self.screen {
+                let rest = clean(&String::from_utf8_lossy(&s.cut));
+                self.screen.say(Kind::Doing, &rest);
+            }
             end_part(&mut self.screen, &mut s);
             self.streamed = (s.thought, s.said);
         }
@@ -935,9 +1074,15 @@ impl Chat {
                 self.screen.say(Kind::Doing, "\n");
             }
         }
+        let mut asked = false;
         let model = match self.calls.get_mut(id) {
             Some(call) => {
+                asked = call.asked;
                 call.running = false;
+                call.state = Some(state);
+                if reason.is_some() {
+                    call.reason.clone_from(&reason);
+                }
                 call.tool == agent_loop::MODEL_TOOL
             }
             None => true,
@@ -951,7 +1096,9 @@ impl Chat {
         if state != CallState::Cancelled {
             self.failure.clone_from(&reason);
         }
-        if !model {
+        // In the box, Ctrl-O shows it, but the end of a call you were
+        // asked about is shown with the ask.
+        if !model && (asked || matches!(self.screen, Screen::Lines)) {
             let why = reason
                 .map(|r| format!(": {}", clean(&r)))
                 .unwrap_or_default();
@@ -1019,15 +1166,18 @@ impl Chat {
                 // What is in the box waits for the ask to be over. Until
                 // then the box takes only what you type: not a paste, nor
                 // a message you sent before.
-                Screen::Boxed(tui, _) => {
+                Screen::Boxed(tui, ..) => {
                     tui.flush_input();
                     self.answers.clear();
                     tui.only_typed(true);
                 }
             }
         }
-        let mut text = match self.calls.get(&id) {
-            Some(call) => describe(call),
+        let mut text = match self.calls.get_mut(&id) {
+            Some(call) => {
+                call.asked = true;
+                describe(call)
+            }
             None => format!("ask: call {} waits for your answer\n", clean(&id.0)),
         };
         if let Some(deadline) = deadline {
@@ -1146,7 +1296,10 @@ fn print_stream(screen: &mut Screen, s: &mut Stream) {
             part => print_piece(screen, s, part, &String::from_utf8_lossy(&chunk.bytes)),
         }
     }
-    screen.say(Kind::Doing, &clean(&text));
+    // In the box, Ctrl-O shows it.
+    if let Screen::Lines = screen {
+        screen.say(Kind::Doing, &clean(&text));
+    }
 }
 
 /// Shows a piece of the reply a model writes, as the whole reply is shown
