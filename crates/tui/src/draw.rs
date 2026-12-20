@@ -524,6 +524,54 @@ fn indented(mut row: Row, by: usize) -> Row {
     row
 }
 
+/// `rows`, a name and what it means each, in two columns and a frame with
+/// `title` in it, no wider than they need. What does not fit its column is
+/// broken between words. On a screen too narrow for columns there is no
+/// frame, and each is a line.
+pub fn table(title: &str, rows: &[(&str, &str)], width: usize) -> Vec<Row> {
+    let wide = |text: &str| line(&[(Style::Plain, text.into())]).map(|c| c.width).sum();
+    let margin = margin(width);
+    let left: usize = rows.iter().map(|(name, _)| wide(name)).max().unwrap_or(0);
+    let right: usize = rows.iter().map(|(_, what)| wide(what)).max().unwrap_or(0);
+    // The frame, its spaces, and two between the columns.
+    let room = width.saturating_sub(margin + left + 6);
+    if room < right.min(20) || room == 0 {
+        let one = |(name, what): &(&str, &str)| {
+            let mut line = Line::default();
+            let mut rows = line.push(Style::Code, name, width);
+            rows.extend(line.push(Style::Plain, &format!("  {what}"), width));
+            rows.extend(line.end(width));
+            rows
+        };
+        return rows.iter().flat_map(one).collect();
+    }
+    let right = right.min(room).max(wide(title).saturating_sub(left));
+    let inner = left + 2 + right;
+    let pad = |n: usize| cell(&" ".repeat(n), Style::Plain);
+    let mut top = vec![cell("╭ ", Style::Border)];
+    top.extend(line(&[(Style::Bold, title.into())]));
+    let rest = (inner + 2).saturating_sub(wide(title) + 2);
+    top.push(cell(&format!(" {}╮", "─".repeat(rest)), Style::Border));
+    let mut out = vec![top];
+    for (name, what) in rows {
+        let (whats, _) = flow(&[(Style::Plain, what.to_string())], right, 0, 0);
+        for (k, what) in whats.into_iter().enumerate() {
+            let name = if k == 0 { name } else { "" };
+            let used: usize = what.iter().map(|c| c.width).sum();
+            let mut row = vec![cell("│ ", Style::Border)];
+            row.extend(line(&[(Style::Code, name.to_string())]));
+            row.push(pad(left - wide(name) + 2));
+            row.extend(what);
+            row.push(pad(right.saturating_sub(used)));
+            row.push(cell(" │", Style::Border));
+            out.push(row);
+        }
+    }
+    let bottom = format!("╰{}╯", "─".repeat(inner + 2));
+    out.push(vec![cell(&bottom, Style::Border)]);
+    out.into_iter().map(|row| indented(row, margin)).collect()
+}
+
 /// How far in what is printed above the box starts.
 const MARGIN: usize = 1;
 
@@ -845,6 +893,58 @@ mod tests {
                     let used: usize = row.iter().map(|c| c.width).sum();
                     assert!(used <= width.max(1), "{width}x{height}: {row:?}");
                 }
+            }
+        }
+    }
+
+    const KEYS: &[(&str, &str)] = &[
+        ("Enter", "Send the message"),
+        ("中", "Two columns wide, and more words"),
+    ];
+
+    #[test]
+    fn a_table_lines_up_its_columns_in_a_frame() {
+        assert_eq!(
+            texts(&table("help", KEYS, 80)),
+            [
+                " ╭ help ───────────────────────────────────╮",
+                " │ Enter  Send the message                 │",
+                " │ 中     Two columns wide, and more words │",
+                " ╰─────────────────────────────────────────╯",
+            ]
+        );
+        // With less room the second column is broken between words.
+        assert_eq!(
+            texts(&table("help", KEYS, 34)),
+            [
+                " ╭ help ─────────────────────────╮",
+                " │ Enter  Send the message       │",
+                " │ 中     Two columns wide, and  │",
+                " │        more words             │",
+                " ╰───────────────────────────────╯",
+            ]
+        );
+        // With too little, there are no columns.
+        assert_eq!(
+            texts(&table("help", KEYS, 24)),
+            [
+                " Enter  Send the message",
+                " 中  Two columns wide,",
+                " and more words",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_table_is_never_wider_than_the_screen() {
+        for width in 0..60 {
+            let rows = table("help", KEYS, width);
+            let wide = |r: &Row| r.iter().map(|c| c.width).sum::<usize>();
+            for row in &rows {
+                assert!(wide(row) <= width.max(1), "{width}: {row:?}");
+            }
+            if texts(&rows)[0].contains('╭') {
+                assert!(rows.iter().all(|r| wide(r) == wide(&rows[0])), "{width}");
             }
         }
     }

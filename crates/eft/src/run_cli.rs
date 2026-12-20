@@ -87,22 +87,36 @@ const NO_PASTE: &str = "a paste never answers an ask, so it was dropped: type yo
 /// them.
 const COMMANDS: [tui::Command; 2] = [("/help", "Show the keys"), ("/quit", "Leave")];
 
-/// What `/help` says, in the box.
-const HELP: &str = "\
-Enter sends. Ctrl-J starts a new line without sending, and so does
-Alt-Enter in a terminal where Alt sends Escape.
-A paste with several lines is one message.
-Left, Right, Home, End, Ctrl-A and Ctrl-E move; Backspace, Delete,
-Ctrl-U and Ctrl-W delete.
-Up brings back the messages you sent, and Down goes forward again.
-/ lists the commands: Up and Down choose one, Tab completes it, and
-Enter runs it.
-What you send while a turn runs is sent when it ends.
-At an ask, type allow, deny or edit; edit takes new arguments as JSON.
-A paste never answers an ask: only what you type does.
-Ctrl-C stops a turn, and a second one leaves at once.
-Ctrl-D on an empty box, or /quit, leaves.
-";
+/// What `/help` shows, in the box: a key or a word, and what it does.
+const HELP: [(&str, &str); 15] = [
+    ("Enter", "Send the message"),
+    (
+        "Ctrl-J, Alt-Enter",
+        "Start a new line (Alt-Enter where Alt sends Escape)",
+    ),
+    ("Up, Down", "Go through the messages you sent"),
+    ("Left, Right", "Move by a character"),
+    (
+        "Home, End",
+        "Go to the start or end of the line (Ctrl-A, Ctrl-E)",
+    ),
+    ("Backspace, Delete", "Delete a character"),
+    (
+        "Ctrl-U, Ctrl-W",
+        "Delete to the start of the line, or a word",
+    ),
+    ("/", "List the commands: Up, Down, Tab and Enter pick one"),
+    ("/help", "Show this"),
+    ("/quit, Ctrl-D", "Leave (Ctrl-D only when the box is empty)"),
+    ("Ctrl-C", "Stop a turn; a second one leaves at once"),
+    (
+        "During a turn",
+        "What you send waits, and is sent when the turn ends",
+    ),
+    ("At an ask", "Type allow, deny or edit"),
+    ("edit", "Takes the new arguments, as JSON"),
+    ("A paste", "Is one message, and never answers an ask"),
+];
 
 #[derive(Args)]
 #[command(after_help = concat!(
@@ -296,7 +310,7 @@ enum Screen {
 /// empty line sets apart what is of another kind.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// What the box starts with, under the title.
+    /// What eft says of itself: the header and the help.
     Header,
     /// The model's text.
     Plain,
@@ -356,6 +370,19 @@ impl Screen {
             tui.lead(style, text);
         } else {
             tui.print(style, text);
+        }
+    }
+
+    /// Shows the keys in a frame above the box, set apart from what is
+    /// around it.
+    fn help(&mut self) {
+        if !self.fresh() {
+            self.say(Kind::Header, "\n");
+        }
+        if let Screen::Boxed(tui, last) = self {
+            tui.print(Style::Plain, "\n");
+            tui.table("help", &HELP);
+            *last = Some(Kind::Header);
         }
     }
 
@@ -717,7 +744,7 @@ impl Chat {
     fn entered(&mut self, line: String) {
         let command = line.trim();
         if command == "/help" {
-            self.screen.say(Kind::Plain, HELP);
+            self.screen.help();
             return;
         }
         if command == "/quit" {
