@@ -1,10 +1,11 @@
 //! The versions of the agent: the commits of its source, a git repo.
 //!
 //! One commit holds everything that decides how the agent behaves (I6):
-//! `eft.toml`, which binds each slot to a plugin by name, and the plugins,
-//! each a component at `plugins/<name>.wasm`. [`Versions`] reads both from
-//! a commit with the `git` command, never from the files in the source, so
-//! what is not committed is not read.
+//! `eft.toml`, which binds each slot to a plugin by name, and the plugins.
+//! A plugin is a component at `plugins/<name>.wasm`, or a crate at
+//! `plugins/<name>/` that is built into one. [`Versions`] reads all of it
+//! from a commit with the `git` command, never from the files in the
+//! source, so what is not committed is not read.
 //!
 //! Starting git costs more than what it reads, so the files of every
 //! commit come from one `git cat-file --batch`, which is asked only for
@@ -23,6 +24,8 @@ use host::Host;
 use serde::Deserialize;
 use types::{Commit, Digest};
 
+mod build;
+
 /// What to do with an `eft.toml` made before eft built messages.
 const UPGRADE: &str = "[plugins] has no `messages`, the plugin that builds what the model sees. \
 Since this eft, context-basic builds the messages and the plugins in `context` only add \
@@ -40,6 +43,8 @@ pub enum Error {
     Manifest(String),
     /// The plugin with this name failed to load.
     Plugin(String, host::LoadError),
+    /// The plugin with this name is a crate, and it was not built.
+    Build(String, String),
 }
 
 impl fmt::Display for Error {
@@ -48,6 +53,7 @@ impl fmt::Display for Error {
             Error::Source(why) => write!(f, "the source: {why}"),
             Error::Manifest(why) => write!(f, "eft.toml: {why}"),
             Error::Plugin(name, e) => write!(f, "plugin `{name}`: {e}"),
+            Error::Build(name, why) => write!(f, "plugin `{name}` was not built: {why}"),
         }
     }
 }
@@ -196,16 +202,29 @@ impl Versions {
         Ok(m)
     }
 
-    /// The plugins that `commit` binds, loaded on `host`: each name in its
-    /// `eft.toml` is `plugins/<name>.wasm` at that commit.
-    pub fn plugins(&self, commit: &Commit, host: &Host) -> Result<Plugins, Error> {
+    /// The plugins that `commit` binds, loaded on `host`. Each name in its
+    /// `eft.toml` is `plugins/<name>.wasm` at that commit, or else the
+    /// crate at `plugins/<name>/`, which is built once and kept in `kept`.
+    pub fn plugins(&self, commit: &Commit, host: &Host, kept: &Path) -> Result<Plugins, Error> {
         let s = self.manifest(commit)?.plugins;
         let load = |name: &String| -> Result<(Digest, Vec<u8>), Error> {
             let odd = |c: char| c == '/' || c == '\\' || c.is_control();
             if name.is_empty() || name.starts_with('.') || name.contains(odd) {
                 return Err(Error::Manifest(format!("`{name}` is not a plugin name")));
             }
-            let bytes = self.read(commit, &format!("plugins/{name}.wasm"))?;
+            let file = format!("plugins/{name}.wasm");
+            let bytes = match self.at(commit, &file)? {
+                Some(built) if built.kind == "blob" => built.bytes,
+                Some(_) => return Err(Error::Source(format!("{file} is not a file"))),
+                None => match self.built(commit, name, kept)? {
+                    Some(component) => component,
+                    None => {
+                        let hash = &commit.0[..12];
+                        let why = format!("commit {hash} has no {file}, and no plugins/{name}/");
+                        return Err(Error::Source(why));
+                    }
+                },
+            };
             Ok((event_log::line_digest(&bytes), bytes))
         };
         fn named<T>(
@@ -246,9 +265,22 @@ impl Versions {
         Ok(plugins)
     }
 
-    /// The file at `path` in `commit`, byte for byte. `commit` is a whole
-    /// hash, as [`resolve`](Versions::resolve) gives it.
+    /// The file at `path` in `commit`, byte for byte.
     fn read(&self, commit: &Commit, path: &str) -> Result<Vec<u8>, Error> {
+        match self.at(commit, path)? {
+            Some(file) if file.kind == "blob" => Ok(file.bytes),
+            Some(_) => Err(Error::Source(format!("{path} is not a file"))),
+            None => Err(Error::Source(format!(
+                "commit {} has no {path}",
+                &commit.0[..12]
+            ))),
+        }
+    }
+
+    /// What is at `path` in `commit`, a file or a directory, or `None` if
+    /// nothing is. `commit` is a whole hash, as
+    /// [`resolve`](Versions::resolve) gives it.
+    fn at(&self, commit: &Commit, path: &str) -> Result<Option<Object>, Error> {
         let hash = &commit.0;
         let none = || Error::Source(format!("`{hash}` names no commit"));
         if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -256,13 +288,8 @@ impl Versions {
         }
         // `^{commit}`, so the hash of a directory is not read as a commit.
         match self.object(&format!("{hash}^{{commit}}:{path}"))? {
-            Some(file) if file.kind == "blob" => Ok(file.bytes),
-            Some(_) => Err(Error::Source(format!("{path} is not a file"))),
             None if self.object(&format!("{hash}^{{commit}}"))?.is_none() => Err(none()),
-            None => Err(Error::Source(format!(
-                "commit {} has no {path}",
-                &hash[..12]
-            ))),
+            found => Ok(found),
         }
     }
 
@@ -302,6 +329,8 @@ fn git(git_dir: &Path) -> Command {
 /// What a name is in git: a commit, a file (`blob`), a directory (`tree`)
 /// or a tag.
 struct Object {
+    /// Its hash.
+    id: String,
     kind: String,
     bytes: Vec<u8>,
 }
@@ -347,7 +376,7 @@ impl Objects {
         // no object, which never ends in a number.
         let mut words = head.trim_end().rsplitn(3, ' ');
         let (size, kind) = (words.next(), words.next());
-        let (Some(Ok(size)), Some(kind), Some(_)) = (size.map(str::parse), kind, words.next())
+        let (Some(Ok(size)), Some(kind), Some(id)) = (size.map(str::parse), kind, words.next())
         else {
             return Ok(None);
         };
@@ -362,6 +391,7 @@ impl Objects {
             return Err(Stopped);
         }
         Ok(Some(Object {
+            id: id.into(),
             kind: kind.into(),
             bytes,
         }))

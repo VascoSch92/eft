@@ -82,6 +82,8 @@ pub enum Error {
     Host(String),
     /// The plugin with this name failed to load.
     Plugin(String, host::LoadError),
+    /// The plugin with this name is a crate, and it was not built.
+    Build(String, String),
     Log(event_log::Error),
     Loop(agent_loop::Error),
     Gateway(gateway::GatewayError),
@@ -127,6 +129,7 @@ impl fmt::Display for Error {
                     _ => Ok(()),
                 }
             }
+            Error::Build(name, why) => write!(f, "plugin `{name}` was not built: {why}"),
             Error::Log(e) => write!(f, "log: {e}"),
             Error::Loop(e) => write!(f, "the loop: {e}"),
             Error::Gateway(e) => write!(f, "the gateway: {e}"),
@@ -176,6 +179,7 @@ impl From<versions::Error> for Error {
             versions::Error::Source(why) => Error::Source(why),
             versions::Error::Manifest(why) => Error::Manifest(why),
             versions::Error::Plugin(name, e) => Error::Plugin(name, e),
+            versions::Error::Build(name, why) => Error::Build(name, why),
         }
     }
 }

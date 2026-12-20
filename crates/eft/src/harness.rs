@@ -101,7 +101,8 @@ impl Harness {
         let blobs = Arc::new(LocalBlobStore::new(&root));
         let host = Host::new(log.clone(), blobs.clone(), PLUGIN_LIMITS)
             .map_err(|e| Error::Host(format!("{e:#}")))?;
-        let plugins = versions.plugins(&commit, &host)?;
+        // A plugin that is a crate is built once, and kept with the log.
+        let plugins = versions.plugins(&commit, &host, &root.join("artifacts"))?;
 
         let config = Config {
             gate: kernel::GateSettings {

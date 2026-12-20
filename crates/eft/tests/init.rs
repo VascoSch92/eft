@@ -271,6 +271,61 @@ fn a_store_elsewhere_is_written_in_the_manifest() {
     assert!(!home.join(".eft/store").exists());
 }
 
+/// The source holds what a plugin written later is built with, as eft's
+/// own repo has it, and a crate in it is built.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn init_writes_what_a_crate_is_built_with() {
+    let (_tmp, home) = home();
+    let logs = home.join("logs");
+    init(&home, &["--store", logs.to_str().unwrap()]);
+    let manifest = load(&home);
+    let source = home.join(".eft/source");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let wit = |dir: PathBuf| {
+        let file = |f: std::io::Result<fs::DirEntry>| {
+            let f = f.unwrap();
+            (f.file_name(), fs::read(f.path()).unwrap())
+        };
+        let mut files: Vec<_> = fs::read_dir(dir).unwrap().map(file).collect();
+        files.sort();
+        files
+    };
+    assert_eq!(wit(source.join("wit")), wit(repo.join("wit")));
+    let pin = "rust-toolchain.toml";
+    assert_eq!(
+        fs::read(source.join(pin)).unwrap(),
+        fs::read(repo.join(pin)).unwrap()
+    );
+    // They are part of the commit.
+    let tracked = git(&source, &["ls-files", "wit", pin]);
+    assert_eq!(tracked.lines().count(), wit(repo.join("wit")).len() + 1);
+
+    // A crate with no dependency is built with them, and kept with the
+    // log. It fills no slot, so it is no plugin.
+    let dir = source.join("plugins/bare");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let package = "[package]\nname = \"bare\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                   [lib]\ncrate-type = [\"cdylib\"]\n\n[workspace]\n";
+    fs::write(dir.join("Cargo.toml"), package).unwrap();
+    let lock = "version = 4\n\n[[package]]\nname = \"bare\"\nversion = \"0.1.0\"\n";
+    fs::write(dir.join("Cargo.lock"), lock).unwrap();
+    fs::write(dir.join("src/lib.rs"), "").unwrap();
+    let bound = manifest.replace("\ncontext = [] ", "\ncontext = [\"bare\"] ");
+    assert_ne!(bound, manifest);
+    fs::write(source.join("eft.toml"), bound).unwrap();
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-q", "-m", "A crate"]);
+    let e = Harness::load(&source, None, Arc::new(NoSecrets))
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&e, eft::Error::Plugin(name, _) if name == "bare"),
+        "{e}"
+    );
+    assert_eq!(fs::read_dir(logs.join("artifacts")).unwrap().count(), 1);
+}
+
 #[test]
 fn a_url_neither_https_nor_local_is_a_usage_error() {
     let (_tmp, home) = home();

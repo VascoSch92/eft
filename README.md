@@ -9,8 +9,8 @@ The design lives in the architecture repo:
 
 - `crates/` — the native Rust workspace (`types`, `kernel`, `event-log`,
   `gateway`, `host`, `agent-loop`, `versions`, which reads the agent's
-  source at a commit, `tui`, the input box of `eft run`, and `eft`, the
-  library and CLI).
+  source at a commit and builds the plugins that are crates there, `tui`,
+  the input box of `eft run`, and `eft`, the library and CLI).
 - `wit/` — the WIT contract between kernel and plugins, copied from the architecture repo.
 - `RULES.md` — the rules that comments cite by a code, such as L2.
 - `plugins/` — plugins, a separate workspace built for `wasm32-unknown-unknown`.

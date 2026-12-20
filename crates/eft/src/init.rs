@@ -12,6 +12,16 @@ use crate::exit_codes;
 /// built them when eft was built. See `build.rs`.
 const PLUGINS: Option<&[(&str, &[u8])]> = include!(concat!(env!("OUT_DIR"), "/plugins.rs"));
 
+/// What a plugin you or the agent write later is built with: the
+/// interfaces a plugin fills, and the compiler's version.
+const WIT: [(&str, &str); 3] = [
+    ("agent.wit", include_str!("../../../wit/agent.wit")),
+    ("train.wit", include_str!("../../../wit/train.wit")),
+    ("types.wit", include_str!("../../../wit/types.wit")),
+];
+const TOOLCHAIN_FILE: &str = "rust-toolchain.toml";
+const TOOLCHAIN: &str = include_str!("../../../rust-toolchain.toml");
+
 /// The model, unless `--model` names another: the one OpenAI suggests for
 /// everyday work, coding included.
 /// <https://developers.openai.com/api/docs/models>
@@ -144,6 +154,11 @@ fn make(dir: &Path, manifest: &str, plugins: &[(&str, &[u8])]) -> Result<String,
     for (name, bytes) in plugins {
         write(dir.join(format!("plugins/{name}.wasm")), bytes)?;
     }
+    fs::create_dir_all(dir.join("wit")).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for (name, text) in WIT {
+        write(dir.join("wit").join(name), text.as_bytes())?;
+    }
+    write(dir.join(TOOLCHAIN_FILE), TOOLCHAIN.as_bytes())?;
     // No templates, hooks, signing or identity of yours: none is needed,
     // and any could make the commit fail.
     git(dir, &["init", "-q", "--template="])?;
@@ -157,10 +172,8 @@ fn make(dir: &Path, manifest: &str, plugins: &[(&str, &[u8])]) -> Result<String,
         "-c",
         "core.hooksPath=/dev/null",
     ];
-    git(
-        dir,
-        &[&config[..], &["add", "-f", "eft.toml", "plugins"]].concat(),
-    )?;
+    let add = ["add", "-f", "eft.toml", "plugins", "wit", TOOLCHAIN_FILE];
+    git(dir, &[&config[..], &add].concat())?;
     let commit = ["commit", "-q", "-m", "eft init"];
     git(dir, &[&config[..], &commit].concat())?;
     let out = git(dir, &["rev-parse", "HEAD"])?;
@@ -222,7 +235,7 @@ fn manifest(args: &InitArgs, store: Option<&Path>) -> String {
 # the last commit, so commit each change with git before eft uses it:
 #   git commit -am "Say what changed"
 
-{store}[plugins]                          # each name is the file plugins/<name>.wasm
+{store}[plugins]                          # each name is plugins/<name>.wasm, or a crate at plugins/<name>/
 messages = "context-basic"         # what the model sees: the chat, from the log
 context = []                       # plugins that add text to the system prompt
 policies = ["policy-base"]         # allows reads in the workspace, asks you about the rest
