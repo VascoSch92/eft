@@ -186,6 +186,16 @@ fn plain(text: &str) -> String {
     plain
 }
 
+/// Why a build failed, in one line: the first that starts with `error`,
+/// or else the first. Before it, cargo says what it compiles.
+pub fn brief(said: &str) -> &str {
+    let mut lines = said.lines().filter(|line| !line.trim().is_empty());
+    let error = lines
+        .clone()
+        .find(|line| line.trim_start().starts_with("error"));
+    error.or_else(|| lines.next()).unwrap_or_default().trim()
+}
+
 /// Whether `name` may name a plugin of a candidate: lowercase letters,
 /// digits, `-` and `_`. Every file system holds such a name as it is
 /// written, and no two of them as one.
@@ -378,7 +388,13 @@ impl Versions {
             Rejected::Empty | Rejected::Waits(_) => {}
             Rejected::Superseded => self.count(cand, &base)?,
             _ => {
-                let line = why.to_string();
+                let line = match &why {
+                    // Of all that a build says, the line with the error.
+                    Rejected::Build(name, said) => {
+                        format!("plugin `{name}` was not built: {}", plain(brief(said)))
+                    }
+                    why => why.to_string(),
+                };
                 let line = line.lines().next().unwrap_or_default();
                 self.note(id, "rejected", &format!("{} {line}", cand.commit.0))?;
             }
@@ -655,6 +671,17 @@ impl Versions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_error_of_a_build_is_the_line_that_says_so() {
+        let said = "   Compiling mine v0.1.0 (/tmp/x)\nerror[E0433]: failed to resolve\n --> src/lib.rs:1:1\n";
+        assert_eq!(brief(said), "error[E0433]: failed to resolve");
+        assert_eq!(
+            brief("\n  cargo: No such file\nmore"),
+            "cargo: No such file"
+        );
+        assert_eq!(brief(""), "");
+    }
 
     #[test]
     fn a_day_is_a_date() {

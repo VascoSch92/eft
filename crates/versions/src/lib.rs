@@ -30,7 +30,7 @@ mod gate;
 
 pub use build::{Files, Shipped, component};
 pub use bump::{Bumped, Upstream};
-pub use gate::{Candidate, Passed, Rejected, SUPERSEDED};
+pub use gate::{Candidate, Passed, Rejected, SUPERSEDED, brief};
 
 /// What to do with an `eft.toml` made before eft built messages.
 const UPGRADE: &str = "[plugins] has no `messages`, the plugin that builds what the model sees. \
