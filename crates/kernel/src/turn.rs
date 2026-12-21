@@ -13,6 +13,7 @@ use types::{
 use crate::call::{AnswerKind, Ev, State, next};
 use crate::decide::decide;
 use crate::schedule::{covered, undeclared};
+use crate::score::DENIED_BY_YOU;
 
 /// The kernel's settings for a turn.
 #[derive(Clone, Copy, Debug)]
@@ -282,7 +283,7 @@ impl Turn {
             }
             Answer::Deny => {
                 self.step(i, Ev::Answer(AnswerKind::Deny))?;
-                self.record(out, i, None, Some("denied by you".into()), None);
+                self.record(out, i, None, Some(DENIED_BY_YOU.into()), None);
             }
             Answer::Edit { args, claims } => {
                 self.step(i, Ev::Answer(AnswerKind::Edit))?;

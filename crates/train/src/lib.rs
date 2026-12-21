@@ -1,0 +1,260 @@
+//! Training (docs/11). For now, its forward pass for a policy: a replay.
+//!
+//! A policy is a pure function of a call and the log before it. So its
+//! vote on a call that is in a log can be taken again, with no model and no
+//! effect: "would this policy have changed any past decision?" (docs/03).
+//!
+//! - [`decided`] reads the calls that were decided out of a conversation's
+//!   events, with the votes, the verdict and your answer.
+//! - [`votes`] takes the votes of other policies on one of them.
+//! - [`replay`] does both for a conversation. Each new verdict is scored
+//!   against what you answered, by the kernel's [`effect`](kernel::effect).
+//!
+//! A vote is taken on the log as it was when the call began to be decided:
+//! the policy reads no event after that.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use agent_loop::{LoadedPlugin, MODEL_TOOL};
+use event_log::{BlobStore, Content, LogStore};
+use host::Policy;
+use kernel::{Effect, Said};
+use types::{
+    BlobRef, Body, By, CallDeclared, CallId, CallState, CallVote, Claims, Commit, ConversationId,
+    Decision, Event, Seq,
+};
+
+#[derive(Debug)]
+pub enum Error {
+    /// The log or the blobs can't be read.
+    Store(event_log::Error),
+    /// The arguments of this call are no longer kept: they were redacted, or
+    /// are missing. Without them no vote on it can be taken again.
+    Args(CallId),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Store(e) => write!(f, "the store: {e}"),
+            Error::Args(call) => write!(f, "the arguments of call `{}` are gone", call.0),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<event_log::Error> for Error {
+    fn from(e: event_log::Error) -> Error {
+        Error::Store(e)
+    }
+}
+
+/// One time that a call was decided, as the log has it. A call that you
+/// edited is decided once more, with its new arguments. The model call is
+/// not among them: no policy votes on it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Decided {
+    pub call: CallId,
+    /// The seq of the event that began it: a vote reads the log up to here.
+    pub at: Seq,
+    pub tool: String,
+    pub args: BlobRef,
+    pub claims: Claims,
+    /// The commit that its turn ran. `None` until the turn has ended.
+    pub commit: Option<Commit>,
+    /// The votes, each with who cast it.
+    pub votes: Vec<(By, CallVote)>,
+    /// The meet of the votes and the kernel's base. `None` if there was
+    /// none: you stopped the turn first, or the log ends here.
+    pub verdict: Option<Decision>,
+    /// What you answered, if it asked you and you did.
+    pub said: Option<Said>,
+}
+
+/// Every time that a call was decided in `events`, a conversation's from
+/// its first on, in order.
+pub fn decided(events: &[Event]) -> Vec<Decided> {
+    let mut out: Vec<Decided> = Vec::new();
+    let mut declared: HashMap<&CallId, &CallDeclared> = HashMap::new();
+    // The calls that are being decided: where each is in `out`, and
+    // whether it asks you.
+    let mut open: HashMap<&CallId, (usize, bool)> = HashMap::new();
+    // Where the calls of the turn that has not ended begin in `out`.
+    let mut turn = 0;
+    for e in events {
+        match (&e.body, &e.call) {
+            (Body::CallDeclared(d), Some(call)) => {
+                declared.insert(call, d);
+            }
+            (Body::CallState(s), Some(call)) if s.state == CallState::Deciding => {
+                let Some(d) = declared.get(call).filter(|d| d.tool != MODEL_TOOL) else {
+                    continue;
+                };
+                open.insert(call, (out.len(), false));
+                out.push(Decided {
+                    call: call.clone(),
+                    at: e.seq,
+                    tool: d.tool.clone(),
+                    args: d.args.clone(),
+                    claims: d.claims.clone(),
+                    commit: None,
+                    votes: Vec::new(),
+                    verdict: None,
+                    said: None,
+                });
+            }
+            (Body::CallState(s), Some(call)) => match open.get_mut(call) {
+                Some((i, asks @ false)) => {
+                    out[*i].verdict = s.verdict;
+                    *asks = s.state == CallState::Asking;
+                    if !*asks {
+                        open.remove(call);
+                    }
+                }
+                Some((i, true)) => {
+                    out[*i].said = kernel::said(s);
+                    open.remove(call);
+                }
+                None => {}
+            },
+            (Body::CallVote(v), Some(call)) => {
+                if let Some((i, _)) = open.get(call) {
+                    out[*i].votes.push((e.by.clone(), v.clone()));
+                }
+            }
+            (Body::TurnEnded(t), _) => {
+                for d in &mut out[turn..] {
+                    d.commit = Some(t.commit.clone());
+                }
+                turn = out.len();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The votes on `d` with `policies` in place of the plugins that voted,
+/// each on the log as it was at `d.at`. The kernel's own votes stay as the
+/// log has them, and where it voted no policy is asked: it denied a tool
+/// that was not loaded.
+///
+/// `policies` must be loaded on a host that reads the log of `c`.
+pub fn votes(
+    policies: &[LoadedPlugin<Policy>],
+    blobs: &dyn BlobStore,
+    c: &ConversationId,
+    d: &Decided,
+) -> Result<Vec<(By, CallVote)>, Error> {
+    let kernels: Vec<_> = d
+        .votes
+        .iter()
+        .filter(|v| v.0 == By::Kernel)
+        .cloned()
+        .collect();
+    if !kernels.is_empty() {
+        return Ok(kernels);
+    }
+    let args = match blobs.get(&d.args.blob)? {
+        Content::Present(bytes) => String::from_utf8(bytes).ok(),
+        Content::Redacted { .. } | Content::Missing => None,
+    };
+    let args = args.ok_or_else(|| Error::Args(d.call.clone()))?;
+    let vote = |p: &LoadedPlugin<Policy>| {
+        let by = By::Plugin {
+            plugin: p.name.clone(),
+            artifact: p.artifact.clone(),
+        };
+        let vote = p.plugin.vote(c, d.at, &d.call, &d.tool, &args, &d.claims);
+        (by, vote)
+    };
+    Ok(policies.iter().map(vote).collect())
+}
+
+/// A decided call, with the votes and the verdict of a replay.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Replayed {
+    pub decided: Decided,
+    pub votes: Vec<(By, CallVote)>,
+    pub verdict: Decision,
+}
+
+impl Replayed {
+    /// What the new verdict is next to the one in the log. `None` for a
+    /// call that you did not answer: it says nothing of what you wanted.
+    pub fn effect(&self) -> Option<Effect> {
+        let (said, before) = (self.decided.said?, self.decided.verdict?);
+        Some(kernel::effect(said, before, self.verdict))
+    }
+}
+
+/// A conversation, decided again by other policies.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Replay {
+    pub calls: Vec<Replayed>,
+    /// The tokens that the conversation spent on its model, in and out. A
+    /// replay calls no model, so they are the log's.
+    pub tokens: u64,
+}
+
+/// `outcome` of `train-data` (wit/train.wit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub checks: Vec<(String, bool)>,
+    pub tokens: u64,
+}
+
+impl Replay {
+    /// How many of the calls that you answered have this effect.
+    pub fn count(&self, effect: Effect) -> usize {
+        let has = |c: &&Replayed| c.effect() == Some(effect);
+        self.calls.iter().filter(has).count()
+    }
+
+    /// The kernel's [`checks`](kernel::checks) of the new verdicts.
+    pub fn outcome(&self) -> Outcome {
+        let answered = |c: &Replayed| Some((c.decided.said?, c.verdict));
+        let answered: Vec<_> = self.calls.iter().filter_map(answered).collect();
+        let named = |(name, passed): (&str, bool)| (name.to_string(), passed);
+        Outcome {
+            checks: kernel::checks(&answered).into_iter().map(named).collect(),
+            tokens: self.tokens,
+        }
+    }
+}
+
+/// Conversation `c` of `log`, decided again by `policies`: the verdict on
+/// each call is the meet of `base`, the kernel's own, with their votes.
+///
+/// `policies` must be loaded on a host that reads `log`.
+pub fn replay(
+    log: &dyn LogStore,
+    blobs: &dyn BlobStore,
+    c: &ConversationId,
+    base: Decision,
+    policies: &[LoadedPlugin<Policy>],
+) -> Result<Replay, Error> {
+    let events = log.read(c, 1, u32::MAX)?;
+    let tokens = |e: &Event| match &e.body {
+        Body::ModelResponse(r) => r.tokens.input + r.tokens.output,
+        _ => 0,
+    };
+    let again = |decided: Decided| {
+        let votes = votes(policies, blobs, c, &decided)?;
+        let cast: Vec<_> = votes.iter().map(|v| v.1.vote).collect();
+        Ok(Replayed {
+            verdict: kernel::decide(base, &cast),
+            decided,
+            votes,
+        })
+    };
+    Ok(Replay {
+        calls: decided(&events)
+            .into_iter()
+            .map(again)
+            .collect::<Result<_, Error>>()?,
+        tokens: events.iter().map(tokens).sum(),
+    })
+}

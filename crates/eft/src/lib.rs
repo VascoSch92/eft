@@ -98,6 +98,9 @@ pub enum Error {
     NotFound(ConversationId),
     /// Only a call that is asking takes an answer (V1).
     NotAsking(CallId),
+    /// The arguments of this call are no longer kept, so it can't be
+    /// decided again.
+    ArgsGone(CallId),
     /// The workspace is not a directory.
     Workspace(PathBuf, io::Error),
     /// The secrets file can't be used. Never names a value.
@@ -142,6 +145,13 @@ impl fmt::Display for Error {
             Error::Leased => f.write_str("the conversation is leased by another writer"),
             Error::NotFound(id) => write!(f, "no conversation `{}`", id.0),
             Error::NotAsking(call) => write!(f, "call `{}` is not asking", call.0),
+            Error::ArgsGone(call) => {
+                let id = &call.0;
+                write!(
+                    f,
+                    "call `{id}` can't be decided again: its arguments are gone"
+                )
+            }
             Error::Workspace(path, e) => write!(f, "workspace {}: {e}", path.display()),
             Error::Secrets(why) => write!(f, "secrets: {why}"),
         }
@@ -187,6 +197,15 @@ impl From<versions::Error> for Error {
             versions::Error::Plugin(name, e) => Error::Plugin(name, e),
             versions::Error::Build(name, why) => Error::Build(name, why),
             e @ versions::Error::Rejected(..) => Error::Rejected(e.to_string()),
+        }
+    }
+}
+
+impl From<train::Error> for Error {
+    fn from(e: train::Error) -> Self {
+        match e {
+            train::Error::Store(e) => e.into(),
+            train::Error::Args(call) => Error::ArgsGone(call),
         }
     }
 }
