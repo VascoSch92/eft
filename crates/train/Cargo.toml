@@ -1,0 +1,17 @@
+[package]
+name = "train"
+description = "Training: takes the votes of policies again on the calls in a log, and scores them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+agent-loop = { path = "../agent-loop" }
+event-log = { path = "../event-log" }
+host = { path = "../host" }
+kernel = { path = "../kernel" }
+types = { path = "../types" }
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -54,6 +54,12 @@ pub use inbox::{Inbox, InboxItem, UserAnswer};
 /// The tool name a model call is logged under.
 pub const MODEL_TOOL: &str = "model";
 
+/// Whether `call` is the model call of its step. Its id says so, and its
+/// tool's name does not: the model may ask for a tool of that name.
+pub fn is_model_call(call: &CallId) -> bool {
+    call.0.ends_with(".model")
+}
+
 /// A loaded plugin, with the name and artifact hash its events carry.
 #[derive(Clone)]
 pub struct LoadedPlugin<T> {
@@ -761,10 +767,11 @@ impl AgentLoop {
         Ok(stopped)
     }
 
-    /// Every policy's vote on a call, each one logged. The model call goes
-    /// to the host you configured, so only the kernel's base decides it. A
-    /// tool that is not loaded is denied by the kernel, so you are never
-    /// asked about it.
+    /// Every policy's vote on a call, each one logged. Each votes on the
+    /// log as it was when the call began to be decided, so none reads the
+    /// vote of another (I4). The model call goes to the host you
+    /// configured, so only the kernel's base decides it. A tool that is not
+    /// loaded is denied by the kernel, so you are never asked about it.
     fn votes(&self, run: &mut Run, id: &CallId) -> Result<Vec<Vote>, Error> {
         let call = &run.calls[id];
         match call.target {
@@ -780,11 +787,12 @@ impl AgentLoop {
             }
             Target::Tool(_) => {}
         }
+        let at = self.log.head(run.c)?;
         let mut votes = Vec::new();
         for p in &self.plugins.policies {
             let v = p
                 .plugin
-                .vote(run.c, id, &call.tool, &call.args, &call.claims);
+                .vote(run.c, at, id, &call.tool, &call.args, &call.claims);
             votes.push(v.vote);
             let body = Body::CallVote(v);
             self.log(run.c, &mut run.open, Some(id.clone()), p.by(), body)?;

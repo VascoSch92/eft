@@ -414,7 +414,7 @@ fn plugins_of_each_kind_load_and_run() {
     let v =
         host.policy(&policy(false))
             .unwrap()
-            .vote(&c, &CallId("1".into()), "t", "{}", &claims());
+            .vote(&c, 0, &CallId("1".into()), "t", "{}", &claims());
     assert_eq!((v.vote, v.reason.as_deref()), (Vote::Allow, Some("ok")));
 
     let t = host.tool(&tool("tool", false)).unwrap();
@@ -469,6 +469,36 @@ fn a_projection_sees_no_event_after_its_seq() {
     assert_eq!(p.view(&c, 9, 100).unwrap(), "xxx");
 }
 
+/// A policy whose decision is the head of the log that it sees: deny at 0,
+/// ask at 1, allow at 2.
+fn policy_voting_its_head() -> Vec<u8> {
+    let body = r#"(import "harness:api/log-read@0.1.0" "head" (func $head (result i64)))
+        (data (i32.const 32) "\00\00\00\00\00\00\00\00\40\00\00\00\02\00\00\00")
+        (data (i32.const 64) "ok")
+        (func (export "vote-on")
+          (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
+          (i32.store8 (i32.const 36) (i32.wrap_i64 (call $head)))
+          (i32.const 32))"#;
+    component("policy", body)
+}
+
+#[test]
+fn a_policy_votes_on_the_log_as_it_was_at_its_seq() {
+    let (_d, store, host) = fuel_bound();
+    let c = conv();
+    append(&store, &c, 2);
+    let p = host.policy(&policy_voting_its_head()).unwrap();
+    let vote = |at| {
+        p.vote(&c, at, &CallId("1".into()), "t", "{}", &claims())
+            .vote
+    };
+    assert_eq!(vote(0), Vote::Deny);
+    assert_eq!(vote(1), Vote::Ask);
+    assert_eq!(vote(2), Vote::Allow);
+    // No further than the log goes.
+    assert_eq!(vote(9), Vote::Allow);
+}
+
 #[test]
 fn every_call_gets_a_fresh_instance() {
     let (_d, _s, host) = fuel_bound();
@@ -488,6 +518,7 @@ fn a_looping_policy_runs_out_of_fuel_and_counts_as_deny() {
     let (_d, _s, host) = fuel_bound();
     let v = host.policy(&policy(true)).unwrap().vote(
         &conv(),
+        0,
         &CallId("1".into()),
         "t",
         "{}",
@@ -507,6 +538,7 @@ fn a_looping_policy_runs_out_of_time_and_counts_as_deny() {
     let (_d, _s, host) = time_bound();
     let v = host.policy(&policy(true)).unwrap().vote(
         &conv(),
+        0,
         &CallId("1".into()),
         "t",
         "{}",

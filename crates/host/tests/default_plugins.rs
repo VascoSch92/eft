@@ -71,7 +71,10 @@ fn start_in_w(store: &JsonlStore) {
 fn policy_base_allows_reads_inside_the_workspace_and_asks_about_the_rest() {
     let (_d, store, host) = host();
     let p = host.policy(&wasm("policy_base")).unwrap();
-    let vote = |c: Claims| p.vote(&conv(), &CallId("1".into()), "t", "{}", &c).vote;
+    let vote = |c: Claims| {
+        let at = store.head(&conv()).unwrap();
+        p.vote(&conv(), at, &CallId("1".into()), "t", "{}", &c).vote
+    };
     let read_only = Risk::ReadOnly;
     assert_eq!(vote(claims(&[], &[], read_only)), Vote::Allow);
     // The log doesn't name a workspace, so every read asks (P1).
@@ -116,7 +119,10 @@ fn policy_base_allows_reads_inside_the_workspace_and_asks_about_the_rest() {
 fn policy_base_allows_a_directory_read_inside_the_workspace_and_asks_outside_it() {
     let (_d, store, host) = host();
     let p = host.policy(&wasm("policy_base")).unwrap();
-    let vote = |c: Claims| p.vote(&conv(), &CallId("1".into()), "t", "{}", &c).vote;
+    let vote = |c: Claims| {
+        let at = store.head(&conv()).unwrap();
+        p.vote(&conv(), at, &CallId("1".into()), "t", "{}", &c).vote
+    };
     let reads = |keys: &[&str]| vote(claims(keys, &[], Risk::ReadOnly));
     // The log doesn't name a workspace yet, so the read asks (P1).
     assert_eq!(reads(&["dir:/w/"]), Vote::Ask);

@@ -199,6 +199,18 @@ impl Harness {
         &self.shared.config.commit
     }
 
+    /// Conversation `id` as this version's policies would have decided it:
+    /// they vote again on each call in its log, on the log as it was at the
+    /// call. No model is called, and nothing is run or written.
+    pub fn replay(&self, id: &ConversationId) -> Result<train::Replay, Error> {
+        let s = &self.shared;
+        if s.log.head(id)? == 0 {
+            return Err(Error::NotFound(id.clone()));
+        }
+        let (base, policies) = (s.config.gate.base, &s.plugins.policies);
+        Ok(train::replay(&*s.log, &*s.blobs, id, base, policies)?)
+    }
+
     /// The model its conversations call, as `eft.toml` sets it.
     pub fn model(&self) -> &Model {
         &self.shared.config.model

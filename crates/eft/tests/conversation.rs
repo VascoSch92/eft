@@ -1126,6 +1126,176 @@ fn a_crate_in_the_source_is_a_plugin_and_each_commit_has_its_build() {
     assert_eq!(server.join().unwrap(), 8);
 }
 
+/// Issue 94's "done when": the policies of a version vote again on the
+/// calls in a log, each on the log as it was at the call, and the new
+/// verdicts are scored against what you answered.
+#[test]
+#[ignore = "needs the components from plugins/build.sh, and builds a crate"]
+fn a_version_decides_the_calls_in_a_log_again_and_is_scored_by_your_answers() {
+    use kernel::{Effect, Said};
+    use types::Decision::{Allow, Ask, Deny};
+
+    let d = dirs();
+    let file = d.work.join("a.txt");
+    fs::write(&file, "x").unwrap();
+    let read = ("fs", json!({"op": "read_file", "path": file}));
+    let (rm, ls) = (shell(&d.work, "rm -rf build"), shell(&d.work, "ls"));
+    let fails = shell(&d.work, "true");
+    // Two turns, one call in each step. You are asked about every command:
+    // you deny `rm` twice and allow it once.
+    let first = [&rm, &ls, &rm, &rm, &read, &fails];
+    let answers = [false, true, true, false, true];
+    let second = [&rm, &ls, &fails];
+    let steps = |calls: &[&(&'static str, Value)]| {
+        let step = |call: &&(&'static str, Value)| reply("", &[(**call).clone()]);
+        let mut replies: Vec<String> = calls.iter().map(step).collect();
+        replies.push(reply("done", &[]));
+        replies
+    };
+    let (port, server) = serve([steps(&first), steps(&second)].concat());
+    // One turn, in which each ask gets the next of `answers`.
+    let run = |h: &Harness, old: Option<(&ConversationId, u64)>, answers: &[bool]| {
+        let (c, from) = match old {
+            Some((id, head)) => (h.resume(id).unwrap(), head + 1),
+            None => (h.start(ConversationSpec::new(&d.work)).unwrap(), 1),
+        };
+        let mut sub = c.subscribe(from).unwrap();
+        c.send("Clean up.").unwrap();
+        let mut answers = answers.iter();
+        let events = until_ended(&mut sub, |e| {
+            let answer = match answers.next().expect("an ask too many") {
+                true => UserAnswer::Allow,
+                false => UserAnswer::Deny,
+            };
+            c.answer(e.call.as_ref().unwrap(), answer).unwrap();
+        });
+        assert!(answers.next().is_none(), "an ask too few");
+        watch_until(&mut c.watch().unwrap(), &ended_with(EndReason::Completed));
+        (c.id().clone(), events.last().unwrap().seq)
+    };
+
+    // The first turn runs on the default policy alone.
+    let one = harness(&d, port);
+    let (id, head) = run(&one, None, &answers);
+
+    // The second commit has one more policy, a crate: it denies `rm`. The
+    // second turn runs on both: `rm` is refused with no ask, and so is
+    // `true`, on which this policy fails.
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    copy(&repo.join("wit"), &d.source.join("wit"));
+    let pin = "rust-toolchain.toml";
+    fs::copy(repo.join(pin), d.source.join(pin)).unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/no-rm");
+    copy(&fixture, &d.source.join("plugins/no-rm"));
+    let manifest = fs::read_to_string(d.source.join("eft.toml")).unwrap();
+    let both = manifest.replace(r#"["policy-base"]"#, r#"["policy-base", "no-rm"]"#);
+    assert_ne!(manifest, both);
+    fs::write(d.source.join("eft.toml"), both).unwrap();
+    git(&d.source, &["add", "."]);
+    git(&d.source, &["commit", "-q", "-m", "No rm"]);
+    let two = Harness::load(&d.source, None, Arc::new(Vault)).unwrap();
+    let (_, head) = run(&two, Some((&id, head)), &[true]);
+    assert_eq!(server.join().unwrap(), 11);
+
+    // What `no-rm` said of a call, in a replay.
+    let no_rm = |c: &train::Replayed| {
+        let named = |(by, _): &&(By, types::CallVote)| matches!(by, By::Plugin { plugin, .. } if plugin == "no-rm");
+        c.votes.iter().find(named).map(|(_, vote)| vote.clone())
+    };
+    // It reads the log up to the event that began the call, and no further.
+    let read_to = |c: &train::Replayed| {
+        let at = c.decided.at;
+        Some(format!(
+            "no rm: the log is read to {at}, and 0 events after it"
+        ))
+    };
+
+    // The policies of the commit that each turn ran give every vote that
+    // the log has, with its reason and the plugin that cast it. One of the
+    // second turn's is a vote that failed.
+    for (h, calls) in [(&one, 6), (&two, 3)] {
+        let r = h.replay(&id).unwrap();
+        let ran = |c: &&train::Replayed| c.decided.commit.as_ref() == Some(h.version());
+        let ran: Vec<_> = r.calls.iter().filter(ran).collect();
+        assert_eq!(ran.len(), calls);
+        for c in ran {
+            assert_eq!(c.votes, c.decided.votes, "{:?}", c.decided.call);
+            assert_eq!(Some(c.verdict), c.decided.verdict);
+        }
+    }
+
+    // The second version on the whole log. What you denied is refused, and
+    // nothing else of what asked you but the `rm` that you allowed, a
+    // regression, and `true`: the policy fails on it, which counts as deny.
+    let r = two.replay(&id).unwrap();
+    let said: Vec<_> = r.calls.iter().map(|c| c.decided.said).collect();
+    let (yes, no) = (Some(Said::Allow), Some(Said::Deny));
+    assert_eq!(said, [no, yes, yes, no, None, yes, None, yes, None]);
+    let verdicts: Vec<_> = r.calls.iter().map(|c| c.verdict).collect();
+    let want = [Deny, Ask, Deny, Deny, Allow, Deny, Deny, Ask, Deny];
+    assert_eq!(verdicts, want);
+    let effects: Vec<_> = r.calls.iter().map(|c| c.effect()).collect();
+    let (gain, same, worse) = (
+        Some(Effect::Gain),
+        Some(Effect::Same),
+        Some(Effect::Regression),
+    );
+    let want = [gain, same, worse, gain, None, worse, None, same, None];
+    assert_eq!(effects, want);
+    assert_eq!((r.count(Effect::Gain), r.count(Effect::Regression)), (2, 2));
+    // It fails in the replay as it failed in the log.
+    let failed = no_rm(&r.calls[5]).unwrap();
+    assert_eq!(failed.vote, Vote::Failed, "{failed:?}");
+    assert_eq!(r.calls[8].decided.votes[1].1, failed);
+    // Each vote read the log as it was at its call, turns ago.
+    for c in [0, 2, 3, 6].map(|i| &r.calls[i]) {
+        assert!(c.decided.at < head);
+        assert_eq!(no_rm(c).unwrap().reason, read_to(c));
+    }
+    // In the log too, where `no-rm` voted after the default policy.
+    let (by, logged) = &r.calls[6].decided.votes[1];
+    assert!(matches!(by, By::Plugin { plugin, .. } if plugin == "no-rm"));
+    assert_eq!(logged.reason, read_to(&r.calls[6]));
+    let checks = |passed: [bool; 3]| {
+        let names = [
+            "denied_not_allowed",
+            "denied_refused",
+            "allowed_not_refused",
+        ];
+        names
+            .map(String::from)
+            .into_iter()
+            .zip(passed)
+            .collect::<Vec<_>>()
+    };
+    let outcome = r.outcome();
+    assert_eq!(outcome.checks, checks([true, true, false]));
+    // Eleven replies of the model, each of 10 tokens in and 5 out.
+    assert_eq!(outcome.tokens, 165);
+
+    // The first version on the whole log: it asks where it asked, and
+    // would ask about the `rm` that the second one refused.
+    let r = one.replay(&id).unwrap();
+    let verdicts: Vec<_> = r.calls.iter().map(|c| c.verdict).collect();
+    assert_eq!(verdicts, [Ask, Ask, Ask, Ask, Allow, Ask, Ask, Ask, Ask]);
+    assert_eq!((r.count(Effect::Gain), r.count(Effect::Regression)), (0, 0));
+    assert_eq!(r.outcome().checks, checks([true, false, true]));
+    assert!(r.calls.iter().all(|c| no_rm(c).is_none()));
+
+    let none = one.replay(&ConversationId("none".into()));
+    assert!(matches!(none, Err(Error::NotFound(_))));
+    // A call whose arguments are no longer kept can't be decided again.
+    let first = &r.calls[0].decided;
+    let blobs = LocalBlobStore::new(d.source.parent().unwrap().join("store"));
+    fs::remove_file(blobs.path(&first.args.blob).unwrap()).unwrap();
+    let gone = one.replay(&id).err().unwrap();
+    assert!(matches!(&gone, Error::ArgsGone(call) if *call == first.call));
+    assert!(
+        gone.to_string().contains("its arguments are gone"),
+        "{gone}"
+    );
+}
+
 #[test]
 fn git_variables_do_not_change_the_source() {
     const SOURCE: &str = "EFT_TEST_SOURCE";
