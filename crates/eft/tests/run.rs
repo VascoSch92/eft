@@ -2236,27 +2236,6 @@ fn inside(cols: usize, text: &str) -> String {
     format!("│ {text}{} │", " ".repeat(cols - 4 - width))
 }
 
-/// Whether the viewer is shown: on the whole screen, in its frame.
-fn viewing(screen: &vt100::Screen) -> bool {
-    // The keys are its last row: once they are there, all of it is.
-    let shown = rows(screen);
-    screen.alternate_screen()
-        && shown.iter().any(|r| r.starts_with("┌ conversation "))
-        && shown.iter().any(|r| r.starts_with(" ↑↓ tool calls "))
-}
-
-/// What is in the viewer's frame, a row each, without its sides.
-fn framed(shown: &[String]) -> Vec<String> {
-    let inside = shown.iter().skip(1).take_while(|r| r.starts_with('│'));
-    let side = |r: &String| {
-        r.trim_start_matches('│')
-            .trim_end_matches('│')
-            .trim_end()
-            .to_string()
-    };
-    inside.map(side).collect()
-}
-
 /// `rows`, with the line that ends a turn the same each time: its time
 /// changes.
 fn worked(rows: &[String]) -> Vec<String> {
@@ -2437,7 +2416,7 @@ fn the_colours_follow_colorterm_and_no_color() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn tool_calls_are_counted_on_one_line_and_ctrl_o_opens_them() {
+fn tool_calls_are_counted_on_one_line_and_a_click_opens_them() {
     let h = home();
     let a = h.work.join("a.txt");
     fs::write(&a, "hello\nworld\n").unwrap();
@@ -2457,95 +2436,70 @@ fn tool_calls_are_counted_on_one_line_and_ctrl_o_opens_them() {
     let shown = s.shows("· idle");
     println!("{}", shown.join("\n"));
     let at = shown.iter().position(|r| r == " ❯ Read a.txt.").unwrap();
-    // One line for the three calls, and nothing of each.
+    // One line for the three calls, and nothing of each. eft has the
+    // whole screen, and the mouse.
     assert_eq!(
         shown[at + 1..at + 5],
-        ["", " - 3 tool calls", "", " Read them."]
+        ["", " ▸ 3 tool calls", "", " Read them."]
     );
-
-    // Ctrl-O opens the conversation on the whole screen, and takes the
-    // mouse. The line that counts the calls is a line that opens on them.
-    s.send("\x0f");
-    let shown = s.until("the viewer", viewing);
-    println!("{}", shown.join("\n"));
+    assert!(s.screen.0.lock().unwrap().term.screen().alternate_screen());
     assert_eq!(mouse(&s), vt100::MouseProtocolMode::PressRelease);
-    let inner = worked(&framed(&shown));
-    let head = format!(" ▸ 3 tool calls · fs read {}", a.display());
-    assert_eq!(
-        inner[..5],
-        [
-            " eft",
-            " model: scripted · /help for help",
-            "",
-            " ❯ Read a.txt.",
-            ""
-        ]
-    );
-    assert!(inner[5].starts_with(&head), "{inner:?}");
-    assert_eq!(inner[6..10], ["", " Read them.", "", " Worked for …"]);
 
-    // Enter opens the chosen group: the last, here the only one.
-    s.send("\r");
+    // A click on the line opens it where it is, on the calls in full;
+    // the rest moves down. The terminal counts from 1.
+    let y = at + 2 + 1;
+    s.send(&format!("\x1b[<0;4;{y}M\x1b[<0;4;{y}m"));
     let shown = s.shows("▾ 3 tool calls");
-    let inner: Vec<&str> = shown
-        .iter()
-        .map(|r| r.trim_start_matches('│').trim_end_matches('│').trim_end())
-        .collect();
-    println!("{inner:#?}");
-    let has = |want: &str| inner.contains(&want);
+    println!("{}", shown.join("\n"));
+    assert_eq!(shown[at + 2], " ▾ 3 tool calls");
+    let has = |want: &str| shown.contains(&want.to_string());
     let work = h.work.display();
-    assert!(has(&format!("    fs read  {}", a.display())), "{inner:?}");
-    assert!(has(&format!("    fs list  {work}")), "{inner:?}");
+    assert!(has(&format!("    fs read  {}", a.display())), "{shown:?}");
+    assert!(has(&format!("    fs list  {work}")), "{shown:?}");
     assert!(
         has(&format!("    fs read  {}", gone.display())),
-        "{inner:?}"
+        "{shown:?}"
     );
     assert!(
         has("             hello") && has("             world"),
-        "{inner:?}"
+        "{shown:?}"
     );
-    let failed = |r: &&&str| r.starts_with("             failed: No such file");
-    assert!(inner.iter().any(|r| failed(&r)), "{inner:?}");
-    let done = inner.iter().filter(|r| **r == "             done").count();
-    assert_eq!(done, 2, "{inner:?}");
+    let failed = |r: &&String| r.starts_with("             failed: No such file");
+    assert!(shown.iter().any(|r| failed(&r)), "{shown:?}");
+    let done = shown.iter().filter(|r| *r == "             done").count();
+    assert_eq!(done, 2, "{shown:?}");
+    let below = shown.iter().position(|r| r == " Read them.").unwrap();
+    assert!(below > at + 10, "{shown:?}");
 
-    // Esc gives the screen and the mouse back, as they were.
-    s.send("\x1b");
-    let shown = s.until("the box again", |screen| {
-        !screen.alternate_screen() && rows(screen).iter().any(|r| r.ends_with(" · idle"))
-    });
-    assert_eq!(mouse(&s), vt100::MouseProtocolMode::None);
-    assert!(shown.iter().any(|r| r == " - 3 tool calls"), "{shown:?}");
-    assert!(shown.iter().any(|r| r == &inside(120, "❯  ")), "{shown:?}");
+    // Another click closes it; a click on text does nothing.
+    s.send(&format!("\x1b[<0;4;{y}M\x1b[<0;4;{y}m"));
+    s.shows("▸ 3 tool calls");
+    s.send("\x1b[<0;4;1M\x1b[<0;4;1m");
 
-    // The next calls count on a line of their own, and have a line of
-    // their own in the viewer, under the first's. A click on a line
-    // opens it.
+    // The next calls count on a line of their own. Ctrl-O opens the last
+    // line of calls, and closes it.
     s.send("List.\r");
     s.shows("Listed.");
     s.shows("· idle");
     s.send("\x0f");
-    let shown = s.until("the viewer", viewing);
-    let first = shown
-        .iter()
-        .position(|r| r.starts_with("│ ▸ 3 tool calls · "));
-    let first = first.expect("the first group");
-    let head = format!("│ ▸ 1 tool call · fs list {work}");
-    let second = shown.iter().position(|r| r.starts_with(&head));
-    assert!(second.is_some_and(|k| k > first), "{shown:?}");
-    // A click on the first group's line, at column 4: from 1, as the
-    // terminal says it.
-    let y = first + 1;
-    s.send(&format!("\x1b[<0;4;{y}M\x1b[<0;4;{y}m"));
-    let shown = s.shows("▾ 3 tool calls");
-    assert!(shown[first].starts_with("│ ▾ 3 tool calls · "), "{shown:?}");
-    s.send("q");
-    s.until("the box again", |screen| !screen.alternate_screen());
+    let shown = s.shows("▾ 1 tool call");
+    assert!(shown.iter().any(|r| r == " ▸ 3 tool calls"), "{shown:?}");
+    assert!(has(&format!("    fs list  {work}")), "{shown:?}");
+    s.send("\x0f");
+    s.shows("▸ 1 tool call");
+
+    // On the way out, the conversation is printed on the terminal's own
+    // screen, so it stays in its history.
     s.send("\x04");
     assert_eq!(s.end().0, 0);
+    given_back(&s);
     let history = s.history();
-    let counts: Vec<&String> = history.iter().filter(|r| r.starts_with(" - ")).collect();
-    assert_eq!(counts, [" - 3 tool calls", " - 1 tool call"], "{history:?}");
+    let counts: Vec<&String> = history
+        .iter()
+        .filter(|r| r.contains(" tool call"))
+        .collect();
+    assert_eq!(counts, [" ▸ 3 tool calls", " ▸ 1 tool call"], "{history:?}");
+    assert!(history.iter().any(|r| r == " Listed."), "{history:?}");
     assert_eq!(server.join().unwrap().len(), 4);
 }
 
@@ -2584,7 +2538,7 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
             String::new(),
             " ❯ Copy a.txt to b.txt, in capitals.".into(),
             String::new(),
-            " - 2 tool calls".into(),
+            " ▸ 2 tool calls".into(),
             String::new(),
             format!(" ask: fs would write {}, a new file, 6 bytes:", b.display()),
             "     HELLO".into(),
@@ -3295,11 +3249,11 @@ fn help_shows_the_keys_in_a_frame_and_other_commands_are_not_sent() {
         shown[at + 12],
         " │ /quit, Ctrl-D      Leave (Ctrl-D only when the box is empty)           │"
     );
-    assert!(shown[at + 19].starts_with(" ╰─") && shown[at + 19].ends_with("─╯"));
-    assert_eq!([&shown[at + 20], &shown[at + 21]], ["", &top(80)]);
+    assert!(shown[at + 21].starts_with(" ╰─") && shown[at + 21].ends_with("─╯"));
+    assert_eq!([&shown[at + 22], &shown[at + 23]], ["", &top(80)]);
     let wide = |r: &String| r.chars().count();
     assert!(
-        shown[at + 2..at + 20]
+        shown[at + 2..at + 22]
             .iter()
             .all(|r| wide(r) == wide(&shown[at + 2]))
     );
@@ -3450,7 +3404,7 @@ fn sigterm_and_sighup_give_the_terminal_back() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn the_viewer_survives_ctrl_z_and_a_resize_and_ctrl_c_gives_all_back() {
+fn the_screen_survives_ctrl_z_and_a_resize_and_ctrl_c_leaves_the_conversation() {
     let h = home();
     let a = h.work.join("a.txt");
     fs::write(&a, "hello\n").unwrap();
@@ -3482,41 +3436,103 @@ echo "eft ended: $?""#;
     s.shows("Read.");
     s.shows("· idle");
     s.send("\x0f");
-    s.until("the viewer", viewing);
-    s.send("\r");
     s.shows("▾ 1 tool call");
 
-    // Ctrl-Z gives all back, the mouse too; fg takes the viewer again.
+    // Ctrl-Z gives all back, the mouse too; fg takes the screen again, as
+    // it was.
     s.send("\x1a");
     s.shows("eft is stopped");
     given_back(&s);
     s.send("\r");
-    let shown = s.until("the viewer again", viewing);
-    assert!(
-        shown.iter().any(|r| r.starts_with("│ ▾ 1 tool call")),
-        "{shown:?}"
-    );
+    let shown = s.until("the screen again", |screen| {
+        screen.alternate_screen() && rows(screen).iter().any(|r| r == " ▾ 1 tool call")
+    });
+    assert!(shown.iter().any(|r| r == &top(64)), "{shown:?}");
     assert_eq!(mouse(&s), vt100::MouseProtocolMode::PressRelease);
 
-    // A resize draws it again at the new size.
+    // A resize draws all of it again at the new size.
     s.resize(16, 50);
-    // The whole of it: the frame's top, 50 wide, to the keys at the bottom.
-    s.until("the viewer, 50 wide", |screen| {
-        let shown = rows(screen);
-        viewing(screen)
-            && shown[0].chars().count() == 50
-            && shown[14].starts_with('└')
-            && shown[15].starts_with(" ↑↓ tool calls")
+    let shown = s.until("the box, 50 wide", |screen| {
+        rows(screen).iter().any(|r| r == &top(50))
     });
+    assert!(shown.iter().all(|r| r.chars().count() <= 50), "{shown:?}");
 
-    // Ctrl-C twice leaves at once, from the viewer too, and gives all back.
+    // Ctrl-C twice leaves at once, gives all back, and leaves the
+    // conversation on the terminal's screen.
     s.send("\x03");
     s.send("\x03");
     s.shows("eft ended: 3");
     let (code, _) = s.end();
     assert_eq!(code, 0);
     given_back(&s);
+    let history = s.history();
+    assert!(history.iter().any(|r| r == " Read."), "{history:?}");
+    assert!(history.iter().any(|r| r == " ▾ 1 tool call"), "{history:?}");
     assert_eq!(s.mode(), s.before);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_long_conversation_keeps_the_box_at_the_bottom_and_scrolls() {
+    let h = home();
+    let items: Vec<String> = (1..=20).map(|k| format!("- item {k}")).collect();
+    let (port, _, server) = serve(vec![
+        now(reply(&items.join("\n"), &[])),
+        now(reply("Again.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((14, 60)), false);
+    // Short, it starts at the top, the box just under it.
+    let shown = s.shows("· idle");
+    assert_eq!(shown[..2], [" eft", " model: scripted · /help for help"]);
+    assert_eq!(shown[3], top(60), "{shown:?}");
+    s.send("List them.\r");
+    s.shows("• item 20");
+    // Long, the box is at the bottom, with the end above it.
+    let shown = s.until("the turn's end", |screen| {
+        rows(screen).iter().any(|r| r.starts_with(" Worked for "))
+    });
+    println!("{}", shown.join("\n"));
+    let at = shown.iter().position(|r| r == &top(60)).unwrap();
+    assert_eq!(at, 10, "{shown:?}");
+    assert!(shown[0].starts_with("   • item"), "{shown:?}");
+    assert!(!shown.iter().any(|r| r == " eft"), "{shown:?}");
+
+    // The wheel scrolls back, as far as the start.
+    for _ in 0..10 {
+        s.send("\x1b[<64;5;3M");
+    }
+    let shown = s.until("the start", |screen| rows(screen)[0] == " eft");
+    assert_eq!(shown[10], top(60), "the box stays: {shown:?}");
+    // Page Down goes a page down, to the end at most; what you send shows
+    // the end too.
+    s.send("\x1b[6~");
+    s.until("a page down", |screen| rows(screen)[0] == "   • item 5");
+    for _ in 0..5 {
+        s.send("\x1b[6~");
+    }
+    s.until("the end", |screen| {
+        rows(screen)[8].starts_with(" Worked for ")
+    });
+    s.send("\x1b[<64;5;3M");
+    s.until("scrolled back", |screen| {
+        !rows(screen)[8].starts_with(" Worked for ")
+    });
+    s.send("More.\r");
+    s.shows("Again.");
+    let shown = s.until("the second turn's end", |screen| {
+        rows(screen)[8].starts_with(" Worked for ")
+    });
+    assert_eq!(shown[6], " Again.", "{shown:?}");
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    // All of it, on the terminal's own screen.
+    let history = s.history();
+    for want in [" eft", "   • item 1", "   • item 20", " Again."] {
+        assert!(history.iter().any(|r| r == want), "{want}: {history:?}");
+    }
+    assert_eq!(server.join().unwrap().len(), 2);
 }
 
 #[test]
@@ -3593,29 +3609,22 @@ fn escape_sequences_in_the_box_come_out_escaped() {
         shown.iter().any(|r| r.strip_prefix(' ') == Some(evil)),
         "{shown:?}"
     );
-    let before = s.shown();
-    for raw in ["\x1b[2J", "\x1b]", "\x07", "\u{202e}", "\x1b[31m", "\r X"] {
-        assert!(!before.contains(raw), "{raw:?} reached the terminal");
-    }
 
-    // What the command printed is in the viewer, escaped too.
+    // What the command printed is in its line of calls, escaped too.
     s.send("\x0f");
-    s.until("the viewer", viewing);
-    s.send("\r");
     let shown = s.shows("▾ 1 tool call");
     let red = r"\x1b[31mred\x1b[0m";
     assert!(shown.iter().any(|r| r.contains(red)), "{shown:?}");
-    s.send("\x1b");
-    s.until("the box again", |screen| !screen.alternate_screen());
     s.send("\x04");
     assert_eq!(s.end().0, 0);
-    // The viewer clears its own screen, with `ESC [ 2 J`: nothing else it
-    // wrote could take over the terminal.
+    // Nothing eft wrote could take over the terminal: not on its own
+    // screen, nor in the conversation printed on the way out.
     let bytes = s.shown();
-    let after = bytes.get(before.len()..).expect("the bytes before");
-    for raw in ["\x1b]", "\x07", "\u{202e}", "\x1b[31m", "\r X"] {
-        assert!(!after.contains(raw), "{raw:?} reached the terminal");
+    for raw in ["\x1b[2J", "\x1b]", "\x07", "\u{202e}", "\x1b[31m", "\r X"] {
+        assert!(!bytes.contains(raw), "{raw:?} reached the terminal");
     }
+    let history = s.history();
+    assert!(history.iter().any(|r| r.contains(red)), "{history:?}");
     assert_eq!(server.join().unwrap().len(), 2);
 }
 

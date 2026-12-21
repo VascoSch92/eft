@@ -194,7 +194,7 @@ impl Input {
             Key::CtrlD if self.text.is_empty() => return Some(Done::Leave),
             Key::CtrlD => {}
             Key::CtrlO => return Some(Done::CtrlO),
-            // Only the viewer uses them.
+            // The screen, not the box, takes them.
             Key::PageUp | Key::PageDown | Key::Mouse(_) => {}
         }
         None
