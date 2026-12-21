@@ -4,7 +4,8 @@
 //! `plugins/<name>/`. It is built into a component against the commit's
 //! `wit/`, by the compiler that the commit's `rust-toolchain.toml` pins.
 //! Those three decide what is built, so the component is kept under their
-//! hashes, and a crate is built once.
+//! hashes, and a crate is built once. A crate that eft ships is not built
+//! at all while the three are as eft ships them: eft has its component.
 //!
 //! Building runs `cargo`. Cargo runs the crate's build script and macros,
 //! and those of every crate it depends on, as you and outside any sandbox,
@@ -44,15 +45,42 @@ const BUILD: &str = ".build-";
 /// stopped.
 const STOPPED: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// The files of a directory: the path of each in it, and its bytes.
+pub type Files<'a> = &'a [(&'a str, &'a [u8])];
+
+/// A crate that is built already, as eft ships its default plugins.
+pub struct Shipped<'a> {
+    /// What it was built with: `rust-toolchain.toml` and `wit/`.
+    pub toolchain: &'a [u8],
+    pub wit: Files<'a>,
+    /// The crate.
+    pub krate: Files<'a>,
+    /// What the three build into.
+    pub component: &'a [u8],
+}
+
+/// The component that `module` is wrapped as: what `cargo` built of a
+/// plugin's crate. `plugins/build.sh` wraps eft's own plugins with it, so
+/// that eft ships what a build here gives.
+pub fn component(module: &[u8]) -> Result<Vec<u8>, String> {
+    wit_component::ComponentEncoder::default()
+        .validate(true)
+        .module(module)
+        .and_then(|encoder| encoder.encode())
+        .map_err(|e| format!("{e:#}"))
+}
+
 impl Versions {
     /// The component of `krate`, the directory `plugins/<name>/` of
-    /// `commit`. It is built once and kept in `kept`.
+    /// `commit`. It is built once and kept in `kept`, unless it is one of
+    /// `shipped`, which is kept as it is.
     pub(crate) fn built(
         &self,
         commit: &Commit,
         name: &str,
         krate: &Object,
         kept: &Path,
+        shipped: &[Shipped<'_>],
     ) -> Result<Vec<u8>, Error> {
         let path = format!("plugins/{name}");
         let failed = |why: String| Error::Build(name.into(), why);
@@ -73,25 +101,33 @@ impl Versions {
         let build = || -> Result<Vec<u8>, String> {
             let keep = |e: std::io::Error| format!("{}: {e}", kept.display());
             fs::create_dir_all(kept).map_err(keep)?;
-            sweep(kept);
-            // A new directory each time, so nothing built before is used.
-            // It is in `kept`, not where the system keeps temporary files:
-            // cargo reads the `.cargo/config.toml` and the `Cargo.toml` of
-            // every directory above it, and anyone may write those of
-            // `/tmp`.
-            let dir = tempfile::Builder::new().prefix(BUILD).tempdir_in(kept);
-            let dir = dir.map_err(keep)?;
-            // Cargo names files by their real path.
-            let root = fs::canonicalize(dir.path()).map_err(keep)?;
-            write(&root.join(TOOLCHAIN), &toolchain.bytes)?;
-            self.export(&wit.id, &root.join(WIT))?;
-            self.export(&krate.id, &root.join(&path))?;
-            let module = cargo(&root, &root.join(&path))?;
-            let component = wit_component::ComponentEncoder::default()
-                .validate(true)
-                .module(&module)
-                .and_then(|encoder| encoder.encode())
-                .map_err(|e| format!("{e:#}"))?;
+            let (wit, krate) = (self.files(&wit.id)?, self.files(&krate.id)?);
+            let ready = shipped.iter().find(|s| {
+                s.toolchain == toolchain.bytes && same(&wit, s.wit) && same(&krate, s.krate)
+            });
+            let component = match ready {
+                Some(shipped) => shipped.component.to_vec(),
+                None => {
+                    sweep(kept);
+                    // A new directory each time, so nothing built before
+                    // is used. It is in `kept`, not where the system keeps
+                    // temporary files: cargo reads the `.cargo/config.toml`
+                    // and the `Cargo.toml` of every directory above it,
+                    // and anyone may write those of `/tmp`.
+                    let dir = tempfile::Builder::new().prefix(BUILD).tempdir_in(kept);
+                    let dir = dir.map_err(keep)?;
+                    // Cargo names files by their real path.
+                    let root = fs::canonicalize(dir.path()).map_err(keep)?;
+                    write(&root.join(TOOLCHAIN), &toolchain.bytes)?;
+                    for (file, bytes) in &wit {
+                        write(&root.join(WIT).join(file), bytes)?;
+                    }
+                    for (file, bytes) in &krate {
+                        write(&root.join(&path).join(file), bytes)?;
+                    }
+                    component(&cargo(&root, &root.join(&path))?)?
+                }
+            };
             // Written whole or not at all: another eft may be reading it,
             // and the machine may stop.
             let mut whole = tempfile::NamedTempFile::new_in(kept).map_err(keep)?;
@@ -103,8 +139,8 @@ impl Versions {
         build().map_err(failed)
     }
 
-    /// Writes the files of the directory `tree` under `into`.
-    fn export(&self, tree: &str, into: &Path) -> Result<(), String> {
+    /// The files of the directory `tree`, each with its path in it.
+    fn files(&self, tree: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
         let out = git(&self.git_dir)
             .args(["ls-tree", "-r", "-z", tree])
             .output()
@@ -113,6 +149,7 @@ impl Versions {
             let said = String::from_utf8_lossy(&out.stderr);
             return Err(format!("git ls-tree: {}", said.trim()));
         }
+        let mut files = Vec::new();
         // `<mode> <kind> <hash>\t<path>`, each ended by a NUL.
         for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
             let entry = String::from_utf8_lossy(entry);
@@ -130,10 +167,17 @@ impl Versions {
                 Some(file) => file.bytes,
                 None => return Err(format!("{path} is not in the source")),
             };
-            write(&into.join(path), &bytes)?;
+            files.push((path.to_string(), bytes));
         }
-        Ok(())
+        Ok(files)
     }
+}
+
+/// Whether the files of a commit are those that eft ships, no more and no
+/// fewer.
+fn same(files: &[(String, Vec<u8>)], shipped: Files<'_>) -> bool {
+    let has = |(path, bytes): &(&str, &[u8])| files.iter().any(|(p, b)| p == path && b == bytes);
+    files.len() == shipped.len() && shipped.iter().all(has)
 }
 
 /// Removes from `kept` the directories of builds that were stopped.

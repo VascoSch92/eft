@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# Plugins are a separate workspace built for wasm32-unknown-unknown.
+# Each plugin is a workspace of its own, built for wasm32-unknown-unknown.
 exclude = ["plugins"]
 
 [workspace.package]

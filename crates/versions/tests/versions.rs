@@ -20,7 +20,7 @@ use host::{Host, Limits};
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use types::Commit;
-use versions::{Error, Versions};
+use versions::{Error, Files, Shipped, Versions};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -387,7 +387,7 @@ fn the_plugins_are_those_of_the_commit() {
     let two = commit(&source, &manifest("m", "\"tool\""));
 
     for (commit, tool, spec) in [(&one, "tool-fs", "fs"), (&two, "tool-shell", "shell")] {
-        let plugins = versions.plugins(commit, &host, &kept).unwrap();
+        let plugins = versions.plugins(commit, &host, &kept, &[]).unwrap();
         let [loaded] = &plugins.tools[..] else {
             panic!("{} tools", plugins.tools.len());
         };
@@ -403,7 +403,12 @@ fn the_plugins_are_those_of_the_commit() {
 
     // A name that is no file of the commit and no crate, and one that is
     // no name.
-    let e = versions.plugins(&commit(&source, &manifest("m", "\"gone\"")), &host, &kept);
+    let e = versions.plugins(
+        &commit(&source, &manifest("m", "\"gone\"")),
+        &host,
+        &kept,
+        &[],
+    );
     let e = e.err().unwrap();
     let gone = "has no plugins/gone.wasm, and no plugins/gone/";
     assert!(
@@ -412,7 +417,7 @@ fn the_plugins_are_those_of_the_commit() {
     );
     for name in ["../eft", ".hidden", "a/b", "", "tool\\u0000", "tool\\n"] {
         let tools = format!("\"{name}\"");
-        let e = versions.plugins(&commit(&source, &manifest("m", &tools)), &host, &kept);
+        let e = versions.plugins(&commit(&source, &manifest("m", &tools)), &host, &kept, &[]);
         let e = e.err().unwrap();
         assert!(
             matches!(&e, Error::Manifest(why) if why.ends_with("is not a plugin name")),
@@ -421,7 +426,12 @@ fn the_plugins_are_those_of_the_commit() {
     }
     // A plugin of another kind in the slot.
     write("tool", &built("context-basic"));
-    let e = versions.plugins(&commit(&source, &manifest("m", "\"tool\"")), &host, &kept);
+    let e = versions.plugins(
+        &commit(&source, &manifest("m", "\"tool\"")),
+        &host,
+        &kept,
+        &[],
+    );
     assert!(matches!(e, Err(Error::Plugin(name, _)) if name == "tool"));
     // No plugin was a crate, so none was built.
     assert_eq!(files(&kept), []);
@@ -437,7 +447,7 @@ fn a_crate_is_built_once_for_what_it_is_built_with() {
     let kept = tmp.path().join("kept");
     // It is built and kept, and then it is no plugin: it fills no slot.
     let load = |commit: &Commit, kept: &Path| {
-        let e = versions.plugins(commit, &host, kept).err().unwrap();
+        let e = versions.plugins(commit, &host, kept, &[]).err().unwrap();
         assert!(
             matches!(&e, Error::Plugin(name, _) if name == "bare"),
             "{e}"
@@ -488,6 +498,104 @@ fn a_crate_is_built_once_for_what_it_is_built_with() {
 
 /// What is built holds no path of where it was built. A build script is
 /// what puts one there: the code it makes is named by its whole path.
+/// The files below `dir`, each with its path in it.
+fn below(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let (path, name) = (entry.as_ref().unwrap().path(), entry.unwrap().file_name());
+        let name = name.into_string().unwrap();
+        if path.is_dir() {
+            let inner = below(&path).into_iter();
+            files.extend(inner.map(|(file, bytes)| (format!("{name}/{file}"), bytes)));
+        } else {
+            files.push((name, fs::read(path).unwrap()));
+        }
+    }
+    files
+}
+
+/// A crate that came with its component is not built while it is as it
+/// came: the component is kept, under the name a build is kept under. One
+/// byte changed, one file more, fewer or elsewhere, in the crate or in
+/// what it is built with, and the crate is built.
+#[test]
+fn a_crate_is_not_built_while_it_is_as_it_was_shipped() {
+    let (tmp, source) = source();
+    let versions = Versions::open(&source).unwrap();
+    let host = host(&tmp.path().join("store"));
+    interfaces(&source);
+    bare(&source, "");
+    let one = commit(&source, BARE);
+    // What is kept for the commit, each time in a new place.
+    let places = std::cell::Cell::new(0);
+    let keep = |shipped: &[Shipped<'_>]| {
+        places.set(places.get() + 1);
+        let kept = tmp.path().join(format!("kept{}", places.get()));
+        let e = versions.plugins(&one, &host, &kept, shipped).err().unwrap();
+        assert!(
+            matches!(&e, Error::Plugin(name, _) if name == "bare"),
+            "{e}"
+        );
+        let [kept] = &files(&kept)[..] else {
+            panic!("not one file is kept");
+        };
+        kept.clone()
+    };
+    let (name, built) = keep(&[]);
+    assert!(built.starts_with(b"\0asm"));
+
+    let pin = fs::read(source.join("rust-toolchain.toml")).unwrap();
+    let (wit, krate) = (
+        below(&source.join("wit")),
+        below(&source.join("plugins/bare")),
+    );
+    fn borrow(files: &[(String, Vec<u8>)]) -> Vec<(&str, &[u8])> {
+        let files = files.iter();
+        files
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+            .collect()
+    }
+    let (wit, krate) = (borrow(&wit), borrow(&krate));
+    assert_eq!(krate.len(), 3);
+    fn shipped<'a>(toolchain: &'a [u8], wit: Files<'a>, krate: Files<'a>) -> Shipped<'a> {
+        Shipped {
+            toolchain,
+            wit,
+            krate,
+            component: b"shipped",
+        }
+    }
+    // As shipped: nothing is built, also when it is not the first.
+    let same = (name.clone(), b"shipped".to_vec());
+    assert_eq!(keep(&[shipped(&pin, &wit, &krate)]), same);
+    let two = [
+        shipped(b"another", &wit, &krate),
+        shipped(&pin, &wit, &krate),
+    ];
+    assert_eq!(keep(&two), same);
+
+    // Not as shipped: built, into what it is built into with none shipped.
+    let lib = |(path, _): &(&str, &[u8])| *path == "src/lib.rs";
+    let at = krate.iter().position(lib).unwrap();
+    let mut changed = krate.clone();
+    changed[at].1 = b"pub fn changed() {}\n";
+    let mut elsewhere = krate.clone();
+    elsewhere[at].0 = "src/main.rs";
+    let more = [&krate[..], &[("more", &b""[..])]].concat();
+    for krate in [&changed[..], &elsewhere[..], &more[..], &krate[1..]] {
+        let kept = keep(&[shipped(&pin, &wit, krate)]);
+        assert!(kept == (name.clone(), built.clone()), "{krate:?}");
+    }
+    let mut interfaces = wit.clone();
+    interfaces[0].1 = b"";
+    for wit in [&interfaces[..], &wit[1..]] {
+        let kept = keep(&[shipped(&pin, wit, &krate)]);
+        assert!(kept == (name.clone(), built.clone()));
+    }
+    let kept = keep(&[shipped(b"another", &wit, &krate)]);
+    assert!(kept == (name, built));
+}
+
 #[test]
 fn a_crate_builds_into_the_same_file_wherever_it_is_built() {
     let (tmp, source) = source();
@@ -507,7 +615,7 @@ fn a_crate_builds_into_the_same_file_wherever_it_is_built() {
     let commit = commit(&source, BARE);
     let build = |kept: &str| {
         let kept = tmp.path().join(kept);
-        let e = versions.plugins(&commit, &host, &kept).err().unwrap();
+        let e = versions.plugins(&commit, &host, &kept, &[]).err().unwrap();
         assert!(matches!(&e, Error::Plugin(..)), "{e}");
         files(&kept)
     };
@@ -532,7 +640,7 @@ fn the_compiler_is_the_one_the_commit_pins() {
     let pin = "[toolchain]\nchannel = \"nope\"\n";
     fs::write(source.join("rust-toolchain.toml"), pin).unwrap();
     bare(&source, "");
-    let e = versions.plugins(&commit(&source, BARE), &host, &kept);
+    let e = versions.plugins(&commit(&source, BARE), &host, &kept, &[]);
     let e = e.err().unwrap();
     assert!(
         matches!(&e, Error::Build(name, why) if name == "bare" && why.contains("'nope'")),
@@ -549,7 +657,7 @@ fn a_crate_is_not_built_without_the_interfaces_and_the_pin() {
     let host = host(&tmp.path().join("store"));
     let kept = tmp.path().join("kept");
     let refused = |missing: &str| {
-        let e = versions.plugins(&commit(&source, BARE), &host, &kept);
+        let e = versions.plugins(&commit(&source, BARE), &host, &kept, &[]);
         let e = e.err().unwrap();
         let why = format!("the commit has no {missing}, which a crate is built with");
         assert!(
@@ -570,13 +678,13 @@ fn a_crate_is_not_built_without_the_interfaces_and_the_pin() {
     fs::remove_file(source.join("wit")).unwrap();
     let last = commit(&source, BARE);
     interfaces(&source);
-    let e = versions.plugins(&last, &host, &kept).err().unwrap();
+    let e = versions.plugins(&last, &host, &kept, &[]).err().unwrap();
     assert!(matches!(&e, Error::Build(_, why) if why.contains("no wit")));
 
     // Nor without its `Cargo.lock`, which names each crate it depends on:
     // cargo writes none.
     fs::remove_file(source.join("plugins/bare/Cargo.lock")).unwrap();
-    let e = versions.plugins(&commit(&source, BARE), &host, &kept);
+    let e = versions.plugins(&commit(&source, BARE), &host, &kept, &[]);
     let e = e.err().unwrap();
     assert!(
         matches!(&e, Error::Build(_, why) if why.contains("--locked")),
@@ -596,7 +704,7 @@ fn a_built_file_and_a_crate_of_one_name_are_refused() {
     bare(&source, "");
     fs::write(source.join("plugins/bare.wasm"), "no component").unwrap();
     let both = commit(&source, BARE);
-    let e = versions.plugins(&both, &host, &kept).err().unwrap();
+    let e = versions.plugins(&both, &host, &kept, &[]).err().unwrap();
     let why = format!(
         "the source: commit {} has both plugins/bare.wasm and plugins/bare/",
         &both.0[..12]
@@ -608,12 +716,12 @@ fn a_built_file_and_a_crate_of_one_name_are_refused() {
     // The built file alone is the plugin, and a directory with its name is
     // none.
     fs::remove_dir_all(source.join("plugins/bare")).unwrap();
-    let e = versions.plugins(&commit(&source, BARE), &host, &kept);
+    let e = versions.plugins(&commit(&source, BARE), &host, &kept, &[]);
     assert!(matches!(e, Err(Error::Plugin(name, _)) if name == "bare"));
     fs::remove_file(source.join("plugins/bare.wasm")).unwrap();
     fs::create_dir(source.join("plugins/bare.wasm")).unwrap();
     fs::write(source.join("plugins/bare.wasm/x"), "x").unwrap();
-    let e = versions.plugins(&commit(&source, BARE), &host, &kept);
+    let e = versions.plugins(&commit(&source, BARE), &host, &kept, &[]);
     let e = e.err().unwrap();
     assert_eq!(e.to_string(), "the source: plugins/bare.wasm is not a file");
     assert!(!kept.exists());
@@ -654,7 +762,7 @@ fn a_crate_is_built_where_its_components_are_kept() {
                #[unsafe(no_mangle)]\npub extern \"C\" fn f() -> *const u8 {\n    \
                made().as_ptr()\n}\n";
     fs::write(dir.join("src/lib.rs"), lib).unwrap();
-    let e = versions.plugins(&commit(&source, BARE), &host, &kept);
+    let e = versions.plugins(&commit(&source, BARE), &host, &kept, &[]);
     assert!(matches!(e, Err(Error::Plugin(..))));
 
     let mut left: Vec<_> = fs::read_dir(&kept).unwrap().map(|f| f.unwrap()).collect();
@@ -685,7 +793,7 @@ fn a_crate_with_a_program_is_built_as_its_library() {
     let lib = "#[unsafe(no_mangle)]\npub extern \"C\" fn only_the_library() {}\n";
     fs::write(dir.join("src/lib.rs"), lib).unwrap();
     fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
-    let e = versions.plugins(&commit(&source, BARE), &host, &kept);
+    let e = versions.plugins(&commit(&source, BARE), &host, &kept, &[]);
     assert!(matches!(e, Err(Error::Plugin(..))));
     let [(_, component)] = &files(&kept)[..] else {
         panic!("not one file");
@@ -704,7 +812,7 @@ fn only_the_plain_files_of_a_crate_are_built() {
     let host = host(&tmp.path().join("store"));
     let kept = tmp.path().join("kept");
     let refused = |commit: &Commit, path: &str| {
-        let e = versions.plugins(commit, &host, &kept).err().unwrap();
+        let e = versions.plugins(commit, &host, &kept, &[]).err().unwrap();
         let why = format!("{path} is not a plain file");
         assert!(
             matches!(&e, Error::Build(name, w) if name == "bare" && *w == why),
@@ -767,7 +875,10 @@ fn only_the_plain_files_of_a_crate_are_built() {
     // the other.
     let entry = |name: &[u8]| [format!("100644 blob {file}\t").as_bytes(), name, b"\0"].concat();
     let twice = tree(&[entry(b"\xfe.rs"), entry(b"\xff.rs")].concat());
-    let e = versions.plugins(&with(&twice), &host, &kept).err().unwrap();
+    let e = versions
+        .plugins(&with(&twice), &host, &kept, &[])
+        .err()
+        .unwrap();
     assert!(
         matches!(&e, Error::Build(name, why) if name == "bare" && why.contains("exists")),
         "{e}"

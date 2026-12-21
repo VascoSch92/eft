@@ -13,7 +13,8 @@ The design lives in the architecture repo:
   the input box of `eft run`, and `eft`, the library and CLI).
 - `wit/` — the WIT contract between kernel and plugins, copied from the architecture repo.
 - `RULES.md` — the rules that comments cite by a code, such as L2.
-- `plugins/` — plugins, a separate workspace built for `wasm32-unknown-unknown`.
+- `plugins/` — the default plugins, each a crate of its own, built for
+  `wasm32-unknown-unknown`. `eft init` writes them into the agent's source.
 
 ## Build
 
@@ -26,11 +27,13 @@ cargo test --workspace
 cargo run -p eft
 ```
 
-Plugins need [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools):
+The plugins are built apart:
 
 ```sh
 plugins/build.sh
 ```
 
 It builds every plugin and wraps each one as a component in
-`plugins/target/components/`.
+`plugins/target/components/`. eft embeds each plugin's crate and its
+component when it is built, so run it before you build an eft to use, and
+again after a change to a plugin.

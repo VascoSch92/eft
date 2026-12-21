@@ -9,17 +9,19 @@
 //! # The source
 //!
 //! The source is `~/.eft/source/` by default ([`default_source`]), as
-//! `eft init` makes it. Its plugins are WebAssembly components, built
-//! beforehand (as by `plugins/build.sh`) and committed as
-//! `plugins/<name>.wasm`. `eft.toml`, at its root, names them and holds
-//! the settings:
+//! `eft init` makes it. Its plugins are crates, each at `plugins/<name>/`
+//! and built into a WebAssembly component when a commit that binds it is
+//! first loaded. A default plugin that is still as eft ships it is not
+//! built: eft has its component ([`shipped`]). A plugin may also be a
+//! component built beforehand and committed as `plugins/<name>.wasm`.
+//! `eft.toml`, at its root, names them and holds the settings:
 //!
 //! ```toml
 //! ask_ms = 300000                # how long an ask waits for you; 5 minutes if left out
 //! store = "/home/me/.eft/store"  # the log store; ~/.eft/store if left out,
 //!                                # and relative to the source if relative
 //!
-//! [plugins]                      # each name is the file plugins/<name>.wasm
+//! [plugins]                      # each name is the crate plugins/<name>/
 //! messages = "context-basic"     # builds the messages the model sees
 //! context = []                   # each adds text to the system prompt
 //! policies = ["policy-base"]
@@ -57,6 +59,7 @@ mod conversation;
 mod harness;
 #[cfg(unix)]
 mod secrets;
+pub mod shipped;
 
 use std::fmt;
 use std::io;

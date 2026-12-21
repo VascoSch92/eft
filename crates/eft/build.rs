@@ -1,10 +1,12 @@
-//! Embeds the default plugins for `eft init`: the components that
-//! `plugins/build.sh` left in `plugins/target/components/`. Without them eft
-//! still builds, and `eft init` says how to get them.
+//! Embeds the default plugins: the crate of each, as `eft init` writes it
+//! into the agent's source, and the component that `plugins/build.sh` built
+//! of it in `plugins/target/components/`. Without the components eft still
+//! builds, and `eft init` says how to get them.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// The default plugins, by name. Each is built as `<name>.wasm`, with `_`
 /// for `-`.
@@ -19,7 +21,9 @@ const NAMES: [&str; 6] = [
 
 fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let built = manifest.join("../../plugins/target/components");
+    let repo = fs::canonicalize(manifest.join("../..")).unwrap();
+    let plugins = repo.join("plugins");
+    let built = plugins.join("target/components");
 
     // Build again when the components change. A path that doesn't exist
     // would build again every time, so watch the nearest one that does.
@@ -29,26 +33,72 @@ fn main() {
     }
     println!("cargo::rerun-if-changed={}", watch.display());
 
-    let files: Vec<PathBuf> = NAMES
-        .iter()
-        .map(|n| built.join(format!("{}.wasm", n.replace('-', "_"))))
-        .collect();
-    let code = if files.iter().all(|f| f.is_file()) {
-        let entries: String = NAMES
+    // What a component was built from: its crate, and what every crate is
+    // built with.
+    let with = [repo.join("wit"), repo.join("rust-toolchain.toml")];
+    let mut entries = String::new();
+    let mut whole = true;
+    for name in NAMES {
+        let krate = plugins.join(name);
+        let mut files = vec![krate.join("Cargo.toml"), krate.join("Cargo.lock")];
+        below(&krate.join("src"), &mut files);
+        files.sort();
+        let component = built.join(format!("{}.wasm", name.replace('-', "_")));
+        for from in files.iter().chain(&with) {
+            println!("cargo::rerun-if-changed={}", from.display());
+        }
+        // A component older than its source is of another source: eft
+        // would ship a crate with what the crate does not build into.
+        let made = changed(&component);
+        let stale = |from: &PathBuf| made.is_none() || changed(from) > made;
+        if files.iter().chain(&with).any(stale) {
+            whole = false;
+            if made.is_some() {
+                println!(
+                    "cargo::warning={} is older than its source: run plugins/build.sh",
+                    component.display()
+                );
+            }
+            continue;
+        }
+        let files: String = files
             .iter()
-            .zip(&files)
-            .map(|(name, file)| {
-                let file = fs::canonicalize(file).unwrap();
+            .map(|file| {
+                let path = file.strip_prefix(&krate).unwrap().to_str().unwrap();
                 format!(
-                    "({name:?}, include_bytes!({:?})),\n",
-                    file.to_str().unwrap()
+                    "({:?}, include_bytes!({file:?})), ",
+                    path.replace('\\', "/")
                 )
             })
             .collect();
-        format!("{{\nconst P: &[(&str, &[u8])] = &[\n{entries}];\nSome(P)\n}}")
+        entries += &format!("({name:?}, &[{files}], include_bytes!({component:?})),\n");
+    }
+    let code = if whole {
+        format!("{{\nconst P: &[Plugin] = &[\n{entries}];\nSome(P)\n}}")
     } else {
         "None".to_string()
     };
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("plugins.rs");
     fs::write(out, code).unwrap();
+}
+
+/// Adds the files below `dir` to `files`.
+fn below(dir: &Path, files: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        match entry.path() {
+            path if path.is_dir() => below(&path, files),
+            path => files.push(path),
+        }
+    }
+}
+
+/// When `path` last changed: for a directory, when a file below it did.
+/// `None` if there is no `path`.
+fn changed(path: &Path) -> Option<SystemTime> {
+    if path.is_dir() {
+        let mut files = Vec::new();
+        below(path, &mut files);
+        return files.iter().filter_map(|f| changed(f)).max();
+    }
+    fs::metadata(path).and_then(|m| m.modified()).ok()
 }

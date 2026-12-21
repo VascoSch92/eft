@@ -2,8 +2,8 @@
 //!
 //! One commit holds everything that decides how the agent behaves (I6):
 //! `eft.toml`, which binds each slot to a plugin by name, and the plugins.
-//! A plugin is a component at `plugins/<name>.wasm`, or a crate at
-//! `plugins/<name>/` that is built into one. [`Versions`] reads all of it
+//! A plugin is a crate at `plugins/<name>/` that is built into a component,
+//! or a component at `plugins/<name>.wasm`. [`Versions`] reads all of it
 //! from a commit with the `git` command, never from the files in the
 //! source, so what is not committed is not read.
 //!
@@ -26,13 +26,16 @@ use types::{Commit, Digest};
 
 mod build;
 
+pub use build::{Files, Shipped, component};
+
 /// What to do with an `eft.toml` made before eft built messages.
 const UPGRADE: &str = "[plugins] has no `messages`, the plugin that builds what the model sees. \
 Since this eft, context-basic builds the messages and the plugins in `context` only add \
 to the system prompt. Under [plugins], add `messages = \"context-basic\"` and take \
-\"context-basic\" out of `context`; put this eft's plugins/context-basic.wasm and \
-plugins/model-http.wasm in the source (`HOME=$(mktemp -d) eft init` writes them under \
-that HOME's .eft/source); then commit";
+\"context-basic\" out of `context`; in the source, put this eft's plugins/context-basic/ \
+and plugins/model-http/ in place of plugins/context-basic.wasm and plugins/model-http.wasm, \
+and add its wit/ and rust-toolchain.toml (`HOME=$(mktemp -d) eft init` writes them all \
+under that HOME's .eft/source); then commit";
 
 #[derive(Debug)]
 pub enum Error {
@@ -203,9 +206,16 @@ impl Versions {
     }
 
     /// The plugins that `commit` binds, loaded on `host`. Each name in its
-    /// `eft.toml` is `plugins/<name>.wasm` at that commit, or the crate at
-    /// `plugins/<name>/`, which is built once and kept in `kept`.
-    pub fn plugins(&self, commit: &Commit, host: &Host, kept: &Path) -> Result<Plugins, Error> {
+    /// `eft.toml` is the crate at `plugins/<name>/` of that commit, or the
+    /// built file `plugins/<name>.wasm`. A crate is built once and kept in
+    /// `kept`; one of `shipped` is not built, its component is kept.
+    pub fn plugins(
+        &self,
+        commit: &Commit,
+        host: &Host,
+        kept: &Path,
+        shipped: &[Shipped<'_>],
+    ) -> Result<Plugins, Error> {
         let s = self.manifest(commit)?.plugins;
         let load = |name: &String| -> Result<(Digest, Vec<u8>), Error> {
             let odd = |c: char| c == '/' || c == '\\' || c.is_control();
@@ -225,7 +235,7 @@ impl Versions {
                 }
                 (Some(built), None) if built.kind == "blob" => built.bytes,
                 (Some(_), None) => return Err(Error::Source(format!("{file} is not a file"))),
-                (None, Some(krate)) => self.built(commit, name, &krate, kept)?,
+                (None, Some(krate)) => self.built(commit, name, &krate, kept, shipped)?,
                 (None, None) => {
                     let why = format!("commit {hash} has no {file}, and no plugins/{name}/");
                     return Err(Error::Source(why));

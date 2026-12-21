@@ -1,16 +1,13 @@
 #!/bin/sh
-# Builds every plugin for wasm32-unknown-unknown and wraps each one as a
-# component in target/components/. The toolchain is pinned in
-# rust-toolchain.toml and wasm-tools in CI. The source and cargo home paths
-# are remapped, so the artifacts don't depend on where they are.
+# Builds every plugin and wraps each one as a component in
+# target/components/. A plugin is built and wrapped as `versions` builds a
+# crate of the agent's source, so what eft ships for a plugin is what the
+# source that it writes builds into.
 set -eu
 cd "$(dirname "$0")"
-cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-# Flags separated by 0x1f, so a path may contain spaces.
-CARGO_ENCODED_RUSTFLAGS="$(printf '%s\037%s' "--remap-path-prefix=$cargo_home=/cargo" "--remap-path-prefix=$PWD=/plugins")"
-export CARGO_ENCODED_RUSTFLAGS
-cargo build --release --target wasm32-unknown-unknown --locked --target-dir target
-mkdir -p target/components
-for core in target/wasm32-unknown-unknown/release/*.wasm; do
-  wasm-tools component new "$core" -o "target/components/$(basename "$core")"
-done
+plugins="$(pwd -P)"
+./modules.sh
+# Wrapped by the code that wraps a crate of the agent's source. It is run
+# from the repository's root: .cargo/config.toml here is for the plugins.
+(cd .. && cargo run --quiet --locked -p versions --example component -- \
+  "$plugins/target/wasm32-unknown-unknown/release" "$plugins/target/components")

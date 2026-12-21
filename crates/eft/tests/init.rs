@@ -1,28 +1,21 @@
 //! `eft init`, run as the real binary with its own `HOME` in a temp dir,
 //! so the real `~/.eft` and git config are never used. The source it makes
-//! is loaded with `Harness::load`. eft embeds the default plugins when it
-//! is built, so most tests need `plugins/build.sh` run first, as the
-//! plugins CI job does.
+//! is loaded by `eft run` with that `HOME` too: loading keeps the plugins'
+//! components in the store, and `Harness::load` here would keep them in
+//! yours. eft embeds the default plugins when it is built, so most tests
+//! need `plugins/build.sh` run first, as the plugins CI job does.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 
-use eft::Harness;
-use gateway::{Secret, Secrets};
+use event_log::{JsonlStore, LocalBlobStore, Log};
+use host::{Host, Limits};
 use tempfile::TempDir;
 use types::Commit;
-
-/// No secret: loading reads none.
-struct NoSecrets;
-
-impl Secrets for NoSecrets {
-    fn resolve(&self, name: &str) -> Option<Secret> {
-        panic!("resolved `{name}`")
-    }
-}
+use versions::Versions;
 
 /// A temp dir to be `HOME`, as a canonical path.
 fn home() -> (TempDir, PathBuf) {
@@ -45,6 +38,11 @@ fn init(home: &Path, args: &[&str]) -> Output {
     out
 }
 
+/// Where `plugins/build.sh` leaves the components.
+fn repo_components() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/target/components")
+}
+
 fn stderr(out: &Output) -> String {
     String::from_utf8(out.stderr.clone()).unwrap()
 }
@@ -60,14 +58,59 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-/// Loads the source at `home`, checks it is the commit at its `HEAD` and
-/// that nothing is left uncommitted, and returns its `eft.toml`.
+/// `eft run` at `home` with nothing to read, and a `cargo` that leaves
+/// `home/built` and fails.
+fn run(home: &Path) -> Output {
+    failing(&home.join("bin/cargo"), &home.join("built"));
+    let path = std::env::var("PATH").unwrap();
+    eft(home, &["run", "--plain"])
+        .env("PATH", format!("{}:{path}", home.join("bin").display()))
+        .current_dir(home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// Loads the source at `home`, checks that no plugin was built for it,
+/// that it is one commit and that nothing is left uncommitted, and returns
+/// its `eft.toml`.
 fn load(home: &Path) -> String {
     let source = home.join(".eft/source");
-    let h = Harness::load(&source, None, Arc::new(NoSecrets)).unwrap();
-    assert_eq!(*h.version(), Commit(git(&source, &["rev-parse", "HEAD"])));
+    let out = run(home);
+    // It loaded: it goes on to the model's key, or to a conversation.
+    let key = "the model's key, the secret `openai`, is not set";
+    assert!(
+        out.status.success() || stderr(&out).contains(key),
+        "{out:?}"
+    );
+    assert!(!home.join("built").exists());
+    assert_eq!(git(&source, &["rev-list", "--count", "HEAD"]), "1");
     assert_eq!(git(&source, &["status", "--porcelain"]), "");
     fs::read_to_string(source.join("eft.toml")).unwrap()
+}
+
+/// The files below `dir`, each with its path in it. What a build leaves
+/// in a crate of eft's own repo is none of them.
+fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn below(dir: &Path, files: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            match entry.unwrap().path() {
+                path if path.ends_with("target") => {}
+                path if path.is_dir() => below(&path, files),
+                path => files.push(path),
+            }
+        }
+    }
+    let mut found = Vec::new();
+    below(dir, &mut found);
+    found.sort();
+    let file = |f: PathBuf| {
+        (
+            f.strip_prefix(dir).unwrap().to_owned(),
+            fs::read(&f).unwrap(),
+        )
+    };
+    found.into_iter().map(file).collect()
 }
 
 /// Writes `$HOME/.gitconfig`.
@@ -271,69 +314,139 @@ fn a_store_elsewhere_is_written_in_the_manifest() {
     assert!(!home.join(".eft/store").exists());
 }
 
-/// The source holds what a plugin written later is built with, as eft's
-/// own repo has it, and a crate in it is built.
+/// The default plugins.
+const DEFAULTS: [&str; 6] = [
+    "context-basic",
+    "model-http",
+    "model-responses",
+    "policy-base",
+    "tool-fs",
+    "tool-shell",
+];
+
+/// The source holds each default plugin as its crate and what a crate is
+/// built with, all as eft's own repo has them, and no built file.
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn init_writes_what_a_crate_is_built_with() {
+fn init_writes_the_plugins_as_crates_and_what_a_crate_is_built_with() {
     let (_tmp, home) = home();
-    let logs = home.join("logs");
-    init(&home, &["--store", logs.to_str().unwrap()]);
-    let manifest = load(&home);
+    init(&home, &[]);
     let source = home.join(".eft/source");
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let wit = |dir: PathBuf| {
-        let file = |f: std::io::Result<fs::DirEntry>| {
-            let f = f.unwrap();
-            (f.file_name(), fs::read(f.path()).unwrap())
-        };
-        let mut files: Vec<_> = fs::read_dir(dir).unwrap().map(file).collect();
-        files.sort();
-        files
-    };
-    assert_eq!(wit(source.join("wit")), wit(repo.join("wit")));
     let pin = "rust-toolchain.toml";
+    let mut whole = vec!["eft.toml".to_string(), pin.to_string()];
+    for name in DEFAULTS {
+        let krate = files(&repo.join("plugins").join(name));
+        assert!(krate.iter().any(|(f, _)| f.ends_with("Cargo.lock")));
+        assert_eq!(files(&source.join("plugins").join(name)), krate, "{name}");
+        let file = |(f, _): &(PathBuf, _)| format!("plugins/{name}/{}", f.display());
+        whole.extend(krate.iter().map(file));
+    }
+    let wit = files(&repo.join("wit"));
+    assert_eq!(files(&source.join("wit")), wit);
+    whole.extend(wit.iter().map(|(f, _)| format!("wit/{}", f.display())));
     assert_eq!(
         fs::read(source.join(pin)).unwrap(),
         fs::read(repo.join(pin)).unwrap()
     );
-    // They are part of the commit.
-    let tracked = git(&source, &["ls-files", "wit", pin]);
-    assert_eq!(tracked.lines().count(), wit(repo.join("wit")).len() + 1);
+    // That is the whole commit: no built file is in it.
+    whole.sort();
+    let tracked = git(&source, &["ls-files"]);
+    assert_eq!(tracked.lines().collect::<Vec<_>>(), whole);
+}
 
-    // A crate with no dependency is built with them, and kept with the
-    // log. It fills no slot, so it is no plugin.
-    let dir = source.join("plugins/bare");
-    fs::create_dir_all(dir.join("src")).unwrap();
-    let package = "[package]\nname = \"bare\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
-                   [lib]\ncrate-type = [\"cdylib\"]\n\n[workspace]\n";
-    fs::write(dir.join("Cargo.toml"), package).unwrap();
-    let lock = "version = 4\n\n[[package]]\nname = \"bare\"\nversion = \"0.1.0\"\n";
-    fs::write(dir.join("Cargo.lock"), lock).unwrap();
-    fs::write(dir.join("src/lib.rs"), "").unwrap();
-    let bound = manifest.replace("\ncontext = [] ", "\ncontext = [\"bare\"] ");
-    assert_ne!(bound, manifest);
-    fs::write(source.join("eft.toml"), bound).unwrap();
-    git(&source, &["add", "."]);
-    // As on a machine where git knows no name of yours.
-    let me = ["-c", "user.name=t", "-c", "user.email=t@t"];
-    let commit = [
-        "-c",
-        "commit.gpgSign=false",
-        "commit",
-        "-q",
-        "-m",
-        "A crate",
-    ];
-    git(&source, &[&me[..], &commit].concat());
-    let e = Harness::load(&source, None, Arc::new(NoSecrets))
-        .err()
-        .unwrap();
-    assert!(
-        matches!(&e, eft::Error::Plugin(name, _) if name == "bare"),
-        "{e}"
+/// A default plugin is not built while it is as eft ships it: eft keeps
+/// the component it has. One that you changed is built.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_default_plugin_is_built_only_once_it_is_changed() {
+    let (_tmp, home) = home();
+    init(&home, &[]);
+    load(&home);
+    let kept = home.join(".eft/store/artifacts");
+    // One component for each plugin that `eft.toml` binds, each as
+    // `plugins/build.sh` built it.
+    let shipped = files(&repo_components());
+    let components = files(&kept);
+    assert_eq!(components.len(), 5);
+    for (_, component) in &components {
+        assert!(shipped.iter().any(|(_, s)| s == component));
+    }
+
+    let source = home.join(".eft/source");
+    let lib = source.join("plugins/policy-base/src/lib.rs");
+    let mut text = fs::read_to_string(&lib).unwrap();
+    text.push_str("// Changed.\n");
+    fs::write(&lib, text).unwrap();
+    let commit = ["commit.gpgSign=false", "commit", "-qam", "Change a plugin"];
+    git(
+        &source,
+        &[
+            &["-c", "user.name=t", "-c", "user.email=t@t", "-c"],
+            &commit[..],
+        ]
+        .concat(),
     );
-    assert_eq!(fs::read_dir(logs.join("artifacts")).unwrap().count(), 1);
+    let out = run(&home);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("plugin `policy-base` was not built"),
+        "{out:?}"
+    );
+    assert!(home.join("built").exists());
+}
+
+/// What eft ships for a default plugin is what its crate in the source
+/// builds into, byte for byte: a source is the same agent with the
+/// component eft has and with the one built from it.
+#[test]
+#[ignore = "needs the components from plugins/build.sh, and builds each default plugin"]
+fn the_source_that_init_writes_builds_into_what_eft_ships() {
+    let (_tmp, home) = home();
+    init(&home, &[]);
+    // Both model adapters, so that all six plugins are loaded.
+    let source = home.join(".eft/source");
+    let manifest = fs::read_to_string(source.join("eft.toml")).unwrap();
+    let both = manifest.replace(
+        "\nmodels = [\"model-responses\"]",
+        "\nmodels = [\"model-responses\", \"model-http\"]",
+    );
+    assert_ne!(both, manifest);
+    fs::write(source.join("eft.toml"), both).unwrap();
+    let commit = ["commit.gpgSign=false", "commit", "-qam", "Both adapters"];
+    git(
+        &source,
+        &[
+            &["-c", "user.name=t", "-c", "user.email=t@t", "-c"],
+            &commit[..],
+        ]
+        .concat(),
+    );
+
+    // What eft keeps without a build.
+    let out = run(&home);
+    assert!(stderr(&out).contains("is not set"), "{out:?}");
+    assert!(!home.join("built").exists());
+    let shipped = files(&home.join(".eft/store/artifacts"));
+    assert_eq!(shipped.len(), DEFAULTS.len());
+
+    // What the source builds into, when nothing is shipped.
+    let root = home.join("logs");
+    let log = Arc::new(Log::new(Arc::new(JsonlStore::new(&root))));
+    let limits = Limits {
+        fuel: 1_000_000_000,
+        time_ms: 5_000,
+        memory_bytes: 64 << 20,
+    };
+    let host = Host::new(log, Arc::new(LocalBlobStore::new(&root)), limits).unwrap();
+    let head = Commit(git(&source, &["rev-parse", "HEAD"]));
+    let versions = Versions::open(&source).unwrap();
+    let built = home.join("from-source");
+    versions.plugins(&head, &host, &built, &[]).unwrap();
+    assert!(
+        files(&built) == shipped,
+        "a build differs from what eft ships"
+    );
 }
 
 #[test]

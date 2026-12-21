@@ -1,9 +1,9 @@
 [package]
 name = "model-responses"
 description = "Model adapter for OpenAI's Responses API: encodes requests, decodes responses."
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
 publish = false
 
 [lib]
@@ -12,3 +12,10 @@ crate-type = ["cdylib"]
 [dependencies]
 serde_json = "1.0.157"
 wit-bindgen = "0.64.1"
+
+[profile.release]
+opt-level = "s"
+strip = true
+
+# A crate of its own, as `eft init` writes it into the agent's source.
+[workspace]

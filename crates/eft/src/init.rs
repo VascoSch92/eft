@@ -5,22 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use clap::Args;
+use eft::shipped::{PLUGINS, Plugin, TOOLCHAIN, WIT};
 
 use crate::exit_codes;
 
-/// The default plugins, as (name, component), if `plugins/build.sh` had
-/// built them when eft was built. See `build.rs`.
-const PLUGINS: Option<&[(&str, &[u8])]> = include!(concat!(env!("OUT_DIR"), "/plugins.rs"));
-
-/// What a plugin you or the agent write later is built with: the
-/// interfaces a plugin fills, and the compiler's version.
-const WIT: [(&str, &str); 3] = [
-    ("agent.wit", include_str!("../../../wit/agent.wit")),
-    ("train.wit", include_str!("../../../wit/train.wit")),
-    ("types.wit", include_str!("../../../wit/types.wit")),
-];
 const TOOLCHAIN_FILE: &str = "rust-toolchain.toml";
-const TOOLCHAIN: &str = include_str!("../../../rust-toolchain.toml");
 
 /// The model, unless `--model` names another: the one OpenAI suggests for
 /// everyday work, coding included.
@@ -91,7 +80,8 @@ pub fn run(args: InitArgs) -> ExitCode {
 
 fn init(args: &InitArgs) -> Result<(), String> {
     let plugins = PLUGINS.ok_or(
-        "this eft was built without its plugins: run plugins/build.sh, then build eft again",
+        "this eft was built without its plugins, or before a change to them was built: \
+         run plugins/build.sh, then build eft again",
     )?;
     let source = eft::default_source().ok_or("HOME is not set")?;
     let dir = source.parent().unwrap();
@@ -144,21 +134,24 @@ fn init(args: &InitArgs) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes the source into `dir` and commits it. Returns the commit.
-fn make(dir: &Path, manifest: &str, plugins: &[(&str, &[u8])]) -> Result<String, String> {
+/// Writes the source into `dir` and commits it: `eft.toml`, the crate of
+/// each plugin, and what a crate is built with. Returns the commit.
+fn make(dir: &Path, manifest: &str, plugins: &[Plugin]) -> Result<String, String> {
     let write = |path: PathBuf, bytes: &[u8]| {
-        fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+        fs::create_dir_all(path.parent().expect("a file in a directory"))
+            .and_then(|()| fs::write(&path, bytes))
+            .map_err(|e| format!("{}: {e}", path.display()))
     };
-    fs::create_dir_all(dir.join("plugins")).map_err(|e| format!("{}: {e}", dir.display()))?;
     write(dir.join("eft.toml"), manifest.as_bytes())?;
-    for (name, bytes) in plugins {
-        write(dir.join(format!("plugins/{name}.wasm")), bytes)?;
+    for (name, krate, _) in plugins {
+        for (file, bytes) in *krate {
+            write(dir.join("plugins").join(name).join(file), bytes)?;
+        }
     }
-    fs::create_dir_all(dir.join("wit")).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for (name, text) in WIT {
-        write(dir.join("wit").join(name), text.as_bytes())?;
+    for (name, bytes) in WIT {
+        write(dir.join("wit").join(name), bytes)?;
     }
-    write(dir.join(TOOLCHAIN_FILE), TOOLCHAIN.as_bytes())?;
+    write(dir.join(TOOLCHAIN_FILE), TOOLCHAIN)?;
     // No templates, hooks, signing or identity of yours: none is needed,
     // and any could make the commit fail.
     git(dir, &["init", "-q", "--template="])?;
@@ -235,7 +228,7 @@ fn manifest(args: &InitArgs, store: Option<&Path>) -> String {
 # the last commit, so commit each change with git before eft uses it:
 #   git commit -am "Say what changed"
 
-{store}[plugins]                          # each name is plugins/<name>.wasm, or a crate at plugins/<name>/
+{store}[plugins]                          # each name is the crate plugins/<name>/, or a built plugins/<name>.wasm
 messages = "context-basic"         # what the model sees: the chat, from the log
 context = []                       # plugins that add text to the system prompt
 policies = ["policy-base"]         # allows reads in the workspace, asks you about the rest
