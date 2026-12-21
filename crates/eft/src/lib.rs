@@ -70,7 +70,7 @@ use types::{CallId, ConversationId};
 pub use agent_loop::{Model, UserAnswer};
 pub use conversation::{Chunk, Conversation, Watch};
 pub use gateway::Pipe;
-pub use harness::{ConversationSpec, Harness, default_source, submit};
+pub use harness::{ConversationSpec, Harness, bump, default_source, submit};
 #[cfg(unix)]
 pub use secrets::{FileSecrets, default_secrets};
 

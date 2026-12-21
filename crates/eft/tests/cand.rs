@@ -260,4 +260,78 @@ fn a_candidate_that_passes_is_the_agent_and_one_that_does_not_says_why() {
     );
     assert!(dir.join("note").exists());
     assert_ne!(git(&source, &["rev-parse", "main"]), tip);
+
+    // The source has what this eft ships. After a change of yours to one
+    // of eft's plugins it has not, and a bump takes eft's again, as one
+    // commit.
+    let has = "The agent's source has what this eft ships.\n";
+    assert_eq!(says(home, &["bump"]), has);
+    let file = source.join("plugins/tool-fs/src/lib.rs");
+    let shipped = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("{shipped}// yours\n")).unwrap();
+    // And one to your policy, which is then no longer the crate that eft
+    // ships built: it has to be built here.
+    let policy = source.join("plugins/my-policy/src/lib.rs");
+    let yours = format!("{}// yours\n", fs::read_to_string(&policy).unwrap());
+    fs::write(&policy, &yours).unwrap();
+    git(&source, &["commit", "-q", "-a", "-m", "yours"]);
+    let before = git(&source, &["rev-parse", "main"]);
+    // On this machine cargo fails. That is not the policy's doing: it
+    // is not unbound, and nothing moves.
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        bin.join("cargo"),
+        "#!/bin/sh\necho 'error: no network' >&2\nexit 101\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(bin.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::var("PATH").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_eft"))
+        .arg("bump")
+        .env("HOME", home)
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let e = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{e}");
+    assert!(
+        e.contains("plugin `my-policy` was not built: error: no network"),
+        "{e}"
+    );
+    assert_eq!(git(&source, &["rev-parse", "main"]), before);
+    let said = says(home, &["bump"]);
+    let now = git(&source, &["rev-parse", "main"]);
+    let took = |main: &str| format!("Took what this eft ships: main is at {}.\n", &main[..12]);
+    assert_eq!(said, took(&now));
+    assert_eq!(git(&source, &["rev-parse", "main^"]), before);
+    assert_eq!(fs::read_to_string(&file).unwrap(), shipped);
+    assert_eq!(fs::read_to_string(&policy).unwrap(), yours);
+    assert_eq!(git(&source, &["status", "--porcelain"]), "");
+    assert_eq!(says(home, &["bump"]), has);
+    // Your policy is still bound, and the agent loads.
+    assert!(
+        fs::read_to_string(source.join("eft.toml"))
+            .unwrap()
+            .contains("\"my-policy\"")
+    );
+    let run = eft(home, &["run", "--plain"]);
+    let e = text(&run.stderr);
+    assert!(run.status.success() || e.contains("is not set"), "{e}");
+    // While the agent is rolled back, main moves and what runs does not.
+    fs::write(&file, format!("{shipped}// yours\n")).unwrap();
+    git(&source, &["commit", "-q", "-a", "-m", "yours"]);
+    says(home, &["rollback", &now[..12]]);
+    let said = says(home, &["bump"]);
+    let main = git(&source, &["rev-parse", "main"]);
+    let back = "The agent is rolled back: `eft rollback main` runs the latest.\n";
+    assert_eq!(said, format!("{}{back}", took(&main)));
+    assert_eq!(git(&source, &["rev-parse", "HEAD"]), now);
+    says(home, &["rollback", "main"]);
+    assert_eq!(git(&source, &["rev-parse", "HEAD"]), main);
+    assert_eq!(fs::read_to_string(&file).unwrap(), shipped);
 }

@@ -1,5 +1,5 @@
-//! `eft cand` and `eft rollback`: the changes that wait for the gate, and
-//! the version of the agent that runs.
+//! `eft cand`, `eft rollback` and `eft bump`: the changes that wait for the
+//! gate, the version of the agent that runs, and what a new eft ships.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -59,6 +59,41 @@ enum Cand {
 pub struct RollbackArgs {
     /// A tag such as h/2026-12-21.1, any commit that main has, or `main`.
     version: String,
+}
+
+#[derive(Args)]
+#[command(after_help = concat!(
+    "Example:\n",
+    "  eft bump\n\n",
+    "After you install a new eft, the agent's source still has what the old\n",
+    "one shipped. This takes the new compiler pin, wit/ and default plugins\n",
+    "into it, as one commit on main. A plugin of yours that no longer builds\n",
+    "or loads with them is bound no more, and eft says which: `eft rollback`\n",
+    "runs the version before.\n\n",
+    exit_codes!()
+))]
+pub struct BumpArgs {}
+
+pub fn bump(_: BumpArgs) -> ExitCode {
+    let bump = || -> Result<(), String> {
+        let (source, versions) = open()?;
+        let said = |e: versions::Error| e.to_string();
+        let Some(bumped) = eft::bump(&source).map_err(|e| e.to_string())? else {
+            println!("The agent's source has what this eft ships.");
+            return Ok(());
+        };
+        let commit = &bumped.commit.0;
+        let commit = commit.get(..12).unwrap_or(commit);
+        println!("Took what this eft ships: main is at {commit}.");
+        for (name, why) in &bumped.unbound {
+            println!("Unbound `{name}`, which no longer works: {why}");
+        }
+        if versions.head().map_err(said)? != bumped.commit {
+            println!("The agent is rolled back: `eft rollback main` runs the latest.");
+        }
+        Ok(())
+    };
+    done(bump())
 }
 
 /// The agent's source, opened.

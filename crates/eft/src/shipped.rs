@@ -13,6 +13,9 @@ pub type Plugin = (&'static str, Files<'static>, &'static [u8]);
 /// built, and none was changed since. See `build.rs`.
 pub const PLUGINS: Option<&[Plugin]> = include!(concat!(env!("OUT_DIR"), "/plugins.rs"));
 
+/// The default plugin that builds the messages, as `eft init` binds it.
+pub const MESSAGES: &str = "context-basic";
+
 /// `wit/` of the source: the interfaces a plugin fills.
 pub const WIT: Files<'static> = &[
     ("agent.wit", include_bytes!("../../../wit/agent.wit")),

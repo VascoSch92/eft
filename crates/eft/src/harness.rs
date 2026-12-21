@@ -12,7 +12,7 @@ use gateway::{ModelKey, SandboxBackend, Secrets, UnconfinedBackend};
 use host::Host;
 use kernel::Budget;
 use types::{Body, By, CandId, Commit, ConversationId, ConversationStarted, Decision, Timestamp};
-use versions::Versions;
+use versions::{Bumped, Upstream, Versions};
 
 use crate::{Conversation, Error, shipped};
 
@@ -40,25 +40,54 @@ fn store(source: &Path, named: Option<PathBuf>) -> Result<PathBuf, Error> {
     }
 }
 
-/// Checks the candidate `id` of the agent at `source` and, if it passes
-/// the gate, lands it on `main`. Returns the tag that it got.
-pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
-    let versions = Versions::open(source)?;
-    // A candidate may not change any plugin that eft ships, so eft has to
-    // know which those are.
-    let Some(plugins) = shipped::PLUGINS else {
-        let why = "this eft was built without its plugins, and can't tell them from yours";
-        return Err(Error::Source(why.into()));
-    };
-    let upstream: Vec<&str> = plugins.iter().map(|plugin| plugin.0).collect();
+/// The plugins that eft ships: what is eft's in a source, and not the
+/// loop's.
+fn own() -> Result<&'static [shipped::Plugin], Error> {
+    let why = "this eft was built without its plugins, and can't tell them from yours";
+    shipped::PLUGINS.ok_or_else(|| Error::Source(why.into()))
+}
+
+/// A host to load the plugins of `main` with, and where their components
+/// are kept.
+fn loader(source: &Path, versions: &Versions) -> Result<(Host, PathBuf), Error> {
     let main = versions.resolve("refs/heads/main")?;
     let root = store(source, versions.manifest(&main)?.store)?;
     let log = Arc::new(Log::new(Arc::new(JsonlStore::new(&root))));
     let blobs = Arc::new(LocalBlobStore::new(&root));
     let host = Host::new(log, blobs, PLUGIN_LIMITS).map_err(|e| Error::Host(format!("{e:#}")))?;
-    let kept = root.join("artifacts");
+    Ok((host, root.join("artifacts")))
+}
+
+/// Checks the candidate `id` of the agent at `source` and, if it passes
+/// the gate, lands it on `main`. Returns the tag that it got.
+pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
+    let versions = Versions::open(source)?;
+    // A candidate may not change any plugin that eft ships.
+    let upstream: Vec<&str> = own()?.iter().map(|plugin| plugin.0).collect();
+    let (host, kept) = loader(source, &versions)?;
     let passed = versions.gate(id, &host, &kept, &shipped::built(), &upstream)?;
     Ok(versions.promote(passed)?)
+}
+
+/// Takes what this eft ships into the agent at `source`, as one commit on
+/// `main`: the compiler pin, `wit/` and the default plugins. A plugin of
+/// yours that no longer works with them is bound no more. `None` if the
+/// source has it all.
+pub fn bump(source: &Path) -> Result<Option<Bumped>, Error> {
+    let versions = Versions::open(source)?;
+    let plugins: Vec<_> = own()?
+        .iter()
+        .map(|(name, krate, _)| (*name, *krate))
+        .collect();
+    let upstream = Upstream {
+        by: concat!("eft ", env!("CARGO_PKG_VERSION")),
+        toolchain: shipped::TOOLCHAIN,
+        wit: shipped::WIT,
+        plugins: &plugins,
+        messages: shipped::MESSAGES,
+    };
+    let (host, kept) = loader(source, &versions)?;
+    Ok(versions.bump(&upstream, &host, &kept, &shipped::built())?)
 }
 
 /// What a harness shares with its conversations.

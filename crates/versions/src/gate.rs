@@ -2,10 +2,11 @@
 //!
 //! `main` is the agent's history. A change that the agent proposes is a
 //! candidate: commits on a branch `cand/<id>` that starts at `main`, with
-//! a directory of its own to change the files in. Only
+//! a directory of its own to change the files in. For a candidate, only
 //! [`Versions::promote`] moves `main`, only to a commit that
 //! [`Versions::gate`] passed, and only by a fast-forward, so what lands is
-//! the tree that was checked (U4). The version that runs is `HEAD`: the
+//! the tree that was checked (U4). What a new eft ships comes by
+//! [`Versions::bump`], without the gate (U3). The version that runs is `HEAD`: the
 //! last commit of `main`, until [`Versions::rollback`] puts it on an
 //! earlier one. `main` keeps every commit, so a conversation can always be
 //! loaded again at the commit it ran (U2).
@@ -42,7 +43,7 @@ use types::{CandId, Commit};
 use crate::{Error, Shipped, Versions, git};
 
 /// The agent's history.
-const MAIN: &str = "refs/heads/main";
+pub(crate) const MAIN: &str = "refs/heads/main";
 
 /// The start of the name of a candidate's branch.
 const BRANCH: &str = "cand/";
@@ -155,7 +156,7 @@ impl fmt::Display for Rejected {
 }
 
 /// What `git` wrote, as it wrote it, or why it failed.
-fn wrote(mut git: Command, what: &str) -> Result<Vec<u8>, Error> {
+pub(crate) fn wrote(mut git: Command, what: &str) -> Result<Vec<u8>, Error> {
     let out = git
         .output()
         .map_err(|e| Error::Source(format!("git: {e}")))?;
@@ -167,14 +168,14 @@ fn wrote(mut git: Command, what: &str) -> Result<Vec<u8>, Error> {
 }
 
 /// What `git` says, or why it failed.
-fn said(git: Command, what: &str) -> Result<String, Error> {
+pub(crate) fn said(git: Command, what: &str) -> Result<String, Error> {
     let wrote = wrote(git, what)?;
     Ok(String::from_utf8_lossy(&wrote).trim().to_string())
 }
 
 /// `text` with nothing in it that a terminal obeys or shows as another
 /// text. A candidate chose its paths, and what its build says.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let mut plain = String::new();
     for c in text.chars() {
         if c.is_ascii_graphic() || c == ' ' || c == '\n' {
@@ -229,7 +230,7 @@ fn date(days: i64) -> String {
 
 impl Versions {
     /// `git` in the source, for what changes its files.
-    fn tree(&self) -> Command {
+    pub(crate) fn tree(&self) -> Command {
         let mut git = git(&self.git_dir);
         git.arg("--work-tree")
             .arg(&self.source)
@@ -549,31 +550,7 @@ impl Versions {
             return Err(Error::Rejected(id, Rejected::Waits(first)));
         }
         let cand = all.iter().find(|c| c.id == id);
-        let moved = || Ok::<bool, Error>(self.resolve(MAIN)? != base);
-        // On `main`, the files of the source move with it. `main` moves
-        // only from the commit the gate saw, whoever else moves it.
-        let mut head = git(&self.git_dir);
-        head.args(["symbolic-ref", "-q", "HEAD"]);
-        let land = if said(head, "symbolic-ref").is_ok_and(|head| head == MAIN) {
-            let mut merge = self.tree();
-            merge.args(["merge", "-q", "--ff-only", &commit.0]);
-            merge
-        } else {
-            let mut update = git(&self.git_dir);
-            update.args(["update-ref", MAIN, &commit.0, &base.0]);
-            update
-        };
-        let landed = if moved()? {
-            false
-        } else {
-            match said(land, "merge") {
-                Ok(_) => true,
-                // Another eft moved `main` just now. Any other failure
-                // is git's, as files in the source that are in the way.
-                Err(_) if moved()? => false,
-                Err(e) => return Err(e),
-            }
-        };
+        let landed = self.land(&commit, &base)?;
         if !landed {
             if let Some(cand) = cand {
                 self.count(cand, &self.resolve(MAIN)?)?;
@@ -596,6 +573,36 @@ impl Versions {
             );
             Error::Source(why)
         })
+    }
+
+    /// Moves `main` from `base` forward to `commit`, with the files of
+    /// the source if they are on `main`. `false` if `main` is no longer
+    /// at `base`: then nothing moved.
+    pub(crate) fn land(&self, commit: &Commit, base: &Commit) -> Result<bool, Error> {
+        let moved = || Ok::<bool, Error>(self.resolve(MAIN)? != *base);
+        // On `main`, the files of the source move with it. `main` moves
+        // only from `base`, whoever else moves it.
+        let mut head = git(&self.git_dir);
+        head.args(["symbolic-ref", "-q", "HEAD"]);
+        let land = if said(head, "symbolic-ref").is_ok_and(|head| head == MAIN) {
+            let mut merge = self.tree();
+            merge.args(["merge", "-q", "--ff-only", &commit.0]);
+            merge
+        } else {
+            let mut update = git(&self.git_dir);
+            update.args(["update-ref", MAIN, &commit.0, &base.0]);
+            update
+        };
+        if moved()? {
+            return Ok(false);
+        }
+        match said(land, "merge") {
+            Ok(_) => Ok(true),
+            // Another eft moved `main` just now. Any other failure is
+            // git's, as files in the source that are in the way.
+            Err(_) if moved()? => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Tags `commit` as the next of today: `h/2026-12-21.1`, then `.2`.
