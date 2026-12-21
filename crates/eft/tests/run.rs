@@ -1938,6 +1938,164 @@ fn the_models_text_is_shown_as_the_markdown_it_is() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn a_drag_selects_text_and_puts_it_on_the_clipboard() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply(
+        "Alpha beta gamma.\n\nSecond line here.",
+        &[],
+    ))]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((20, 60)), false);
+    s.shows("· idle");
+    s.send("Say it.\r");
+    let shown = s.until("the reply", |screen| {
+        rows(screen).iter().any(|r| r == " Second line here.")
+    });
+    let y = shown
+        .iter()
+        .position(|r| r == " Alpha beta gamma.")
+        .unwrap();
+    // From the `b` of beta to the `d` of Second: rows and columns from 1.
+    s.send(&format!("\x1b[<0;8;{}M", y + 1));
+    s.send(&format!("\x1b[<32;9;{}M", y + 1));
+    s.send(&format!("\x1b[<32;7;{}M", y + 3));
+    s.send(&format!("\x1b[<0;7;{}m", y + 3));
+    // "beta gamma.\n\nSecond", in base64.
+    let copied = "\x1b]52;c;YmV0YSBnYW1tYS4KClNlY29uZA==\x07";
+    let started = Instant::now();
+    while !s.shown().contains(copied) {
+        assert!(started.elapsed() < Duration::from_secs(10), "never copied");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let reversed = |screen: &vt100::Screen, row: usize, col: u16| {
+        screen.cell(row as u16, col).is_some_and(|c| c.inverse())
+    };
+    // What was selected stays reversed, and only that.
+    s.until("the selection", |screen| {
+        let on = |row, col| reversed(screen, row, col);
+        on(y, 7) && on(y + 2, 6) && !on(y + 2, 0) && !on(y, 6) && !on(y + 2, 7)
+    });
+    // A key takes the selection away.
+    s.send("x");
+    s.until("no selection", |screen| !reversed(screen, y, 7));
+    s.send("\x7f\x04");
+    assert_eq!(s.end().0, 0);
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_table_is_drawn_to_fit_the_screen_and_again_after_a_resize() {
+    let h = home();
+    let text = "Here is what is in it:\n\n| File | Type | Lines |\n|---|---|--:|\n\
+        | `hello.py` | Python script | 10 |\n| `poem.md` | **Markdown** | 246 |\n\nThat is all.";
+    let (port, _, server) = serve(vec![now(reply(text, &[]))]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((30, 80)), false);
+    s.shows("· idle");
+    s.send("What is in it?\r");
+    let shown = s.until("the reply's end", |screen| {
+        rows(screen).iter().any(|r| r == " That is all.")
+    });
+    let at = shown
+        .iter()
+        .position(|r| r == " Here is what is in it:")
+        .unwrap();
+    assert_eq!(
+        shown[at..at + 10],
+        [
+            " Here is what is in it:",
+            "",
+            " ╭──────────┬───────────────┬───────╮",
+            " │ File     │ Type          │ Lines │",
+            " ├──────────┼───────────────┼───────┤",
+            " │ hello.py │ Python script │    10 │",
+            " │ poem.md  │ Markdown      │   246 │",
+            " ╰──────────┴───────────────┴───────╯",
+            "",
+            " That is all.",
+        ],
+        "{shown:?}"
+    );
+    {
+        let s_ = s.screen.0.lock().unwrap();
+        let cell = |row: usize, col| s_.term.screen().cell(row as u16, col).unwrap().clone();
+        // The header is bold, and code is code.
+        assert!(cell(at + 3, 3).bold() && !cell(at + 5, 3).bold());
+        assert_eq!(cell(at + 5, 3).fgcolor(), vt100::Color::Rgb(86, 182, 194));
+    }
+
+    // Too narrow for its columns, each row is a list of its cells.
+    s.resize(30, 30);
+    let shown = s.until("the table as lists", |screen| {
+        rows(screen).iter().any(|r| r == " Lines: 246")
+    });
+    let at = shown.iter().position(|r| r == " File: hello.py").unwrap();
+    assert_eq!(
+        shown[at..at + 7],
+        [
+            " File: hello.py",
+            " Type: Python script",
+            " Lines: 10",
+            "",
+            " File: poem.md",
+            " Type: Markdown",
+            " Lines: 246",
+        ],
+        "{shown:?}"
+    );
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn math_is_shown_as_unicode_in_its_colour() {
+    let h = home();
+    let text = "The roots are $x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$, and:\n\n\
+        $$\n\\begin{aligned} f(x) &= (x+1)^2 \\\\ &= x^2 + 2x + 1 \\end{aligned}\n$$\n\nThat costs $5, not $10.";
+    let (port, _, server) = serve(vec![now(reply(text, &[]))]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((30, 80)), false);
+    s.shows("· idle");
+    s.send("Solve it.\r");
+    let shown = s.until("the reply's end", |screen| {
+        rows(screen).iter().any(|r| r == " That costs $5, not $10.")
+    });
+    let at = shown
+        .iter()
+        .position(|r| r.starts_with(" The roots are"))
+        .unwrap();
+    assert_eq!(
+        shown[at..at + 5],
+        [
+            " The roots are x = (-b ± √(b² - 4ac))/2a, and:",
+            "",
+            "     f(x) = (x+1)²",
+            "          = x² + 2x + 1",
+            "",
+        ],
+        "{shown:?}"
+    );
+    {
+        let s_ = s.screen.0.lock().unwrap();
+        let cell = |row: usize, col| s_.term.screen().cell(row as u16, col).unwrap().clone();
+        // Math has a colour of its own; the text around it has none.
+        assert_eq!(cell(at, 16).fgcolor(), vt100::Color::Rgb(152, 195, 121));
+        assert_eq!(cell(at + 2, 5).fgcolor(), vt100::Color::Rgb(152, 195, 121));
+        assert_eq!(cell(at, 2).fgcolor(), vt100::Color::Default);
+    }
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn a_streamed_reply_runs_its_calls_and_says_how_much_the_model_thought() {
     let h = home();
     fs::write(h.work.join("a.txt"), "hi\n").unwrap();
@@ -2608,7 +2766,7 @@ fn tool_calls_are_counted_on_one_line_and_a_click_opens_them() {
         ["", " ▸ 3 tool calls", "", " Read them."]
     );
     assert!(s.screen.0.lock().unwrap().term.screen().alternate_screen());
-    assert_eq!(mouse(&s), vt100::MouseProtocolMode::PressRelease);
+    assert_eq!(mouse(&s), vt100::MouseProtocolMode::ButtonMotion);
 
     // A click on the line opens it where it is, on the calls in full;
     // the rest moves down. The terminal counts from 1.
@@ -3414,11 +3572,15 @@ fn help_shows_the_keys_in_a_frame_and_other_commands_are_not_sent() {
         shown[at + 12],
         " │ /quit, Ctrl-D      Leave (Ctrl-D only when the box is empty)           │"
     );
-    assert!(shown[at + 21].starts_with(" ╰─") && shown[at + 21].ends_with("─╯"));
-    assert_eq!([&shown[at + 22], &shown[at + 23]], ["", &top(80)]);
+    assert_eq!(
+        shown[at + 15],
+        " │ A drag             Selects text and copies it                          │"
+    );
+    assert!(shown[at + 22].starts_with(" ╰─") && shown[at + 22].ends_with("─╯"));
+    assert_eq!([&shown[at + 23], &shown[at + 24]], ["", &top(80)]);
     let wide = |r: &String| r.chars().count();
     assert!(
-        shown[at + 2..at + 22]
+        shown[at + 2..at + 23]
             .iter()
             .all(|r| wide(r) == wide(&shown[at + 2]))
     );
@@ -3613,7 +3775,7 @@ echo "eft ended: $?""#;
         screen.alternate_screen() && rows(screen).iter().any(|r| r == " ▾ 1 tool call")
     });
     assert!(shown.iter().any(|r| r == &top(64)), "{shown:?}");
-    assert_eq!(mouse(&s), vt100::MouseProtocolMode::PressRelease);
+    assert_eq!(mouse(&s), vt100::MouseProtocolMode::ButtonMotion);
 
     // A resize draws all of it again at the new size.
     s.resize(16, 50);

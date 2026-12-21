@@ -20,6 +20,8 @@ pub enum Logged {
     Title(String),
     /// A frame with rows of a name and what it means.
     Table(String, Vec<(String, String)>),
+    /// A table, laid out with the room there is.
+    Grid(draw::Grid),
     /// The line of a fold, by its place in the folds: it ends the line
     /// before it, and the end of a line just after it is its own.
     Fold(usize),
@@ -196,7 +198,8 @@ impl Transcript {
 
     /// Lays the conversation out in `layout` on `width` columns: only from
     /// the last line before what changed since, at the same width.
-    pub fn lay_out(&mut self, layout: &mut Layout, width: usize) {
+    /// Returns the first row that may have changed.
+    pub fn lay_out(&mut self, layout: &mut Layout, width: usize) -> usize {
         let width = width.max(1);
         let from = match layout.width == width {
             true => std::mem::replace(&mut self.stale, usize::MAX),
@@ -205,12 +208,15 @@ impl Transcript {
                 0
             }
         };
-        self.lay_out_from(layout, from, width);
+        if from == usize::MAX {
+            return layout.rows.len();
+        }
+        self.lay_out_from(layout, from, width)
     }
 
     /// Lays out the log from the last place between lines at or before
-    /// `from`, keeping the rows before it.
-    fn lay_out_from(&self, layout: &mut Layout, from: usize, width: usize) {
+    /// `from`, keeping the rows before it, and returns how many it kept.
+    fn lay_out_from(&self, layout: &mut Layout, from: usize, width: usize) -> usize {
         let width = width.max(1);
         if layout.width != width {
             *layout = Layout {
@@ -259,6 +265,10 @@ impl Transcript {
                         rows.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
                     out.extend(text(draw::table(title, &rows, width)));
                 }
+                Logged::Grid(grid) => {
+                    out.extend(text(end(&mut line, width)));
+                    out.extend(text(draw::grid(grid, width)));
+                }
                 Logged::Fold(k) => {
                     out.extend(text(end(&mut line, width)));
                     self.fold_rows(*k, width, out);
@@ -274,6 +284,7 @@ impl Transcript {
         if !line.is_empty() {
             out.extend(text(line.rows(width)));
         }
+        rows
     }
 
     /// The rows of fold `k`: its line, and if it is open, its rows.
@@ -287,7 +298,7 @@ impl Transcript {
             cells: spans
                 .into_iter()
                 .filter(|(_, t)| !t.is_empty())
-                .map(|(style, t)| draw::cell(&t, style))
+                .flat_map(|(style, t)| draw::text_cells(&t, style))
                 .collect(),
         };
         let open = self.is_open(k);
@@ -553,10 +564,18 @@ mod tests {
                     }
                 }
                 8 => t.drop_line(),
-                _ => match next(4) {
+                _ => match next(5) {
                     0 => t.end(Logged::Table("t".into(), vec![("a".into(), "b".into())])),
                     1 => t.end(Logged::Title("eft".into())),
                     2 => t.rule(Style::Dim),
+                    3 if next(2) == 0 => {
+                        let cell = |t: &str| vec![(Style::Plain, t.to_string())];
+                        t.end(Logged::Grid(draw::Grid {
+                            header: vec![cell("a"), cell("b c")],
+                            align: vec![draw::Align::Left, draw::Align::Right],
+                            rows: vec![vec![cell("one two three four"), cell("x")]],
+                        }))
+                    }
                     _ => t.drop_line(),
                 },
             }
@@ -581,6 +600,23 @@ mod tests {
             let rows: Vec<String> = layout.rows.iter().map(|r| draw::plain(&r.cells)).collect();
             assert_eq!(rows, [format!(" │ {}", "─".repeat(width - 4))]);
         }
+    }
+
+    #[test]
+    fn laying_out_says_the_first_row_that_may_have_changed() {
+        let mut t = Transcript::new();
+        let mut layout = Layout::default();
+        t.text(Style::Plain, "one");
+        t.end(Logged::End);
+        t.text(Style::Plain, "two");
+        assert_eq!(t.lay_out(&mut layout, 20), 0);
+        // Nothing changed: no row did.
+        assert_eq!(t.lay_out(&mut layout, 20), 2);
+        // More of the last line: only its rows.
+        t.text(Style::Plain, " three");
+        assert_eq!(t.lay_out(&mut layout, 20), 1);
+        // Another width: all of them.
+        assert_eq!(t.lay_out(&mut layout, 30), 0);
     }
 
     #[test]

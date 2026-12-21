@@ -32,6 +32,8 @@ pub enum Style {
     Link,
     /// Code.
     Code,
+    /// Math.
+    Math,
     /// A colour of its own, as the title's.
     Rgb(u8, u8, u8),
 }
@@ -41,6 +43,7 @@ impl Style {
         match self {
             Style::Plain | Style::Bold | Style::Italic | Style::Strike | Style::Link => None,
             Style::Code => Some((86, 182, 194)),
+            Style::Math => Some((152, 195, 121)),
             Style::Dim => Some((138, 138, 138)),
             Style::Border => Some((98, 98, 98)),
             Style::You => Some((198, 120, 221)),
@@ -151,6 +154,8 @@ pub struct Cell {
     pub style: Style,
     /// The cursor is on it.
     pub cursor: bool,
+    /// It is in what the mouse selected.
+    pub selected: bool,
 }
 
 pub type Row = Vec<Cell>;
@@ -196,12 +201,19 @@ fn cells(text: &str, style: Style, breaks: bool) -> Vec<Item> {
         .collect()
 }
 
+/// The cells of `text`, a cluster each, escaped: as a row holds text, so
+/// that each column is a cell of its own.
+pub(crate) fn text_cells(text: &str, style: Style) -> Vec<Cell> {
+    line(&[(style, text.to_string())]).collect()
+}
+
 pub(crate) fn cell(text: &str, style: Style) -> Cell {
     Cell {
         text: text.to_string(),
         width: text.width(),
         style,
         cursor: false,
+        selected: false,
     }
 }
 
@@ -411,7 +423,7 @@ pub fn render(row: &Row, colors: Colors) -> String {
     let mut on = String::new();
     for c in row {
         let mut codes: Vec<String> = colors.sgr(c.style).into_iter().collect();
-        if c.cursor {
+        if c.cursor || c.selected {
             codes.push("7".into());
         }
         let look = if codes.is_empty() {
@@ -524,7 +536,7 @@ pub(crate) fn flow(
 /// `row`, `by` columns in. An empty row stays empty.
 fn indented(mut row: Row, by: usize) -> Row {
     if by > 0 && !row.is_empty() {
-        row.insert(0, cell(&" ".repeat(by), Style::Plain));
+        row.splice(0..0, text_cells(&" ".repeat(by), Style::Plain));
     }
     row
 }
@@ -552,29 +564,181 @@ pub fn table(title: &str, rows: &[(&str, &str)], width: usize) -> Vec<Row> {
     }
     let right = right.min(room).max(wide(title).saturating_sub(left));
     let inner = left + 2 + right;
-    let pad = |n: usize| cell(&" ".repeat(n), Style::Plain);
-    let mut top = vec![cell("╭ ", Style::Border)];
+    let pad = |n: usize| text_cells(&" ".repeat(n), Style::Plain);
+    let mut top = text_cells("╭ ", Style::Border);
     top.extend(line(&[(Style::Bold, title.into())]));
     let rest = (inner + 2).saturating_sub(wide(title) + 2);
-    top.push(cell(&format!(" {}╮", "─".repeat(rest)), Style::Border));
+    top.extend(text_cells(
+        &format!(" {}╮", "─".repeat(rest)),
+        Style::Border,
+    ));
     let mut out = vec![top];
     for (name, what) in rows {
         let (whats, _) = flow(&[(Style::Plain, what.to_string())], right, 0, 0);
         for (k, what) in whats.into_iter().enumerate() {
             let name = if k == 0 { name } else { "" };
             let used: usize = what.iter().map(|c| c.width).sum();
-            let mut row = vec![cell("│ ", Style::Border)];
+            let mut row = text_cells("│ ", Style::Border);
             row.extend(line(&[(Style::Code, name.to_string())]));
-            row.push(pad(left - wide(name) + 2));
+            row.extend(pad(left - wide(name) + 2));
             row.extend(what);
-            row.push(pad(right.saturating_sub(used)));
-            row.push(cell(" │", Style::Border));
+            row.extend(pad(right.saturating_sub(used)));
+            row.extend(text_cells(" │", Style::Border));
             out.push(row);
         }
     }
     let bottom = format!("╰{}╯", "─".repeat(inner + 2));
-    out.push(vec![cell(&bottom, Style::Border)]);
+    out.push(text_cells(&bottom, Style::Border));
     out.into_iter().map(|row| indented(row, margin)).collect()
+}
+
+/// Text in styles, as a cell of a [`Grid`] holds.
+pub type Spans = Vec<(Style, String)>;
+
+/// How a column of a [`Grid`] lines up its cells.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// A table, as Markdown writes one: a header, and rows of as many cells.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Grid {
+    pub header: Vec<Spans>,
+    pub align: Vec<Align>,
+    pub rows: Vec<Vec<Spans>>,
+}
+
+/// The narrowest a column is made to fit the screen, if it is wider.
+const NARROW: usize = 8;
+
+/// The rows of `grid` on a screen `width` wide: in a frame, the header
+/// bold and ruled off, each column as wide as its widest cell, the widest
+/// made narrower to fit, and cells too long broken between words. When
+/// even that does not fit, each row is a list of its cells, by name.
+pub fn grid(grid: &Grid, width: usize) -> Vec<Row> {
+    let wide = |spans: &Spans| line(spans).map(|c| c.width).sum::<usize>();
+    let all = || std::iter::once(&grid.header).chain(&grid.rows);
+    let cols = grid.header.len();
+    let mut widths: Vec<usize> = (0..cols)
+        .map(|k| {
+            all()
+                .filter_map(|row| row.get(k))
+                .map(wide)
+                .max()
+                .unwrap_or(0)
+                .max(1)
+        })
+        .collect();
+    // A margin on each side, a bar before each column and after the
+    // last, and a space on each side of a cell.
+    let room = width.saturating_sub(2 * margin(width) + 1 + 3 * cols);
+    let least: usize = widths.iter().map(|w| *w.min(&NARROW)).sum();
+    if cols == 0 || least > room {
+        return listed(grid, width);
+    }
+    while widths.iter().sum::<usize>() > room {
+        let widest = (0..cols).max_by_key(|&k| widths[k]).unwrap_or(0);
+        widths[widest] -= 1;
+    }
+    let rule = |left: &str, mid: &str, right: &str| {
+        let parts: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
+        text_cells(&format!("{left}{}{right}", parts.join(mid)), Style::Border)
+    };
+    // A row of cells, as many rows as its longest cell takes.
+    let cells = |row: &[Spans], bold: bool| -> Vec<Row> {
+        let flowed: Vec<Vec<Row>> = (0..cols)
+            .map(|k| {
+                let mut spans = row.get(k).cloned().unwrap_or_default();
+                if bold {
+                    for (style, _) in &mut spans {
+                        if *style == Style::Plain {
+                            *style = Style::Bold;
+                        }
+                    }
+                }
+                flow(&spans, widths[k], 0, 0).0
+            })
+            .collect();
+        let tall = flowed.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        let pad = |n: usize| text_cells(&" ".repeat(n), Style::Plain);
+        (0..tall)
+            .map(|r| {
+                let mut out = vec![cell("│", Style::Border)];
+                for (k, rows) in flowed.iter().enumerate() {
+                    let text = rows.get(r).cloned().unwrap_or_default();
+                    let left = widths[k].saturating_sub(text.iter().map(|c| c.width).sum());
+                    let before = match grid.align.get(k).copied().unwrap_or_default() {
+                        Align::Left => 0,
+                        Align::Center => left / 2,
+                        Align::Right => left,
+                    };
+                    out.extend(pad(1 + before));
+                    out.extend(text);
+                    out.extend(pad(left - before + 1));
+                    out.push(cell("│", Style::Border));
+                }
+                out
+            })
+            .collect()
+    };
+    let body: Vec<Vec<Row>> = grid.rows.iter().map(|row| cells(row, false)).collect();
+    // Rows of more than one row each are ruled off from each other.
+    let ruled = body.iter().any(|rows| rows.len() > 1);
+    let mut out = vec![rule("╭", "┬", "╮")];
+    out.extend(cells(&grid.header, true));
+    out.push(rule("├", "┼", "┤"));
+    for (k, rows) in body.into_iter().enumerate() {
+        if ruled && k > 0 {
+            out.push(rule("├", "┼", "┤"));
+        }
+        out.extend(rows);
+    }
+    out.push(rule("╰", "┴", "╯"));
+    out.into_iter()
+        .map(|row| indented(row, margin(width)))
+        .collect()
+}
+
+/// The rows of `grid` with no frame, for a screen too narrow for its
+/// columns: each row a line for each cell, after its column's name, and
+/// an empty row between them. With no rows, the names on a line.
+fn listed(grid: &Grid, width: usize) -> Vec<Row> {
+    let mut out = Vec::new();
+    if grid.rows.is_empty() {
+        let mut line = Line::default();
+        for (k, name) in grid.header.iter().enumerate() {
+            if k > 0 {
+                out.extend(line.push(Style::Bold, " · ", width));
+            }
+            for (_, text) in name {
+                out.extend(line.push(Style::Bold, text, width));
+            }
+        }
+        out.extend(line.end(width));
+        return out;
+    }
+    for (k, row) in grid.rows.iter().enumerate() {
+        if k > 0 {
+            out.push(Row::new());
+        }
+        for (name, spans) in grid.header.iter().zip(row) {
+            let mut line = Line::default();
+            for (_, text) in name {
+                out.extend(line.push(Style::Bold, text, width));
+            }
+            out.extend(line.push(Style::Bold, ": ", width));
+            line.lead();
+            for (style, text) in spans {
+                out.extend(line.push(*style, text, width));
+            }
+            out.extend(line.end(width));
+        }
+    }
+    out
 }
 
 /// How far in what is printed above the box starts.
@@ -699,7 +863,7 @@ impl Line {
 }
 
 /// The margin on a screen `width` wide: none on one too narrow for it.
-fn margin(width: usize) -> usize {
+pub(crate) fn margin(width: usize) -> usize {
     if width < 8 { 0 } else { MARGIN }
 }
 
@@ -1078,6 +1242,91 @@ mod tests {
         assert_eq!(
             printed(&["│     ", "one two three"], 12, Some(0)),
             [" │     one", " two three"]
+        );
+    }
+
+    #[test]
+    fn a_grid_fits_its_columns_to_the_screen() {
+        let text = |t: &str| vec![(Style::Plain, t.to_string())];
+        let g = Grid {
+            header: vec![text("Name"), text("N"), text("What")],
+            align: vec![Align::Left, Align::Right, Align::Center],
+            rows: vec![
+                vec![vec![(Style::Code, "a.rs".into())], text("10"), text("one")],
+                vec![text("b"), text("2"), text("two words here")],
+            ],
+        };
+        // As wide as the widest cells, when there is room.
+        assert_eq!(
+            texts(&grid(&g, 40)),
+            [
+                " ╭──────┬────┬────────────────╮",
+                " │ Name │  N │      What      │",
+                " ├──────┼────┼────────────────┤",
+                " │ a.rs │ 10 │      one       │",
+                " │ b    │  2 │ two words here │",
+                " ╰──────┴────┴────────────────╯",
+            ]
+        );
+        let rows = grid(&g, 40);
+        let style = |row: usize, col: usize| rows[row][col].style;
+        assert_eq!((style(1, 3), style(3, 3)), (Style::Bold, Style::Code));
+        // A cell is a column, so a selection holds the columns dragged over.
+        assert!(grid(&g, 28).iter().flatten().all(|c| c.width == 1));
+        // The widest made narrower, its cells broken, and the rows ruled
+        // off from each other.
+        assert_eq!(
+            texts(&grid(&g, 28)),
+            [
+                " ╭──────┬────┬────────────╮",
+                " │ Name │  N │    What    │",
+                " ├──────┼────┼────────────┤",
+                " │ a.rs │ 10 │    one     │",
+                " ├──────┼────┼────────────┤",
+                " │ b    │  2 │ two words  │",
+                " │      │    │    here    │",
+                " ╰──────┴────┴────────────╯",
+            ]
+        );
+        // With no room for the columns, a row is a list of its cells.
+        assert_eq!(
+            texts(&grid(&g, 20)),
+            [
+                " Name: a.rs",
+                " N: 10",
+                " What: one",
+                "",
+                " Name: b",
+                " N: 2",
+                " What: two words",
+                "       here",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_grid_with_no_rows_shows_its_header_however_narrow() {
+        let text = |t: &str| vec![(Style::Plain, t.to_string())];
+        let g = Grid {
+            header: vec![text("File"), text("Size")],
+            align: vec![Align::Left, Align::Left],
+            rows: vec![],
+        };
+        assert_eq!(texts(&grid(&g, 40))[1], " │ File │ Size │");
+        assert_eq!(texts(&grid(&g, 12)), [" File · Size"]);
+    }
+
+    #[test]
+    fn what_could_take_over_the_terminal_in_a_grid_is_shown_escaped() {
+        let g = Grid {
+            header: vec![vec![(Style::Plain, "\x1b[2Jh".into())]],
+            align: vec![Align::Left],
+            rows: vec![vec![vec![(Style::Plain, "\u{202e}x".into())]]],
+        };
+        let shown = texts(&grid(&g, 30)).join("\n");
+        assert!(
+            shown.contains("\\x1b[2Jh") && shown.contains("\\u{202e}x"),
+            "{shown}"
         );
     }
 

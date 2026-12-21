@@ -628,6 +628,7 @@ dependencies = [
  "toml",
  "tui",
  "types",
+ "unicode-width",
  "versions",
  "vt100",
 ]
