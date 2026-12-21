@@ -20,6 +20,8 @@ pub enum Logged {
     Title(String),
     /// A frame with rows of a name and what it means.
     Table(String, Vec<(String, String)>),
+    /// A table, laid out with the room there is.
+    Grid(draw::Grid),
     /// The line of a fold, by its place in the folds: it ends the line
     /// before it, and the end of a line just after it is its own.
     Fold(usize),
@@ -258,6 +260,10 @@ impl Transcript {
                     let rows: Vec<(&str, &str)> =
                         rows.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
                     out.extend(text(draw::table(title, &rows, width)));
+                }
+                Logged::Grid(grid) => {
+                    out.extend(text(end(&mut line, width)));
+                    out.extend(text(draw::grid(grid, width)));
                 }
                 Logged::Fold(k) => {
                     out.extend(text(end(&mut line, width)));
@@ -553,10 +559,18 @@ mod tests {
                     }
                 }
                 8 => t.drop_line(),
-                _ => match next(4) {
+                _ => match next(5) {
                     0 => t.end(Logged::Table("t".into(), vec![("a".into(), "b".into())])),
                     1 => t.end(Logged::Title("eft".into())),
                     2 => t.rule(Style::Dim),
+                    3 if next(2) == 0 => {
+                        let cell = |t: &str| vec![(Style::Plain, t.to_string())];
+                        t.end(Logged::Grid(draw::Grid {
+                            header: vec![cell("a"), cell("b c")],
+                            align: vec![draw::Align::Left, draw::Align::Right],
+                            rows: vec![vec![cell("one two three four"), cell("x")]],
+                        }))
+                    }
                     _ => t.drop_line(),
                 },
             }

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicI32, AtomicU8, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::Event;
-use crate::draw::{self, Colors, Style, View};
+use crate::draw::{self, Colors, Grid, Style, View};
 use crate::input::{Command, Done, Input};
 use crate::keys::{Decoder, Key, Mouse, MouseDid};
 use crate::transcript::{Fold, Layout, Logged, Transcript};
@@ -238,6 +238,13 @@ impl Tui {
     /// right margin. What follows it goes on the same line.
     pub fn rule(&mut self, style: Style) {
         conversation().rule(style);
+        self.draw();
+    }
+
+    /// Prints `grid`, a table, on lines of its own, as wide as there is
+    /// room for. A line not ended yet ends first.
+    pub fn grid(&mut self, grid: Grid) {
+        conversation().end(Logged::Grid(grid));
         self.draw();
     }
 

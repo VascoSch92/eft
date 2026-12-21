@@ -1938,6 +1938,73 @@ fn the_models_text_is_shown_as_the_markdown_it_is() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn a_table_is_drawn_to_fit_the_screen_and_again_after_a_resize() {
+    let h = home();
+    let text = "Here is what is in it:\n\n| File | Type | Lines |\n|---|---|--:|\n\
+        | `hello.py` | Python script | 10 |\n| `poem.md` | **Markdown** | 246 |\n\nThat is all.";
+    let (port, _, server) = serve(vec![now(reply(text, &[]))]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((30, 80)), false);
+    s.shows("· idle");
+    s.send("What is in it?\r");
+    let shown = s.until("the reply's end", |screen| {
+        rows(screen).iter().any(|r| r == " That is all.")
+    });
+    let at = shown
+        .iter()
+        .position(|r| r == " Here is what is in it:")
+        .unwrap();
+    assert_eq!(
+        shown[at..at + 10],
+        [
+            " Here is what is in it:",
+            "",
+            " ╭──────────┬───────────────┬───────╮",
+            " │ File     │ Type          │ Lines │",
+            " ├──────────┼───────────────┼───────┤",
+            " │ hello.py │ Python script │    10 │",
+            " │ poem.md  │ Markdown      │   246 │",
+            " ╰──────────┴───────────────┴───────╯",
+            "",
+            " That is all.",
+        ],
+        "{shown:?}"
+    );
+    {
+        let s_ = s.screen.0.lock().unwrap();
+        let cell = |row: usize, col| s_.term.screen().cell(row as u16, col).unwrap().clone();
+        // The header is bold, and code is code.
+        assert!(cell(at + 3, 3).bold() && !cell(at + 5, 3).bold());
+        assert_eq!(cell(at + 5, 3).fgcolor(), vt100::Color::Rgb(86, 182, 194));
+    }
+
+    // Too narrow for its columns, each row is a list of its cells.
+    s.resize(30, 30);
+    let shown = s.until("the table as lists", |screen| {
+        rows(screen).iter().any(|r| r == " Lines: 246")
+    });
+    let at = shown.iter().position(|r| r == " File: hello.py").unwrap();
+    assert_eq!(
+        shown[at..at + 7],
+        [
+            " File: hello.py",
+            " Type: Python script",
+            " Lines: 10",
+            "",
+            " File: poem.md",
+            " Type: Markdown",
+            " Lines: 246",
+        ],
+        "{shown:?}"
+    );
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn a_streamed_reply_runs_its_calls_and_says_how_much_the_model_thought() {
     let h = home();
     fs::write(h.work.join("a.txt"), "hi\n").unwrap();
