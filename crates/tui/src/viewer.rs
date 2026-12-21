@@ -1,6 +1,7 @@
-//! The full-screen viewer: folds, each a line that opens on the rows under
-//! it, in a list that scrolls. What it holds is fixed when it opens. It is
-//! drawn with ratatui; the keys and the mouse come from our own decoder.
+//! The full-screen viewer: what was printed above the box, as it was, but
+//! with folds in it, each a line that opens on the rows under it, in a
+//! list that scrolls. What it holds is fixed when it opens. It is drawn
+//! with ratatui; the keys and the mouse come from our own decoder.
 //! Nothing here touches the terminal: [`crate::Tui::view`] does.
 
 use ratatui::Frame;
@@ -19,6 +20,25 @@ pub struct Fold {
     pub rows: Vec<(String, String)>,
 }
 
+/// What was printed above the box, a piece each, as the viewer draws it
+/// again at its own width.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Logged {
+    /// Text with no newline.
+    Text(Style, String),
+    /// The end of a line.
+    End,
+    /// What the line holds so far is its start: see [`draw::Line::lead`].
+    Lead,
+    /// A line in the title's colours.
+    Title(String),
+    /// A frame with rows of a name and what it means.
+    Table(String, Vec<(String, String)>),
+    /// The line of a fold, by its place in the folds: it ends the line
+    /// before it, and the end of a line just after it is its own.
+    Fold(usize),
+}
+
 /// What the viewer does after a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Then {
@@ -27,7 +47,7 @@ pub enum Then {
 }
 
 /// The line under the list: what the keys do.
-pub const KEYS: &str = " ↑↓ choose · enter or click opens · wheel scrolls · esc closes";
+pub const KEYS: &str = " ↑↓ tool calls · enter or click opens · wheel scrolls · esc closes";
 
 /// How many rows the wheel scrolls.
 const WHEEL: usize = 3;
@@ -37,6 +57,7 @@ const INDENT: usize = 4;
 
 pub struct Viewer {
     title: String,
+    log: Vec<Logged>,
     folds: Vec<Fold>,
     open: Vec<bool>,
     /// The fold the keys act on.
@@ -49,25 +70,27 @@ pub struct Viewer {
     follow: bool,
 }
 
-/// A row of the list: the fold it is of, whether it is the fold's line,
-/// and what it shows.
+/// A row of the list: the fold it is of if any, whether it is the fold's
+/// line, and what it shows.
 struct Row {
-    fold: usize,
+    fold: Option<usize>,
     head: bool,
     spans: Vec<(Style, String)>,
 }
 
 impl Viewer {
-    /// The viewer, with every fold closed and the last one chosen.
-    pub fn new(title: &str, folds: Vec<Fold>) -> Viewer {
+    /// The viewer on `log`, at its end, with every fold closed and the
+    /// last one chosen. A fold that `log` has no line for is not shown.
+    pub fn new(title: &str, log: Vec<Logged>, folds: Vec<Fold>) -> Viewer {
         Viewer {
             title: title.to_string(),
+            log,
             open: vec![false; folds.len()],
             chosen: folds.len().saturating_sub(1),
             folds,
-            top: 0,
+            top: usize::MAX,
             size: (80, 20),
-            follow: true,
+            follow: false,
         }
     }
 
@@ -123,10 +146,11 @@ impl Viewer {
         let inner = block.inner(list);
         self.size = (usize::from(inner.width), usize::from(inner.height));
         let rows = self.rows(self.size.0);
+        // At first, the end: the last of the conversation.
+        self.top = self.top.min(rows.len().saturating_sub(self.size.1));
         if std::mem::take(&mut self.follow) {
             self.show_chosen(&rows);
         }
-        self.top = self.top.min(rows.len().saturating_sub(self.size.1));
         let chosen = look(colors, Style::Plain).add_modifier(Modifier::REVERSED);
         let lines: Vec<Text> = rows
             .iter()
@@ -138,7 +162,7 @@ impl Viewer {
                     .iter()
                     .map(|(style, text)| Span::styled(text.clone(), look(colors, *style)));
                 let line = Text::from(spans.collect::<Vec<_>>());
-                if row.head && row.fold == self.chosen {
+                if row.head && row.fold == Some(self.chosen) {
                     line.style(chosen)
                 } else {
                     line
@@ -169,7 +193,7 @@ impl Viewer {
     fn scroll(&mut self, by: isize) {
         let rows = self.rows(self.size.0).len();
         let most = rows.saturating_sub(self.size.1);
-        self.top = self.top.saturating_add_signed(by).min(most);
+        self.top = self.top.min(most).saturating_add_signed(by).min(most);
     }
 
     /// A click on the screen's `row` and `col`: the frame takes the first
@@ -181,10 +205,16 @@ impl Viewer {
             return;
         }
         let rows = self.rows(width);
-        if let Some(r) = rows.get(self.top + row - 1) {
-            self.chosen = r.fold;
-            if r.head {
-                self.toggle(r.fold);
+        let top = self.top.min(rows.len().saturating_sub(height));
+        if let Some(Row {
+            fold: Some(k),
+            head,
+            ..
+        }) = rows.get(top + row - 1)
+        {
+            self.chosen = *k;
+            if *head {
+                self.toggle(*k);
             }
         }
     }
@@ -193,13 +223,11 @@ impl Viewer {
     /// rows as fit.
     fn show_chosen(&mut self, rows: &[Row]) {
         let height = self.size.1.max(1);
-        let Some(head) = rows.iter().position(|r| r.head && r.fold == self.chosen) else {
+        let chosen = Some(self.chosen);
+        let Some(head) = rows.iter().position(|r| r.head && r.fold == chosen) else {
             return;
         };
-        let end = rows
-            .iter()
-            .rposition(|r| r.fold == self.chosen)
-            .unwrap_or(head);
+        let end = rows.iter().rposition(|r| r.fold == chosen).unwrap_or(head);
         if end >= self.top + height {
             self.top = end + 1 - height;
         }
@@ -208,63 +236,117 @@ impl Viewer {
         }
     }
 
-    /// Every row of the list on `width` columns.
+    /// Every row of the list on `width` columns: the log, drawn again.
     fn rows(&self, width: usize) -> Vec<Row> {
         let width = width.max(1);
+        let text = |rows: Vec<draw::Row>| rows.into_iter().map(|row| Row::text(&row));
         let mut out = Vec::new();
-        for (k, fold) in self.folds.iter().enumerate() {
-            let open = self.is_open(k);
-            let mark = if open { "▾ " } else { "▸ " };
-            let head = one_row(&fold.head, width.saturating_sub(2));
-            let spans = vec![(Style::Dim, mark.to_string()), (Style::Bold, head)];
-            out.push(Row {
-                fold: k,
-                head: true,
-                spans,
-            });
-            if !open {
-                continue;
-            }
-            let wide = |t: &str| draw::shown(t).chars().count();
-            let names = fold.rows.iter().map(|(name, _)| wide(name)).max();
-            let names = names.unwrap_or(0).min(width / 3);
-            let room = width.saturating_sub(INDENT + names + 2).max(10);
-            for (name, what) in &fold.rows {
-                if name.is_empty() && what.is_empty() {
-                    out.push(Row {
-                        fold: k,
-                        head: false,
-                        spans: Vec::new(),
-                    });
-                    continue;
+        let mut line = draw::Line::default();
+        // The line just before is a fold's: the end of a line is its own.
+        let mut folded = false;
+        for logged in &self.log {
+            match logged {
+                Logged::Text(style, t) => {
+                    folded = false;
+                    out.extend(text(line.push(*style, t, width)));
                 }
-                for (n, text) in wrapped(what, room).into_iter().enumerate() {
-                    let name = if n == 0 {
-                        one_row(name, names)
-                    } else {
-                        String::new()
-                    };
-                    let pad = names.saturating_sub(wide(&name)) + 2;
-                    let spans = vec![
-                        (Style::Plain, " ".repeat(INDENT)),
-                        (Style::Code, name),
-                        (Style::Plain, " ".repeat(pad)),
-                        (Style::Plain, text),
-                    ];
-                    out.push(Row {
-                        fold: k,
-                        head: false,
-                        spans,
-                    });
+                Logged::End if std::mem::take(&mut folded) && line.is_empty() => {}
+                Logged::End => out.extend(text(line.end(width))),
+                Logged::Lead => line.lead(),
+                Logged::Title(t) => {
+                    for (style, c) in draw::gradient(t) {
+                        out.extend(text(line.push(style, &c, width)));
+                    }
+                    out.extend(text(line.end(width)));
+                }
+                Logged::Table(title, rows) => {
+                    if !line.is_empty() {
+                        out.extend(text(line.end(width)));
+                    }
+                    let rows: Vec<(&str, &str)> =
+                        rows.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+                    out.extend(text(draw::table(title, &rows, width)));
+                }
+                Logged::Fold(k) => {
+                    if !line.is_empty() {
+                        out.extend(text(line.end(width)));
+                    }
+                    self.fold_rows(*k, width, &mut out);
+                    folded = true;
                 }
             }
-            out.push(Row {
-                fold: k,
-                head: false,
-                spans: Vec::new(),
-            });
+        }
+        if !line.is_empty() {
+            out.extend(text(line.rows(width)));
         }
         out
+    }
+
+    /// The rows of fold `k`: its line, and if it is open, its rows.
+    fn fold_rows(&self, k: usize, width: usize, out: &mut Vec<Row>) {
+        let Some(fold) = self.folds.get(k) else {
+            return;
+        };
+        let open = self.is_open(k);
+        let mark = if open { " ▾ " } else { " ▸ " };
+        let head = one_row(&fold.head, width.saturating_sub(3));
+        let spans = vec![(Style::Dim, mark.to_string()), (Style::Bold, head)];
+        out.push(Row::of(k, true, spans));
+        if !open {
+            return;
+        }
+        let wide = |t: &str| draw::shown(t).chars().count();
+        let names = fold.rows.iter().map(|(name, _)| wide(name)).max();
+        let names = names.unwrap_or(0).min(width / 3);
+        let room = width.saturating_sub(INDENT + names + 2).max(10);
+        for (name, what) in &fold.rows {
+            if name.is_empty() && what.is_empty() {
+                out.push(Row::of(k, false, Vec::new()));
+                continue;
+            }
+            for (n, text) in wrapped(what, room).into_iter().enumerate() {
+                let name = if n == 0 {
+                    one_row(name, names)
+                } else {
+                    String::new()
+                };
+                let pad = names.saturating_sub(wide(&name)) + 2;
+                let spans = vec![
+                    (Style::Plain, " ".repeat(INDENT)),
+                    (Style::Code, name),
+                    (Style::Plain, " ".repeat(pad)),
+                    (Style::Plain, text),
+                ];
+                out.push(Row::of(k, false, spans));
+            }
+        }
+        out.push(Row::of(k, false, Vec::new()));
+    }
+}
+
+impl Row {
+    fn of(fold: usize, head: bool, spans: Vec<(Style, String)>) -> Row {
+        Row {
+            fold: Some(fold),
+            head,
+            spans,
+        }
+    }
+
+    /// A row of text, of no fold.
+    fn text(row: &draw::Row) -> Row {
+        let mut spans: Vec<(Style, String)> = Vec::new();
+        for cell in row {
+            match spans.last_mut() {
+                Some((style, text)) if *style == cell.style => text.push_str(&cell.text),
+                _ => spans.push((cell.style, cell.text.clone())),
+            }
+        }
+        Row {
+            fold: None,
+            head: false,
+            spans,
+        }
     }
 }
 
@@ -347,6 +429,12 @@ mod tests {
         ]
     }
 
+    /// The viewer on `folds` alone, a line each.
+    fn only(folds: Vec<Fold>) -> Viewer {
+        let log = (0..folds.len()).map(Logged::Fold).collect();
+        Viewer::new("tool calls", log, folds)
+    }
+
     /// The screen, a row each, as `viewer` draws it on `width` by `height`.
     fn screen(viewer: &mut Viewer, width: u16, height: u16) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -371,17 +459,75 @@ mod tests {
     }
 
     #[test]
+    fn the_log_is_drawn_again_with_its_folds_in_it() {
+        use Logged::*;
+        let text = |style, t: &str| Text(style, t.to_string());
+        let log = vec![
+            Title("eft".into()),
+            text(Style::Dim, "model: x"),
+            End,
+            End,
+            text(Style::You, "❯ "),
+            Lead,
+            text(Style::You, "Read a.txt and then tell me what it says."),
+            End,
+            End,
+            Fold(0),
+            // The end of the fold's line, then an empty line.
+            End,
+            End,
+            text(Style::Plain, "It says hello."),
+            End,
+            Table("help".into(), vec![("Esc".into(), "Close".into())]),
+            text(Style::Plain, "not ended"),
+        ];
+        let folds = vec![super::Fold {
+            head: "1 tool call · fs read a.txt".into(),
+            rows: vec![("fs read".into(), "a.txt".into())],
+        }];
+        let mut v = Viewer::new("conversation", log, folds);
+        let texts = v.texts(30);
+        assert_eq!(
+            texts,
+            [
+                " eft",
+                " model: x",
+                "",
+                " ❯ Read a.txt and then tell me",
+                "   what it says.",
+                "",
+                " ▸ 1 tool call · fs read a.txt",
+                "",
+                " It says hello.",
+                " ╭ help ──────╮",
+                " │ Esc  Close │",
+                " ╰────────────╯",
+                " not ended",
+            ],
+            "{texts:#?}"
+        );
+        // A click on the fold's line opens it, under the frame's first row.
+        screen(&mut v, 32, 20);
+        v.key(&click(7, 4));
+        assert!(v.is_open(0));
+        assert_eq!(v.texts(30)[7], "    fs read  a.txt");
+        // A click on text does nothing.
+        v.key(&click(1, 4));
+        assert!(v.is_open(0));
+    }
+
+    #[test]
     fn it_opens_with_every_fold_closed_and_the_last_chosen() {
-        let mut v = Viewer::new("tool calls", folds());
+        let mut v = only(folds());
         assert_eq!(
             screen(&mut v, 50, 6),
             [
                 "┌ tool calls ────────────────────────────────────┐",
-                "│▸ 2 tool calls · fs read a.txt, shell ls        │",
-                "│▸ 1 tool call · fs list .                       │",
+                "│ ▸ 2 tool calls · fs read a.txt, shell ls       │",
+                "│ ▸ 1 tool call · fs list .                      │",
                 "│                                                │",
                 "└────────────────────────────────────────────────┘",
-                " ↑↓ choose · enter or click opens · wheel scrolls",
+                " ↑↓ tool calls · enter or click opens · wheel scro",
             ]
         );
         assert_eq!(v.chosen(), 1);
@@ -389,14 +535,14 @@ mod tests {
 
     #[test]
     fn enter_opens_the_chosen_fold_on_its_rows() {
-        let mut v = Viewer::new("tool calls", folds());
+        let mut v = only(folds());
         v.key(&Key::Up);
         v.key(&Key::Enter);
         assert!(v.is_open(0) && !v.is_open(1));
         assert_eq!(
             v.texts(40),
             [
-                "▾ 2 tool calls · fs read a.txt, shell ls",
+                " ▾ 2 tool calls · fs read a.txt, shell…",
                 "    fs read  a.txt",
                 "             done",
                 "             hello",
@@ -404,7 +550,7 @@ mod tests {
                 "    shell    ls",
                 "             done · exit code 0",
                 "",
-                "▸ 1 tool call · fs list .",
+                " ▸ 1 tool call · fs list .",
             ]
         );
         v.key(&Key::Left);
@@ -415,21 +561,21 @@ mod tests {
 
     #[test]
     fn a_click_on_a_fold_line_opens_it_and_another_closes_it() {
-        let mut v = Viewer::new("tool calls", folds());
+        let mut v = only(folds());
         screen(&mut v, 50, 20);
         // The frame takes row 0: the first fold's line is row 1.
         v.key(&click(1, 3));
         assert!(v.is_open(0));
         assert_eq!(v.chosen(), 0);
         let shown = screen(&mut v, 50, 20);
-        assert!(shown[1].starts_with("│▾ 2 tool calls"), "{shown:?}");
+        assert!(shown[1].starts_with("│ ▾ 2 tool calls"), "{shown:?}");
         // A click on one of its rows chooses it and changes nothing else.
         v.key(&click(3, 10));
         assert!(v.is_open(0));
         // The second fold's line is under the first's rows.
         let second = shown
             .iter()
-            .position(|r| r.starts_with("│▸ 1 tool call"))
+            .position(|r| r.starts_with("│ ▸ 1 tool call"))
             .unwrap();
         v.key(&click(second as u16, 5));
         assert!(v.is_open(1) && v.chosen() == 1);
@@ -450,20 +596,20 @@ mod tests {
                 rows: vec![("x".into(), "y".into())],
             })
             .collect();
-        let mut v = Viewer::new("tool calls", many);
+        let mut v = only(many);
         // The last is chosen, so the list starts at its end.
         let shown = screen(&mut v, 30, 8);
-        assert_eq!(shown[5], "│▸ call 29                   │");
+        assert_eq!(shown[5], "│ ▸ call 29                  │");
         v.key(&Key::Mouse(Mouse {
             what: MouseDid::WheelUp,
             col: 3,
             row: 3,
         }));
-        assert_eq!(screen(&mut v, 30, 8)[5], "│▸ call 26                   │");
+        assert_eq!(screen(&mut v, 30, 8)[5], "│ ▸ call 26                  │");
         v.key(&Key::Home);
-        assert_eq!(screen(&mut v, 30, 8)[1], "│▸ call 0                    │");
+        assert_eq!(screen(&mut v, 30, 8)[1], "│ ▸ call 0                   │");
         v.key(&Key::PageDown);
-        assert_eq!(screen(&mut v, 30, 8)[1], "│▸ call 5                    │");
+        assert_eq!(screen(&mut v, 30, 8)[1], "│ ▸ call 5                   │");
         // Opening the chosen one shows its rows too.
         v.key(&Key::End);
         v.key(&Key::Enter);
@@ -471,7 +617,7 @@ mod tests {
         assert_eq!(
             shown[3..6],
             [
-                "│▾ call 29                   │",
+                "│ ▾ call 29                  │",
                 "│    x  y                    │",
                 "│                            │",
             ]
@@ -484,10 +630,10 @@ mod tests {
             head: "\x1b[2J head".into(),
             rows: vec![("shell".into(), format!("\x07{}", "word ".repeat(12)))],
         };
-        let mut v = Viewer::new("t\x1b]0;x", vec![fold]);
+        let mut v = Viewer::new("t\x1b]0;x", vec![Logged::Fold(0)], vec![fold]);
         v.key(&Key::Enter);
         let texts = v.texts(40);
-        assert_eq!(texts[0], "▸ \\x1b[2J head".replace('▸', "▾"));
+        assert_eq!(texts[0], " ▾ \\x1b[2J head");
         assert!(
             texts[1].starts_with("    shell  \\x07word word"),
             "{texts:?}"

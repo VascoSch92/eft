@@ -2236,7 +2236,32 @@ fn inside(cols: usize, text: &str) -> String {
 
 /// Whether the viewer is shown: on the whole screen, in its frame.
 fn viewing(screen: &vt100::Screen) -> bool {
-    screen.alternate_screen() && rows(screen).iter().any(|r| r.starts_with("┌ tool calls "))
+    screen.alternate_screen()
+        && rows(screen)
+            .iter()
+            .any(|r| r.starts_with("┌ conversation "))
+}
+
+/// What is in the viewer's frame, a row each, without its sides.
+fn framed(shown: &[String]) -> Vec<String> {
+    let inside = shown.iter().skip(1).take_while(|r| r.starts_with('│'));
+    let side = |r: &String| {
+        r.trim_start_matches('│')
+            .trim_end_matches('│')
+            .trim_end()
+            .to_string()
+    };
+    inside.map(side).collect()
+}
+
+/// `rows`, with the line that ends a turn the same each time: its time
+/// changes.
+fn worked(rows: &[String]) -> Vec<String> {
+    let same = |r: &String| match r.starts_with(" Worked for ") {
+        true => " Worked for …".to_string(),
+        false => r.clone(),
+    };
+    rows.iter().map(same).collect()
 }
 
 /// What the terminal reports of the mouse to the program.
@@ -2435,13 +2460,26 @@ fn tool_calls_are_counted_on_one_line_and_ctrl_o_opens_them() {
         ["", " - 3 tool calls", "", " Read them."]
     );
 
-    // Ctrl-O opens the viewer on the whole screen, and takes the mouse.
+    // Ctrl-O opens the conversation on the whole screen, and takes the
+    // mouse. The line that counts the calls is a line that opens on them.
     s.send("\x0f");
     let shown = s.until("the viewer", viewing);
     println!("{}", shown.join("\n"));
     assert_eq!(mouse(&s), vt100::MouseProtocolMode::PressRelease);
-    let head = format!("│▸ 3 tool calls · fs read {}", a.display());
-    assert!(shown[1].starts_with(&head), "{shown:?}");
+    let inner = worked(&framed(&shown));
+    let head = format!(" ▸ 3 tool calls · fs read {}", a.display());
+    assert_eq!(
+        inner[..5],
+        [
+            " eft",
+            " model: scripted · /help for help",
+            "",
+            " ❯ Read a.txt.",
+            ""
+        ]
+    );
+    assert!(inner[5].starts_with(&head), "{inner:?}");
+    assert_eq!(inner[6..10], ["", " Read them.", "", " Worked for …"]);
 
     // Enter opens the chosen group: the last, here the only one.
     s.send("\r");
@@ -2485,13 +2523,19 @@ fn tool_calls_are_counted_on_one_line_and_ctrl_o_opens_them() {
     s.shows("· idle");
     s.send("\x0f");
     let shown = s.until("the viewer", viewing);
-    assert!(shown[1].starts_with("│▸ 3 tool calls · "), "{shown:?}");
-    let head = format!("│▸ 1 tool call · fs list {work}");
-    assert!(shown[2].starts_with(&head), "{shown:?}");
-    // Column 4 and row 2, from 1: the first group's line.
-    s.send("\x1b[<0;4;2M\x1b[<0;4;2m");
+    let first = shown
+        .iter()
+        .position(|r| r.starts_with("│ ▸ 3 tool calls · "));
+    let first = first.expect("the first group");
+    let head = format!("│ ▸ 1 tool call · fs list {work}");
+    let second = shown.iter().position(|r| r.starts_with(&head));
+    assert!(second.is_some_and(|k| k > first), "{shown:?}");
+    // A click on the first group's line, at column 4: from 1, as the
+    // terminal says it.
+    let y = first + 1;
+    s.send(&format!("\x1b[<0;4;{y}M\x1b[<0;4;{y}m"));
     let shown = s.shows("▾ 3 tool calls");
-    assert!(shown[1].starts_with("│▾ 3 tool calls · "), "{shown:?}");
+    assert!(shown[first].starts_with("│ ▾ 3 tool calls · "), "{shown:?}");
     s.send("q");
     s.until("the box again", |screen| !screen.alternate_screen());
     s.send("\x04");
@@ -3132,9 +3176,35 @@ fn a_message_typed_during_a_turn_is_sent_after_it() {
     assert_eq!(s.end().0, 0);
     let history = s.history();
     let k = history.iter().position(|r| r == " ❯ one").unwrap();
-    assert_eq!(
-        history[k..k + 7],
-        [" ❯ one", "", " First.", "", " ❯ two", "", " Second."]
+    // Each turn ends with how long it took, and when.
+    let shown = [
+        " ❯ one",
+        "",
+        " First.",
+        "",
+        " Worked for …",
+        "",
+        " ❯ two",
+        "",
+        " Second.",
+        "",
+        " Worked for …",
+    ];
+    assert_eq!(worked(&history[k..k + 11]), shown);
+    // How long in seconds, then the time of day: ` Worked for 0s · done 9:09 AM`.
+    let line = &history[k + 4];
+    let rest = line.strip_prefix(" Worked for ").unwrap();
+    let (took, when) = rest.split_once(" · done ").unwrap();
+    assert!(
+        took.ends_with('s') && took[..took.len() - 1].parse::<u32>().is_ok(),
+        "{line}"
+    );
+    let (time, half) = when.split_once(' ').unwrap();
+    assert!(["AM", "PM"].contains(&half), "{line}");
+    let (hour, min) = time.split_once(':').unwrap();
+    assert!(
+        (1..=12).contains(&hour.parse::<u32>().unwrap()) && min.len() == 2,
+        "{line}"
     );
     let bodies = server.join().unwrap();
     assert!(bodies[1].contains("\"two\""), "{}", bodies[1]);
@@ -3205,8 +3275,11 @@ fn help_shows_the_keys_in_a_frame_and_other_commands_are_not_sent() {
     s.send("/help\r");
     let shown = s.shows("Is one message, and never answers an ask");
     println!("{}", shown.join("\n"));
-    let at = shown.iter().position(|r| r == " Hello.").unwrap();
-    // Set apart from the reply and the box, its columns lined up.
+    let at = shown
+        .iter()
+        .position(|r| r.starts_with(" Worked for "))
+        .unwrap();
+    // Set apart from what is above and the box, its columns lined up.
     let help = [
         "",
         " ╭ help ──────────────────────────────────────────────────────────────────╮",
@@ -3416,7 +3489,7 @@ echo "eft ended: $?""#;
     s.send("\r");
     let shown = s.until("the viewer again", viewing);
     assert!(
-        shown.iter().any(|r| r.starts_with("│▾ 1 tool call")),
+        shown.iter().any(|r| r.starts_with("│ ▾ 1 tool call")),
         "{shown:?}"
     );
     assert_eq!(mouse(&s), vt100::MouseProtocolMode::PressRelease);
@@ -3429,7 +3502,7 @@ echo "eft ended: $?""#;
         viewing(screen)
             && shown[0].chars().count() == 50
             && shown[14].starts_with('└')
-            && shown[15].starts_with(" ↑↓ choose")
+            && shown[15].starts_with(" ↑↓ tool calls")
     });
 
     // Ctrl-C twice leaves at once, from the viewer too, and gives all back.

@@ -39,7 +39,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::Args;
 use eft::{Chunk, Conversation, ConversationSpec, FileSecrets, Harness, UserAnswer};
@@ -112,7 +112,10 @@ const HELP: [(&str, &str); 16] = [
     ("/help", "Show this"),
     ("/quit, Ctrl-D", "Leave (Ctrl-D only when the box is empty)"),
     ("Ctrl-C", "Stop a turn; a second one leaves at once"),
-    ("Ctrl-O", "Open the tool calls: Enter or a click opens one"),
+    (
+        "Ctrl-O",
+        "The conversation in full: a click opens tool calls",
+    ),
     (
         "During a turn",
         "What you send waits, and is sent when the turn ends",
@@ -405,19 +408,22 @@ impl Screen {
         }
     }
 
-    /// Shows how many tool calls ran since anything else was shown, on a
-    /// line that changes with each one. It ends when anything else comes.
-    fn count_calls(&mut self, n: usize) {
+    /// Shows how many tool calls of `group` ran since anything else was
+    /// shown, on a line that changes with each one. It ends when anything
+    /// else comes. Ctrl-O shows the group in its place.
+    fn count_calls(&mut self, group: usize, n: usize) {
         let text = format!("- {n} tool call{}", if n == 1 { "" } else { "s" });
         if let Screen::Boxed(tui, _, true) = self {
-            return tui.replace_line(Style::Dim, &text);
+            tui.replace_line(Style::Dim, &text);
+            return tui.fold_line(group);
         }
         if !self.fresh() {
             self.say(Kind::Doing, "\n");
         }
         self.say(Kind::Doing, &text);
-        if let Screen::Boxed(_, _, counting) = self {
+        if let Screen::Boxed(tui, _, counting) = self {
             *counting = true;
+            tui.fold_line(group);
         }
     }
 
@@ -640,6 +646,15 @@ impl Chat {
                     self.streams.clear();
                     self.end_ask();
                     self.state = "idle".into();
+                    if let Screen::Boxed(..) = self.screen {
+                        let word = match reason {
+                            EndReason::Completed => "done",
+                            _ => "ended",
+                        };
+                        let took = took(self.since.elapsed());
+                        let text = format!("Worked for {took} · {word} {}", clock());
+                        self.screen.say_line(Kind::Doing, &text);
+                    }
                     self.status();
                     return Ok(reason);
                 }
@@ -794,14 +809,10 @@ impl Chat {
         Ok(())
     }
 
-    /// Opens the viewer on the tool calls since eft run started: a line
-    /// for each group of them, as the lines that count them, that opens on
-    /// the calls in full.
+    /// Opens the viewer on the conversation since eft run started, as it
+    /// was shown, where each line that counts tool calls opens on them in
+    /// full.
     fn details(&mut self) {
-        if self.groups.is_empty() {
-            self.screen.say_line(Kind::Doing, "no tool calls yet");
-            return;
-        }
         let folds = self
             .groups
             .iter()
@@ -825,7 +836,7 @@ impl Chat {
             })
             .collect();
         if let Screen::Boxed(tui, ..) = &mut self.screen
-            && let Err(e) = tui.view("tool calls", folds)
+            && let Err(e) = tui.view("conversation", folds)
         {
             self.screen
                 .say_line(Kind::Error, &format!("the viewer: {e}"));
@@ -1004,10 +1015,11 @@ impl Chat {
                         if !self.screen.counting() {
                             self.groups.push(Vec::new());
                         }
-                        let group = self.groups.last_mut().expect("pushed");
+                        let k = self.groups.len() - 1;
+                        let group = &mut self.groups[k];
                         group.push(id.clone());
                         let n = group.len();
-                        self.screen.count_calls(n);
+                        self.screen.count_calls(k, n);
                     } else {
                         let text = summary(&p.tool, &args);
                         self.screen.item(Kind::Doing, "- ", &text);
@@ -1616,6 +1628,35 @@ fn uncommitted(source: &Path) -> bool {
     out.is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
 }
 
+/// How long `d` is, as `25s`, `1m 5s` or `1h 2m`.
+fn took(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, s / 60 % 60),
+    }
+}
+
+/// The time of day here, as `9:00 AM`.
+fn clock() -> String {
+    // SAFETY: time takes a null pointer; localtime_r writes into a tm.
+    let (hour, min) = unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return String::new();
+        }
+        (tm.tm_hour, tm.tm_min)
+    };
+    let half = if hour < 12 { "AM" } else { "PM" };
+    let hour = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{hour}:{min:02} {half}")
+}
+
 fn now_ms() -> u64 {
     let since = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1808,6 +1849,26 @@ fn pipe() -> io::Result<(RawFd, RawFd)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn took_says_how_long_in_the_largest_units() {
+        let at = |s| took(Duration::from_secs(s));
+        assert_eq!(at(0), "0s");
+        assert_eq!(at(25), "25s");
+        assert_eq!(at(65), "1m 5s");
+        assert_eq!(at(3599), "59m 59s");
+        assert_eq!(at(3720), "1h 2m");
+    }
+
+    #[test]
+    fn the_clock_is_hours_and_minutes_with_am_or_pm() {
+        let c = clock();
+        let (time, half) = c.split_once(' ').unwrap();
+        assert!(half == "AM" || half == "PM", "{c}");
+        let (h, m) = time.split_once(':').unwrap();
+        assert!((1..=12).contains(&h.parse::<u32>().unwrap()), "{c}");
+        assert!(m.len() == 2 && m.parse::<u32>().unwrap() < 60, "{c}");
+    }
 
     #[test]
     fn clean_escapes_what_could_take_over_the_terminal() {

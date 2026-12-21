@@ -11,7 +11,7 @@ use crate::Event;
 use crate::draw::{self, Colors, Line, Row, Style, View};
 use crate::input::{Command, Done, Input};
 use crate::keys::Decoder;
-use crate::viewer::{Fold, Then, Viewer};
+use crate::viewer::{Fold, Logged, Then, Viewer};
 
 const IN: RawFd = libc::STDIN_FILENO;
 const OUT: RawFd = libc::STDOUT_FILENO;
@@ -97,6 +97,10 @@ pub struct Tui {
     status: String,
     /// What was printed after the last newline.
     tail: Line,
+    /// What was printed above the box, for the viewer, and where in it
+    /// the line not ended yet starts.
+    log: Vec<Logged>,
+    log_line: usize,
     width: usize,
     height: usize,
     /// Readable when a signal came: a resize, or a return from Ctrl-Z.
@@ -149,6 +153,8 @@ impl Tui {
             prompt_style: Style::Plain,
             status: String::new(),
             tail: Line::default(),
+            log: Vec::new(),
+            log_line: 0,
             width,
             height,
             signals,
@@ -166,11 +172,38 @@ impl Tui {
         let mut parts = text.split('\n').peekable();
         while let Some(part) = parts.next() {
             done.extend(self.tail.push(style, part, self.width));
+            self.log_text(style, part);
             if parts.peek().is_some() {
                 done.extend(self.tail.end(self.width));
+                self.log_end(Logged::End);
             }
         }
         self.draw(&self.rendered(&done));
+    }
+
+    /// Logs `text`, with what came just before if it looks the same.
+    fn log_text(&mut self, style: Style, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let in_line = self.log.len() > self.log_line;
+        match self.log.last_mut() {
+            Some(Logged::Text(last, t)) if *last == style && in_line => t.push_str(text),
+            _ => self.log.push(Logged::Text(style, text.to_string())),
+        }
+    }
+
+    /// Logs what ends a line.
+    fn log_end(&mut self, logged: Logged) {
+        self.log.push(logged);
+        self.log_line = self.log.len();
+    }
+
+    /// Says that the line not ended yet is fold `k`'s: the viewer shows
+    /// the fold in its place.
+    pub fn fold_line(&mut self, k: usize) {
+        self.log.truncate(self.log_line);
+        self.log.push(Logged::Fold(k));
     }
 
     /// Puts `text`, which has no newline, in place of the line not ended
@@ -178,6 +211,7 @@ impl Tui {
     /// already stays.
     pub fn replace_line(&mut self, style: Style, text: &str) {
         self.tail = Line::default();
+        self.log.truncate(self.log_line);
         self.print(style, text);
     }
 
@@ -186,6 +220,7 @@ impl Tui {
     pub fn lead(&mut self, style: Style, text: &str) {
         self.print(style, text);
         self.tail.lead();
+        self.log.push(Logged::Lead);
     }
 
     /// Prints `text` on a line of its own, in the title's colours.
@@ -195,6 +230,7 @@ impl Tui {
             done.extend(self.tail.push(style, &c, self.width));
         }
         done.extend(self.tail.end(self.width));
+        self.log_end(Logged::Title(text.to_string()));
         self.draw(&self.rendered(&done));
     }
 
@@ -206,6 +242,8 @@ impl Tui {
             done.extend(self.tail.end(self.width));
         }
         done.extend(draw::table(title, rows, self.width));
+        let owned = rows.iter().map(|(a, b)| (a.to_string(), b.to_string()));
+        self.log_end(Logged::Table(title.to_string(), owned.collect()));
         self.draw(&self.rendered(&done));
     }
 
@@ -382,10 +420,11 @@ impl Tui {
         guarded(out.as_bytes());
     }
 
-    /// Shows `folds` in the full-screen viewer, until you close it, then
+    /// Shows what was printed above the box in the full-screen viewer,
+    /// with `folds` where [`Tui::fold_line`] said, until you close it, then
     /// draws the box again as it was. The mouse is ours only meanwhile.
     pub fn view(&mut self, title: &str, folds: Vec<Fold>) -> io::Result<()> {
-        let mut viewer = Viewer::new(title, folds);
+        let mut viewer = Viewer::new(title, self.log.clone(), folds);
         VIEWING.store(true, SeqCst);
         guarded(ENTER_VIEW);
         let result = self.run_viewer(&mut viewer);
