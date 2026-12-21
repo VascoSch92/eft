@@ -11,7 +11,7 @@ use event_log::{EventDraft, JsonlStore, LocalBlobStore, Log, LogStore};
 use gateway::{ModelKey, SandboxBackend, Secrets, UnconfinedBackend};
 use host::Host;
 use kernel::Budget;
-use types::{Body, By, Commit, ConversationId, ConversationStarted, Decision, Timestamp};
+use types::{Body, By, CandId, Commit, ConversationId, ConversationStarted, Decision, Timestamp};
 use versions::Versions;
 
 use crate::{Conversation, Error, shipped};
@@ -29,6 +29,36 @@ const ASK_MS: u64 = 5 * 60 * 1000;
 /// `~/.eft/source`, or `None` if `HOME` is not set.
 pub fn default_source() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".eft").join("source"))
+}
+
+/// The log store that `eft.toml` names, or the default one.
+fn store(source: &Path, named: Option<PathBuf>) -> Result<PathBuf, Error> {
+    match named {
+        Some(store) => Ok(source.join(store)),
+        None => event_log::default_store()
+            .ok_or_else(|| Error::Manifest("HOME is not set; set store".into())),
+    }
+}
+
+/// Checks the candidate `id` of the agent at `source` and, if it passes
+/// the gate, lands it on `main`. Returns the tag that it got.
+pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
+    let versions = Versions::open(source)?;
+    // A candidate may not change any plugin that eft ships, so eft has to
+    // know which those are.
+    let Some(plugins) = shipped::PLUGINS else {
+        let why = "this eft was built without its plugins, and can't tell them from yours";
+        return Err(Error::Source(why.into()));
+    };
+    let upstream: Vec<&str> = plugins.iter().map(|plugin| plugin.0).collect();
+    let main = versions.resolve("refs/heads/main")?;
+    let root = store(source, versions.manifest(&main)?.store)?;
+    let log = Arc::new(Log::new(Arc::new(JsonlStore::new(&root))));
+    let blobs = Arc::new(LocalBlobStore::new(&root));
+    let host = Host::new(log, blobs, PLUGIN_LIMITS).map_err(|e| Error::Host(format!("{e:#}")))?;
+    let kept = root.join("artifacts");
+    let passed = versions.gate(id, &host, &kept, &shipped::built(), &upstream)?;
+    Ok(versions.promote(passed)?)
 }
 
 /// What a harness shares with its conversations.
@@ -91,11 +121,7 @@ impl Harness {
         };
         check(&budget)?;
 
-        let root = match m.store {
-            Some(store) => source.join(store),
-            None => event_log::default_store()
-                .ok_or_else(|| Error::Manifest("HOME is not set; set store".into()))?,
-        };
+        let root = store(source, m.store)?;
         let store = Arc::new(JsonlStore::new(&root));
         let log = Arc::new(Log::new(store));
         let blobs = Arc::new(LocalBlobStore::new(&root));

@@ -1,0 +1,726 @@
+//! Candidates, the gate, promotion and rollback, against a git repo made
+//! for each test.
+//!
+//! A candidate that passes needs plugins that load: the default ones, as
+//! `plugins/build.sh` built them. What the gate refuses before it loads
+//! anything is tested without them, with a crate that has no dependency
+//! and fills no slot.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use event_log::{JsonlStore, LocalBlobStore, Log};
+use host::{Host, Limits};
+use types::{CandId, Commit};
+use versions::{Candidate, Error, Rejected, SUPERSEDED, Versions};
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c"])
+        .arg("commit.gpgsign=false")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// Commits everything in `dir` and returns the commit.
+fn commit(dir: &Path) -> Commit {
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "change"]);
+    Commit(git(dir, &["rev-parse", "HEAD"]))
+}
+
+/// A host that logs under `root`.
+fn host(root: &Path) -> Host {
+    let log = Arc::new(Log::new(Arc::new(JsonlStore::new(root))));
+    let blobs = Arc::new(LocalBlobStore::new(root));
+    let limits = Limits {
+        fuel: 1_000_000_000,
+        time_ms: 5_000,
+        memory_bytes: 64 << 20,
+    };
+    Host::new(log, blobs, limits).unwrap()
+}
+
+/// What a test works in: the source, on `main`, and where candidates and
+/// components go.
+struct World {
+    _tmp: tempfile::TempDir,
+    source: PathBuf,
+    cands: PathBuf,
+    kept: PathBuf,
+    host: Host,
+    versions: Versions,
+}
+
+/// The plugins that the tests take for eft's own.
+const UPSTREAM: &[&str] = &["bare", "context-basic", "model-http", "tool-fs"];
+
+impl World {
+    /// A source with `wit/`, the pin and no commit yet.
+    fn new() -> World {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        git(&source, &["init", "-q", "-b", "main"]);
+        // As with a git of yours that signs its tags. The editor that it
+        // would ask for a message fails.
+        git(&source, &["config", "tag.gpgSign", "true"]);
+        git(&source, &["config", "core.editor", "false"]);
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        fs::create_dir_all(source.join("wit")).unwrap();
+        for file in fs::read_dir(repo.join("wit")).unwrap() {
+            let file = file.unwrap();
+            fs::copy(file.path(), source.join("wit").join(file.file_name())).unwrap();
+        }
+        let pin = "rust-toolchain.toml";
+        fs::copy(repo.join(pin), source.join(pin)).unwrap();
+        World {
+            cands: tmp.path().join("candidates"),
+            kept: tmp.path().join("kept"),
+            host: host(&tmp.path().join("store")),
+            versions: Versions::open(&source).unwrap(),
+            source,
+            _tmp: tmp,
+        }
+    }
+
+    /// A source whose messages come from the crate `bare`, which fills no
+    /// slot, and that binds the policy `p`.
+    fn bare() -> World {
+        let w = World::new();
+        krate(&w.source, "bare", "");
+        fs::write(w.source.join("eft.toml"), BARE).unwrap();
+        commit(&w.source);
+        w
+    }
+
+    /// A source with the default plugins that a conversation needs, as
+    /// built files, and the file tools not bound.
+    fn built() -> World {
+        let w = World::new();
+        fs::create_dir_all(w.source.join("plugins")).unwrap();
+        for name in ["context-basic", "model-http", "tool-fs"] {
+            let from = format!(
+                "{}/../../plugins/target/components/{}.wasm",
+                env!("CARGO_MANIFEST_DIR"),
+                name.replace('-', "_")
+            );
+            let to = w.source.join(format!("plugins/{name}.wasm"));
+            fs::copy(from, to).expect("run plugins/build.sh first");
+        }
+        fs::write(w.source.join("eft.toml"), manifest("")).unwrap();
+        commit(&w.source);
+        w
+    }
+
+    /// A new candidate, and the directory its files are in.
+    fn candidate(&self) -> (CandId, PathBuf) {
+        let cand = self.versions.new_candidate(&self.cands).unwrap();
+        (cand.id, cand.dir.unwrap())
+    }
+
+    /// A new candidate that binds the file tools in main's `eft.toml` as
+    /// it is now, which is all it changes.
+    fn binds_tools(&self) -> (CandId, Commit) {
+        let (id, dir) = self.candidate();
+        let now = fs::read_to_string(dir.join("eft.toml")).unwrap();
+        let bound = now.replace("tools = []", "tools = [\"tool-fs\"]");
+        assert_ne!(bound, now);
+        fs::write(dir.join("eft.toml"), bound).unwrap();
+        (id, commit(&dir))
+    }
+
+    fn gate(&self, id: &CandId) -> Result<versions::Passed, Error> {
+        self.versions
+            .gate(id, &self.host, &self.kept, &[], UPSTREAM)
+    }
+
+    /// Why the gate does not pass `id`.
+    fn refused(&self, id: &CandId) -> Rejected {
+        match self.gate(id) {
+            Err(Error::Rejected(of, why)) if &of == id => why,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn found(&self, id: &CandId) -> Candidate {
+        let all = self.versions.candidates().unwrap();
+        all.into_iter().find(|c| &c.id == id).unwrap()
+    }
+
+    fn main(&self) -> Commit {
+        self.versions.resolve("main").unwrap()
+    }
+
+    /// A commit of yours on `main`: another budget.
+    fn you_commit(&self, calls: u32) -> Commit {
+        let file = self.source.join("eft.toml");
+        let text = fs::read_to_string(&file).unwrap();
+        let (rest, _) = text.split_once("model_calls").unwrap();
+        fs::write(file, format!("{rest}model_calls = {calls}\n")).unwrap();
+        commit(&self.source)
+    }
+}
+
+const BARE: &str = "[plugins]\nmessages = \"bare\"\npolicies = [\"p\"]\nmodels = [\"m\"]\n\n\
+    [model]\nadapter = \"m\"\nname = \"x\"\nmax_tokens = 1\ncontext_tokens = 1000\n\n\
+    [budget]\nmodel_calls = 1\n";
+
+/// An `eft.toml` that binds the default plugins of [`World::built`], and
+/// these tools.
+fn manifest(tools: &str) -> String {
+    format!(
+        "[plugins]\nmessages = \"context-basic\"\ntools = [{tools}]\nmodels = [\"model-http\"]\n\n\
+         [model]\nadapter = \"model-http\"\nname = \"m\"\nmax_tokens = 1\n\
+         context_tokens = 1000\n\n[budget]\nmodel_calls = 1\n"
+    )
+}
+
+/// Writes the crate `plugins/<name>/` in `dir`: one function with this
+/// body, and no dependency.
+fn krate(dir: &Path, name: &str, body: &str) {
+    let dir = dir.join("plugins").join(name);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let manifest = format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [lib]\ncrate-type = [\"cdylib\"]\n\n[workspace]\n"
+    );
+    fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+    let lock = format!("version = 4\n\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+    fs::write(dir.join("Cargo.lock"), lock).unwrap();
+    let lib = format!("#[unsafe(no_mangle)]\npub extern \"C\" fn f() {{{body}}}\n");
+    fs::write(dir.join("src/lib.rs"), lib).unwrap();
+}
+
+/// Commits a file named `path` in `dir` without writing it there: the
+/// file system here may not hold the name, or may hold it as another.
+/// With the mode `160000` it is a submodule.
+#[cfg(unix)]
+fn plant(dir: &Path, mode: &str, path: &[u8]) -> Commit {
+    use std::os::unix::ffi::OsStringExt;
+    let what = if mode == "160000" {
+        "HEAD"
+    } else {
+        "HEAD:eft.toml"
+    };
+    let mut entry = format!("{mode},{},", git(dir, &["rev-parse", what])).into_bytes();
+    entry.extend_from_slice(path);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["update-index", "--add", "--cacheinfo"])
+        .arg(std::ffi::OsString::from_vec(entry))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    git(dir, &["commit", "-q", "-m", "change"]);
+    Commit(git(dir, &["rev-parse", "HEAD"]))
+}
+
+/// The files in `kept`, by name.
+fn kept(kept: &Path) -> Vec<String> {
+    let Ok(dir) = fs::read_dir(kept) else {
+        return Vec::new();
+    };
+    let mut names: Vec<_> = dir
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_candidate_is_a_branch_at_main_with_a_directory_of_its_own() {
+    let w = World::bare();
+    let main = w.main();
+    assert!(w.versions.candidates().unwrap().is_empty());
+    let (id, dir) = w.candidate();
+
+    // Its branch starts at main, and its files are main's, elsewhere.
+    let branch = format!("cand/{}", id.0);
+    assert_eq!(w.versions.resolve(&branch).unwrap(), main);
+    assert_eq!(dir.parent().unwrap(), w.cands);
+    assert_eq!(fs::read_to_string(dir.join("eft.toml")).unwrap(), BARE);
+    let found = w.found(&id);
+    assert_eq!((&found.commit, found.superseded), (&main, 0));
+    assert_eq!(
+        found.dir.unwrap().canonicalize().unwrap(),
+        dir.canonicalize().unwrap()
+    );
+    // With nothing on it, there is nothing to gate.
+    assert_eq!(w.refused(&id), Rejected::Empty);
+
+    // A commit on it moves neither main nor what runs.
+    fs::write(dir.join("eft.toml"), BARE.replace("\"p\"", "\"p\", \"q\"")).unwrap();
+    let tip = commit(&dir);
+    assert_eq!(w.found(&id).commit, tip);
+    assert_eq!(w.main(), main);
+    assert_eq!(w.versions.head().unwrap(), main);
+    assert_eq!(fs::read_to_string(w.source.join("eft.toml")).unwrap(), BARE);
+    assert_eq!(git(&w.source, &["status", "--porcelain"]), "");
+
+    // It is not dropped with a change that is not committed.
+    fs::write(dir.join("eft.toml"), "changed").unwrap();
+    let e = w.versions.drop_candidate(&id).err().unwrap().to_string();
+    assert!(e.contains("worktree remove"), "{e}");
+    assert!(dir.exists());
+    git(&dir, &["checkout", "-q", "."]);
+    w.versions.drop_candidate(&id).unwrap();
+    assert!(!dir.exists());
+    assert!(w.versions.candidates().unwrap().is_empty());
+    assert!(w.versions.resolve(&branch).is_err());
+    let none = CandId("none".into());
+    assert!(matches!(w.gate(&none), Err(Error::Source(_))));
+    assert!(matches!(
+        w.versions.drop_candidate(&none),
+        Err(Error::Source(_))
+    ));
+}
+
+#[test]
+fn a_candidate_changes_only_what_is_the_loops() {
+    let w = World::bare();
+    // A path that is not the loop's: the kernel, the interfaces, the pin,
+    // a plugin that eft ships, a built file, anything else.
+    let paths = [
+        "kernel/pin",
+        "wit/agent.wit",
+        "rust-toolchain.toml",
+        "plugins/bare/src/lib.rs",
+        "plugins/mine.wasm",
+        "evals/one.toml",
+        ".gitignore",
+    ];
+    for path in paths {
+        let (id, dir) = w.candidate();
+        // With it, a crate that leaves a mark when it is built.
+        krate(&dir, "mine", "");
+        let mark = w.source.join("built");
+        let script = format!("fn main() {{ std::fs::write({mark:?}, \"\").unwrap(); }}\n");
+        fs::write(dir.join("plugins/mine/build.rs"), script).unwrap();
+        fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+        fs::write(dir.join(path), "changed").unwrap();
+        let tip = commit(&dir);
+        assert_eq!(w.refused(&id), Rejected::Path(path.into()));
+        // Nothing of it was built, and why is noted with the commit.
+        assert!(!mark.exists() && kept(&w.kept).is_empty(), "{path}");
+        let found = w.found(&id);
+        let why = found.rejected.unwrap();
+        assert!(why.starts_with(&format!("it changes {path}:")), "{why}");
+        assert_eq!(found.commit, tip);
+        // A commit more is another candidate to the gate: no verdict yet.
+        fs::write(dir.join(path), "again").unwrap();
+        commit(&dir);
+        assert_eq!(w.found(&id).rejected, None);
+        w.versions.drop_candidate(&id).unwrap();
+    }
+
+    // In eft.toml, only [plugins], and no policy out of it.
+    let frozen = [
+        (
+            BARE.replace("model_calls = 1", "model_calls = 2"),
+            "eft.toml outside [plugins]",
+        ),
+        (
+            BARE.replace("name = \"x\"", "name = \"y\""),
+            "eft.toml outside [plugins]",
+        ),
+        (format!("ask_ms = 1\n{BARE}"), "eft.toml outside [plugins]"),
+        (
+            BARE.replace("[\"p\"]", "[\"q\"]"),
+            "the policies: it takes `p` out",
+        ),
+        (
+            BARE.replace("policies = [\"p\"]\n", ""),
+            "the policies: it takes `p` out",
+        ),
+    ];
+    for (manifest, what) in frozen {
+        let (id, dir) = w.candidate();
+        fs::write(dir.join("eft.toml"), manifest).unwrap();
+        commit(&dir);
+        assert_eq!(w.refused(&id), Rejected::Frozen(what.into()));
+        w.versions.drop_candidate(&id).unwrap();
+    }
+    // Nor the crate of a policy that main binds, which may then refuse
+    // less, nor the one that says where the model's key goes.
+    let crates = [("p", "the policy `p`"), ("m", "the model's adapter `m`")];
+    for (name, what) in crates {
+        let (id, dir) = w.candidate();
+        krate(&dir, name, "");
+        commit(&dir);
+        assert_eq!(w.refused(&id), Rejected::Frozen(what.into()));
+        w.versions.drop_candidate(&id).unwrap();
+    }
+    // An eft.toml that is none.
+    let (id, dir) = w.candidate();
+    fs::write(dir.join("eft.toml"), "[plugins]\n").unwrap();
+    commit(&dir);
+    assert!(matches!(w.refused(&id), Rejected::Load(why) if why.starts_with("eft.toml:")));
+    assert!(kept(&w.kept).is_empty());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_candidate_changes_no_path_that_may_be_taken_for_another() {
+    let w = World::bare();
+    // What git holds as a path, and a file system or a terminal may not:
+    // another case of a plugin that eft ships, a tab before the name, a
+    // line end or bytes that are no text in it, what a terminal obeys.
+    // And a submodule, which is no file.
+    let paths: [(&str, &[u8], &str); 8] = [
+        (
+            "100644",
+            b"plugins/Bare/src/lib.rs",
+            "plugins/Bare/src/lib.rs",
+        ),
+        ("100644", b"\teft.toml", "\\teft.toml"),
+        (
+            "100644",
+            b"plugins/a\nb/Cargo.toml",
+            "plugins/a\\nb/Cargo.toml",
+        ),
+        ("100644", b"plugins/mine/a\tb", "plugins/mine/a\\tb"),
+        (
+            "100644",
+            b"plugins/\xff/build.rs",
+            "plugins/\\u{fffd}/build.rs",
+        ),
+        ("100644", b"plugins/mine/\xff", "plugins/mine/\\u{fffd}"),
+        ("100644", b"wit/\x1b[2Kpassed", "wit/\\u{1b}[2Kpassed"),
+        ("160000", b"evil", "evil"),
+    ];
+    for (mode, path, shown) in paths {
+        let (id, dir) = w.candidate();
+        plant(&dir, mode, path);
+        assert_eq!(w.refused(&id), Rejected::Path(shown.into()));
+        let why = w.found(&id).rejected.unwrap();
+        assert!(why.starts_with(&format!("it changes {shown}:")), "{why}");
+    }
+
+    // A plugin of yours, and one of a candidate with its name but for the
+    // case: where the two are one directory, it would write into yours.
+    fs::create_dir_all(w.source.join("plugins/Yours")).unwrap();
+    fs::write(w.source.join("plugins/Yours/file"), "").unwrap();
+    commit(&w.source);
+    let (id, dir) = w.candidate();
+    plant(&dir, "100644", b"plugins/yours/file");
+    let why = w.refused(&id);
+    assert_eq!(why, Rejected::Name("yours".into(), "Yours".into()));
+    assert!(kept(&w.kept).is_empty());
+}
+
+#[test]
+fn a_crate_of_a_candidate_builds_into_one_file() {
+    let w = World::bare();
+    // `bare` fills no slot, so a candidate here gets as far as loading.
+    let loads = |why: Rejected| matches!(&why, Rejected::Load(e) if e.contains("plugin `bare`"));
+    w.versions
+        .plugins(&w.main(), &w.host, &w.kept, &[])
+        .err()
+        .unwrap();
+    let base = kept(&w.kept);
+    assert_eq!(base.len(), 1);
+
+    // A crate that no slot is bound to, and one that does not compile.
+    let (id, dir) = w.candidate();
+    krate(&dir, "mine", "");
+    commit(&dir);
+    assert_eq!(w.refused(&id), Rejected::Unbound("mine".into()));
+    let bound = BARE.replace("[\"p\"]", "[\"p\", \"mine\"]");
+    fs::write(dir.join("eft.toml"), &bound).unwrap();
+    krate(&dir, "mine", "nothing");
+    commit(&dir);
+    assert!(matches!(w.refused(&id), Rejected::Build(name, _) if name == "mine"));
+    assert_eq!(kept(&w.kept), base);
+    // What is noted is the error, not what cargo said it compiles.
+    let why = w.found(&id).rejected.unwrap();
+    assert!(
+        why.starts_with("plugin `mine` was not built: error"),
+        "{why}"
+    );
+
+    // One that builds: it is kept, built twice to see that it is one file.
+    krate(&dir, "mine", "");
+    commit(&dir);
+    assert!(loads(w.refused(&id)));
+    let with = kept(&w.kept);
+    let [mine] = &with
+        .iter()
+        .filter(|f| !base.contains(f))
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("{with:?}");
+    };
+    // What is kept for it is not what it builds into: refused, and left.
+    let mine = w.kept.join(mine);
+    let component = fs::read(&mine).unwrap();
+    fs::write(&mine, b"another").unwrap();
+    assert_eq!(w.refused(&id), Rejected::Hash("mine".into()));
+    assert_eq!(fs::read(&mine).unwrap(), b"another");
+    fs::write(&mine, &component).unwrap();
+    assert!(loads(w.refused(&id)));
+
+    // A crate that builds into another file each time.
+    let script = "fn main() {\n    let now = std::time::SystemTime::now();\n    \
+        let n = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();\n    \
+        let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+        std::fs::write(format!(\"{out}/n.rs\"), format!(\"{n}\")).unwrap();\n}\n";
+    fs::write(dir.join("plugins/mine/build.rs"), script).unwrap();
+    let lib = "#[unsafe(no_mangle)]\npub extern \"C\" fn f() -> u64 {\n    \
+        (include!(concat!(env!(\"OUT_DIR\"), \"/n.rs\")) as u128 % 1_000_000_007) as u64\n}\n";
+    fs::write(dir.join("plugins/mine/src/lib.rs"), lib).unwrap();
+    commit(&dir);
+    assert_eq!(w.refused(&id), Rejected::Hash("mine".into()));
+    assert_eq!(kept(&w.kept), with);
+
+    // Taking the crate out again is a change like another.
+    fs::remove_dir_all(dir.join("plugins/mine")).unwrap();
+    fs::write(
+        dir.join("eft.toml"),
+        BARE.replace("[\"p\"]", "[\"p\", \"q\"]"),
+    )
+    .unwrap();
+    commit(&dir);
+    assert!(loads(w.refused(&id)));
+}
+
+#[test]
+fn the_candidate_that_main_moved_under_often_goes_first() {
+    let w = World::bare();
+    // One more policy, in main's eft.toml as it is now.
+    let binds = |w: &World| {
+        let (id, dir) = w.candidate();
+        let now = fs::read_to_string(dir.join("eft.toml")).unwrap();
+        let more = now.replace("[\"p\"]", "[\"p\", \"q\"]");
+        fs::write(dir.join("eft.toml"), more).unwrap();
+        commit(&dir);
+        (id, dir)
+    };
+    let waits = |w: &World, id: &CandId| matches!(w.refused(id), Rejected::Waits(_));
+    // One that does not start at main, though main never moved, is not
+    // counted, however often it is submitted.
+    let (off, off_dir) = w.candidate();
+    git(&off_dir, &["commit", "-q", "--amend", "-m", "another"]);
+    for _ in 0..=SUPERSEDED {
+        assert_eq!(w.refused(&off), Rejected::Superseded);
+    }
+    assert_eq!(w.found(&off).superseded, 0);
+    w.versions.drop_candidate(&off).unwrap();
+
+    let (old, dir) = binds(&w);
+    // You commit on main: the candidate was made for another main.
+    for n in 1..=SUPERSEDED {
+        w.you_commit(n + 1);
+        // One made now is not held up, as long as the old one may wait.
+        let (new, _) = binds(&w);
+        assert!(matches!(w.refused(&new), Rejected::Load(_)), "{n}");
+        w.versions.drop_candidate(&new).unwrap();
+        assert_eq!(w.refused(&old), Rejected::Superseded);
+        let found = w.found(&old);
+        assert_eq!((found.superseded, found.rejected), (n, None));
+    }
+    // Now the others wait for it, and it does not wait for them.
+    let (new, _) = binds(&w);
+    assert_eq!(w.refused(&new), Rejected::Waits(old.clone()));
+    assert_eq!(w.found(&new).rejected, None);
+    // Submitted again on the same main, it is not counted again.
+    assert_eq!(w.refused(&old), Rejected::Superseded);
+    assert_eq!(w.found(&old).superseded, SUPERSEDED);
+
+    // Rebased onto main, it is gated as any other: here, up to loading.
+    let rebase = ["rebase", "-q", "-X", "theirs", "main"];
+    git(&dir, &rebase);
+    assert!(matches!(w.refused(&old), Rejected::Load(_)));
+    assert!(waits(&w, &new));
+    // Once it is gone, the others go on.
+    w.versions.drop_candidate(&old).unwrap();
+    let why = w.refused(&new);
+    assert!(matches!(why, Rejected::Load(_)), "{why:?}");
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn what_passes_lands_on_main_as_it_was_checked() {
+    let w = World::built();
+    let base = w.main();
+    let (id, tip) = w.binds_tools();
+    let dir = w.found(&id).dir.unwrap();
+    let passed = w.gate(&id).unwrap();
+    assert_eq!(passed.commit(), &tip);
+    assert_eq!(w.found(&id).rejected, None);
+    // Passing moves nothing.
+    assert_eq!((w.main(), w.versions.head().unwrap()), (base.clone(), base));
+
+    // Promoted, main is that commit, and so is what runs. It has a tag,
+    // the files of the source are its files, and the candidate is gone.
+    let tag = w.versions.promote(passed).unwrap();
+    let (day, n) = tag.strip_prefix("h/").unwrap().split_once('.').unwrap();
+    assert!(
+        day.len() == 10 && day.bytes().filter(|b| *b == b'-').count() == 2,
+        "{tag}"
+    );
+    assert_eq!(n, "1");
+    assert_eq!(w.versions.resolve(&tag).unwrap(), tip);
+    assert_eq!(git(&w.source, &["cat-file", "-t", &tag]), "commit");
+    assert_eq!(
+        (w.main(), w.versions.head().unwrap()),
+        (tip.clone(), tip.clone())
+    );
+    assert_eq!(git(&w.source, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    assert_eq!(git(&w.source, &["status", "--porcelain"]), "");
+    let bound = fs::read_to_string(w.source.join("eft.toml")).unwrap();
+    assert_eq!(bound, manifest("\"tool-fs\""));
+    assert!(w.versions.candidates().unwrap().is_empty() && !dir.exists());
+    let plugins = w.versions.plugins(&tip, &w.host, &w.kept, &[]).unwrap();
+    assert_eq!(plugins.tools.len(), 1);
+
+    // The next one of the day is the second. A change that came after
+    // it passed stays, with its candidate.
+    let (id, dir) = w.candidate();
+    fs::write(dir.join("eft.toml"), manifest("")).unwrap();
+    let second = commit(&dir);
+    let passed = w.gate(&id).unwrap();
+    fs::write(dir.join("eft.toml"), manifest("\"tool-fs\"")).unwrap();
+    let later = commit(&dir);
+    assert_eq!(w.versions.promote(passed).unwrap(), format!("h/{day}.2"));
+    assert_eq!(w.main(), second);
+    assert_eq!(w.found(&id).commit, later);
+
+    // A tag that can't be made does not undo what landed, and the error
+    // says that it landed.
+    let lock = w.source.join(format!(".git/refs/tags/h/{day}.3.lock"));
+    fs::write(&lock, "").unwrap();
+    let e = w.versions.promote(w.gate(&id).unwrap()).err().unwrap();
+    let e = e.to_string();
+    assert!(
+        e.contains("is on main") && e.contains("without a tag"),
+        "{e}"
+    );
+    assert_eq!(
+        (w.main(), w.versions.head().unwrap()),
+        (later.clone(), later)
+    );
+    assert!(w.versions.candidates().unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn nothing_lands_on_a_main_that_moved_since_the_gate() {
+    let w = World::built();
+    let (id, _) = w.binds_tools();
+    let passed = w.gate(&id).unwrap();
+    let yours = w.you_commit(2);
+    let e = w.versions.promote(passed).err().unwrap();
+    assert!(
+        matches!(&e, Error::Rejected(of, Rejected::Superseded) if of == &id),
+        "{e}"
+    );
+    assert_eq!(w.main(), yours);
+    assert_eq!(w.found(&id).superseded, 1);
+    assert!(git(&w.source, &["tag", "-l"]).is_empty());
+    // And nothing passes on it before it is rebased. That main moved
+    // under it is counted once.
+    assert_eq!(w.refused(&id), Rejected::Superseded);
+    assert_eq!(w.found(&id).superseded, 1);
+
+    // One that passed does not land before the one the others wait for.
+    let dir = w.found(&id).dir.unwrap();
+    git(&dir, &["rebase", "-q", "-X", "theirs", "main"]);
+    let (other, _) = w.binds_tools();
+    let passed = w.gate(&other).unwrap();
+    git(
+        &w.source,
+        &["config", &format!("branch.cand/{}.superseded", id.0), "3"],
+    );
+    let e = w.versions.promote(passed).err().unwrap();
+    assert!(
+        matches!(&e, Error::Rejected(_, Rejected::Waits(first)) if first == &id),
+        "{e}"
+    );
+    assert_eq!(w.main(), yours);
+    // With a file that is not committed, its directory stays when it
+    // lands. Then nobody waits for it: it has nothing left to land.
+    fs::write(dir.join("note"), "").unwrap();
+    let tag = w.versions.promote(w.gate(&id).unwrap()).unwrap();
+    assert_eq!(w.main(), w.versions.resolve(&tag).unwrap());
+    assert!(w.found(&id).superseded >= SUPERSEDED && dir.join("note").exists());
+    assert_eq!(w.refused(&id), Rejected::Empty);
+    // The other was made for the main before that.
+    assert_eq!(w.refused(&other), Rejected::Superseded);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn what_passes_can_start_a_loop() {
+    let w = World::built();
+    // Plugins that load, and that no loop starts with: one tool twice.
+    let (id, dir) = w.candidate();
+    let twice = manifest("\"tool-fs\", \"tool-fs\"");
+    fs::write(dir.join("eft.toml"), twice).unwrap();
+    commit(&dir);
+    let refused = w.refused(&id);
+    assert!(
+        matches!(&refused, Rejected::Load(e) if e.contains("two tools are named")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_rollback_runs_an_earlier_commit_and_main_keeps_the_later_ones() {
+    let w = World::built();
+    let zero = w.main();
+    let (id, one) = w.binds_tools();
+    let first = w.versions.promote(w.gate(&id).unwrap()).unwrap();
+    let two = w.you_commit(2);
+
+    // Back to the tag: that commit runs, its files are in the source, and
+    // main is where it was.
+    assert_eq!(w.versions.rollback(&first).unwrap(), one);
+    assert_eq!(w.versions.head().unwrap(), one);
+    assert_eq!(w.main(), two);
+    let bound = fs::read_to_string(w.source.join("eft.toml")).unwrap();
+    assert_eq!(bound, manifest("\"tool-fs\""));
+    assert_eq!(git(&w.source, &["status", "--porcelain"]), "");
+    // Any commit that main has, by any name.
+    assert_eq!(w.versions.rollback(&zero.0[..12]).unwrap(), zero);
+    assert_eq!(w.versions.head().unwrap(), zero);
+
+    // What lands while it is rolled back lands on main, and does not run.
+    let (id, dir) = w.candidate();
+    let unbound = manifest("").replace("model_calls = 1", "model_calls = 2");
+    fs::write(dir.join("eft.toml"), unbound).unwrap();
+    let three = commit(&dir);
+    w.versions.promote(w.gate(&id).unwrap()).unwrap();
+    assert_eq!(
+        (w.main(), w.versions.head().unwrap()),
+        (three.clone(), zero)
+    );
+    // Forward again, on main.
+    assert_eq!(w.versions.rollback("main").unwrap(), three);
+    assert_eq!(w.versions.head().unwrap(), three);
+    assert_eq!(git(&w.source, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+
+    // No commit that main lacks, and no file of yours is written over.
+    let (_, dir) = w.candidate();
+    fs::write(dir.join("eft.toml"), manifest("")).unwrap();
+    let off = commit(&dir);
+    let e = w.versions.rollback(&off.0).err().unwrap().to_string();
+    assert!(e.contains("is no commit that main has"), "{e}");
+    assert!(w.versions.rollback("nothing").is_err());
+    fs::write(w.source.join("eft.toml"), "yours").unwrap();
+    assert!(w.versions.rollback(&first).is_err());
+    assert_eq!(w.versions.head().unwrap(), three);
+    assert_eq!(
+        fs::read_to_string(w.source.join("eft.toml")).unwrap(),
+        "yours"
+    );
+}

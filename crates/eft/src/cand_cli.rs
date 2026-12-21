@@ -1,0 +1,152 @@
+//! `eft cand` and `eft rollback`: the changes that wait for the gate, and
+//! the version of the agent that runs.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Subcommand};
+use types::CandId;
+use versions::Versions;
+
+use crate::exit_codes;
+
+#[derive(Args)]
+#[command(after_help = concat!(
+    "Examples:\n",
+    "  eft cand new\n",
+    "  eft cand submit 3f9a1c2e\n\n",
+    "A candidate is a branch of the agent's source, cand/<id>, with a directory\n",
+    "of its own. Change and commit there. `submit` checks the candidate and, if\n",
+    "it passes, moves main to it and tags it. A candidate may change eft.toml's\n",
+    "[plugins] and the crates of plugins that eft does not ship, and may take no\n",
+    "policy out. An `eft run` that is open keeps its version until it is started\n",
+    "again.\n\n",
+    exit_codes!()
+))]
+pub struct CandArgs {
+    #[command(subcommand)]
+    command: Cand,
+}
+
+#[derive(Subcommand)]
+enum Cand {
+    /// Make a candidate, and say where to change it.
+    New,
+    /// List the candidates: id, commit, state and directory.
+    List,
+    /// Check a candidate and, if it passes, make it the agent.
+    Submit {
+        /// The candidate's id, as `eft cand list` shows it.
+        id: String,
+    },
+    /// Remove a candidate: its branch and its directory.
+    Drop {
+        /// The candidate's id, as `eft cand list` shows it.
+        id: String,
+    },
+}
+
+#[derive(Args)]
+#[command(after_help = concat!(
+    "Examples:\n",
+    "  eft rollback h/2026-12-21.1\n",
+    "  eft rollback main\n\n",
+    "main keeps every commit, so nothing is lost: `eft rollback main` runs the\n",
+    "latest again. What lands while the agent is rolled back lands on main and\n",
+    "does not run before that.\n\n",
+    exit_codes!()
+))]
+pub struct RollbackArgs {
+    /// A tag such as h/2026-12-21.1, any commit that main has, or `main`.
+    version: String,
+}
+
+/// The agent's source, opened.
+fn open() -> Result<(PathBuf, Versions), String> {
+    let source = eft::default_source().ok_or("HOME is not set")?;
+    let versions = Versions::open(&source).map_err(|e| e.to_string())?;
+    Ok((source, versions))
+}
+
+fn done(result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("eft: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+pub fn run(args: CandArgs) -> ExitCode {
+    done(cand(args.command))
+}
+
+fn cand(command: Cand) -> Result<(), String> {
+    let (source, versions) = open()?;
+    let said = |e: versions::Error| e.to_string();
+    match command {
+        Cand::New => {
+            // Next to the source: `~/.eft/candidates/<id>`.
+            let dir = source
+                .parent()
+                .ok_or("the source has no parent directory")?;
+            let cand = versions
+                .new_candidate(&dir.join("candidates"))
+                .map_err(said)?;
+            let (id, dir) = (cand.id.0, cand.dir.unwrap_or_default());
+            println!(
+                "Made candidate {id}. Change and commit in:\n  {}",
+                dir.display()
+            );
+            println!("Then:\n  eft cand submit {id}");
+        }
+        Cand::List => {
+            for cand in versions.candidates().map_err(said)? {
+                let state = match (&cand.rejected, cand.superseded) {
+                    (Some(why), _) => format!("rejected: {why}"),
+                    (None, 0) => "draft".to_string(),
+                    (None, n) => format!("superseded {n} times"),
+                };
+                let dir = cand.dir.unwrap_or_default();
+                let commit = cand.commit.0.get(..12).unwrap_or(&cand.commit.0);
+                println!("{}  {commit}  {state}  {}", cand.id.0, dir.display());
+            }
+        }
+        Cand::Submit { id } => {
+            let tag = eft::submit(&source, &CandId(id.clone())).map_err(|e| e.to_string())?;
+            println!("Candidate {id} passed. It is on main, as {tag}.");
+            let all = versions.candidates().map_err(said)?;
+            if let Some(dir) = all.into_iter().find(|c| c.id.0 == id).and_then(|c| c.dir) {
+                let dir = dir.display();
+                println!("Its directory holds more than what landed, and stays:\n  {dir}");
+            }
+            let main = versions.resolve("refs/heads/main").map_err(said)?;
+            if versions.head().map_err(said)? != main {
+                println!("The agent is rolled back: `eft rollback main` runs the latest.");
+            }
+        }
+        Cand::Drop { id } => {
+            versions.drop_candidate(&CandId(id.clone())).map_err(said)?;
+            println!("Removed candidate {id}.");
+        }
+    }
+    Ok(())
+}
+
+pub fn rollback(args: RollbackArgs) -> ExitCode {
+    let roll = || -> Result<(), String> {
+        let (_, versions) = open()?;
+        let said = |e: versions::Error| e.to_string();
+        let commit = versions.rollback(&args.version).map_err(said)?;
+        let main = versions.resolve("refs/heads/main").map_err(said)?;
+        let hash = commit.0.get(..12).unwrap_or(&commit.0);
+        if commit == main {
+            println!("The agent is at {hash}, the latest of main.");
+        } else {
+            println!("The agent is at {hash}. `eft rollback main` runs the latest again.");
+        }
+        Ok(())
+    };
+    done(roll())
+}
