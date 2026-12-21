@@ -67,7 +67,7 @@ impl Selection {
         for (y, row) in rows.into_iter().enumerate().take(last + 1).skip(first) {
             let mut row = row.clone();
             let line: String = self.held(y, &mut row).map(|c| c.text.as_str()).collect();
-            lines.push(line.trim_end().to_string());
+            lines.push(line.trim_end_matches(' ').to_string());
         }
         lines.join("\n")
     }
@@ -145,6 +145,58 @@ mod tests {
             margin: 0,
         };
         assert_eq!(s.text(&rows), "世b");
+    }
+
+    #[test]
+    fn it_holds_the_columns_dragged_over_in_any_row_of_the_conversation() {
+        use crate::draw::Colors;
+        use crate::transcript::{Fold, Logged, Transcript};
+        let mut t = Transcript::with(Colors::None);
+        t.text(Style::Plain, "  - alpha beta gamma delta epsilon");
+        t.end(Logged::End);
+        t.fold_line(0);
+        let rows = vec![("read".into(), "src/main.rs lines 1 to 40".into())];
+        let head = "1 tool call".into();
+        t.set_fold(0, Fold { head, rows });
+        t.end(Logged::End);
+        t.toggle(0);
+        let rows = t.rows(30);
+        let texts: Vec<String> = rows.iter().map(|r| plain(&r.cells)).collect();
+        assert_eq!(
+            texts,
+            [
+                "   - alpha beta gamma delta",
+                "   epsilon",
+                " ▾ 1 tool call",
+                "    read  src/main.rs lines 1",
+                "          to 40",
+            ]
+        );
+        let s = |from, to| Selection {
+            from,
+            to,
+            margin: 1,
+        };
+        let cells = || rows.iter().map(|r| &r.cells);
+        // Part of a call's value, and a wrapped line without the margin.
+        assert_eq!(s((3, 14), (3, 17)).text(cells()), "main");
+        assert_eq!(
+            s((0, 0), (1, 40)).text(cells()),
+            "  - alpha beta gamma delta\n  epsilon"
+        );
+        // Held from where it went down, in a row's indentation too.
+        assert_eq!(s((1, 2), (1, 9)).text(cells()), " epsilon");
+    }
+
+    #[test]
+    fn only_spaces_go_from_the_ends_of_rows() {
+        let rows = [vec![cell("a", Style::Plain), cell("\u{a0}", Style::Plain)]];
+        let s = Selection {
+            from: (0, 0),
+            to: (0, 5),
+            margin: 0,
+        };
+        assert_eq!(s.text(&rows), "a\u{a0}");
     }
 
     #[test]

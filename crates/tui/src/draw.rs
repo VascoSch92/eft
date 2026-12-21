@@ -198,6 +198,12 @@ fn cells(text: &str, style: Style, breaks: bool) -> Vec<Item> {
         .collect()
 }
 
+/// The cells of `text`, a cluster each, escaped: as a row holds text, so
+/// that each column is a cell of its own.
+pub(crate) fn text_cells(text: &str, style: Style) -> Vec<Cell> {
+    line(&[(style, text.to_string())]).collect()
+}
+
 pub(crate) fn cell(text: &str, style: Style) -> Cell {
     Cell {
         text: text.to_string(),
@@ -527,7 +533,7 @@ pub(crate) fn flow(
 /// `row`, `by` columns in. An empty row stays empty.
 fn indented(mut row: Row, by: usize) -> Row {
     if by > 0 && !row.is_empty() {
-        row.insert(0, cell(&" ".repeat(by), Style::Plain));
+        row.splice(0..0, text_cells(&" ".repeat(by), Style::Plain));
     }
     row
 }
@@ -555,28 +561,31 @@ pub fn table(title: &str, rows: &[(&str, &str)], width: usize) -> Vec<Row> {
     }
     let right = right.min(room).max(wide(title).saturating_sub(left));
     let inner = left + 2 + right;
-    let pad = |n: usize| cell(&" ".repeat(n), Style::Plain);
-    let mut top = vec![cell("╭ ", Style::Border)];
+    let pad = |n: usize| text_cells(&" ".repeat(n), Style::Plain);
+    let mut top = text_cells("╭ ", Style::Border);
     top.extend(line(&[(Style::Bold, title.into())]));
     let rest = (inner + 2).saturating_sub(wide(title) + 2);
-    top.push(cell(&format!(" {}╮", "─".repeat(rest)), Style::Border));
+    top.extend(text_cells(
+        &format!(" {}╮", "─".repeat(rest)),
+        Style::Border,
+    ));
     let mut out = vec![top];
     for (name, what) in rows {
         let (whats, _) = flow(&[(Style::Plain, what.to_string())], right, 0, 0);
         for (k, what) in whats.into_iter().enumerate() {
             let name = if k == 0 { name } else { "" };
             let used: usize = what.iter().map(|c| c.width).sum();
-            let mut row = vec![cell("│ ", Style::Border)];
+            let mut row = text_cells("│ ", Style::Border);
             row.extend(line(&[(Style::Code, name.to_string())]));
-            row.push(pad(left - wide(name) + 2));
+            row.extend(pad(left - wide(name) + 2));
             row.extend(what);
-            row.push(pad(right.saturating_sub(used)));
-            row.push(cell(" │", Style::Border));
+            row.extend(pad(right.saturating_sub(used)));
+            row.extend(text_cells(" │", Style::Border));
             out.push(row);
         }
     }
     let bottom = format!("╰{}╯", "─".repeat(inner + 2));
-    out.push(vec![cell(&bottom, Style::Border)]);
+    out.push(text_cells(&bottom, Style::Border));
     out.into_iter().map(|row| indented(row, margin)).collect()
 }
 

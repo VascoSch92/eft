@@ -376,7 +376,7 @@ impl Tui {
                     self.scroll(page);
                     continue;
                 }
-                _ => self.selection = None,
+                _ => (self.pressed, self.selection) = (None, None),
             }
             match self.input.key(key) {
                 Some(Done::Line(line)) => {
@@ -506,7 +506,14 @@ impl Tui {
 
     /// Lays out what of the conversation changed.
     fn lay_out(&mut self) {
-        conversation().lay_out(&mut self.layout, self.width);
+        let changed = conversation().lay_out(&mut self.layout, self.width);
+        // What was selected may be other text now: it is selected no more.
+        let reaches = |s: &Selection| s.from.0.max(s.to.0) >= changed;
+        if self.selection.as_ref().is_some_and(reaches)
+            || self.pressed.is_some_and(|p| p.0 >= changed)
+        {
+            (self.pressed, self.selection) = (None, None);
+        }
     }
 
     /// Draws the screen: the conversation from the top, then an empty row,
