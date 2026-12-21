@@ -1483,6 +1483,108 @@ fn a_version_runs_the_commit_it_names_and_the_log_says_which() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn a_new_version_of_the_agent_runs_from_the_next_turn_on() {
+    let h = home();
+    let (first, one) = held(reply("One.", &[]));
+    let (second, two) = held(reply("Two.", &[]));
+    let rest = [now(reply("Three.", &[])), now(reply("Four.", &[]))];
+    let (port, arrivals, server) = serve([first, second].into_iter().chain(rest).collect());
+    source(&h, port, 60_000);
+    let source = h.home.join(".eft/source");
+    let path = source.join("eft.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    let head = || {
+        let git = Command::new("git")
+            .arg("-C")
+            .arg(&source)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8(git.stdout).unwrap().trim().to_string()
+    };
+    // Commits `manifest` as the agent's next version.
+    let commit = |manifest: String| {
+        fs::write(&path, manifest).unwrap();
+        git(&source, &["commit", "-q", "-a", "-m", "next"]);
+        head()
+    };
+    let old = head();
+
+    // Four messages. While the model writes its first reply, a version
+    // lands that names another model. While it writes the second, one
+    // that does not load: it binds a plugin that is not there.
+    let mut child = eft(&h, &["--plain"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"1\n2\n3\n4\n").unwrap();
+    drop(stdin);
+    arrivals.recv_timeout(WAIT).unwrap();
+    let new = commit(manifest.replace("\"scripted\"", "\"newer\""));
+    one.send(()).unwrap();
+    arrivals.recv_timeout(WAIT).unwrap();
+    let broken = commit(manifest.replace("\"tool-shell\"]", "\"tool-shell\", \"none\"]"));
+    two.send(()).unwrap();
+    let out = ended(child);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(out.stdout, b"One.\nTwo.\nThree.\nFour.\n", "{stderr}");
+
+    // The turn that ran when the version landed ended on the old one. The
+    // next ones run the new one, and not the one that does not load.
+    let bodies = server.join().unwrap();
+    let models: Vec<bool> = bodies.iter().map(|b| b.contains("\"newer\"")).collect();
+    assert_eq!(models, [false, true, true, true]);
+    let id = resume_id(&stderr);
+    let log = h.log(&["show", &id, "--kind", "turn.ended", "--json"]);
+    let ran = |line: &str| {
+        let event: Value = serde_json::from_str(line).unwrap();
+        event["body"]["commit"].as_str().unwrap().to_string()
+    };
+    let ran: Vec<String> = log.lines().map(ran).collect();
+    assert_eq!(ran, [old, new.clone(), new.clone(), new.clone()]);
+    // Each is said once.
+    let said = format!("the agent is now version {}\n", &new[..12]);
+    let not = format!(
+        "version {} of the agent does not load, so version {} goes on: ",
+        &broken[..12],
+        &new[..12]
+    );
+    assert_eq!(stderr.matches(&said).count(), 1, "{stderr}");
+    assert_eq!(stderr.matches(&not).count(), 1, "{stderr}");
+    assert_eq!(stderr.matches("the agent is now").count(), 1, "{stderr}");
+
+    // A version you name is the one that runs, whatever lands.
+    let (first, one) = held(reply("One.", &[]));
+    let (again, arrivals, server) = serve(vec![first, now(reply("Two.", &[]))]);
+    let served = manifest.replace(&format!(":{port}/"), &format!(":{again}/"));
+    assert_ne!(served, manifest);
+    let pinned = commit(served.clone());
+    let mut child = eft(&h, &["--plain", "--version", &pinned])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"1\n2\n").unwrap();
+    drop(stdin);
+    arrivals.recv_timeout(WAIT).unwrap();
+    commit(served.replace("\"scripted\"", "\"newer\""));
+    one.send(()).unwrap();
+    let out = ended(child);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.stdout, b"One.\nTwo.\n", "{stderr}");
+    assert!(!stderr.contains("the agent is now"), "{stderr}");
+    let bodies = server.join().unwrap();
+    assert!(bodies.iter().all(|b| b.contains("\"scripted\"")));
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn openai_gets_its_reasoning_back_and_each_request_continues_the_last() {
     let h = home();
     let (a, b) = (h.work.join("a.txt"), h.work.join("b.txt"));
