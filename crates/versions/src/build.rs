@@ -308,6 +308,9 @@ fn cargo(root: &Path, krate: &Path) -> Result<Vec<u8>, String> {
         // The library only: a program in the crate is built under the
         // library's name, and takes its place.
         .args(["build", "--lib", "--release", "--locked"])
+        // What it says is read and kept, not shown as it comes: no
+        // colours, whatever `CARGO_TERM_COLOR` asks for.
+        .args(["--color", "never"])
         .args(["--target", TARGET, "--target-dir"])
         .arg(&target)
         .current_dir(krate)
