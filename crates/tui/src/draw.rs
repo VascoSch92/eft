@@ -151,6 +151,8 @@ pub struct Cell {
     pub style: Style,
     /// The cursor is on it.
     pub cursor: bool,
+    /// It is in what the mouse selected.
+    pub selected: bool,
 }
 
 pub type Row = Vec<Cell>;
@@ -202,6 +204,7 @@ pub(crate) fn cell(text: &str, style: Style) -> Cell {
         width: text.width(),
         style,
         cursor: false,
+        selected: false,
     }
 }
 
@@ -411,7 +414,7 @@ pub fn render(row: &Row, colors: Colors) -> String {
     let mut on = String::new();
     for c in row {
         let mut codes: Vec<String> = colors.sgr(c.style).into_iter().collect();
-        if c.cursor {
+        if c.cursor || c.selected {
             codes.push("7".into());
         }
         let look = if codes.is_empty() {
@@ -699,7 +702,7 @@ impl Line {
 }
 
 /// The margin on a screen `width` wide: none on one too narrow for it.
-fn margin(width: usize) -> usize {
+pub(crate) fn margin(width: usize) -> usize {
     if width < 8 { 0 } else { MARGIN }
 }
 

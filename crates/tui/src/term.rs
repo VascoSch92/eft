@@ -11,20 +11,21 @@ use crate::Event;
 use crate::draw::{self, Colors, Style, View};
 use crate::input::{Command, Done, Input};
 use crate::keys::{Decoder, Key, Mouse, MouseDid};
+use crate::select::{self, Selection};
 use crate::transcript::{Fold, Layout, Logged, Transcript};
 
 const IN: RawFd = libc::STDIN_FILENO;
 const OUT: RawFd = libc::STDOUT_FILENO;
 
 /// Takes the whole screen, a screen of its own, cleared, with lines that
-/// don't wrap at the edge; takes the mouse, its buttons and its wheel,
-/// reported in the SGR form; turns bracketed paste on and hides the
+/// don't wrap at the edge; takes the mouse, its buttons, its moves while
+/// one is down and its wheel, reported in the SGR form; turns bracketed paste on and hides the
 /// terminal's cursor.
-const TAKE: &[u8] = b"\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?25l\x1b[H\x1b[J";
+const TAKE: &[u8] = b"\x1b[?1049h\x1b[?7l\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?25l\x1b[H\x1b[J";
 /// Gives all of that back: the look, the mouse, the screen as it was, with
 /// the cursor where it was, the cursor and plain paste.
 const GIVE: &[u8] =
-    b"\x1b[?2026l\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[?2004l";
+    b"\x1b[?2026l\x1b[0m\x1b[?1006l\x1b[?1002l\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[?2004l";
 
 /// How many rows the wheel scrolls.
 const WHEEL: isize = 3;
@@ -90,7 +91,7 @@ fn give() {
     }
 }
 
-/// Gives the terminal back, as [`restore`] does, then prints the
+/// Gives the terminal back, as `restore` does, then prints the
 /// conversation on the screen the terminal had, so that it stays in its
 /// history. Returns whether the box was there. Not for a signal handler:
 /// it waits a little for the conversation, which a thread may hold.
@@ -128,6 +129,11 @@ pub struct Tui {
     /// What the last drawing showed: the first of the conversation's rows,
     /// how many of them, and each row of the screen.
     shown: (usize, usize),
+    /// Where on the conversation the mouse went down, while it is down.
+    pressed: Option<(usize, usize)>,
+    /// What the mouse selected, shown until the mouse goes down again, a
+    /// key is pressed or the screen changes size.
+    selection: Option<Selection>,
     drawn: Vec<String>,
     width: usize,
     height: usize,
@@ -184,6 +190,8 @@ impl Tui {
             layout: Layout::default(),
             top: None,
             shown: (0, 0),
+            pressed: None,
+            selection: None,
             drawn: Vec::new(),
             width,
             height,
@@ -368,7 +376,7 @@ impl Tui {
                     self.scroll(page);
                     continue;
                 }
-                _ => {}
+                _ => self.selection = None,
             }
             match self.input.key(key) {
                 Some(Done::Line(line)) => {
@@ -405,6 +413,9 @@ impl Tui {
         while unsafe { libc::read(self.signals, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
         let size = size();
         let resized = size != (self.width, self.height);
+        if resized {
+            (self.pressed, self.selection) = (None, None);
+        }
         (self.width, self.height) = size;
         self.drawn.clear();
         self.draw();
@@ -415,32 +426,59 @@ impl Tui {
         }
     }
 
-    /// A click opens or closes the fold whose line it is on, which stays
-    /// where it is on the screen; the wheel scrolls.
+    /// A drag selects what it goes over, and its text is put on the
+    /// clipboard when the button goes up. A click opens or closes the fold
+    /// whose line it is on, which stays where it is on the screen. The
+    /// wheel scrolls.
     fn mouse(&mut self, m: Mouse) {
+        let (top, shown) = self.shown;
+        // Where on the conversation it is: on its last row shown if below.
+        let at = |row: u16| {
+            let last = shown.checked_sub(1)?;
+            Some((top + usize::from(row).min(last), usize::from(m.col)))
+        };
         match m.what {
             MouseDid::WheelUp => self.scroll(-WHEEL),
             MouseDid::WheelDown => self.scroll(WHEEL),
-            MouseDid::Click => {
-                let (top, shown) = self.shown;
-                let row = usize::from(m.row);
-                if row >= shown {
-                    return;
+            MouseDid::Press => {
+                self.selection = None;
+                self.pressed = (usize::from(m.row) < shown).then(|| at(m.row)).flatten();
+            }
+            MouseDid::Drag => {
+                if let (Some(from), Some(to)) = (self.pressed, at(m.row)) {
+                    let margin = draw::margin(self.width);
+                    self.selection = Some(Selection { from, to, margin });
                 }
-                let at = top + row;
-                let Some(k) = self
-                    .layout
-                    .rows
-                    .get(at)
-                    .filter(|r| r.head)
-                    .and_then(|r| r.fold)
-                else {
+            }
+            MouseDid::Release => {
+                let Some(from) = self.pressed.take() else {
                     return;
                 };
-                conversation().toggle(k);
-                self.top = Some(top);
+                match self.selection.filter(Selection::moved) {
+                    Some(s) => {
+                        let text = s.text(self.layout.rows.iter().map(|r| &r.cells));
+                        guarded(select::clipboard(&text).as_bytes());
+                    }
+                    None => self.click(from.0),
+                }
             }
         }
+    }
+
+    /// A click on row `at` of the conversation: on a fold's line, it opens
+    /// or closes it.
+    fn click(&mut self, at: usize) {
+        let Some(k) = self
+            .layout
+            .rows
+            .get(at)
+            .filter(|r| r.head)
+            .and_then(|r| r.fold)
+        else {
+            return;
+        };
+        conversation().toggle(k);
+        self.top = Some(self.shown.0);
     }
 
     /// Ctrl-O: opens the last fold, or closes it, and shows its line.
@@ -497,10 +535,20 @@ impl Tui {
         };
         let shown = (self.layout.rows.len() - top).min(room);
         self.shown = (top, shown);
-        let conversation = self.layout.rows[top..top + shown].iter().map(|r| &r.cells);
+        // What the mouse selected, reversed.
+        let conversation = self.layout.rows[top..top + shown]
+            .iter()
+            .zip(top..)
+            .map(|(r, y)| {
+                let mut cells = r.cells.clone();
+                if let Some(s) = &self.selection {
+                    s.mark(y, &mut cells);
+                }
+                cells
+            });
         let screen: Vec<String> = conversation
-            .chain(live.iter())
-            .map(|row| draw::render(row, self.colors))
+            .chain(live)
+            .map(|row| draw::render(&row, self.colors))
             .chain(std::iter::repeat(String::new()))
             .take(self.height)
             .collect();

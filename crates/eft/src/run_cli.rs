@@ -91,7 +91,7 @@ const NO_PASTE: &str = "a paste never answers an ask, so it was dropped: type yo
 const COMMANDS: [tui::Command; 2] = [("/help", "Show the keys"), ("/quit", "Leave")];
 
 /// What `/help` shows, in the box: a key or a word, and what it does.
-const HELP: [(&str, &str); 18] = [
+const HELP: [(&str, &str); 19] = [
     ("Enter", "Send the message"),
     (
         "Ctrl-J, Alt-Enter",
@@ -113,6 +113,7 @@ const HELP: [(&str, &str); 18] = [
     ("/quit, Ctrl-D", "Leave (Ctrl-D only when the box is empty)"),
     ("Ctrl-C", "Stop a turn; a second one leaves at once"),
     ("A click", "Opens or closes the tool calls on a line"),
+    ("A drag", "Selects text and copies it"),
     ("Ctrl-O", "Opens or closes the last tool calls"),
     ("Wheel, PgUp, PgDn", "Scroll the conversation"),
     (

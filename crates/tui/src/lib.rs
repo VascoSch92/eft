@@ -1,11 +1,13 @@
 //! A small terminal UI: text printed above an input box, and a status line
 //! under it, with a menu of commands while you type one.
 //!
-//! It takes the whole screen. What is printed is kept ([`transcript`]) and
+//! It takes the whole screen. What is printed is kept (`transcript`) and
 //! drawn from the top down, the box just under it; once it is longer than
 //! the room above the box, the box is at the bottom and the end of what is
 //! printed is shown, or where the wheel or Page Up scrolled to. Some lines
-//! are folds, which a click opens on the rows under them. When it ends,
+//! are folds, which a click opens on the rows under them. A drag selects
+//! what it goes over (`select`), and the terminal is told to put its text
+//! on the clipboard. When it ends,
 //! what was printed is printed again on the screen the terminal had, so
 //! it stays in the terminal's history. What is printed starts a column in,
 //! and a line too long for the screen is broken between words. The cursor
@@ -23,6 +25,7 @@
 pub mod draw;
 pub mod input;
 pub mod keys;
+mod select;
 #[cfg(unix)]
 mod term;
 mod transcript;
