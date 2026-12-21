@@ -106,6 +106,13 @@ impl Conversation {
         &self.id
     }
 
+    /// Starts the worker now, and not at the first message: it takes the
+    /// lease and recovers the conversation. Who has another version to
+    /// go back to learns here that this one can't run the conversation.
+    pub fn start(&self) -> Result<(), Error> {
+        self.worker().map(drop)
+    }
+
     /// Queues a message. It opens the next turn, once the one that runs
     /// has ended. It is logged only then, so a message still queued when the
     /// handle is dropped is lost.

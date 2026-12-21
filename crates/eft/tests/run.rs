@@ -1485,10 +1485,14 @@ fn a_version_runs_the_commit_it_names_and_the_log_says_which() {
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_new_version_of_the_agent_runs_from_the_next_turn_on() {
     let h = home();
-    let (first, one) = held(reply("One.", &[]));
-    let (second, two) = held(reply("Two.", &[]));
-    let rest = [now(reply("Three.", &[])), now(reply("Four.", &[]))];
-    let (port, arrivals, server) = serve([first, second].into_iter().chain(rest).collect());
+    // Eight replies. The model writes each of the first six only when
+    // the test lets it.
+    let texts = [
+        "One.", "Two.", "Three.", "Four.", "Five.", "Six.", "Seven.", "Eight.",
+    ];
+    let (waits, go): (Vec<_>, Vec<_>) = texts[..6].iter().map(|t| held(reply(t, &[]))).unzip();
+    let rest = texts[6..].iter().map(|t| now(reply(t, &[])));
+    let (port, arrivals, server) = serve(waits.into_iter().chain(rest).collect());
     source(&h, port, 60_000);
     let source = h.home.join(".eft/source");
     let path = source.join("eft.toml");
@@ -1510,9 +1514,13 @@ fn a_new_version_of_the_agent_runs_from_the_next_turn_on() {
     };
     let old = head();
 
-    // Four messages. While the model writes its first reply, a version
-    // lands that names another model. While it writes the second, one
-    // that does not load: it binds a plugin that is not there.
+    // Eight messages. While the model writes its first reply, a version
+    // lands that names another model. Then, one with each reply: a
+    // version that does not load, as it binds a plugin that is not there;
+    // one that loads and does not start, with a tool bound twice; and
+    // one whose model has a key that is not set. Nothing lands with the
+    // fifth reply, so the last of them is found again. With the sixth
+    // the source can no longer be read.
     let mut child = eft(&h, &["--plain"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1520,24 +1528,43 @@ fn a_new_version_of_the_agent_runs_from_the_next_turn_on() {
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(b"1\n2\n3\n4\n").unwrap();
+    stdin.write_all(b"1\n2\n3\n4\n5\n6\n7\n8\n").unwrap();
     drop(stdin);
-    arrivals.recv_timeout(WAIT).unwrap();
-    let new = commit(manifest.replace("\"scripted\"", "\"newer\""));
-    one.send(()).unwrap();
-    arrivals.recv_timeout(WAIT).unwrap();
-    let broken = commit(manifest.replace("\"tool-shell\"]", "\"tool-shell\", \"none\"]"));
-    two.send(()).unwrap();
+    // Lets the model write the reply it was asked for, after `lands`.
+    let mut go = go.into_iter();
+    let mut during = |lands: &dyn Fn() -> String| {
+        arrivals.recv_timeout(WAIT).unwrap();
+        let landed = lands();
+        go.next().unwrap().send(()).unwrap();
+        landed
+    };
+    let new = during(&|| commit(manifest.replace("\"scripted\"", "\"newer\"")));
+    let tools = "\"tool-shell\"]";
+    let broken = during(&|| commit(manifest.replace(tools, "\"tool-shell\", \"none\"]")));
+    let twice = during(&|| commit(manifest.replace(tools, "\"tool-shell\", \"tool-shell\"]")));
+    let keyless = during(&|| commit(manifest.replace("secret = \"model\"", "secret = \"other\"")));
+    during(&String::new);
+    let at = source.join(".git/HEAD");
+    let on = fs::read_to_string(&at).unwrap();
+    during(&|| {
+        fs::write(&at, "nothing\n").unwrap();
+        String::new()
+    });
     let out = ended(child);
+    fs::write(&at, on).unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.status.code(), Some(0), "{stderr}");
-    assert_eq!(out.stdout, b"One.\nTwo.\nThree.\nFour.\n", "{stderr}");
+    assert_eq!(
+        out.stdout,
+        texts.map(|t| format!("{t}\n")).concat().as_bytes(),
+        "{stderr}"
+    );
 
     // The turn that ran when the version landed ended on the old one. The
-    // next ones run the new one, and not the one that does not load.
+    // next ones run the new one, and none of those after it.
     let bodies = server.join().unwrap();
     let models: Vec<bool> = bodies.iter().map(|b| b.contains("\"newer\"")).collect();
-    assert_eq!(models, [false, true, true, true]);
+    assert_eq!(models, [false, true, true, true, true, true, true, true]);
     let id = resume_id(&stderr);
     let log = h.log(&["show", &id, "--kind", "turn.ended", "--json"]);
     let ran = |line: &str| {
@@ -1545,17 +1572,28 @@ fn a_new_version_of_the_agent_runs_from_the_next_turn_on() {
         event["body"]["commit"].as_str().unwrap().to_string()
     };
     let ran: Vec<String> = log.lines().map(ran).collect();
-    assert_eq!(ran, [old, new.clone(), new.clone(), new.clone()]);
-    // Each is said once.
-    let said = format!("the agent is now version {}\n", &new[..12]);
-    let not = format!(
-        "version {} of the agent does not load, so version {} goes on: ",
-        &broken[..12],
-        &new[..12]
+    assert_eq!(ran[0], old);
+    assert_eq!(ran[1..], vec![new.clone(); 7]);
+    // Each is said once, with why.
+    let once = |text: &str| assert_eq!(stderr.matches(text).count(), 1, "{text}\n{stderr}");
+    once(&format!("the agent is now version {}\n", &new[..12]));
+    once("the agent is now");
+    let not = |version: &str, what: &str, why: &str| {
+        let goes = &new[..12];
+        let version = &version[..12];
+        once(&format!(
+            "version {version} of the agent does not {what}, so version {goes} goes on: {why}"
+        ));
+    };
+    not(&broken, "load", "");
+    not(&twice, "start", "");
+    not(
+        &keyless,
+        "load",
+        "the model's key, the secret `other`, is not set",
     );
-    assert_eq!(stderr.matches(&said).count(), 1, "{stderr}");
-    assert_eq!(stderr.matches(&not).count(), 1, "{stderr}");
-    assert_eq!(stderr.matches("the agent is now").count(), 1, "{stderr}");
+    once("the agent's source: ");
+    once(&format!("; version {} goes on\n", &new[..12]));
 
     // A version you name is the one that runs, whatever lands.
     let (first, one) = held(reply("One.", &[]));

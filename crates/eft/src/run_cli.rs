@@ -204,16 +204,8 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     let version = args.version.map(Commit);
     let harness =
         Harness::load(&source, version.as_ref(), secrets.clone()).map_err(|e| e.to_string())?;
-    let runs = harness.version().clone();
-    let model = harness.model();
-    if let Some(key) = &model.key
-        && secrets.resolve(&key.secret).is_none()
-    {
-        let name = &key.secret;
-        return Err(format!(
-            "the model's key, the secret `{name}`, is not set; run `eft secret set {name}`"
-        ));
-    }
+    keyed(&harness, &secrets)?;
+    let model = harness.model().name.clone();
     let (conv, how) = match &args.resume {
         Some(id) => (harness.resume(&ConversationId(id.clone())), "resumed"),
         None => {
@@ -231,7 +223,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     let _ = HINT.set(format!("to go on: eft run --resume {id}\n"));
     *stopped() = Some(conv.clone());
 
-    let mut chat = Chat::new(conv, runs)?;
+    let mut chat = Chat::new(harness, conv)?;
     let workspace = chat.catch_up()?;
     // A version you named is run as it is, whatever is not committed.
     let warning = (version.is_none() && uncommitted(&source)).then(|| {
@@ -248,7 +240,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
             tui.set_commands(&COMMANDS);
             tui.title("eft");
         }
-        let about = format!("model: {} · /help for help\n", clean(&model.name));
+        let about = format!("model: {} · /help for help\n", clean(&model));
         chat.screen.say(Kind::Header, &about);
         if let Some(warning) = warning {
             chat.screen.say(Kind::Error, &warning);
@@ -259,7 +251,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
         say(&format!(
             "conversation  {id} ({how})\nworkspace     {}\nmodel         {}\n",
             clean(&workspace),
-            clean(&model.name)
+            clean(&model)
         ));
         if let Some(warning) = warning {
             say(&warning);
@@ -292,6 +284,19 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
             }
             chat.turn(&line)?;
         }
+    }
+}
+
+/// Fails if the key of the model of `harness` is not among `secrets`.
+fn keyed(harness: &Harness, secrets: &FileSecrets) -> Result<(), String> {
+    match &harness.model().key {
+        Some(key) if secrets.resolve(&key.secret).is_none() => {
+            let name = &key.secret;
+            Err(format!(
+                "the model's key, the secret `{name}`, is not set; run `eft secret set {name}`"
+            ))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -518,9 +523,12 @@ struct Ask {
 struct Chat {
     conv: Arc<Conversation>,
     /// The version of the agent that runs its turns.
-    version: Commit,
-    /// A version that did not load: said once, and not tried again.
+    harness: Harness,
+    /// A version that did not load or start: said once, and not tried
+    /// again.
     refused: Option<Commit>,
+    /// Whether the agent's source could not be read: said once.
+    lost: bool,
     /// Every event of the conversation, from the first.
     events: Subscription,
     /// The last event that was read.
@@ -562,15 +570,16 @@ struct Chat {
 }
 
 impl Chat {
-    fn new(conv: Arc<Conversation>, version: Commit) -> Result<Chat, String> {
+    fn new(harness: Harness, conv: Arc<Conversation>) -> Result<Chat, String> {
         let (woken, wake) = pipe().map_err(|e| format!("a pipe: {e}"))?;
         WAKE.store(wake, SeqCst);
         // Subscribed before the first send, so no event is missed.
         let events = conv.subscribe(1).map_err(|e| e.to_string())?;
         Ok(Chat {
             conv,
-            version,
+            harness,
             refused: None,
+            lost: false,
             events,
             seen: 0,
             waker: Waker::from(Arc::new(Wakeup(wake))),
@@ -627,37 +636,80 @@ impl Chat {
     /// Takes the agent's version as it is now, if that is another than the
     /// one that runs: a candidate landed, or you rolled back. This is
     /// between two turns, so each turn runs on one version (V7). With a
-    /// version that does not load, the one that ran goes on.
+    /// version that does not load or start, the one that ran goes on.
     fn renew(&mut self, source: &Path, secrets: &Arc<FileSecrets>) -> Result<(), String> {
         let short = |c: &Commit| c.0.get(..12).unwrap_or(&c.0).to_string();
+        let ran = self.harness.version().clone();
         let now = match Versions::open(source).and_then(|v| v.head()) {
-            Ok(now) if now == self.version || Some(&now) == self.refused.as_ref() => return Ok(()),
             Ok(now) => now,
             Err(e) => {
-                let ran = short(&self.version);
-                let text = format!("the agent's source: {e}; version {ran} goes on\n");
-                self.screen.say(Kind::Error, &text);
+                if !std::mem::replace(&mut self.lost, true) {
+                    let text =
+                        format!("the agent's source: {e}; version {} goes on\n", short(&ran));
+                    self.screen.say(Kind::Error, &text);
+                }
                 return Ok(());
             }
         };
-        let loaded = Harness::load(source, Some(&now), secrets.clone())
-            .and_then(|harness| harness.resume(self.conv.id()));
-        let conv = match loaded {
-            Ok(conv) => Arc::new(conv),
+        self.lost = false;
+        if now == ran || Some(&now) == self.refused.as_ref() {
+            return Ok(());
+        }
+        let id = self.conv.id().clone();
+        let said = |e: eft::Error| e.to_string();
+        let load = || -> Result<(Harness, Conversation, Subscription), String> {
+            let harness = Harness::load(source, Some(&now), secrets.clone()).map_err(said)?;
+            keyed(&harness, secrets)?;
+            let conv = harness.resume(&id).map_err(said)?;
+            // It reads on where the old one stopped.
+            let events = conv.subscribe(self.seen + 1).map_err(said)?;
+            Ok((harness, conv, events))
+        };
+        let (harness, conv, events) = match load() {
+            Ok(loaded) => loaded,
             Err(e) => {
-                let (new, ran) = (short(&now), short(&self.version));
-                let text = format!(
-                    "version {new} of the agent does not load, so version {ran} goes on: {}\n",
-                    clean(&e.to_string())
-                );
-                self.screen.say(Kind::Error, &text);
-                self.refused = Some(now);
+                self.refuse(now, "load", &e);
                 return Ok(());
             }
         };
-        // The new one reads on where the old one stopped, and takes the
-        // conversation once the old one has given it up.
-        self.events = conv.subscribe(self.seen + 1).map_err(|e| e.to_string())?;
+        // The old one gives the conversation up, and the new one takes
+        // it. A version that loads may still not start, as with two
+        // plugins that have a tool of one name: then the old one takes
+        // the conversation again.
+        self.hand(conv, events);
+        if let Err(e) = self.conv.start() {
+            let old = self.harness.resume(&id).map_err(said)?;
+            let events = old.subscribe(self.seen + 1).map_err(said)?;
+            self.hand(old, events);
+            self.refuse(now, "start", &e.to_string());
+            return Ok(());
+        }
+        let text = format!("the agent is now version {}\n", short(&now));
+        self.screen.say(Kind::Header, &text);
+        (self.harness, self.refused) = (harness, None);
+        Ok(())
+    }
+
+    /// Says once that the version `new` does not `load` or `start`, and
+    /// why. It is not tried again.
+    fn refuse(&mut self, new: Commit, what: &str, why: &str) {
+        let short = |c: &Commit| c.0.get(..12).unwrap_or(&c.0).to_string();
+        let text = format!(
+            "version {} of the agent does not {what}, so version {} goes on: {}\n",
+            short(&new),
+            short(self.harness.version()),
+            clean(why)
+        );
+        self.screen.say(Kind::Error, &text);
+        self.refused = Some(new);
+    }
+
+    /// Makes `conv` the conversation's handle, read from `events`. The
+    /// handle before it is dropped: its worker ends, and gives up the
+    /// lease.
+    fn hand(&mut self, conv: Conversation, events: Subscription) {
+        let conv = Arc::new(conv);
+        self.events = events;
         *stopped() = Some(conv.clone());
         let mut old = std::mem::replace(&mut self.conv, conv);
         loop {
@@ -668,10 +720,6 @@ impl Chat {
             }
             thread::sleep(Duration::from_millis(1));
         }
-        let text = format!("the agent is now version {}\n", short(&now));
-        self.screen.say(Kind::Header, &text);
-        (self.version, self.refused) = (now, None);
-        Ok(())
     }
 
     /// Sends `text` and shows the turn it opens, until it ends. Returns
