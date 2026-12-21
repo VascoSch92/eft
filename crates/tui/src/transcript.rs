@@ -13,6 +13,9 @@ pub enum Logged {
     End,
     /// What the line holds so far is its start: see [`draw::Line::lead`].
     Lead,
+    /// A rule from what the line holds so far to the right margin, which
+    /// depends on the width.
+    Rule(Style),
     /// A line in the title's colours.
     Title(String),
     /// A frame with rows of a name and what it means.
@@ -124,6 +127,12 @@ impl Transcript {
         self.log.push(Logged::Lead);
     }
 
+    /// Logs a rule, to the right margin whatever the width.
+    pub fn rule(&mut self, style: Style) {
+        self.changed(self.line);
+        self.log.push(Logged::Rule(style));
+    }
+
     /// Where fold `k`'s line is in the log changed.
     fn fold_changed(&mut self, k: usize) {
         let at = self.log.iter().rposition(|l| *l == Logged::Fold(k));
@@ -233,6 +242,11 @@ impl Transcript {
                 Logged::End if std::mem::take(&mut folded) && line.is_empty() => {}
                 Logged::End => out.extend(text(line.end(width))),
                 Logged::Lead => line.lead(),
+                Logged::Rule(style) => {
+                    folded = false;
+                    let rule = "─".repeat(line.room(width));
+                    out.extend(text(line.push(*style, &rule, width)));
+                }
                 Logged::Title(t) => {
                     for (style, c) in draw::gradient(t) {
                         out.extend(text(line.push(style, &c, width)));
@@ -497,6 +511,7 @@ mod tests {
             "two three",
             "a longer piece of text that wraps",
             "❯ ",
+            "│ ",
             "  x",
         ];
         let styles = [Style::Plain, Style::Dim, Style::You];
@@ -538,9 +553,10 @@ mod tests {
                     }
                 }
                 8 => t.drop_line(),
-                _ => match next(3) {
+                _ => match next(4) {
                     0 => t.end(Logged::Table("t".into(), vec![("a".into(), "b".into())])),
                     1 => t.end(Logged::Title("eft".into())),
+                    2 => t.rule(Style::Dim),
                     _ => t.drop_line(),
                 },
             }
@@ -550,6 +566,21 @@ mod tests {
             assert_eq!(bit, t.texts(width), "step {step}");
         }
         assert!(layout.rows.len() > 100);
+    }
+
+    #[test]
+    fn a_rule_reaches_the_right_margin_at_any_width() {
+        let mut t = Transcript::new();
+        let mut layout = Layout::default();
+        t.text(Style::Dim, "│ ");
+        t.lead();
+        t.rule(Style::Dim);
+        t.end(Logged::End);
+        for width in [12, 20] {
+            t.lay_out(&mut layout, width);
+            let rows: Vec<String> = layout.rows.iter().map(|r| draw::plain(&r.cells)).collect();
+            assert_eq!(rows, [format!(" │ {}", "─".repeat(width - 4))]);
+        }
     }
 
     #[test]

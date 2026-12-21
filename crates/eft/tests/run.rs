@@ -1711,6 +1711,7 @@ fn the_models_text_is_shown_as_the_markdown_it_is() {
     let h = home();
     let text = "## Status\n\nAll **is** well, `truly`.\n\n\
         - one that is long enough to need a second row of its own\n- two\n\n```sh\necho hi\n```\n\n\
+        > a quote long enough to need a second row\n\n- [x] [done](https://x.y)\n\n---\n\n\
         Try *.rs";
     // Once as the model writes it, cut inside its marks, and once whole.
     let pieces: Vec<Value> = [&text[..1], &text[1..19], &text[19..]]
@@ -1733,9 +1734,11 @@ fn the_models_text_is_shown_as_the_markdown_it_is() {
         println!("{}", shown.join("\n"));
         let at = shown.iter().rposition(|r| r == " Status").unwrap();
         // No marks, a bullet for a list item, and the rows of a long line
-        // under its first word. What only looks like a mark is as written.
+        // under its first word, with a quote's bar. A rule reaches the
+        // right margin. What only looks like a mark is as written.
+        let rule = format!(" {}", "─".repeat(38));
         assert_eq!(
-            shown[at - 2..at + 11],
+            shown[at - 2..at + 18],
             [
                 " ❯ How is it?",
                 "",
@@ -1749,13 +1752,20 @@ fn the_models_text_is_shown_as_the_markdown_it_is() {
                 "",
                 "   echo hi",
                 "",
+                " │ a quote long enough to need a second",
+                " │ row",
+                "",
+                "   ☒ done (https://x.y)",
+                "",
+                &rule,
+                "",
                 " Try *.rs",
             ],
             "turn {turn}"
         );
-        let end = worked(&shown[at + 11..at + 14]);
+        let end = worked(&shown[at + 18..at + 21]);
         assert_eq!(end, ["", " Worked for …", ""], "turn {turn}: {shown:?}");
-        assert!(shown[at + 14].starts_with('╭'), "turn {turn}: {shown:?}");
+        assert!(shown[at + 21].starts_with('╭'), "turn {turn}: {shown:?}");
         let s_ = s.screen.0.lock().unwrap();
         let cell = |row: usize, col| s_.term.screen().cell(row as u16, col).unwrap().clone();
         let code = vt100::Color::Rgb(86, 182, 194);
@@ -1765,7 +1775,22 @@ fn the_models_text_is_shown_as_the_markdown_it_is() {
         assert_eq!(cell(at + 2, 8).fgcolor(), vt100::Color::Default);
         assert_eq!(cell(at + 2, 14).fgcolor(), code, "turn {turn}");
         assert_eq!(cell(at + 8, 3).fgcolor(), code, "turn {turn}");
+        // The quote's bars and the rule are dim, and the link's text is
+        // underlined, but not where it goes.
+        let dim = vt100::Color::Rgb(138, 138, 138);
+        assert_eq!(cell(at + 11, 1).fgcolor(), dim, "turn {turn}");
+        assert_eq!(cell(at + 15, 1).fgcolor(), dim, "turn {turn}");
+        assert!(cell(at + 13, 5).underline() && !cell(at + 13, 11).underline());
     }
+    // On a wider screen, the rules reach its right margin, and the quote
+    // fits on a row.
+    s.resize(40, 50);
+    let rule = format!(" {}", "─".repeat(48));
+    let shown = s.until("the rules, 50 wide", |screen| {
+        rows(screen).iter().filter(|r| **r == rule).count() == 2
+    });
+    let quote = " │ a quote long enough to need a second row";
+    assert!(shown.iter().any(|r| r == quote), "{shown:?}");
     s.send("\x04");
     assert_eq!(s.end().0, 0);
     assert_eq!(server.join().unwrap().len(), 2);

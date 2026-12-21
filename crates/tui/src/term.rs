@@ -234,6 +234,13 @@ impl Tui {
         conversation().lead();
     }
 
+    /// Prints a rule in `style`, from what the line holds so far to the
+    /// right margin. What follows it goes on the same line.
+    pub fn rule(&mut self, style: Style) {
+        conversation().rule(style);
+        self.draw();
+    }
+
     /// Prints `text` on a line of its own, in the title's colours.
     pub fn title(&mut self, text: &str) {
         conversation().end(Logged::Title(text.to_string()));
