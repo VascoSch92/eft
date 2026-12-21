@@ -260,4 +260,35 @@ fn a_candidate_that_passes_is_the_agent_and_one_that_does_not_says_why() {
     );
     assert!(dir.join("note").exists());
     assert_ne!(git(&source, &["rev-parse", "main"]), tip);
+
+    // The source has what this eft ships. After a change of yours to one
+    // of eft's plugins it has not, and a bump takes eft's again, as one
+    // commit.
+    let has = "The agent's source has what this eft ships.\n";
+    assert_eq!(says(home, &["bump"]), has);
+    let file = source.join("plugins/tool-fs/src/lib.rs");
+    let shipped = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("{shipped}// yours\n")).unwrap();
+    git(&source, &["commit", "-q", "-a", "-m", "yours"]);
+    let before = git(&source, &["rev-parse", "main"]);
+    let said = says(home, &["bump"]);
+    let now = git(&source, &["rev-parse", "main"]);
+    let took = format!(
+        "Took what this eft ships. The agent is at {}.\n",
+        &now[..12]
+    );
+    assert_eq!(said, took);
+    assert_eq!(git(&source, &["rev-parse", "main^"]), before);
+    assert_eq!(fs::read_to_string(&file).unwrap(), shipped);
+    assert_eq!(git(&source, &["status", "--porcelain"]), "");
+    assert_eq!(says(home, &["bump"]), has);
+    // Your policy is still bound, and the agent loads.
+    assert!(
+        fs::read_to_string(source.join("eft.toml"))
+            .unwrap()
+            .contains("\"my-policy\"")
+    );
+    let run = eft(home, &["run", "--plain"]);
+    let e = text(&run.stderr);
+    assert!(run.status.success() || e.contains("is not set"), "{e}");
 }

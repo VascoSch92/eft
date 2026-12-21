@@ -45,6 +45,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Take what this eft ships into the agent's source.
+    Bump(cand_cli::BumpArgs),
     /// Make, check and remove candidates: changes to the agent.
     Cand(cand_cli::CandArgs),
     /// Make the agent's source, ~/.eft/source, and the store.
@@ -66,6 +68,7 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Command::Bump(args) => cand_cli::bump(args),
         Command::Cand(args) => cand_cli::run(args),
         Command::Init(args) => init::run(args),
         Command::List(args) => list_cli::run(args),

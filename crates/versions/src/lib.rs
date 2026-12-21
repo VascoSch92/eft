@@ -25,9 +25,11 @@ use serde::Deserialize;
 use types::{CandId, Commit, Digest};
 
 mod build;
+mod bump;
 mod gate;
 
 pub use build::{Files, Shipped, component};
+pub use bump::{Bumped, Upstream};
 pub use gate::{Candidate, Passed, Rejected, SUPERSEDED};
 
 /// What to do with an `eft.toml` made before eft built messages.
@@ -227,32 +229,7 @@ impl Versions {
         shipped: &[Shipped<'_>],
     ) -> Result<Plugins, Error> {
         let s = self.manifest(commit)?.plugins;
-        let load = |name: &String| -> Result<(Digest, Vec<u8>), Error> {
-            let odd = |c: char| c == '/' || c == '\\' || c.is_control();
-            if name.is_empty() || name.starts_with('.') || name.contains(odd) {
-                return Err(Error::Manifest(format!("`{name}` is not a plugin name")));
-            }
-            let file = format!("plugins/{name}.wasm");
-            let krate = self.at(commit, &format!("plugins/{name}"))?;
-            let krate = krate.filter(|dir| dir.kind == "tree");
-            let hash = &commit.0[..12];
-            let bytes = match (self.at(commit, &file)?, krate) {
-                // Which of the two would be the plugin? With the built
-                // file, a change to the crate would change nothing.
-                (Some(_), Some(_)) => {
-                    let why = format!("commit {hash} has both {file} and plugins/{name}/");
-                    return Err(Error::Source(why));
-                }
-                (Some(built), None) if built.kind == "blob" => built.bytes,
-                (Some(_), None) => return Err(Error::Source(format!("{file} is not a file"))),
-                (None, Some(krate)) => self.built(commit, name, &krate, kept, shipped)?,
-                (None, None) => {
-                    let why = format!("commit {hash} has no {file}, and no plugins/{name}/");
-                    return Err(Error::Source(why));
-                }
-            };
-            Ok((event_log::line_digest(&bytes), bytes))
-        };
+        let load = |name: &String| self.plugin(commit, name, kept, shipped);
         fn named<T>(
             name: &str,
             (artifact, bytes): (Digest, Vec<u8>),
@@ -289,6 +266,42 @@ impl Versions {
             plugins.models.insert(n.clone(), adapter);
         }
         Ok(plugins)
+    }
+
+    /// The component of the plugin `name` of `commit`, and its hash: the
+    /// built file `plugins/<name>.wasm`, or what the crate `plugins/<name>/`
+    /// builds into.
+    pub(crate) fn plugin(
+        &self,
+        commit: &Commit,
+        name: &str,
+        kept: &Path,
+        shipped: &[Shipped<'_>],
+    ) -> Result<(Digest, Vec<u8>), Error> {
+        let odd = |c: char| c == '/' || c == '\\' || c.is_control();
+        if name.is_empty() || name.starts_with('.') || name.contains(odd) {
+            return Err(Error::Manifest(format!("`{name}` is not a plugin name")));
+        }
+        let file = format!("plugins/{name}.wasm");
+        let krate = self.at(commit, &format!("plugins/{name}"))?;
+        let krate = krate.filter(|dir| dir.kind == "tree");
+        let hash = &commit.0[..12];
+        let bytes = match (self.at(commit, &file)?, krate) {
+            // Which of the two would be the plugin? With the built
+            // file, a change to the crate would change nothing.
+            (Some(_), Some(_)) => {
+                let why = format!("commit {hash} has both {file} and plugins/{name}/");
+                return Err(Error::Source(why));
+            }
+            (Some(built), None) if built.kind == "blob" => built.bytes,
+            (Some(_), None) => return Err(Error::Source(format!("{file} is not a file"))),
+            (None, Some(krate)) => self.built(commit, name, &krate, kept, shipped)?,
+            (None, None) => {
+                let why = format!("commit {hash} has no {file}, and no plugins/{name}/");
+                return Err(Error::Source(why));
+            }
+        };
+        Ok((event_log::line_digest(&bytes), bytes))
     }
 
     /// The file at `path` in `commit`, byte for byte.

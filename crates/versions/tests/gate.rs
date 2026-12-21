@@ -1,5 +1,5 @@
-//! Candidates, the gate, promotion and rollback, against a git repo made
-//! for each test.
+//! Candidates, the gate, promotion, rollback and the version bump,
+//! against a git repo made for each test.
 //!
 //! A candidate that passes needs plugins that load: the default ones, as
 //! `plugins/build.sh` built them. What the gate refuses before it loads
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use event_log::{JsonlStore, LocalBlobStore, Log};
 use host::{Host, Limits};
 use types::{CandId, Commit};
-use versions::{Candidate, Error, Rejected, SUPERSEDED, Versions};
+use versions::{Candidate, Error, Rejected, SUPERSEDED, Shipped, Upstream, Versions};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -222,6 +222,32 @@ fn plant(dir: &Path, mode: &str, path: &[u8]) -> Commit {
     assert!(out.status.success(), "{out:?}");
     git(dir, &["commit", "-q", "-m", "change"]);
     Commit(git(dir, &["rev-parse", "HEAD"]))
+}
+
+/// The files of the directory `dir`, each by its path in it, but for what
+/// a build left there.
+fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(dir: &Path, at: &str, all: &mut Vec<(String, Vec<u8>)>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            let path = format!("{at}{name}");
+            if entry.path().is_dir() && name != "target" {
+                walk(&entry.path(), &format!("{path}/"), all);
+            } else if entry.path().is_file() {
+                all.push((path, fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    let mut all = Vec::new();
+    walk(dir, "", &mut all);
+    all.sort();
+    all
+}
+
+/// `files`, as eft ships them.
+fn lent(files: &[(String, Vec<u8>)]) -> Vec<(&str, &[u8])> {
+    files.iter().map(|(p, b)| (&p[..], &b[..])).collect()
 }
 
 /// The files in `kept`, by name.
@@ -717,4 +743,172 @@ fn a_rollback_runs_an_earlier_commit_and_main_keeps_the_later_ones() {
         fs::read_to_string(w.source.join("eft.toml")).unwrap(),
         "yours"
     );
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_bump_is_one_commit_and_a_plugin_that_no_longer_works_is_unbound() {
+    let w = World::built();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let said = |args: &[&str]| git(&w.source, args);
+    // Yours: a policy, the default one as a crate of another name, and a
+    // plugin for the messages that builds and is none.
+    for (path, bytes) in files(&repo.join("plugins/policy-base")) {
+        let to = w.source.join("plugins/my-policy").join(path);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::write(to, bytes).unwrap();
+    }
+    krate(&w.source, "mine", "");
+    let bound = manifest("")
+        .replace("\"context-basic\"", "\"mine\"")
+        .replace("models =", "policies = [\"my-policy\"]\nmodels =");
+    fs::write(w.source.join("eft.toml"), format!("# yours\n{bound}")).unwrap();
+    let zero = commit(&w.source);
+
+    // What an eft ships: the pin and `wit/` that the source has, and the
+    // plugin for the messages as a crate, built already.
+    let pin = fs::read(w.source.join("rust-toolchain.toml")).unwrap();
+    let wit = files(&w.source.join("wit"));
+    let context = files(&repo.join("plugins/context-basic"));
+    let built = repo.join("plugins/target/components/context_basic.wasm");
+    let built = fs::read(built).unwrap();
+    let (wit_lent, context_lent) = (lent(&wit), lent(&context));
+    let plugins = [("context-basic", &context_lent[..])];
+    let first = Upstream {
+        by: "eft 9",
+        toolchain: &pin,
+        wit: &wit_lent,
+        plugins: &plugins,
+        messages: "context-basic",
+    };
+    let shipped = [Shipped {
+        toolchain: &pin,
+        wit: &wit_lent,
+        krate: &context_lent,
+        component: &built,
+    }];
+    let bump = |up: &Upstream, shipped: &[Shipped]| w.versions.bump(up, &w.host, &w.kept, shipped);
+
+    // One commit on main. The plugin for the messages that is none is
+    // bound no more, and eft's own has its slot. The policy still works.
+    let bumped = bump(&first, &shipped).unwrap().unwrap();
+    let [(name, why)] = &bumped.unbound[..] else {
+        panic!("{:?}", bumped.unbound);
+    };
+    assert!(name == "mine" && why.contains("plugin `mine`"), "{why}");
+    let one = bumped.commit;
+    assert_eq!(
+        (w.main(), w.versions.head().unwrap()),
+        (one.clone(), one.clone())
+    );
+    assert_eq!(said(&["rev-parse", &format!("{}^", one.0)]), zero.0);
+    let message = said(&["log", "-1", "--format=%B"]);
+    assert!(
+        message.starts_with("Take what eft 9 ships\n\nUnbound `mine`: "),
+        "{message}"
+    );
+    // Your eft.toml is yours but for that: its comment is still there.
+    let text = fs::read_to_string(w.source.join("eft.toml")).unwrap();
+    assert!(
+        text.starts_with("# yours\n[plugins]\nmessages = \"context-basic\"\n"),
+        "{text}"
+    );
+    assert!(text.contains("policies = [\"my-policy\"]\n"), "{text}");
+    // The crate has the place of the file that was built from it.
+    assert!(w.source.join("plugins/context-basic/Cargo.toml").is_file());
+    assert!(!w.source.join("plugins/context-basic.wasm").exists());
+    assert_eq!(said(&["status", "--porcelain"]), "");
+    let loaded = |commit: &Commit, shipped: &[Shipped]| {
+        let plugins = w.versions.plugins(commit, &w.host, &w.kept, shipped);
+        plugins.unwrap().policies.len()
+    };
+    assert_eq!(loaded(&one, &shipped), 1);
+    // The source has it all now: there is nothing to take.
+    assert!(bump(&first, &shipped).unwrap().is_none());
+    assert_eq!(w.main(), one);
+
+    // The next eft has another interface for a policy. Yours no longer
+    // builds with it, and is bound no more.
+    let mut next = wit.clone();
+    for (path, bytes) in &mut next {
+        if path == "agent.wit" {
+            let text = String::from_utf8(bytes.clone()).unwrap();
+            let other = text.replace("world policy {", "world policy-next {");
+            assert_ne!(other, text);
+            *bytes = other.into_bytes();
+        }
+    }
+    let next_lent = lent(&next);
+    let second = Upstream {
+        by: "eft 10",
+        wit: &next_lent,
+        ..first
+    };
+    let shipped_next = [Shipped {
+        toolchain: &pin,
+        wit: &next_lent,
+        krate: &context_lent,
+        component: &built,
+    }];
+    let bumped = bump(&second, &shipped_next).unwrap().unwrap();
+    let [(name, why)] = &bumped.unbound[..] else {
+        panic!("{:?}", bumped.unbound);
+    };
+    assert!(
+        name == "my-policy" && why.contains("plugin `my-policy`"),
+        "{why}"
+    );
+    let two = bumped.commit;
+    assert_eq!(w.main(), two);
+    assert_eq!(said(&["rev-parse", &format!("{}^", two.0)]), one.0);
+    let text = fs::read_to_string(w.source.join("eft.toml")).unwrap();
+    assert!(
+        text.starts_with("# yours\n") && text.contains("policies = []\n"),
+        "{text}"
+    );
+    assert_eq!(loaded(&two, &shipped_next), 0);
+    // The commit before is what it was, and still loads with the policy.
+    assert_eq!(loaded(&one, &shipped), 1);
+
+    // A plugin of eft's own that does not load is not unbound: that eft
+    // is not taken, and nothing moves.
+    krate(&w.cands, "tool-none", "");
+    let none = files(&w.cands.join("plugins/tool-none"));
+    let none_lent = lent(&none);
+    let with = [plugins[0], ("tool-none", &none_lent[..])];
+    let broken = Upstream {
+        by: "eft 11",
+        plugins: &with,
+        ..first
+    };
+    fs::write(
+        w.source.join("eft.toml"),
+        text.replace("tools = []", "tools = [\"tool-none\"]"),
+    )
+    .unwrap();
+    let bound = commit(&w.source);
+    let e = bump(&broken, &shipped).err().unwrap();
+    assert!(
+        matches!(&e, Error::Plugin(name, _) if name == "tool-none"),
+        "{e}"
+    );
+    assert_eq!(w.main(), bound);
+    assert!(!w.source.join("plugins/tool-none").exists());
+
+    // The model's adapter is yours to choose. An eft that it does not
+    // work with moves nothing, and says so.
+    krate(&w.source, "adapter", "");
+    let yours = text
+        .replace("models = [\"model-http\"]", "models = [\"adapter\"]")
+        .replace("adapter = \"model-http\"", "adapter = \"adapter\"");
+    assert_ne!(yours, text);
+    fs::write(w.source.join("eft.toml"), yours).unwrap();
+    let three = commit(&w.source);
+    let e = bump(&first, &shipped).err().unwrap().to_string();
+    assert!(
+        e.contains("the model's adapter `adapter` does not work"),
+        "{e}"
+    );
+    assert_eq!(w.main(), three);
+    assert_eq!(said(&["status", "--porcelain"]), "");
 }
