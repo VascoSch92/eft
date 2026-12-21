@@ -14,7 +14,7 @@ use kernel::Budget;
 use types::{Body, By, Commit, ConversationId, ConversationStarted, Decision, Timestamp};
 use versions::Versions;
 
-use crate::{Conversation, Error};
+use crate::{Conversation, Error, shipped};
 
 /// What each plugin call may use (W1).
 const PLUGIN_LIMITS: host::Limits = host::Limits {
@@ -101,7 +101,10 @@ impl Harness {
         let blobs = Arc::new(LocalBlobStore::new(&root));
         let host = Host::new(log.clone(), blobs.clone(), PLUGIN_LIMITS)
             .map_err(|e| Error::Host(format!("{e:#}")))?;
-        let plugins = versions.plugins(&commit, &host)?;
+        // A plugin that is a crate is built once, and kept with the log.
+        // One that eft ships is not built.
+        let kept = root.join("artifacts");
+        let plugins = versions.plugins(&commit, &host, &kept, &shipped::built())?;
 
         let config = Config {
             gate: kernel::GateSettings {

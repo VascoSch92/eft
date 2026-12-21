@@ -36,7 +36,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install && rustc --version
+      # Each plugin is a crate of its own.
       - name: cargo fmt --check
-        run: cargo fmt --all --check
+        run: for crate in */Cargo.toml; do cargo fmt --check --manifest-path "$crate"; done
       - name: cargo clippy
-        run: cargo clippy --target wasm32-unknown-unknown --locked -- -D warnings
+        run: |
+          for crate in */Cargo.toml; do
+            (cd "${crate%/*}" && cargo clippy --target wasm32-unknown-unknown --locked -- -D warnings)
+          done

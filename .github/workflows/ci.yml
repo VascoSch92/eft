@@ -41,8 +41,9 @@ jobs:
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: wasm-tools@${{ env.WASM_TOOLS_VERSION }}
+      # Each plugin is a crate of its own.
       - name: Unit tests, built for the runner
-        run: cargo test --locked
+        run: for crate in */Cargo.toml; do (cd "${crate%/*}" && cargo test --locked); done
       - name: Build for wasm32-unknown-unknown and wrap as components
         run: ./build.sh
       - name: Validate the components
@@ -51,15 +52,17 @@ jobs:
             wasm-tools validate "$c"
             wasm-tools component wit "$c"
           done
+      # The modules: a component is its module, wrapped by the same code.
       - name: Build again elsewhere, with another cargo home, and compare hashes
         run: |
           again="$RUNNER_TEMP/again"
           mkdir -p "$again/plugins"
           cp -R ../wit ../rust-toolchain.toml "$again/"
           tar --exclude=./target -cf - . | tar -xf - -C "$again/plugins"
-          CARGO_HOME="$RUNNER_TEMP/cargo-home" "$again/plugins/build.sh"
-          (cd target/components && sha256sum *.wasm) > "$RUNNER_TEMP/first"
-          (cd "$again/plugins/target/components" && sha256sum *.wasm) > "$RUNNER_TEMP/second"
+          CARGO_HOME="$RUNNER_TEMP/cargo-home" "$again/plugins/modules.sh"
+          built=target/wasm32-unknown-unknown/release
+          (cd "$built" && sha256sum *.wasm) > "$RUNNER_TEMP/first"
+          (cd "$again/plugins/$built" && sha256sum *.wasm) > "$RUNNER_TEMP/second"
           cat "$RUNNER_TEMP/first"
           diff "$RUNNER_TEMP/first" "$RUNNER_TEMP/second"
       - name: Tests that need the plugins

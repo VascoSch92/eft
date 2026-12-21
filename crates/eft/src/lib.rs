@@ -9,17 +9,19 @@
 //! # The source
 //!
 //! The source is `~/.eft/source/` by default ([`default_source`]), as
-//! `eft init` makes it. Its plugins are WebAssembly components, built
-//! beforehand (as by `plugins/build.sh`) and committed as
-//! `plugins/<name>.wasm`. `eft.toml`, at its root, names them and holds
-//! the settings:
+//! `eft init` makes it. Its plugins are crates, each at `plugins/<name>/`
+//! and built into a WebAssembly component when a commit that binds it is
+//! first loaded. A default plugin that is still as eft ships it is not
+//! built: eft has its component ([`shipped`]). A plugin may also be a
+//! component built beforehand and committed as `plugins/<name>.wasm`.
+//! `eft.toml`, at its root, names them and holds the settings:
 //!
 //! ```toml
 //! ask_ms = 300000                # how long an ask waits for you; 5 minutes if left out
 //! store = "/home/me/.eft/store"  # the log store; ~/.eft/store if left out,
 //!                                # and relative to the source if relative
 //!
-//! [plugins]                      # each name is the file plugins/<name>.wasm
+//! [plugins]                      # each name is the crate plugins/<name>/
 //! messages = "context-basic"     # builds the messages the model sees
 //! context = []                   # each adds text to the system prompt
 //! policies = ["policy-base"]
@@ -57,6 +59,7 @@ mod conversation;
 mod harness;
 #[cfg(unix)]
 mod secrets;
+pub mod shipped;
 
 use std::fmt;
 use std::io;
@@ -82,6 +85,8 @@ pub enum Error {
     Host(String),
     /// The plugin with this name failed to load.
     Plugin(String, host::LoadError),
+    /// The plugin with this name is a crate, and it was not built.
+    Build(String, String),
     Log(event_log::Error),
     Loop(agent_loop::Error),
     Gateway(gateway::GatewayError),
@@ -106,8 +111,8 @@ impl fmt::Display for Error {
             Error::Plugin(name, e) => {
                 write!(f, "plugin `{name}`: {e}")?;
                 let fresh = format!(
-                    "put this eft's plugins/{name}.wasm in the source, as `eft init` writes it, \
-                     and commit"
+                    "put this eft's plugins/{name}/ in the source in its place, as `eft init` \
+                     writes it, and commit"
                 );
                 match e {
                     host::LoadError::Export(x) if x == "build" => write!(
@@ -127,6 +132,7 @@ impl fmt::Display for Error {
                     _ => Ok(()),
                 }
             }
+            Error::Build(name, why) => write!(f, "plugin `{name}` was not built: {why}"),
             Error::Log(e) => write!(f, "log: {e}"),
             Error::Loop(e) => write!(f, "the loop: {e}"),
             Error::Gateway(e) => write!(f, "the gateway: {e}"),
@@ -176,6 +182,7 @@ impl From<versions::Error> for Error {
             versions::Error::Source(why) => Error::Source(why),
             versions::Error::Manifest(why) => Error::Manifest(why),
             versions::Error::Plugin(name, e) => Error::Plugin(name, e),
+            versions::Error::Build(name, why) => Error::Build(name, why),
         }
     }
 }

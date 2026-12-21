@@ -2626,6 +2626,7 @@ dependencies = [
  "tempfile",
  "toml",
  "types",
+ "wit-component",
 ]
 
 [[package]]

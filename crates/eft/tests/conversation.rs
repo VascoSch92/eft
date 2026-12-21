@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle, Thread};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eft::{Chunk, ConversationSpec, Error, Harness, Pipe, UserAnswer};
 use event_log::{BlobStore, Content, LocalBlobStore, Subscription, SubscriptionItem};
@@ -29,7 +29,7 @@ use gateway::{Secret, Secrets};
 use serde_json::{Value, json};
 use types::{
     Body, By, CallId, CallState, Commit, ConversationId, ConversationState, Digest, EndReason,
-    Event,
+    Event, Vote,
 };
 
 /// How long an ask waits.
@@ -987,6 +987,145 @@ fn two_conversations_on_two_commits_replay_on_the_plugins_they_ran_with() {
     assert_eq!(server.join().unwrap(), 8);
 }
 
+/// Copies the directory `from` to `to`.
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+/// What the policy `name` voted on each call of `events`, with its reason
+/// and its artifact.
+fn voted(events: &[Event], name: &str) -> Vec<(Vote, String, Digest)> {
+    let vote = |e: &Event| match (&e.by, &e.body) {
+        (By::Plugin { plugin, artifact }, Body::CallVote(v)) if plugin == name => {
+            Some((v.vote, v.reason.clone().unwrap(), artifact.clone()))
+        }
+        _ => None,
+    };
+    events.iter().filter_map(vote).collect()
+}
+
+/// The same for a plugin that is a crate in the source, with no built
+/// file: each commit's crate is built, and a conversation goes on with the
+/// build of its commit.
+#[test]
+#[ignore = "needs the components from plugins/build.sh, and builds a crate twice"]
+fn a_crate_in_the_source_is_a_plugin_and_each_commit_has_its_build() {
+    let d = dirs();
+    let file = d.work.join("a.txt");
+    fs::write(&file, "x").unwrap();
+    let read = ("fs", json!({"op": "read_file", "path": file}));
+    // Four turns, each a read that is refused and an answer.
+    let turn = [reply("", &[read]), reply("done", &[])];
+    let (port, server) = serve([&turn[..], &turn[..], &turn[..], &turn[..]].concat());
+    let run = |h: &Harness, old: Option<(&ConversationId, &[Event])>| {
+        let (c, from) = match old {
+            Some((id, events)) => (h.resume(id).unwrap(), events.last().unwrap().seq + 1),
+            None => (h.start(ConversationSpec::new(&d.work)).unwrap(), 1),
+        };
+        let mut sub = c.subscribe(from).unwrap();
+        c.send("Read a.txt.").unwrap();
+        let events = until_ended(&mut sub, |e| panic!("asked: {e:?}"));
+        watch_until(&mut c.watch().unwrap(), &ended_with(EndReason::Completed));
+        (c.id().clone(), events)
+    };
+    let commit_of = |events: &[Event]| match &events.last().unwrap().body {
+        Body::TurnEnded(t) => t.commit.clone(),
+        other => panic!("{other:?}"),
+    };
+
+    // The source as `eft init` makes it, with the interfaces and the
+    // compiler's version, and a policy that is a crate. The default policy
+    // allows the read, and the crate denies every call.
+    drop(harness(&d, port));
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    copy(&repo.join("wit"), &d.source.join("wit"));
+    let pin = "rust-toolchain.toml";
+    fs::copy(repo.join(pin), d.source.join(pin)).unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/deny-all");
+    copy(&fixture, &d.source.join("plugins/deny-all"));
+    let manifest = fs::read_to_string(d.source.join("eft.toml")).unwrap();
+    let both = manifest.replace(r#"["policy-base"]"#, r#"["policy-base", "deny-all"]"#);
+    assert_ne!(manifest, both);
+    fs::write(d.source.join("eft.toml"), both).unwrap();
+    git(&d.source, &["add", "."]);
+    git(&d.source, &["commit", "-q", "-m", "A policy of mine"]);
+    let one = Harness::load(&d.source, None, Arc::new(Vault)).unwrap();
+    let (first, events_one) = run(&one, None);
+    let [(Vote::Deny, said_one, built_one)] = &voted(&events_one, "deny-all")[..] else {
+        panic!("{events_one:?}");
+    };
+    assert_eq!(said_one, "deny-all denies every call");
+    let refused = |events: &[Event]| {
+        let states = final_states(events);
+        states.iter().any(|(_, state)| *state == CallState::Refused)
+    };
+    assert!(refused(&events_one));
+
+    // What is built holds no path of this machine: `serde_json`, which
+    // the crate depends on, is named by where cargo keeps it.
+    let kept = d.source.parent().unwrap().join("store/artifacts");
+    // Each file that is kept: its hash, its bytes and when it was written.
+    let built = |kept: &Path| -> Vec<(Digest, Vec<u8>, SystemTime)> {
+        let file = |f: std::io::Result<fs::DirEntry>| {
+            let f = f.unwrap();
+            let bytes = fs::read(f.path()).unwrap();
+            let written = f.metadata().unwrap().modified().unwrap();
+            (event_log::line_digest(&bytes), bytes, written)
+        };
+        fs::read_dir(kept).unwrap().map(file).collect()
+    };
+    let [(digest, component, _)] = &built(&kept)[..] else {
+        panic!("{:?}", fs::read_dir(&kept).unwrap().collect::<Vec<_>>());
+    };
+    assert_eq!(digest, built_one);
+    let holds = |text: &str| component.windows(text.len()).any(|w| w == text.as_bytes());
+    let home = std::env::var("HOME").unwrap();
+    let cargo_home = std::env::var("CARGO_HOME").unwrap_or(format!("{home}/.cargo"));
+    assert!(holds("/cargo/registry/src/") && !holds(&cargo_home));
+
+    // The second commit: the crate says it in other words.
+    let lib = d.source.join("plugins/deny-all/src/lib.rs");
+    let code = fs::read_to_string(&lib).unwrap();
+    let other = code.replace("every call", "each call");
+    assert_ne!(code, other);
+    fs::write(&lib, other).unwrap();
+    git(&d.source, &["commit", "-q", "-a", "-m", "Other words"]);
+    let two = Harness::load(&d.source, None, Arc::new(Vault)).unwrap();
+    let (second, events_two) = run(&two, None);
+    let [(Vote::Deny, said_two, built_two)] = &voted(&events_two, "deny-all")[..] else {
+        panic!("{events_two:?}");
+    };
+    assert_eq!(said_two, "deny-all denies each call");
+    assert_ne!(built_one, built_two);
+    assert!(refused(&events_two));
+    drop((one, two));
+
+    // Each conversation goes on with the build of its commit, which is not
+    // built again. `HEAD` is the second commit, and the crate's files in
+    // the source are of neither.
+    fs::write(&lib, "not committed").unwrap();
+    let before = built(&kept);
+    assert_eq!(before.len(), 2);
+    for (id, events) in [(&first, &events_one), (&second, &events_two)] {
+        let commit = commit_of(events);
+        let h = Harness::load(&d.source, Some(&commit), Arc::new(Vault)).unwrap();
+        let (_, again) = run(&h, Some((id, events)));
+        assert_eq!(voted(&again, "deny-all"), voted(events, "deny-all"));
+        assert_eq!(commit_of(&again), commit);
+    }
+    assert_eq!(built(&kept), before);
+    assert_eq!(server.join().unwrap(), 8);
+}
+
 #[test]
 fn git_variables_do_not_change_the_source() {
     const SOURCE: &str = "EFT_TEST_SOURCE";
@@ -1052,7 +1191,7 @@ fn a_source_from_before_eft_built_messages_says_what_to_do() {
     let other = format!("messages = \"policy-base\"\n{models}");
     let e = load_plugins(&d, &other).err().unwrap().to_string();
     assert!(
-        e.contains("put this eft's plugins/policy-base.wasm in the source"),
+        e.contains("put this eft's plugins/policy-base/ in the source in its place"),
         "{e}"
     );
     let new = format!("messages = \"context-basic\"\n{models}");
