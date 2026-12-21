@@ -12,13 +12,16 @@
 //! build script and macros, and those of every crate it depends on. Both
 //! are held to the directory of the build by [`gateway::confine`]: they
 //! read the system's files and the compiler, and write nowhere else. Only
-//! the fetch has the network. Each build has a cargo home of its own in
+//! the fetch has the network, and no code of the crate runs in it: a
+//! crate with a `.cargo` of its own, which could name a program for cargo
+//! to run there, is not built. Each build has a cargo home of its own in
 //! its directory, so nothing that one build wrote is read by another, and
 //! none of your environment: your cargo's configuration is not read.
+//! What a build leaves is then read without following a link.
 //!
-//! That holds on macOS. Elsewhere there is no sandbox yet, and a build
-//! runs as you: a crate is then code that runs on your machine when you
-//! load a commit that binds it.
+//! That holds on macOS, with the Command Line Tools. Elsewhere there is no
+//! sandbox yet, and a build runs as you: a crate is then code that runs on
+//! your machine when you load a commit that binds it.
 //!
 //! One thing outside the commit can still change what is built, and is no
 //! part of the hash: a compiler that is not rustup's, which does not read
@@ -26,7 +29,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -245,6 +248,14 @@ fn compile(
     for (file, bytes) in krate {
         write(&root.join(&r.path).join(file), bytes)?;
     }
+    // Cargo would read it as its configuration, and run a program that it
+    // names when it fetches. The file system says whether the crate has
+    // one: on some, `.Cargo` is it too.
+    if fs::symlink_metadata(root.join(&r.path).join(".cargo")).is_ok() {
+        return Err("the crate has a `.cargo` of its own: \
+                    how cargo is set up is not a crate's to say"
+            .into());
+    }
     component(&cargo(&root, &root.join(&r.path))?)
 }
 
@@ -331,12 +342,16 @@ fn cargo(root: &Path, krate: &Path) -> Result<Vec<u8>, String> {
                 held
             }
             // No sandbox on this system yet: it runs as you.
-            None => Command::new(bin.join("cargo")),
+            None => {
+                let mut plain = Command::new(bin.join("cargo"));
+                plain.env_clear();
+                plain
+            }
         };
         // What it says is read and kept, not shown as it comes: no
         // colours.
         cargo.args(args).args(["--locked", "--color", "never"]);
-        cargo.env_clear().env("HOME", &home).env("TMPDIR", &tmp);
+        cargo.env("HOME", &home).env("TMPDIR", &tmp);
         let path = std::env::join_paths([bin.as_path(), "/usr/bin".as_ref(), "/bin".as_ref()]);
         cargo.env("PATH", path.map_err(|e| e.to_string())?);
         // Your proxy stays: without it the fetch may reach nothing.
@@ -380,14 +395,19 @@ fn cargo(root: &Path, krate: &Path) -> Result<Vec<u8>, String> {
         ("CARGO_TARGET_DIR", target.as_ref()),
     ];
     run(false, &build, &with)?;
-    // The crate chose its name, so its module is the one file built.
-    let built = target.join(TARGET).join("release");
-    let files = fs::read_dir(&built).map_err(|e| format!("{}: {e}", built.display()))?;
-    let mut modules = files
-        .filter_map(|f| Some(f.ok()?.path()))
-        .filter(|f| f.extension().is_some_and(|x| x == "wasm"));
+    // The crate chose its name, so its module is the one file built. A
+    // build may leave a link there that leads out of `root`: it is not
+    // followed, and is no file.
+    let files = gateway::files_in(root, &["target", TARGET, "release"]);
+    let files = files.map_err(|e| format!("{}: {e}", target.display()))?;
+    let wasm = |name: &OsStr| Path::new(name).extension().is_some_and(|x| x == "wasm");
+    let mut modules = files.into_iter().filter(|(name, _)| wasm(name));
     match (modules.next(), modules.next()) {
-        (Some(module), None) => fs::read(&module).map_err(|e| e.to_string()),
+        (Some((_, mut file)), None) => {
+            let mut module = Vec::new();
+            let read = file.read_to_end(&mut module);
+            read.map(|_| module).map_err(|e| e.to_string())
+        }
         _ => Err("the crate does not build one .wasm file: \
                   it needs crate-type = [\"cdylib\"]"
             .into()),

@@ -8,8 +8,14 @@
 //! - write in the directories it is given for that;
 //! - open connections, if it is given the network.
 //!
-//! So it reads no file of your home, sees none of its names, and does not
-//! open the terminal. The rules can't be put off from inside.
+//! So it reads no file of your home, lists none of its directories, and
+//! does not open the terminal. It does not learn which other programs run
+//! or how they were started. The rules can't be put off from inside. It
+//! gets none of your environment either.
+//!
+//! The developer tools are the Command Line Tools: `cc` of `/usr/bin` runs
+//! theirs, whichever you chose. An Xcode asks a service of the system
+//! whether you agreed to its licence, which the rules don't allow.
 //!
 //! No other system has a sandbox here yet: there [`confined`] gives
 //! nothing, and the caller decides what that means.
@@ -30,12 +36,15 @@ pub struct Reach<'a> {
 }
 
 /// The start of a command that is held to `reach`: the program and its
-/// arguments come after. `None` on a system with no sandbox here yet.
+/// arguments come after. It has none of your environment, where a variable
+/// may hold a secret: give it what it needs. `None` on a system with no
+/// sandbox here yet.
 pub fn confined(reach: &Reach<'_>) -> Option<Command> {
     #[cfg(target_os = "macos")]
     {
         let mut held = Command::new("/usr/bin/sandbox-exec");
         held.arg("-p").arg(seatbelt::profile(reach));
+        held.env_clear().env("DEVELOPER_DIR", seatbelt::TOOLS);
         Some(held)
     }
     #[cfg(not(target_os = "macos"))]
@@ -49,34 +58,47 @@ pub fn confined(reach: &Reach<'_>) -> Option<Command> {
 mod seatbelt {
     use std::collections::BTreeSet;
     use std::ffi::OsString;
-    use std::fs;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
 
     use super::Reach;
 
+    /// The Command Line Tools: the developer tools that a confined
+    /// program gets.
+    pub const TOOLS: &str = "/Library/Developer/CommandLineTools";
+
     /// The system's own files: its programs and libraries, what they are
     /// set up with, the links that say which program a name stands for,
-    /// and the developer tools.
-    const SYSTEM: [&str; 6] = [
-        "/usr",
+    /// and the developer tools. Not `/usr/local`, which is yours.
+    const SYSTEM: [&str; 9] = [
+        "/usr/bin",
+        "/usr/lib",
+        "/usr/libexec",
+        "/usr/share",
         "/bin",
         "/System",
         "/private/etc",
         "/private/var/select",
-        "/Library/Developer",
+        TOOLS,
     ];
+
+    /// What "deny default" leaves open, shut: which other programs run,
+    /// with their command lines and directories, the machine's serial
+    /// number, and the firmware's variables. A program may ask about
+    /// itself and those it started.
+    const OTHERS: &str = "(deny process-info* iokit-get-properties nvram*)\n\
+        (allow process-info* (target same-sandbox))\n";
+
+    /// What a program may ask the system about: the machine and the
+    /// system's version. Not the list of the programs that run.
+    const ABOUT: &str = "(allow sysctl-read (sysctl-name-prefix \"hw.\") \
+        (sysctl-name-prefix \"machdep.cpu.\") (sysctl-name-prefix \"kern.os\") \
+        (sysctl-name \"kern.version\") (sysctl-name \"kern.hostname\") \
+        (sysctl-name \"kern.argmax\") (sysctl-name \"kern.maxfilesperproc\") \
+        (sysctl-name \"kern.usrstack64\") (sysctl-name \"sysctl.proc_cputype\"))\n";
 
     /// The devices a program reads. The terminal is none of them.
     const DEVICES: [&str; 4] = ["/dev/null", "/dev/urandom", "/dev/random", "/dev/zero"];
-
-    /// The links to the developer tools you chose, where the system
-    /// keeps one now and where it did: `cc` of `/usr/bin` runs the one
-    /// there.
-    const TOOLS: [&str; 2] = [
-        "/private/var/select/developer_dir",
-        "/private/var/db/xcode_select_link",
-    ];
 
     /// The links of `/` that a path may start with.
     const LINKS: [&str; 3] = ["/etc", "/var", "/tmp"];
@@ -87,14 +109,6 @@ mod seatbelt {
     /// The rules of `reach`, as Seatbelt reads them.
     pub fn profile(reach: &Reach<'_>) -> OsString {
         let mut read: Vec<PathBuf> = SYSTEM.iter().map(PathBuf::from).collect();
-        for tools in TOOLS.iter().filter_map(|link| fs::canonicalize(link).ok()) {
-            // An Xcode is one bundle, and its tools read the rest of it.
-            let bundle = tools
-                .ancestors()
-                .nth(2)
-                .filter(|_| tools.ends_with("Contents/Developer"));
-            read.push(bundle.map(Path::to_path_buf).unwrap_or(tools));
-        }
         read.extend(
             reach
                 .read
@@ -115,14 +129,14 @@ mod seatbelt {
         let seen = Vec::from_iter(seen);
 
         let mut rules = b"(version 1)\n(deny default)\n(allow process-fork)\n\
-                          (allow signal (target same-sandbox))\n(allow sysctl-read)\n"
+                          (allow signal (target same-sandbox))\n"
             .to_vec();
+        rules.extend(OTHERS.bytes().chain(ABOUT.bytes()));
         let rules = &mut rules;
         allow(rules, "process-exec", "subpath", &read);
         allow(rules, "file-read-metadata", "literal", &seen);
         allow(rules, "file-read*", "subpath", &read);
         allow(rules, "file-read*", "literal", &["/"]);
-        allow(rules, "file-read*", "literal", &TOOLS);
         allow(rules, "file-read*", "literal", &DEVICES);
         allow(rules, "file-write*", "subpath", reach.write);
         allow(rules, "file-write*", "literal", &["/dev/null"]);
@@ -232,6 +246,7 @@ mod tests {
             format!("echo x > {}/file", at(&given)),
             format!("rm {}/file", at(&given)),
             format!("ls {home}"),
+            "ls /usr/local".to_string(),
             format!("test -e {home}"),
             // A new terminal, which anyone may open.
             ": < /dev/ptmx".to_string(),

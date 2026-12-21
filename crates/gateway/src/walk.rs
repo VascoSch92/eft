@@ -18,6 +18,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 use kernel::Grant;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
@@ -229,6 +230,25 @@ impl Search<'_> {
             }
         }
     }
+}
+
+/// The regular files of the directory `below` under `root`, each by its
+/// name and open. Only `root` is opened by its path. The directories
+/// below it and each file are opened from their parent's descriptor,
+/// without following a link: what was left there by a program that is not
+/// trusted is read where it is, and a link that leads out is no file.
+pub fn files_in(root: &Path, below: &[&str]) -> io::Result<Vec<(OsString, File)>> {
+    let mut dir = rustix::fs::open(root, DIR, Mode::empty())?;
+    for name in below {
+        dir = rustix::fs::openat(&dir, *name, DIR, Mode::empty())?;
+    }
+    let mut files = Vec::new();
+    for (name, _) in entries(&dir)? {
+        if let Some(file) = open_file(&dir, &name) {
+            files.push((name, file));
+        }
+    }
+    Ok(files)
 }
 
 /// The entries of the open directory `dir`, by name, and what each one

@@ -51,6 +51,9 @@ mod ignore;
 #[cfg(unix)]
 mod walk;
 
+#[cfg(unix)]
+pub use walk::files_in;
+
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
