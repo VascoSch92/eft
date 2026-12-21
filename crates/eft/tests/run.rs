@@ -715,6 +715,91 @@ fn rows(screen: &vt100::Screen) -> Vec<String> {
         .collect()
 }
 
+/// Rows `from..to` of `screen` with their look, written as
+/// `tui::draw::snapshot` writes rows: cells that look the same in
+/// `[tag|…]`, with a colour of eft's by its name and others as
+/// `#rrggbb`, `b` for bold, `i` italic, `l` underlined and `sel` reversed.
+/// Each row ends with `┊`, as far after the screen's last column as the
+/// longest tags push it.
+fn looks(screen: &vt100::Screen, from: usize, to: usize) -> String {
+    const NAMES: [((u8, u8, u8), &str); 7] = [
+        ((138, 138, 138), "d"),
+        ((86, 182, 194), "c"),
+        ((152, 195, 121), "m"),
+        ((98, 98, 98), "border"),
+        ((198, 120, 221), "you"),
+        ((229, 192, 123), "ask"),
+        ((232, 112, 112), "error"),
+    ];
+    let tag = |c: &vt100::Cell| {
+        let mut tags = Vec::new();
+        match c.fgcolor() {
+            vt100::Color::Default => {}
+            vt100::Color::Rgb(r, g, b) => {
+                tags.push(match NAMES.iter().find(|(rgb, _)| *rgb == (r, g, b)) {
+                    Some((_, name)) => name.to_string(),
+                    None => format!("#{r:02x}{g:02x}{b:02x}"),
+                })
+            }
+            vt100::Color::Idx(k) => tags.push(format!("idx{k}")),
+        }
+        for (on, name) in [
+            (c.bold(), "b"),
+            (c.italic(), "i"),
+            (c.underline(), "l"),
+            (c.inverse(), "sel"),
+        ] {
+            if on {
+                tags.push(name.to_string());
+            }
+        }
+        tags.join(",")
+    };
+    let (_, width) = screen.size();
+    let mut lines = Vec::new();
+    for row in from..to {
+        let cells: Vec<vt100::Cell> = (0..width.get())
+            .filter_map(|col| screen.cell(row as u16, col).cloned())
+            .filter(|c| !c.is_wide_continuation())
+            .collect();
+        // The blank cells at the row's end, which look as if empty.
+        let used = cells
+            .iter()
+            .rposition(|c| c.has_contents() && (c.contents() != " " || !tag(c).is_empty()))
+            .map_or(0, |k| k + 1);
+        let mut out = String::new();
+        // The columns the cells take, and those the tags take.
+        let cols: usize = cells[..used]
+            .iter()
+            .map(|c| if c.is_wide() { 2 } else { 1 })
+            .sum();
+        let mut tags = 0;
+        let mut k = 0;
+        while k < used {
+            let look = tag(&cells[k]);
+            let end = (k..used).find(|&j| tag(&cells[j]) != look).unwrap_or(used);
+            let text: String = cells[k..end]
+                .iter()
+                .map(|c| if c.has_contents() { c.contents() } else { " " })
+                .collect();
+            match look.as_str() {
+                "" => out.push_str(&text),
+                look => {
+                    out.push_str(&format!("[{look}|{text}]"));
+                    tags += look.len() + 3;
+                }
+            }
+            k = end;
+        }
+        lines.push((out, cols + tags, tags));
+    }
+    let edge = usize::from(width.get()) + lines.iter().map(|l| l.2).max().unwrap_or(0);
+    lines
+        .iter()
+        .map(|(l, wide, _)| format!("{l}{}┊\n", " ".repeat(edge.saturating_sub(*wide))))
+        .collect()
+}
+
 /// The mode of the terminal whose master end is `master`.
 // Its flags are a u64 on macOS, a u32 on Linux.
 #[allow(clippy::unnecessary_cast)]
@@ -1864,6 +1949,7 @@ fn the_models_text_is_shown_as_the_markdown_it_is() {
 
     let mut s = Session::spawn(boxed(&h, &[]), Some((40, 40)), false);
     s.shows("· idle");
+    let mut first = None;
     for turn in 1..=2 {
         s.send("How is it?\r");
         let shown = s.until("the reply, and the turn's end", |screen| {
@@ -1875,52 +1961,18 @@ fn the_models_text_is_shown_as_the_markdown_it_is() {
         let at = shown.iter().rposition(|r| r == " Status").unwrap();
         // No marks, a bullet for a list item, and the rows of a long line
         // under its first word, with a quote's bar. A rule reaches the
-        // right margin. What only looks like a mark is as written.
-        let rule = format!(" {}", "─".repeat(38));
-        assert_eq!(
-            shown[at - 2..at + 18],
-            [
-                " ❯ How is it?",
-                "",
-                " Status",
-                "",
-                " All is well, truly.",
-                "",
-                "   • one that is long enough to need a",
-                "     second row of its own",
-                "   • two",
-                "",
-                "   echo hi",
-                "",
-                " │ a quote long enough to need a second",
-                " │ row",
-                "",
-                "   ☒ done (https://x.y)",
-                "",
-                &rule,
-                "",
-                " Try *.rs",
-            ],
-            "turn {turn}"
-        );
+        // right margin. What only looks like a mark is as written. Bold,
+        // code, dim and underlined where they should be.
+        let screen = looks(s.screen.0.lock().unwrap().term.screen(), at - 2, at + 18);
+        match &first {
+            None => insta::assert_snapshot!("markdown_at_40_columns", screen),
+            // As the model wrote it, cut inside its marks, it is as whole.
+            Some(first) => assert_eq!(&screen, first, "turn {turn}"),
+        }
+        first = Some(screen);
         let end = worked(&shown[at + 18..at + 21]);
         assert_eq!(end, ["", " Worked for …", ""], "turn {turn}: {shown:?}");
         assert!(shown[at + 21].starts_with('╭'), "turn {turn}: {shown:?}");
-        let s_ = s.screen.0.lock().unwrap();
-        let cell = |row: usize, col| s_.term.screen().cell(row as u16, col).unwrap().clone();
-        let code = vt100::Color::Rgb(86, 182, 194);
-        // The heading and `is` are bold; `truly` and the block are code.
-        assert!(cell(at, 1).bold(), "turn {turn}");
-        assert!(!cell(at + 2, 1).bold() && cell(at + 2, 5).bold() && !cell(at + 2, 8).bold());
-        assert_eq!(cell(at + 2, 8).fgcolor(), vt100::Color::Default);
-        assert_eq!(cell(at + 2, 14).fgcolor(), code, "turn {turn}");
-        assert_eq!(cell(at + 8, 3).fgcolor(), code, "turn {turn}");
-        // The quote's bars and the rule are dim, and the link's text is
-        // underlined, but not where it goes.
-        let dim = vt100::Color::Rgb(138, 138, 138);
-        assert_eq!(cell(at + 11, 1).fgcolor(), dim, "turn {turn}");
-        assert_eq!(cell(at + 15, 1).fgcolor(), dim, "turn {turn}");
-        assert!(cell(at + 13, 5).underline() && !cell(at + 13, 11).underline());
     }
     // On a wider screen, the rules reach its right margin, and the quote
     // fits on a row.
@@ -1929,8 +1981,9 @@ fn the_models_text_is_shown_as_the_markdown_it_is() {
     let shown = s.until("the rules, 50 wide", |screen| {
         rows(screen).iter().filter(|r| **r == rule).count() == 2
     });
-    let quote = " │ a quote long enough to need a second row";
-    assert!(shown.iter().any(|r| r == quote), "{shown:?}");
+    let at = shown.iter().rposition(|r| r == " Status").unwrap();
+    let screen = looks(s.screen.0.lock().unwrap().term.screen(), at - 2, at + 17);
+    insta::assert_snapshot!("markdown_at_50_columns", screen);
     s.send("\x04");
     assert_eq!(s.end().0, 0);
     assert_eq!(server.join().unwrap().len(), 2);

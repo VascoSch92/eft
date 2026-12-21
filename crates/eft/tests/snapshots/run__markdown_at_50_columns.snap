@@ -1,0 +1,23 @@
+---
+source: crates/eft/tests/run.rs
+expression: screen
+---
+ [you|❯ How is it?]                                       ┊
+                                                          ┊
+ [b|Status]                                               ┊
+                                                          ┊
+ All [b|is] well, [c|truly].                              ┊
+                                                          ┊
+   • one that is long enough to need a second row         ┊
+     of its own                                           ┊
+   • two                                                  ┊
+                                                          ┊
+ [c|  echo hi]                                            ┊
+                                                          ┊
+ [d|│ ]a quote long enough to need a second row           ┊
+                                                          ┊
+   ☒ [l|done][d| (https://x.y)]                           ┊
+                                                          ┊
+ [d|────────────────────────────────────────────────]     ┊
+                                                          ┊
+ Try *.rs                                                 ┊
