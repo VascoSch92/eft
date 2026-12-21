@@ -99,34 +99,8 @@ fn list_prints_one_line_per_conversation_the_latest_first() {
     let out = run(dir.path(), &["list"]);
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stderr.is_empty());
-    let rows: Vec<Vec<String>> = stdout(&out)
-        .iter()
-        .map(|l| l.split("  ").map(|c| c.trim().to_owned()).collect())
-        .map(|cells: Vec<String>| cells.into_iter().filter(|c| !c.is_empty()).collect())
-        .collect();
-    assert_eq!(
-        rows,
-        [
-            [
-                "conv_running",
-                "running, step 2",
-                "2026-12-03T11:02:00.000Z",
-                "/w/two"
-            ],
-            [
-                "conv_asking",
-                "waiting for your answer",
-                "2026-12-03T10:02:00.000Z",
-                "/w/three"
-            ],
-            ["conv_ended", "idle", "2026-12-03T09:02:00.000Z", "/w/one"],
-            ["conv_new", "idle", "2026-12-03T08:00:00.000Z", "/w/four"],
-        ]
-    );
-    // The columns line up.
-    let lines = stdout(&out);
-    let at = |l: &String| l.find("2026-").unwrap();
-    assert!(lines.iter().all(|l| at(l) == at(&lines[0])), "{lines:?}");
+    // id, state, last activity and workspace, in columns that line up.
+    insta::assert_snapshot!(stdout(&out).join("\n"));
 }
 
 #[test]

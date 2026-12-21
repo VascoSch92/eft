@@ -1,0 +1,14 @@
+---
+source: crates/eft/tests/run.rs
+expression: screen
+---
+ Here is what is in it:                                                                                                         ┊
+                                                                                                                                ┊
+ [border|╭──────────┬───────────────┬───────╮]                                                                                  ┊
+ [border|│] [b|File]     [border|│] [b|Type]          [border|│] [b|Lines] [border|│]                                           ┊
+ [border|├──────────┼───────────────┼───────┤]                                                                                  ┊
+ [border|│] [c|hello.py] [border|│] Python script [border|│]    10 [border|│]                                                   ┊
+ [border|│] [c|poem.md]  [border|│] [b|Markdown]      [border|│]   246 [border|│]                                               ┊
+ [border|╰──────────┴───────────────┴───────╯]                                                                                  ┊
+                                                                                                                                ┊
+ That is all.                                                                                                                   ┊

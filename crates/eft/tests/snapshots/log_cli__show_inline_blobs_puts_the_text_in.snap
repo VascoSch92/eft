@@ -1,0 +1,11 @@
+---
+source: crates/eft/tests/log_cli.rs
+expression: "stdout(&out).join(\"\\n\")"
+---
+     1  2026-12-03T10:15:02.123Z  conversation.state  {"state":"Running","step":0}
+     2  2026-12-03T10:15:02.123Z  input.user          {"message":"hello world"}
+     3  2026-12-03T10:15:02.123Z  call.proposed       call=call_1  {"args":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…[300 more bytes]","tool":"fs.read"}
+     4  2026-12-03T10:15:02.123Z  call.result         call=call_1  {"output":"[3 bytes, not UTF-8]","retention":"pinned","state":"Done"}
+     5  2026-12-03T10:15:02.123Z  model.response      {"model":"m","response":"[redacted: leaked a key]","tokens":{"in":1,"out":2,"reasoning":0}}
+     6  2026-12-03T10:15:02.123Z  redacted            {"blob":"sha256:4ea221b84041c7de8a88ffc6ddbcf2a9600d937591ff6c83ccdbb5b7ea8d9091","reason":"leaked a key"}
+     7  2026-12-03T10:15:02.123Z  input.user          {"message":"[missing]"}

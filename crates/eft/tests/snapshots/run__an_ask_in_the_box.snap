@@ -1,0 +1,14 @@
+---
+source: crates/eft/tests/run.rs
+expression: screen
+---
+ [#98e68c|e][#40c8b4|f][#5a96f5|t]                                                                                                                              ┊
+ [d|model: scripted · /help for help]                                                                                                                           ┊
+                                                                                                                                                                ┊
+ [you|❯ Copy a.txt to b.txt, in capitals.]                                                                                                                      ┊
+                                                                                                                                                                ┊
+[d| ▸ 2 tool calls]                                                                                                                                             ┊
+                                                                                                                                                                ┊
+ [ask|ask: fs would write [work]/b.txt, a new file, 6 bytes:]                                                                                                   ┊
+ [ask|    HELLO]                                                                                                                                                ┊
+ [ask|  claims: writes file:[work]/b.txt; reversible]                                                                                                           ┊

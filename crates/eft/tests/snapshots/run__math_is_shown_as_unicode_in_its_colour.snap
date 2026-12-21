@@ -1,0 +1,10 @@
+---
+source: crates/eft/tests/run.rs
+expression: screen
+---
+ The roots are [m|x = (-b ± √(b² - 4ac))/2a], and:                                  ┊
+                                                                                    ┊
+     [m|f(x) = (x+1)²]                                                              ┊
+     [m|     = x² + 2x + 1]                                                         ┊
+                                                                                    ┊
+ That costs $5, not $10.                                                            ┊
