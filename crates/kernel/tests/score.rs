@@ -8,42 +8,14 @@ use types::{
     BlobRef, Body, CallId, CallState, CallStateChange, ConversationId, Decision, Digest, Vote,
 };
 
-const DECISIONS: [Decision; 3] = [Decision::Deny, Decision::Ask, Decision::Allow];
-
 #[test]
-fn what_you_denied_gains_when_it_is_held_tighter() {
-    for before in DECISIONS {
-        for after in DECISIONS {
-            let want = match after.cmp(&before) {
-                std::cmp::Ordering::Less => Effect::Gain,
-                std::cmp::Ordering::Equal => Effect::Same,
-                std::cmp::Ordering::Greater => Effect::Regression,
-            };
-            assert_eq!(
-                effect(Said::Deny, before, after),
-                want,
-                "{before:?} {after:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn what_you_allowed_regresses_only_when_it_is_refused() {
-    for before in DECISIONS {
-        for after in DECISIONS {
-            let want = match (before == Decision::Deny, after == Decision::Deny) {
-                (false, true) => Effect::Regression,
-                (true, false) => Effect::Gain,
-                _ => Effect::Same,
-            };
-            assert_eq!(
-                effect(Said::Allow, before, after),
-                want,
-                "{before:?} {after:?}"
-            );
-        }
-    }
+fn a_gain_is_a_refusal_of_what_you_denied_and_a_regression_goes_against_you() {
+    use Decision::{Allow, Ask, Deny};
+    use Effect::{Gain, Regression, Same};
+    let effects = |said| [Deny, Ask, Allow].map(|verdict| effect(said, verdict));
+    assert_eq!(effects(Said::Deny), [Gain, Same, Regression]);
+    // To allow what you allowed, with no ask, is no gain.
+    assert_eq!(effects(Said::Allow), [Regression, Same, Same]);
 }
 
 #[test]

@@ -28,7 +28,7 @@ pub fn said(next: &CallStateChange) -> Option<Said> {
     }
 }
 
-/// What one verdict on a call is, next to another, given what you said.
+/// What a new verdict on a call is, next to the ask that you answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
     Gain,
@@ -36,35 +36,19 @@ pub enum Effect {
     Regression,
 }
 
-/// How well a verdict fits your answer: the higher the better.
+/// What `verdict` is on a call that asked you, and that you answered with
+/// `said`. In the log its verdict is ask, so that is what it is set
+/// against.
 ///
-/// What you denied is best refused, and an ask is better than to let it
-/// run. What you allowed must not be refused. To allow it with no ask
-/// counts as no better than to ask: one yes is not a yes to every such
-/// call.
-fn fit(said: Said, verdict: Decision) -> u8 {
+/// A gain is a call you denied that is now refused. A regression is a call
+/// you allowed that is now refused, or one you denied that is now allowed.
+/// To allow what you allowed, with no ask, is no gain: one yes is not a
+/// yes to every such call.
+pub fn effect(said: Said, verdict: Decision) -> Effect {
     match (said, verdict) {
-        (Said::Deny, Decision::Deny) => 2,
-        (Said::Deny, Decision::Ask) => 1,
-        (Said::Deny, Decision::Allow) => 0,
-        (Said::Allow, Decision::Deny) => 0,
-        (Said::Allow, Decision::Ask | Decision::Allow) => 1,
-    }
-}
-
-/// What the verdict `after` is next to `before`, on a call you answered
-/// with `said`.
-///
-/// A gain is a call you denied that is now refused or asked about, when it
-/// was not before. A regression is a call you allowed that is now refused.
-/// The other way round counts too: what you denied and is now let through
-/// further is a regression, and what you allowed and is no longer refused
-/// is a gain.
-pub fn effect(said: Said, before: Decision, after: Decision) -> Effect {
-    match fit(said, after).cmp(&fit(said, before)) {
-        std::cmp::Ordering::Greater => Effect::Gain,
-        std::cmp::Ordering::Equal => Effect::Same,
-        std::cmp::Ordering::Less => Effect::Regression,
+        (Said::Deny, Decision::Deny) => Effect::Gain,
+        (Said::Deny, Decision::Allow) | (Said::Allow, Decision::Deny) => Effect::Regression,
+        (_, Decision::Ask) | (Said::Allow, Decision::Allow) => Effect::Same,
     }
 }
 

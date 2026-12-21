@@ -8,7 +8,7 @@ use event_log::{BlobStore, EventDraft, Fence, JsonlStore, LocalBlobStore, LogSto
 use kernel::{DENIED_BY_YOU, Effect, Said};
 use train::{Decided, Error, Outcome, decided, replay, votes};
 use types::{
-    BlobRef, Body, By, CallDeclared, CallId, CallState, CallStateChange, CallVote, Claims, Commit,
+    Body, By, CallDeclared, CallId, CallState, CallStateChange, CallVote, Claims, Commit,
     ConversationId, ConversationState, Decision, Digest, EndReason, ModelResponse, Risk, Timestamp,
     Tokens, TurnEnded, Vote,
 };
@@ -33,9 +33,10 @@ fn commit(n: u8) -> Commit {
     Commit(format!("{n:040x}"))
 }
 
-fn claims() -> Claims {
+/// The claims of a call with these arguments: no two calls have the same.
+fn claims(args: &str) -> Claims {
     Claims {
-        reads: vec!["file:/w/a".into()],
+        reads: vec![format!("file:/w/{args}")],
         writes: vec![],
         risk: Risk::ReadOnly,
     }
@@ -68,16 +69,16 @@ impl Log {
     }
 
     /// A call is declared with `args` and scheduled.
-    fn declare(&self, call: &str, tool: &str, args: &str) -> BlobRef {
-        let args = self.blobs.put(args.as_bytes()).unwrap();
+    fn declare(&self, call: &str, tool: &str, args: &str) -> CallDeclared {
         let declared = CallDeclared {
             tool: tool.into(),
-            claims: claims(),
-            args: args.clone(),
+            claims: claims(args),
+            args: self.blobs.put(args.as_bytes()).unwrap(),
         };
-        self.push(Some(call), By::Kernel, Body::CallDeclared(declared));
+        let body = Body::CallDeclared(declared.clone());
+        self.push(Some(call), By::Kernel, body);
         self.state(call, CallState::Scheduled, None, None);
-        args
+        declared
     }
 
     fn state(
@@ -146,13 +147,13 @@ fn each_time_a_call_is_decided_is_read_with_its_votes_verdict_and_answer() {
     let log = Log::new();
     let (granted, refused) = (CallState::Granted, CallState::Refused);
     let mut want = Vec::new();
-    let mut expect = |call: &str, at, args: &BlobRef, votes: &[(By, Vote)], verdict, said| {
+    let mut expect = |call: &str, at, d: &CallDeclared, votes: &[(By, Vote)], verdict, said| {
         want.push(Decided {
             call: CallId(call.into()),
             at,
-            tool: "shell".into(),
-            args: args.clone(),
-            claims: claims(),
+            tool: d.tool.clone(),
+            args: d.args.clone(),
+            claims: d.claims.clone(),
             commit: None,
             votes: votes.iter().map(|(by, v)| cast(by.clone(), *v)).collect(),
             verdict,
@@ -165,32 +166,34 @@ fn each_time_a_call_is_decided_is_read_with_its_votes_verdict_and_answer() {
     log.decide("1.1.model", policy(), &[]);
     log.state("1.1.model", granted, Some(Decision::Allow), None);
 
+    // The calls of a step are all declared before the first is decided.
+    let one = log.declare("1.1.1", "shell", "one");
+    let two = log.declare("1.1.2", "shell", "two");
     // Allowed by two policies, with no ask.
-    let args = log.declare("1.1.1", "shell", "one");
     let at = log.decide("1.1.1", policy(), &[Vote::Allow, Vote::Abstain]);
     log.state("1.1.1", granted, Some(Decision::Allow), None);
     log.state("1.1.1", CallState::Enforcing, None, None);
     let both = [(policy(), Vote::Allow), (policy(), Vote::Abstain)];
-    expect("1.1.1", at, &args, &both, Some(Decision::Allow), None);
+    expect("1.1.1", at, &one, &both, Some(Decision::Allow), None);
 
     // Asked: you allowed one, denied one, and left one to expire.
     let asked = [(policy(), Vote::Ask)];
     let ask = Some(Decision::Ask);
-    let args = log.declare("1.1.2", "shell", "two");
     let at = log.ask("1.1.2");
     log.state("1.1.2", granted, None, None);
-    expect("1.1.2", at, &args, &asked, ask, Some(Said::Allow));
-    let args = log.declare("1.1.3", "shell", "three");
+    expect("1.1.2", at, &two, &asked, ask, Some(Said::Allow));
+    let d = log.declare("1.1.3", "shell", "three");
     let at = log.ask("1.1.3");
     log.state("1.1.3", refused, None, Some(DENIED_BY_YOU));
-    expect("1.1.3", at, &args, &asked, ask, Some(Said::Deny));
-    let args = log.declare("1.1.4", "shell", "four");
+    expect("1.1.3", at, &d, &asked, ask, Some(Said::Deny));
+    let d = log.declare("1.1.4", "shell", "four");
     let at = log.ask("1.1.4");
     log.state("1.1.4", refused, None, Some("the ask expired"));
-    expect("1.1.4", at, &args, &asked, ask, None);
+    expect("1.1.4", at, &d, &asked, ask, None);
 
-    // A tool that is not loaded: the kernel's vote alone.
-    let args = log.declare("1.1.5", "shell", "five");
+    // A tool that is not loaded: the kernel's vote alone. It is a call
+    // like any other if the model names it as the model call's tool is.
+    let d = log.declare("1.1.5", "model", "five");
     let at = log.decide("1.1.5", By::Kernel, &[Vote::Deny]);
     log.state(
         "1.1.5",
@@ -199,33 +202,48 @@ fn each_time_a_call_is_decided_is_read_with_its_votes_verdict_and_answer() {
         Some("denied by policy"),
     );
     let kernel = [(By::Kernel, Vote::Deny)];
-    expect("1.1.5", at, &args, &kernel, Some(Decision::Deny), None);
+    expect("1.1.5", at, &d, &kernel, Some(Decision::Deny), None);
     log.end(commit(1));
 
-    // You edited a call: it is decided once more, with its new arguments.
-    let args = log.declare("9.1.1", "shell", "six");
+    // You edited a call: it is decided once more, as it is declared then.
+    let d = log.declare("9.1.1", "shell", "six");
     let at = log.ask("9.1.1");
-    expect("9.1.1", at, &args, &asked, ask, None);
-    let args = log.declare("9.1.1", "shell", "six, edited");
+    expect("9.1.1", at, &d, &asked, ask, None);
+    let d = log.declare("9.1.1", "shell", "six, edited");
     let at = log.decide("9.1.1", policy(), &[Vote::Allow]);
     log.state("9.1.1", granted, Some(Decision::Allow), None);
     let allowed = [(policy(), Vote::Allow)];
-    expect("9.1.1", at, &args, &allowed, Some(Decision::Allow), None);
+    expect("9.1.1", at, &d, &allowed, Some(Decision::Allow), None);
 
     // You stopped the turn while a call was being decided.
-    let args = log.declare("9.1.2", "shell", "seven");
+    let d = log.declare("9.1.2", "shell", "seven");
     let at = log.decide("9.1.2", policy(), &[]);
     log.state("9.1.2", CallState::Cancelled, None, None);
-    expect("9.1.2", at, &args, &[], None, None);
+    expect("9.1.2", at, &d, &[], None, None);
     log.end(commit(2));
 
-    // The log ends in a turn, after a vote.
-    let args = log.declare("20.1.1", "shell", "eight");
-    let at = log.decide("20.1.1", policy(), &[Vote::Ask]);
-    expect("20.1.1", at, &args, &asked, None, None);
+    // A turn that was cut short while a call asked, and taken up again.
+    let d = log.declare("20.1.1", "shell", "eight");
+    let at = log.ask("20.1.1");
+    expect("20.1.1", at, &d, &asked, ask, None);
+    let recovering = Body::ConversationState(ConversationState::Recovering);
+    log.push(None, By::Kernel, recovering);
+    log.state("20.1.1", CallState::Cancelled, None, None);
+    let d = log.declare("20.2.1", "shell", "nine");
+    let at = log.decide("20.2.1", policy(), &[Vote::Allow]);
+    log.state("20.2.1", granted, Some(Decision::Allow), None);
+    expect("20.2.1", at, &d, &allowed, Some(Decision::Allow), None);
+    log.end(commit(3));
 
-    // Each call has the commit of its turn, once the turn ended.
-    for (d, turn) in want.iter_mut().zip([1, 1, 1, 1, 1, 2, 2, 2, 0]) {
+    // The log ends in a turn, after a vote.
+    let d = log.declare("30.1.1", "shell", "ten");
+    let at = log.decide("30.1.1", policy(), &[Vote::Ask]);
+    expect("30.1.1", at, &d, &asked, None, None);
+
+    // Each call has the commit of its turn, once the turn ended. What a
+    // turn decided before it was cut short has none: the loop that took it
+    // up again, and ended it, may be of another version.
+    for (d, turn) in want.iter_mut().zip([1, 1, 1, 1, 1, 2, 2, 2, 0, 3, 0]) {
         d.commit = (turn != 0).then(|| commit(turn));
     }
     let got = log.decided();
@@ -310,7 +328,17 @@ fn a_call_whose_arguments_are_gone_gets_no_vote() {
     log.ask("1.1.1");
     let mut d = log.decided().remove(0);
     assert_eq!(votes(&[], &*log.blobs, &log.c, &d).unwrap(), []);
+    let call = d.call.clone();
+    let gone = |e: Error| assert!(matches!(&e, Error::Args(c) if *c == call), "{e}");
+
+    // Redacted: the conversation is not replayed.
+    let ts = Timestamp::from_ms(2);
+    let redacted = (log.blobs).redact(&*log.store, &log.c, log.fence, ts, &d.args.blob, "secret");
+    redacted.unwrap();
+    gone(votes(&[], &*log.blobs, &log.c, &d).unwrap_err());
+    gone(replay(&*log.store, &*log.blobs, &log.c, Decision::Allow, &[]).unwrap_err());
+
+    // Never there.
     d.args.blob = Digest(format!("sha256:{:064x}", 1));
-    let e = votes(&[], &*log.blobs, &log.c, &d).unwrap_err();
-    assert!(matches!(&e, Error::Args(call) if *call == d.call), "{e}");
+    gone(votes(&[], &*log.blobs, &log.c, &d).unwrap_err());
 }

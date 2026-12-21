@@ -54,6 +54,12 @@ pub use inbox::{Inbox, InboxItem, UserAnswer};
 /// The tool name a model call is logged under.
 pub const MODEL_TOOL: &str = "model";
 
+/// Whether `call` is the model call of its step. Its id says so, and its
+/// tool's name does not: the model may ask for a tool of that name.
+pub fn is_model_call(call: &CallId) -> bool {
+    call.0.ends_with(".model")
+}
+
 /// A loaded plugin, with the name and artifact hash its events carry.
 #[derive(Clone)]
 pub struct LoadedPlugin<T> {

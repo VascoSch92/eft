@@ -16,13 +16,13 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use agent_loop::{LoadedPlugin, MODEL_TOOL};
+use agent_loop::{LoadedPlugin, is_model_call};
 use event_log::{BlobStore, Content, LogStore};
 use host::Policy;
 use kernel::{Effect, Said};
 use types::{
     BlobRef, Body, By, CallDeclared, CallId, CallState, CallVote, Claims, Commit, ConversationId,
-    Decision, Event, Seq,
+    ConversationState, Decision, Event, Seq,
 };
 
 #[derive(Debug)]
@@ -62,7 +62,9 @@ pub struct Decided {
     pub tool: String,
     pub args: BlobRef,
     pub claims: Claims,
-    /// The commit that its turn ran. `None` until the turn has ended.
+    /// The commit that its turn ran. `None` until the turn has ended, and
+    /// for what a turn decided before it was cut short and taken up again:
+    /// another version may have ended it, and the log does not say.
     pub commit: Option<Commit>,
     /// The votes, each with who cast it.
     pub votes: Vec<(By, CallVote)>,
@@ -88,8 +90,10 @@ pub fn decided(events: &[Event]) -> Vec<Decided> {
             (Body::CallDeclared(d), Some(call)) => {
                 declared.insert(call, d);
             }
-            (Body::CallState(s), Some(call)) if s.state == CallState::Deciding => {
-                let Some(d) = declared.get(call).filter(|d| d.tool != MODEL_TOOL) else {
+            (Body::CallState(s), Some(call))
+                if s.state == CallState::Deciding && !is_model_call(call) =>
+            {
+                let Some(d) = declared.get(call) else {
                     continue;
                 };
                 open.insert(call, (out.len(), false));
@@ -124,6 +128,10 @@ pub fn decided(events: &[Event]) -> Vec<Decided> {
                     out[*i].votes.push((e.by.clone(), v.clone()));
                 }
             }
+            // The loop takes up a turn that was cut short. `turn.ended` will
+            // have the commit of this loop, which may not be the one that
+            // decided the calls so far.
+            (Body::ConversationState(ConversationState::Recovering), _) => turn = out.len(),
             (Body::TurnEnded(t), _) => {
                 for d in &mut out[turn..] {
                     d.commit = Some(t.commit.clone());
@@ -182,11 +190,10 @@ pub struct Replayed {
 }
 
 impl Replayed {
-    /// What the new verdict is next to the one in the log. `None` for a
+    /// What the new verdict is next to the ask in the log. `None` for a
     /// call that you did not answer: it says nothing of what you wanted.
     pub fn effect(&self) -> Option<Effect> {
-        let (said, before) = (self.decided.said?, self.decided.verdict?);
-        Some(kernel::effect(said, before, self.verdict))
+        Some(kernel::effect(self.decided.said?, self.verdict))
     }
 }
 
