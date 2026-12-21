@@ -6,6 +6,8 @@ use clap::{Parser, Subcommand};
 
 mod cand_cli;
 mod init;
+#[cfg(unix)]
+mod latex;
 mod list_cli;
 mod log_cli;
 #[cfg(unix)]

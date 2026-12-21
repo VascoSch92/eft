@@ -2053,6 +2053,49 @@ fn a_table_is_drawn_to_fit_the_screen_and_again_after_a_resize() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn math_is_shown_as_unicode_in_its_colour() {
+    let h = home();
+    let text = "The roots are $x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$, and:\n\n\
+        $$\n\\begin{aligned} f(x) &= (x+1)^2 \\\\ &= x^2 + 2x + 1 \\end{aligned}\n$$\n\nThat costs $5, not $10.";
+    let (port, _, server) = serve(vec![now(reply(text, &[]))]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((30, 80)), false);
+    s.shows("· idle");
+    s.send("Solve it.\r");
+    let shown = s.until("the reply's end", |screen| {
+        rows(screen).iter().any(|r| r == " That costs $5, not $10.")
+    });
+    let at = shown
+        .iter()
+        .position(|r| r.starts_with(" The roots are"))
+        .unwrap();
+    assert_eq!(
+        shown[at..at + 5],
+        [
+            " The roots are x = (-b ± √(b² - 4ac))/2a, and:",
+            "",
+            "     f(x) = (x+1)²",
+            "          = x² + 2x + 1",
+            "",
+        ],
+        "{shown:?}"
+    );
+    {
+        let s_ = s.screen.0.lock().unwrap();
+        let cell = |row: usize, col| s_.term.screen().cell(row as u16, col).unwrap().clone();
+        // Math has a colour of its own; the text around it has none.
+        assert_eq!(cell(at, 16).fgcolor(), vt100::Color::Rgb(152, 195, 121));
+        assert_eq!(cell(at + 2, 5).fgcolor(), vt100::Color::Rgb(152, 195, 121));
+        assert_eq!(cell(at, 2).fgcolor(), vt100::Color::Default);
+    }
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn a_streamed_reply_runs_its_calls_and_says_how_much_the_model_thought() {
     let h = home();
     fs::write(h.work.join("a.txt"), "hi\n").unwrap();
