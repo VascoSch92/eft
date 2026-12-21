@@ -2,10 +2,11 @@
 //!
 //! `main` is the agent's history. A change that the agent proposes is a
 //! candidate: commits on a branch `cand/<id>` that starts at `main`, with
-//! a directory of its own to change the files in. Only
+//! a directory of its own to change the files in. For a candidate, only
 //! [`Versions::promote`] moves `main`, only to a commit that
 //! [`Versions::gate`] passed, and only by a fast-forward, so what lands is
-//! the tree that was checked (U4). The version that runs is `HEAD`: the
+//! the tree that was checked (U4). What a new eft ships comes by
+//! [`Versions::bump`], without the gate (U3). The version that runs is `HEAD`: the
 //! last commit of `main`, until [`Versions::rollback`] puts it on an
 //! earlier one. `main` keeps every commit, so a conversation can always be
 //! loaded again at the commit it ran (U2).
@@ -174,7 +175,7 @@ pub(crate) fn said(git: Command, what: &str) -> Result<String, Error> {
 
 /// `text` with nothing in it that a terminal obeys or shows as another
 /// text. A candidate chose its paths, and what its build says.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let mut plain = String::new();
     for c in text.chars() {
         if c.is_ascii_graphic() || c == ' ' || c == '\n' {

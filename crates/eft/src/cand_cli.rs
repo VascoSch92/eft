@@ -76,17 +76,20 @@ pub struct BumpArgs {}
 
 pub fn bump(_: BumpArgs) -> ExitCode {
     let bump = || -> Result<(), String> {
-        let source = eft::default_source().ok_or("HOME is not set")?;
+        let (source, versions) = open()?;
+        let said = |e: versions::Error| e.to_string();
         let Some(bumped) = eft::bump(&source).map_err(|e| e.to_string())? else {
             println!("The agent's source has what this eft ships.");
             return Ok(());
         };
         let commit = &bumped.commit.0;
         let commit = commit.get(..12).unwrap_or(commit);
-        println!("Took what this eft ships. The agent is at {commit}.");
+        println!("Took what this eft ships: main is at {commit}.");
         for (name, why) in &bumped.unbound {
-            let why = why.lines().next().unwrap_or_default();
             println!("Unbound `{name}`, which no longer works: {why}");
+        }
+        if versions.head().map_err(said)? != bumped.commit {
+            println!("The agent is rolled back: `eft rollback main` runs the latest.");
         }
         Ok(())
     };

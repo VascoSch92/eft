@@ -860,10 +860,8 @@ fn a_bump_is_one_commit_and_a_plugin_that_no_longer_works_is_unbound() {
     let [(name, why)] = &bumped.unbound[..] else {
         panic!("{:?}", bumped.unbound);
     };
-    assert!(
-        name == "my-policy" && why.contains("plugin `my-policy`"),
-        "{why}"
-    );
+    // Why is the line of the build that says what failed.
+    assert!(name == "my-policy" && why.starts_with("error"), "{why}");
     let two = bumped.commit;
     assert_eq!(w.main(), two);
     assert_eq!(said(&["rev-parse", &format!("{}^", two.0)]), one.0);
@@ -900,6 +898,28 @@ fn a_bump_is_one_commit_and_a_plugin_that_no_longer_works_is_unbound() {
     );
     assert_eq!(w.main(), bound);
     assert!(!w.source.join("plugins/tool-none").exists());
+
+    // A build that fails, but not because the compiler refused the
+    // crate, may be this machine's. Nothing is unbound on it, and nothing
+    // moves.
+    krate(&w.source, "odd", "");
+    let odd = w.source.join("plugins/odd/Cargo.toml");
+    let module = "[lib]\ncrate-type = [\"cdylib\"]\n\n";
+    let library = fs::read_to_string(&odd).unwrap().replace(module, "");
+    fs::write(&odd, library).unwrap();
+    fs::write(
+        w.source.join("eft.toml"),
+        text.replace("tools = []", "tools = [\"odd\"]"),
+    )
+    .unwrap();
+    let bound = commit(&w.source);
+    let e = bump(&first, &shipped).err().unwrap();
+    let not_built = |why: &str| why.contains("does not build one .wasm file");
+    assert!(
+        matches!(&e, Error::Build(name, why) if name == "odd" && not_built(why)),
+        "{e}"
+    );
+    assert_eq!(w.main(), bound);
 
     // The model's adapter is yours to choose. An eft that it does not
     // work with moves nothing, and says so.
