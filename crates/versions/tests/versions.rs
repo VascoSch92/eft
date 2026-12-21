@@ -786,9 +786,10 @@ fn a_build_gets_none_of_your_environment() {
     let kept = tmp.path().join("kept");
     interfaces(&source);
     bare(&source, "");
-    // The variables of this test, but those a build has of its own.
+    // The variables of this test, but those a build has of its own: cargo
+    // sets some for what it runs, on Linux where the certificates are.
     let own = |name: &str| {
-        let starts = ["CARGO", "RUST", "DYLD_", "LD_", "__"];
+        let starts = ["CARGO", "RUST", "DYLD_", "LD_", "SSL_CERT_", "__"];
         let is = ["PATH", "HOME", "TMPDIR", "DEVELOPER_DIR"];
         starts.iter().any(|s| name.starts_with(s)) || is.contains(&name)
     };
