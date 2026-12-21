@@ -197,7 +197,8 @@ impl Markdown {
         // A quote: a bar, and the rest is read as a line of its own. A `>`
         // with a word right after it, as in `>5 ms`, is no quote.
         if let Some(rest) = text.strip_prefix('>') {
-            if rest.is_empty() && !ended {
+            // What comes after it tells what the rest of the line is.
+            if !ended && rest.trim_start_matches([' ', '>']).is_empty() {
                 return false;
             }
             if rest.is_empty() || rest.starts_with([' ', '>']) {
@@ -738,6 +739,13 @@ mod tests {
             shown(&["```\n| a |\n|---|\n```\n"]),
             "[c^|  ][c|| a |]\n[c^|  ][c||---|]\n"
         );
+    }
+
+    #[test]
+    fn a_quote_cut_after_its_mark_is_read_the_same() {
+        let text = "> | a |\n|-|\n";
+        assert_eq!(shown(&["> ", &text[2..]]), shown(&[text]));
+        assert_eq!(shown(&["> >  ", &text[2..]]), shown(&["> >  | a |\n|-|\n"]));
     }
 
     #[test]

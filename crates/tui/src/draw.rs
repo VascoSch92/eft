@@ -693,9 +693,22 @@ pub fn grid(grid: &Grid, width: usize) -> Vec<Row> {
 
 /// The rows of `grid` with no frame, for a screen too narrow for its
 /// columns: each row a line for each cell, after its column's name, and
-/// an empty row between them.
+/// an empty row between them. With no rows, the names on a line.
 fn listed(grid: &Grid, width: usize) -> Vec<Row> {
     let mut out = Vec::new();
+    if grid.rows.is_empty() {
+        let mut line = Line::default();
+        for (k, name) in grid.header.iter().enumerate() {
+            if k > 0 {
+                out.extend(line.push(Style::Bold, " · ", width));
+            }
+            for (_, text) in name {
+                out.extend(line.push(Style::Bold, text, width));
+            }
+        }
+        out.extend(line.end(width));
+        return out;
+    }
     for (k, row) in grid.rows.iter().enumerate() {
         if k > 0 {
             out.push(Row::new());
@@ -1275,6 +1288,18 @@ mod tests {
                 "       here",
             ]
         );
+    }
+
+    #[test]
+    fn a_grid_with_no_rows_shows_its_header_however_narrow() {
+        let text = |t: &str| vec![(Style::Plain, t.to_string())];
+        let g = Grid {
+            header: vec![text("File"), text("Size")],
+            align: vec![Align::Left, Align::Left],
+            rows: vec![],
+        };
+        assert_eq!(texts(&grid(&g, 40))[1], " │ File │ Size │");
+        assert_eq!(texts(&grid(&g, 12)), [" File · Size"]);
     }
 
     #[test]
