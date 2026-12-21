@@ -761,10 +761,11 @@ impl AgentLoop {
         Ok(stopped)
     }
 
-    /// Every policy's vote on a call, each one logged. The model call goes
-    /// to the host you configured, so only the kernel's base decides it. A
-    /// tool that is not loaded is denied by the kernel, so you are never
-    /// asked about it.
+    /// Every policy's vote on a call, each one logged. Each votes on the
+    /// log as it was when the call began to be decided, so none reads the
+    /// vote of another (I4). The model call goes to the host you
+    /// configured, so only the kernel's base decides it. A tool that is not
+    /// loaded is denied by the kernel, so you are never asked about it.
     fn votes(&self, run: &mut Run, id: &CallId) -> Result<Vec<Vote>, Error> {
         let call = &run.calls[id];
         match call.target {
@@ -780,11 +781,12 @@ impl AgentLoop {
             }
             Target::Tool(_) => {}
         }
+        let at = self.log.head(run.c)?;
         let mut votes = Vec::new();
         for p in &self.plugins.policies {
             let v = p
                 .plugin
-                .vote(run.c, id, &call.tool, &call.args, &call.claims);
+                .vote(run.c, at, id, &call.tool, &call.args, &call.claims);
             votes.push(v.vote);
             let body = Body::CallVote(v);
             self.log(run.c, &mut run.open, Some(id.clone()), p.by(), body)?;

@@ -529,11 +529,13 @@ impl Messages {
 pub type Policy = Plugin<PolicyPre<Ctx>>;
 
 impl Policy {
-    /// The policy's vote on a call in conversation `c`. A crash is a failed
-    /// vote, which counts as deny (A2).
+    /// The policy's vote on a call in conversation `c`. The plugin reads
+    /// no event after `at`, so the vote can be taken again later on the log
+    /// as it was. A crash is a failed vote, which counts as deny (A2).
     pub fn vote(
         &self,
         c: &ConversationId,
+        at: Seq,
         call: &CallId,
         tool: &str,
         args: &str,
@@ -545,11 +547,11 @@ impl Policy {
             args: args.into(),
             claims: to_wit(claims),
         };
-        let vote = self.shared.reads_now(c).and_then(|reads| {
-            self.shared.run(&self.limits, Some(reads), |store| {
+        let vote = self
+            .shared
+            .run(&self.limits, Some((c.clone(), at)), |store| {
                 self.pre.instantiate(&mut *store)?.call_vote_on(store, &p)
-            })
-        });
+            });
         match vote {
             Ok(wit::Vote::Cast((d, reason))) => CallVote {
                 vote: match d {
