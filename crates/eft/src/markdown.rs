@@ -2,17 +2,21 @@
 //! comes.
 //!
 //! What is read: headings, list items and their boxes, quotes, rules, code
-//! blocks between fences of backticks, tables, and in a line `**bold**`,
-//! `*italic*`, the same with `_`, `~~struck~~`, `` `code` `` and
-//! `[links](url)`. The rest is shown as it is written.
+//! blocks between fences of backticks, tables, math between `$$` or `\[`
+//! and `\]` on lines of their own, and in a line `**bold**`, `*italic*`,
+//! the same with `_`, `~~struck~~`, `` `code` ``, `[links](url)` and math
+//! between `$`, `$$`, or `\(` and `\)`. Math is shown as Unicode
+//! ([`latex`]). The rest is shown as it is written.
 //!
 //! Nothing is shown before it is known what it is. So a mark that could
-//! open bold, italic, code or a link is held back with what follows it
-//! until its other end comes, or until the line ends without one: then it
-//! was no mark, and it is shown as written. What comes before it is not
+//! open bold, italic, code, a link or math is held back with what follows
+//! it until its other end comes, or until the line ends without one: then
+//! it was no mark, and it is shown as written. What comes before it is not
 //! held. A table is held whole, since how wide its columns are is not
-//! known before its last row.
+//! known before its last row, and so is math on lines of its own, as its
+//! rows are lined up.
 
+use crate::latex;
 use tui::{Align, Grid, Spans, Style};
 
 /// A piece of what to show.
@@ -62,8 +66,10 @@ pub struct Markdown {
     /// The character shown last on the line.
     prev: Option<char>,
     /// The lines of what may be a table, held until a line comes that is
-    /// not one.
+    /// not one, or of math, held until its end.
     held: Vec<String>,
+    /// The marks that start and end the math held.
+    display: Option<(&'static str, &'static str)>,
 }
 
 impl Markdown {
@@ -112,9 +118,29 @@ impl Markdown {
     /// Holds the line if it starts with a `|`, as a table's lines do, out
     /// of a code block. Once a line comes that does not, shows what was
     /// held. True when the line is held, or it can't be told yet.
+    ///
+    /// Holds too math from a line that starts with `$$` or `\[`, until the
+    /// line with its end, and shows it then: on a line of its own, and what
+    /// came after its end on the next.
     fn hold(&mut self, ended: bool, out: &mut Vec<Piece>) -> bool {
         if self.fence.is_some() || self.kind != Line::Unknown {
             return false;
+        }
+        if let Some((open, close)) = self.display {
+            if !ended {
+                return true;
+            }
+            let line = std::mem::take(&mut self.line);
+            let Some(at) = line.find(close) else {
+                self.held.push(line);
+                return true;
+            };
+            self.display = None;
+            let mut src = std::mem::take(&mut self.held);
+            src.push(line[..at].to_string());
+            let first = src[0].trim_start_matches(' ');
+            src[0] = first[open.len()..].to_string();
+            return self.show_display(&src.join("\n"), &line[at + close.len()..], out);
         }
         let text = self.line.trim_start_matches(' ');
         if text.starts_with('|') {
@@ -123,21 +149,78 @@ impl Markdown {
             }
             return true;
         }
-        if self.held.is_empty() {
-            return false;
+        if !self.held.is_empty() {
+            if text.is_empty() && !ended {
+                return true;
+            }
+            self.unhold(true, out);
         }
-        if text.is_empty() && !ended {
+        let text = self.line.trim_start_matches(' ');
+        let Some((open, close)) = DISPLAY.into_iter().find(|(open, _)| text.starts_with(open))
+        else {
+            // A `$` or a `\` may still become one.
+            return !ended
+                && !text.is_empty()
+                && DISPLAY.iter().any(|(open, _)| open.starts_with(text));
+        };
+        if !ended {
             return true;
         }
-        self.unhold(true, out);
+        let start = self.line.len() - text.len() + open.len();
+        let after = &self.line[start..];
+        match after.find(close) {
+            // Math that ends on its line is on a line of its own only if
+            // nothing comes after it.
+            Some(at) if after[at + close.len()..].trim().is_empty() => {
+                let src = after[..at].to_string();
+                self.show_display(&src, "", out)
+            }
+            Some(_) => false,
+            None => {
+                self.held.push(std::mem::take(&mut self.line));
+                self.display = Some((open, close));
+                true
+            }
+        }
+    }
+
+    /// Shows math on lines of its own, as Unicode or as it is written,
+    /// and then what came `after` its end on a line of its own. False: the
+    /// line is to be read on.
+    fn show_display(&mut self, src: &str, after: &str, out: &mut Vec<Piece>) -> bool {
+        let written = || {
+            src.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        let lines: Vec<String> = latex::display(src).unwrap_or_else(written);
+        for (k, line) in lines.iter().enumerate() {
+            if k > 0 {
+                out.push(piece(Style::Plain, "\n", false));
+            }
+            out.push(piece(Style::Plain, "    ", true));
+            out.push(piece(Style::Math, line, false));
+        }
+        let after = after.trim_start();
+        if after.is_empty() {
+            // The line has ended: its end is shown as any line's.
+            (self.kind, self.line) = (Line::Text, String::new());
+        } else {
+            out.push(piece(Style::Plain, "\n", false));
+            self.line = after.to_string();
+        }
         false
     }
 
     /// Shows the lines held: as the table they are, or else as text, the
-    /// last with its end if `ended`.
+    /// last with its end if `ended`. Math held has not ended: it is text.
     fn unhold(&mut self, ended: bool, out: &mut Vec<Piece>) {
         let held = std::mem::take(&mut self.held);
-        if let Some(grid) = grid(&held) {
+        if self.display.take().is_none()
+            && let Some(grid) = grid(&held)
+        {
             return out.push(Piece::Table(grid));
         }
         let line = std::mem::take(&mut self.line);
@@ -298,6 +381,20 @@ impl Markdown {
             let Some(mark) = rest.chars().next() else {
                 return;
             };
+            if matches!(mark, '$' | '\\') {
+                match math(rest, self.prev, ended) {
+                    Math::Wait => break,
+                    Math::At(src, len) => {
+                        self.show_math(src, out);
+                        rest = &rest[len..];
+                    }
+                    Math::Not(text, len) => {
+                        self.show(base, text, out);
+                        rest = &rest[len..];
+                    }
+                }
+                continue;
+            }
             if mark == '[' {
                 match link(rest, ended) {
                     Link::Wait => break,
@@ -364,9 +461,27 @@ impl Markdown {
     /// a link's.
     fn within(&mut self, style: Style, text: &str, out: &mut Vec<Piece>) {
         let mut rest = text;
-        while let Some(at) = rest.find(['`', '[']) {
+        while let Some(at) = rest.find(['`', '[', '$', '\\']) {
             self.show(style, &rest[..at], out);
             rest = &rest[at..];
+            if rest.starts_with(['$', '\\']) {
+                match math(rest, self.prev, true) {
+                    Math::At(src, len) => {
+                        self.show_math(src, out);
+                        rest = &rest[len..];
+                    }
+                    Math::Not(text, len) => {
+                        self.show(style, text, out);
+                        rest = &rest[len..];
+                    }
+                    // Not when the text has ended.
+                    Math::Wait => {
+                        self.show(style, &rest[..1], out);
+                        rest = &rest[1..];
+                    }
+                }
+                continue;
+            }
             if rest.starts_with('[') {
                 match link(rest, true) {
                     Link::At(text, url, len) if style != Style::Link => {
@@ -409,6 +524,12 @@ impl Markdown {
         self.show(Style::Dim, &format!(" ({url})"), out);
     }
 
+    /// Shows math in a line, as Unicode or as it is written.
+    fn show_math(&mut self, src: &str, out: &mut Vec<Piece>) {
+        let text = latex::inline(src).unwrap_or_else(|| src.trim().to_string());
+        self.show(Style::Math, &text, out);
+    }
+
     fn show(&mut self, style: Style, text: &str, out: &mut Vec<Piece>) {
         if let Some(last) = text.chars().last() {
             self.prev = Some(last);
@@ -418,7 +539,10 @@ impl Markdown {
 }
 
 /// What a mark in a line starts with.
-const MARKS: [char; 5] = ['*', '_', '~', '`', '['];
+const MARKS: [char; 7] = ['*', '_', '~', '`', '[', '$', '\\'];
+
+/// The marks math on lines of its own starts and ends with.
+const DISPLAY: [(&str, &str); 2] = [("$$", "$$"), ("\\[", "\\]")];
 
 /// The boxes a list item may start with, and how each is shown.
 const BOXES: [(&str, &str); 3] = [("[ ] ", "☐"), ("[x] ", "☒"), ("[X] ", "☒")];
@@ -552,6 +676,77 @@ fn link(text: &str, ended: bool) -> Link<'_> {
     }
 }
 
+/// Whether a `$` or a `\` opens math in a line.
+enum Math<'a> {
+    /// The math, and how long it is with its marks.
+    At(&'a str, usize),
+    /// It does not: what to show of the first so many bytes.
+    Not(&'a str, usize),
+    /// More of the line has to come to tell.
+    Wait,
+}
+
+/// Whether `text`, which starts with `$` or `\`, starts with math: `$…$`,
+/// `$$…$$`, `\(…\)` or `\[…\]`. A `\$` is a dollar. As pandoc has it, a
+/// `$` opens before what is not a space, and closes after what is not a
+/// space and before what is not a digit; nor, here, after or before a
+/// letter or a digit, and the next `$` must close it. So `$5 and $10`,
+/// `$5 to $10 … $x$` and `$HOME/$USER` are as written.
+fn math(text: &str, prev: Option<char>, ended: bool) -> Math<'_> {
+    let wait = |n: usize| match ended {
+        true => Math::Not(&text[..n], n),
+        false => Math::Wait,
+    };
+    if let Some(after) = text.strip_prefix('\\') {
+        let close = match after.chars().next() {
+            None => return wait(1),
+            Some('$') => return Math::Not("$", 2),
+            Some('(') => "\\)",
+            Some('[') => "\\]",
+            Some(_) => return Math::Not("\\", 1),
+        };
+        return match after[1..].find(close) {
+            Some(at) => Math::At(&after[1..1 + at], at + 4),
+            None => wait(1),
+        };
+    }
+    let run = text.len() - text.trim_start_matches('$').len();
+    let after = &text[run..];
+    // The run may get longer, and what follows says what it is.
+    if after.is_empty() {
+        return wait(run);
+    }
+    let opens = !prev.is_some_and(char::is_alphanumeric) && !after.starts_with(char::is_whitespace);
+    match run {
+        2 => match after.find("$$") {
+            Some(at) => Math::At(&after[..at], at + 4),
+            None => wait(2),
+        },
+        1 if opens => {
+            let mut from = 0;
+            // The first `$` not escaped ends it, or it was none.
+            while let Some(at) = after[from..].find('$').map(|k| k + from) {
+                if after[..at].ends_with('\\') {
+                    from = at + 1;
+                    continue;
+                }
+                let next = &after[at + 1..];
+                if next.is_empty() && !ended {
+                    return Math::Wait;
+                }
+                let closes = !after[..at].ends_with(char::is_whitespace)
+                    && !next.starts_with(char::is_alphanumeric);
+                return match closes {
+                    true => Math::At(&after[..at], at + 2),
+                    false => Math::Not("$", 1),
+                };
+            }
+            wait(1)
+        }
+        _ => Math::Not(&text[..run], run),
+    }
+}
+
 /// Where in `after` the other end is of a run of `run` marks: a run as
 /// long. Asterisks close only at the end of a word.
 fn closes(after: &str, mark: char, run: usize, ended: bool) -> Close {
@@ -578,7 +773,7 @@ mod tests {
 
     /// What is shown of `pieces`, read one after the other. Plain text
     /// as it is, and the rest as `[b|bold]`, `[i|italic]`, `[c|code]`,
-    /// `[s|struck]`, `[l|link]`, `[d|dim]`; a lead has a `^`, as in
+    /// `[s|struck]`, `[l|link]`, `[d|dim]`, `[m|math]`; a lead has a `^`, as in
     /// `[^|  • ]`, a rule is `[rule]`, and a table is `[table|...]`, its
     /// rows after its header and alignment, as `a | b / <> / c | d`.
     fn shown(pieces: &[&str]) -> String {
@@ -607,6 +802,7 @@ mod tests {
             Style::Strike => "s".into(),
             Style::Link => "l".into(),
             Style::Dim => "d".into(),
+            Style::Math => "m".into(),
             other => format!("{other:?}"),
         };
         let spans = |spans: &Spans| -> String {
@@ -749,6 +945,54 @@ mod tests {
     }
 
     #[test]
+    fn math_in_a_line_is_shown_as_unicode() {
+        assert_eq!(
+            shown(&[r"Area $\pi r^2$, and \(x_i\) or $$E = mc^2$$ too."]),
+            "Area [m|π r²], and [m|xᵢ] or [m|E = mc²] too."
+        );
+        // A `$` that is no math does not reach to the next that could be.
+        assert_eq!(
+            shown(&[r"From $5 to $10: $\frac{1}{2}$, \$x\$ and $\$1$"]),
+            "From $5 to $10: [m|1/2], $x$ and [m|$1]"
+        );
+        assert_eq!(
+            shown(&[r"$5 to $10, `$HOME` and $x$"]),
+            "$5 to $10, [c|$HOME] and [m|x]"
+        );
+        assert_eq!(
+            shown(&[r"**$x^2$ grows**, `$x$` is code, \$5 a dollar"]),
+            "[m|x²][b| grows], [c|$x$] is code, $5 a dollar"
+        );
+        // What can't be read is shown as written, in math's colour.
+        assert_eq!(
+            shown(&[r"# $\begin{pmatrix} 1 \end{pmatrix}$"]),
+            r"[m|\begin{pmatrix} 1 \end{pmatrix}]"
+        );
+    }
+
+    #[test]
+    fn math_on_lines_of_its_own_is_shown_on_lines_of_its_own() {
+        assert_eq!(
+            shown(&["So:\n$$\n\\frac{a}{b}\n$$\nDone."]),
+            "So:\n[^|    ][m|a/b]\nDone."
+        );
+        assert_eq!(shown(&["  $$ x^2 $$  \n"]), "[^|    ][m|x²]\n");
+        assert_eq!(
+            shown(&["\\[\n\\begin{aligned} a &= b \\\\ cc &= d \\end{aligned}\n\\]\n"]),
+            "[^|    ][m| a = b]\n[^|    ][m|cc = d]\n"
+        );
+        // What comes after its end is on a line of its own.
+        assert_eq!(shown(&["$$\nx\n$$ and so\n"]), "[^|    ][m|x]\nand so\n");
+        // A matrix is shown as written.
+        assert_eq!(
+            shown(&["$$\n\\begin{bmatrix}\n  1 & 0\n\\end{bmatrix}\n$$"]),
+            "[^|    ][m|\\begin{bmatrix}]\n[^|    ][m|1 & 0]\n[^|    ][m|\\end{bmatrix}]"
+        );
+        // With no end, it was no math.
+        assert_eq!(shown(&["$$\nx **y**\n"]), "$$\nx [b|y]\n");
+    }
+
+    #[test]
     fn a_table_is_held_until_a_line_comes_that_is_not_of_it() {
         let mut md = Markdown::default();
         let looks = |pieces: Vec<Piece>| pieces.iter().map(look).collect::<String>();
@@ -787,6 +1031,14 @@ mod tests {
             "1234567890. ten digits",
             "`` two",
             "snake_case and __init__",
+            "$5 and $10, $5-$10",
+            "$HOME/$USER and $PATH:$HOME",
+            "a$b$ and $ x$ and $x $",
+            "$x",
+            "$$",
+            "$$$ x $$$",
+            "C:\\Users\\me and a\\",
+            "\\(x",
             "",
             "\n\n",
         ] {
@@ -800,7 +1052,7 @@ mod tests {
 
     #[test]
     fn text_is_shown_the_same_however_it_is_cut() {
-        let text = "# A `b`\n\nSee **this *or* `that`**, 2 * 3, *.rs.\n*a*b, *c** and `d``e` f\n\n- one\n  1. two `x`\n\n```sh\nls *\n  ``\n``` \n```x``` y\n> q _r_ [s](t)\n> > u\n---\n- [x] v ~~w~~\n__init__ a[0] [b](c d)\n| h | `i` |\n|:-|-:|\n| *j* | k \\| l |\n|m\n*end*";
+        let text = "# A `b`\n\nSee **this *or* `that`**, 2 * 3, *.rs.\n*a*b, *c** and `d``e` f\n\n- one\n  1. two `x`\n\n```sh\nls *\n  ``\n``` \n```x``` y\n> q _r_ [s](t)\n> > u\n---\n- [x] v ~~w~~\n__init__ a[0] [b](c d)\n| h | `i` |\n|:-|-:|\n| *j* | k \\| l |\n|m\n$a_1$ and \\(b^2\\), $5 and \\$6\n$$\n\\frac{1}{2}\n$$ c\n\\[ x \\]\n$$\nno end";
         let whole = shown(&[text]);
         for a in 0..=text.len() {
             for b in a..=text.len() {

@@ -32,6 +32,8 @@ pub enum Style {
     Link,
     /// Code.
     Code,
+    /// Math.
+    Math,
     /// A colour of its own, as the title's.
     Rgb(u8, u8, u8),
 }
@@ -41,6 +43,7 @@ impl Style {
         match self {
             Style::Plain | Style::Bold | Style::Italic | Style::Strike | Style::Link => None,
             Style::Code => Some((86, 182, 194)),
+            Style::Math => Some((152, 195, 121)),
             Style::Dim => Some((138, 138, 138)),
             Style::Border => Some((98, 98, 98)),
             Style::You => Some((198, 120, 221)),
