@@ -1,14 +1,16 @@
 //! The model's text as the box shows it: a little Markdown, read as it
 //! comes.
 //!
-//! What is read: headings, list items, code blocks between fences of
-//! backticks, and in a line `**bold**`, `*italic*` and `` `code` ``. The
-//! rest is shown as it is written.
+//! What is read: headings, list items and their boxes, quotes, rules, code
+//! blocks between fences of backticks, and in a line `**bold**`,
+//! `*italic*`, the same with `_`, `~~struck~~`, `` `code` `` and
+//! `[links](url)`. The rest is shown as it is written.
 //!
 //! Nothing is shown before it is known what it is. So a mark that could
-//! open bold, italic or code is held back with what follows it until its
-//! other end comes, or until the line ends without one: then it was no
-//! mark, and it is shown as written. What comes before it is not held.
+//! open bold, italic, code or a link is held back with what follows it
+//! until its other end comes, or until the line ends without one: then it
+//! was no mark, and it is shown as written. What comes before it is not
+//! held.
 
 use tui::Style;
 
@@ -20,6 +22,8 @@ pub struct Piece {
     /// It is the start of a line: the other rows of the line start under
     /// what comes after it.
     pub lead: bool,
+    /// It is a rule across the screen, and has no text.
+    pub rule: bool,
 }
 
 /// What a line is.
@@ -128,6 +132,40 @@ impl Markdown {
             self.kind = Line::Code;
             return true;
         }
+        // A quote: a bar, and the rest is read as a line of its own. A `>`
+        // with a word right after it, as in `>5 ms`, is no quote.
+        if let Some(rest) = text.strip_prefix('>') {
+            if rest.is_empty() && !ended {
+                return false;
+            }
+            if rest.is_empty() || rest.starts_with([' ', '>']) {
+                let rest = rest.strip_prefix(' ').unwrap_or(rest).to_string();
+                out.push(piece(Style::Dim, &format!("{indent}│ "), true));
+                self.line = rest;
+                return self.begin(ended, out);
+            }
+        }
+        // A rule: three or more of one of `-`, `*` and `_`, and nothing
+        // else on the line.
+        let bare = text.trim_end_matches(' ');
+        if let Some(c) = bare.chars().next().filter(|c| matches!(c, '-' | '*' | '_'))
+            && bare.chars().all(|x| x == c)
+        {
+            if !ended {
+                return false;
+            }
+            if bare.len() >= 3 {
+                self.kind = Line::Text;
+                self.line.clear();
+                out.push(Piece {
+                    style: Style::Dim,
+                    text: String::new(),
+                    lead: false,
+                    rule: true,
+                });
+                return true;
+            }
+        }
         // The mark the line may start with, and what follows it.
         let hashes = run(|c| c == '#');
         let digits = run(|c| c.is_ascii_digit());
@@ -144,6 +182,17 @@ impl Markdown {
         // Nothing yet, or a mark with nothing after it yet. And a fence
         // is told by its whole line.
         if !ended && (after.is_empty() || ticks >= 3) {
+            return false;
+        }
+        // A bullet, and what may still become its box.
+        let bullet = matches!(mark, "-" | "*" | "+");
+        if !ended
+            && bullet
+            && let Some(rest) = after.strip_prefix(' ')
+            && BOXES
+                .iter()
+                .any(|(b, _)| b.len() > rest.len() && b.starts_with(rest))
+        {
             return false;
         }
         self.kind = Line::Text;
@@ -163,10 +212,12 @@ impl Markdown {
             }
             return true;
         }
-        // A list item: a bullet for its mark, or its number.
-        let mark = match mark {
-            "-" | "*" | "+" => "•",
-            number if digits > 0 && digits < 10 && number.len() > digits => number,
+        // A list item: a bullet for its mark, or its box, or its number.
+        let task = BOXES.iter().find(|(b, _)| rest.starts_with(b));
+        let (mark, rest) = match (mark, task) {
+            (_, Some((b, shown))) if bullet => (*shown, &rest[b.len()..]),
+            _ if bullet => ("•", rest),
+            (number, _) if digits > 0 && digits < 10 && number.len() > digits => (number, rest),
             _ => return true,
         };
         out.push(piece(Style::Plain, &format!("{indent}  {mark} "), true));
@@ -183,12 +234,26 @@ impl Markdown {
         let line = std::mem::take(&mut self.line);
         let mut rest = line.as_str();
         loop {
-            let at = rest.find(['*', '`']).unwrap_or(rest.len());
+            let at = rest.find(MARKS).unwrap_or(rest.len());
             self.show(base, &rest[..at], out);
             rest = &rest[at..];
             let Some(mark) = rest.chars().next() else {
                 return;
             };
+            if mark == '[' {
+                match link(rest, ended) {
+                    Link::Wait => break,
+                    Link::At(text, url, len) => {
+                        self.show_link(text, url, out);
+                        rest = &rest[len..];
+                    }
+                    Link::Never => {
+                        self.show(base, "[", out);
+                        rest = &rest[1..];
+                    }
+                }
+                continue;
+            }
             let run = rest.len() - rest.trim_start_matches(mark).len();
             let (marks, after) = rest.split_at(run);
             // The run may get longer, and what follows says what it is.
@@ -197,6 +262,8 @@ impl Markdown {
             }
             let style = match (mark, run) {
                 ('`', _) => Some(Style::Code),
+                ('~', 2) if self.opens(after) => Some(Style::Strike),
+                ('~', _) => None,
                 (_, 1) if self.opens(after) => Some(Style::Italic),
                 (_, 2) if self.opens(after) => Some(Style::Bold),
                 _ => None,
@@ -207,7 +274,9 @@ impl Markdown {
             };
             match (style, close) {
                 (_, Close::Wait) => break,
-                (Some(style), Close::At(n)) => {
+                // Two underscores around a name, as `__init__`, are part
+                // of it.
+                (Some(style), Close::At(n)) if !(mark == '_' && run == 2 && name(&after[..n])) => {
                     match style {
                         Style::Code => self.show(style, &after[..n], out),
                         _ => self.within(style, &after[..n], out),
@@ -224,32 +293,62 @@ impl Markdown {
         self.line = rest.to_string();
     }
 
-    /// Whether asterisks before `after` can open bold or italic: they
-    /// start a word. So `2*3`, `a * b` and `x**2` stay as written.
+    /// Whether marks before `after` can open bold, italic or struck text:
+    /// they start a word. So `2*3`, `a * b`, `x**2` and `snake_case` stay
+    /// as written.
     fn opens(&self, after: &str) -> bool {
         !self.prev.is_some_and(char::is_alphanumeric)
             && after.starts_with(|c: char| !c.is_whitespace())
     }
 
-    /// Shows `text`, which is bold or italic, and the code in it as code.
+    /// Shows `text`, which is bold, italic, struck or a link's, and the
+    /// code in it as code. A link in it is shown as a link, unless it is
+    /// a link's.
     fn within(&mut self, style: Style, text: &str, out: &mut Vec<Piece>) {
         let mut rest = text;
-        while let Some(at) = rest.find('`') {
-            let run = rest[at..].len() - rest[at..].trim_start_matches('`').len();
-            let after = &rest[at + run..];
+        while let Some(at) = rest.find(['`', '[']) {
+            self.show(style, &rest[..at], out);
+            rest = &rest[at..];
+            if rest.starts_with('[') {
+                match link(rest, true) {
+                    Link::At(text, url, len) if style != Style::Link => {
+                        self.show_link(text, url, out);
+                        rest = &rest[len..];
+                    }
+                    _ => {
+                        self.show(style, "[", out);
+                        rest = &rest[1..];
+                    }
+                }
+                continue;
+            }
+            let run = rest.len() - rest.trim_start_matches('`').len();
+            let (marks, after) = rest.split_at(run);
             match closes(after, '`', run, true) {
                 Close::At(n) => {
-                    self.show(style, &rest[..at], out);
                     self.show(Style::Code, &after[..n], out);
                     rest = &after[n + run..];
                 }
                 _ => {
-                    self.show(style, &rest[..at + run], out);
+                    self.show(style, marks, out);
                     rest = after;
                 }
             }
         }
         self.show(style, rest, out);
+    }
+
+    /// Shows a link's text, then where it goes, dim, so the terminal can
+    /// open it. Once when they are the same.
+    fn show_link(&mut self, text: &str, url: &str, out: &mut Vec<Piece>) {
+        if text.is_empty() || text == url {
+            return self.show(Style::Link, url, out);
+        }
+        if url.is_empty() {
+            return self.within(Style::Link, text, out);
+        }
+        self.within(Style::Link, text, out);
+        self.show(Style::Dim, &format!(" ({url})"), out);
     }
 
     fn show(&mut self, style: Style, text: &str, out: &mut Vec<Piece>) {
@@ -260,11 +359,57 @@ impl Markdown {
     }
 }
 
+/// What a mark in a line starts with.
+const MARKS: [char; 5] = ['*', '_', '~', '`', '['];
+
+/// The boxes a list item may start with, and how each is shown.
+const BOXES: [(&str, &str); 3] = [("[ ] ", "☐"), ("[x] ", "☒"), ("[X] ", "☒")];
+
 fn piece(style: Style, text: &str, lead: bool) -> Piece {
     Piece {
         style,
         text: text.to_string(),
         lead,
+        rule: false,
+    }
+}
+
+/// Whether `text` is one name, as of a variable.
+fn name(text: &str) -> bool {
+    text.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// Whether a `[` opens a link.
+enum Link<'a> {
+    /// Its text, where it goes, and how long it is with its marks.
+    At(&'a str, &'a str, usize),
+    Never,
+    /// More of the line has to come to tell.
+    Wait,
+}
+
+/// Whether `text`, which starts with `[`, starts with `[text](url)`. A url
+/// has no spaces.
+fn link(text: &str, ended: bool) -> Link<'_> {
+    let wait = if ended { Link::Never } else { Link::Wait };
+    let Some(end) = text.find(']') else {
+        return wait;
+    };
+    let after = &text[end + 1..];
+    if after.is_empty() {
+        return wait;
+    }
+    let Some(url) = after.strip_prefix('(') else {
+        return Link::Never;
+    };
+    let close = url.find(')');
+    let url = &url[..close.unwrap_or(url.len())];
+    if url.contains(char::is_whitespace) {
+        return Link::Never;
+    }
+    match close {
+        Some(close) => Link::At(&text[1..end], url, end + close + 3),
+        None => wait,
     }
 }
 
@@ -293,8 +438,9 @@ mod tests {
     use super::*;
 
     /// What is shown of `pieces`, read one after the other. Plain text
-    /// as it is, and the rest as `[b|bold]`, `[i|italic]`, `[c|code]`; a
-    /// lead has a `^`, as in `[^|  • ]`.
+    /// as it is, and the rest as `[b|bold]`, `[i|italic]`, `[c|code]`,
+    /// `[s|struck]`, `[l|link]`, `[d|dim]`; a lead has a `^`, as in
+    /// `[^|  • ]`, and a rule is `[rule]`.
     fn shown(pieces: &[&str]) -> String {
         let mut md = Markdown::default();
         let mut all: Vec<Piece> = pieces.iter().flat_map(|p| md.push(p)).collect();
@@ -304,19 +450,24 @@ mod tests {
         let mut joined: Vec<Piece> = Vec::new();
         for p in all {
             match joined.last_mut() {
-                Some(last) if last.style == p.style && !last.lead && !p.lead => {
+                Some(last) if last.style == p.style && !last.lead && !p.lead && !p.rule => {
                     last.text.push_str(&p.text);
                 }
                 _ => joined.push(p),
             }
         }
         let look = |p: &Piece| match (p.style, p.lead) {
+            _ if p.rule => "[rule]".to_string(),
             (Style::Plain, false) => p.text.clone(),
             (Style::Plain, true) => format!("[^|{}]", p.text),
             (Style::Bold, false) => format!("[b|{}]", p.text),
             (Style::Italic, false) => format!("[i|{}]", p.text),
             (Style::Code, false) => format!("[c|{}]", p.text),
             (Style::Code, true) => format!("[c^|{}]", p.text),
+            (Style::Strike, false) => format!("[s|{}]", p.text),
+            (Style::Link, false) => format!("[l|{}]", p.text),
+            (Style::Dim, false) => format!("[d|{}]", p.text),
+            (Style::Dim, true) => format!("[d^|{}]", p.text),
             other => format!("[{other:?}]"),
         };
         joined.iter().map(look).collect()
@@ -364,6 +515,40 @@ mod tests {
     }
 
     #[test]
+    fn underscores_strikes_and_links_are_shown_without_their_marks() {
+        assert_eq!(
+            shown(&["_one_ and __two words__, ~~gone~~"]),
+            "[i|one] and [b|two words], [s|gone]"
+        );
+        assert_eq!(
+            shown(&["See [the PR](https://x.y/1), [`a.rs`](a.rs) and [u](u)."]),
+            "See [l|the PR][d| (https://x.y/1)], [c|a.rs][d| (a.rs)] and [l|u]."
+        );
+        assert_eq!(
+            shown(&["**read [this](t)** first, [](e) [n]()"]),
+            "[b|read ][l|this][d| (t)] first, [l|e] [l|n]"
+        );
+    }
+
+    #[test]
+    fn quotes_rules_and_boxes_are_shown_without_their_marks() {
+        assert_eq!(
+            shown(&["> a **b**\n>\n> > c\n>   - d\n"]),
+            "[d^|│ ]a [b|b]\n[d^|│ ]\n[d^|│ ][d^|│ ]c\n[d^|│ ][^|    • ]d\n"
+        );
+        assert_eq!(
+            shown(&["a\n---\n***\n___  \nb"]),
+            "a\n[rule]\n[rule]\n[rule]\nb"
+        );
+        assert_eq!(
+            shown(&["- [ ] to do\n- [x] done\n* [X] too\n1. [ ] numbered\n"]),
+            "[^|  ☐ ]to do\n[^|  ☒ ]done\n[^|  ☒ ]too\n[^|  1. ][ ] numbered\n"
+        );
+        // A box needs a space after it, and only a bullet has one.
+        assert_eq!(shown(&["- [ ]\n- [y] z"]), "[^|  • ][ ]\n[^|  • ][y] z");
+    }
+
+    #[test]
     fn what_only_looks_like_a_mark_is_shown_as_written() {
         for text in [
             "2 * 3 * 4",
@@ -381,7 +566,13 @@ mod tests {
             "#hash",
             "####### seven",
             "-dash",
-            "---",
+            "--",
+            ">5 ms",
+            "=> x",
+            "snake_case, __init__.py and __main__",
+            "a_b_c and _x",
+            "~5 ms, ~/a, ~~ b ~~ and ~~~",
+            "a[0] and [b] (c) and [d](e f) and [g](h",
             "3.14 is pi",
             "1.",
             "1234567890. ten digits",
@@ -400,7 +591,7 @@ mod tests {
 
     #[test]
     fn text_is_shown_the_same_however_it_is_cut() {
-        let text = "# A `b`\n\nSee **this *or* `that`**, 2 * 3, *.rs.\n*a*b, *c** and `d``e` f\n\n- one\n  1. two `x`\n\n```sh\nls *\n  ``\n``` \n```x``` y\n*end*";
+        let text = "# A `b`\n\nSee **this *or* `that`**, 2 * 3, *.rs.\n*a*b, *c** and `d``e` f\n\n- one\n  1. two `x`\n\n```sh\nls *\n  ``\n``` \n```x``` y\n> q _r_ [s](t)\n> > u\n---\n- [x] v ~~w~~\n__init__ a[0] [b](c d)\n*end*";
         let whole = shown(&[text]);
         for a in 0..=text.len() {
             for b in a..=text.len() {

@@ -336,26 +336,41 @@ enum Kind {
     Error,
 }
 
+/// How [`Screen::put`] shows its text above the box.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Put {
+    Text,
+    /// As the start of a line: see [`Screen::lead`].
+    Lead,
+    /// A rule to the right margin, in place of the text.
+    Rule,
+}
+
 impl Screen {
     /// Shows `text`: on stderr, or above the box.
     fn say(&mut self, kind: Kind, text: &str) {
-        self.put(kind, None, text, false);
+        self.put(kind, None, text, Put::Text);
     }
 
     /// Shows `text` as the start of a line. In the box, the other rows of
     /// the line start under what comes after it.
     fn lead(&mut self, kind: Kind, text: &str) {
-        self.put(kind, None, text, true);
+        self.put(kind, None, text, Put::Lead);
     }
 
     /// Shows the model's text above the box, as the Markdown it is.
     fn show(&mut self, pieces: Vec<Piece>) {
         for p in pieces {
-            self.put(Kind::Plain, Some(p.style), &p.text, p.lead);
+            let (text, put) = match (p.rule, p.lead) {
+                (true, _) => ("─", Put::Rule),
+                (_, true) => (p.text.as_str(), Put::Lead),
+                _ => (p.text.as_str(), Put::Text),
+            };
+            self.put(Kind::Plain, Some(p.style), text, put);
         }
     }
 
-    fn put(&mut self, kind: Kind, style: Option<Style>, text: &str, lead: bool) {
+    fn put(&mut self, kind: Kind, style: Option<Style>, text: &str, put: Put) {
         if text.is_empty() {
             return;
         }
@@ -382,10 +397,10 @@ impl Screen {
             Kind::Ask => Style::Ask,
             Kind::Error => Style::Error,
         });
-        if lead {
-            tui.lead(style, text);
-        } else {
-            tui.print(style, text);
+        match put {
+            Put::Text => tui.print(style, text),
+            Put::Lead => tui.lead(style, text),
+            Put::Rule => tui.rule(style),
         }
     }
 

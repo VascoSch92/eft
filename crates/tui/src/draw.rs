@@ -26,6 +26,10 @@ pub enum Style {
     Bold,
     /// Italic, in the terminal's own colour.
     Italic,
+    /// Struck through, in the terminal's own colour.
+    Strike,
+    /// Underlined, in the terminal's own colour: a link's text.
+    Link,
     /// Code.
     Code,
     /// A colour of its own, as the title's.
@@ -35,7 +39,7 @@ pub enum Style {
 impl Style {
     fn rgb(self) -> Option<(u8, u8, u8)> {
         match self {
-            Style::Plain | Style::Bold | Style::Italic => None,
+            Style::Plain | Style::Bold | Style::Italic | Style::Strike | Style::Link => None,
             Style::Code => Some((86, 182, 194)),
             Style::Dim => Some((138, 138, 138)),
             Style::Border => Some((98, 98, 98)),
@@ -78,12 +82,15 @@ impl Colors {
         }
     }
 
-    /// The SGR parameters that give `style`, or nothing. Bold and italic
-    /// are not colours, so they are given whatever the colours are.
+    /// The SGR parameters that give `style`, or nothing. Bold, italic,
+    /// struck and underlined are not colours, so they are given whatever
+    /// the colours are.
     fn sgr(self, style: Style) -> Option<String> {
         match style {
             Style::Bold => return Some("1".into()),
             Style::Italic => return Some("3".into()),
+            Style::Strike => return Some("9".into()),
+            Style::Link => return Some("4".into()),
             _ => {}
         }
         let (r, g, b) = style.rgb()?;
@@ -579,7 +586,8 @@ const MARGIN: usize = 1;
 ///
 /// It starts [`MARGIN`] in. When it is too long for a row it is broken
 /// between words, and its other rows start under its first word: as far
-/// in as the line's own indentation, or as [`Line::lead`] said.
+/// in as the line's own indentation, or as [`Line::lead`] said. The bars
+/// of a lead, as a quote's `│`, go on in those rows.
 #[derive(Default)]
 pub struct Line {
     /// What of the line is in no row above yet: its last row.
@@ -587,6 +595,9 @@ pub struct Line {
     /// How far in from the margin its rows after the first start, once
     /// `lead` or the first break said so.
     hang: Option<usize>,
+    /// What its rows after the first start with, after the margin, once
+    /// `lead` said so: the lead, with spaces for all but its bars.
+    under: Row,
     /// The tail is not the line's first row.
     broken: bool,
 }
@@ -613,9 +624,10 @@ impl Line {
             // The next word still starts a row of its own.
             self.tail.push((Style::Plain, " ".repeat(left)));
         }
+        let rows = self.set_in(rows, first, rest, width);
         self.hang = Some(rest.saturating_sub(margin(width)));
         self.broken = true;
-        set_in(rows, first, rest)
+        rows
     }
 
     /// What the line holds so far is its start: its other rows start
@@ -623,13 +635,29 @@ impl Line {
     pub fn lead(&mut self) {
         if !self.broken {
             self.hang = Some(line(&self.tail).map(|c| c.width).sum());
+            let bar = |c: Cell| {
+                if c.text == "│" {
+                    c
+                } else {
+                    cell(&" ".repeat(c.width), Style::Plain)
+                }
+            };
+            self.under = line(&self.tail).map(bar).collect();
         }
     }
 
     /// The rows the line has now.
     pub fn rows(&self, width: usize) -> Vec<Row> {
         let (first, rest) = self.indents(width);
-        set_in(flow(&self.tail, width, first, rest).0, first, rest)
+        self.set_in(flow(&self.tail, width, first, rest).0, first, rest, width)
+    }
+
+    /// How many columns the line's last row has left, short of a margin
+    /// on the right as wide as the one on the left.
+    pub fn room(&self, width: usize) -> usize {
+        let (first, _) = self.indents(width);
+        let used: usize = line(&self.tail).map(|c| c.width).sum();
+        width.saturating_sub(first + used + margin(width))
     }
 
     /// Ends the line: its rows, after which it is empty.
@@ -651,18 +679,30 @@ impl Line {
         };
         (if self.broken { rest } else { margin }, rest)
     }
+
+    /// `rows`, of the tail, set in: the line's first row `first` columns
+    /// in, and its other rows `rest`, under the bars of its lead if it has
+    /// any and they have room.
+    fn set_in(&self, rows: Vec<Row>, first: usize, rest: usize, width: usize) -> Vec<Row> {
+        let bars = rest > margin(width) && self.under.iter().any(|c| c.text == "│");
+        rows.into_iter()
+            .enumerate()
+            .map(|(k, row)| {
+                let under = k > 0 || self.broken;
+                if under && bars && !row.is_empty() {
+                    let mut out = indented(self.under.clone(), margin(width));
+                    out.extend(row);
+                    return out;
+                }
+                indented(row, if k == 0 { first } else { rest })
+            })
+            .collect()
+    }
 }
 
 /// The margin on a screen `width` wide: none on one too narrow for it.
 fn margin(width: usize) -> usize {
     if width < 8 { 0 } else { MARGIN }
-}
-
-fn set_in(rows: Vec<Row>, first: usize, rest: usize) -> Vec<Row> {
-    rows.into_iter()
-        .enumerate()
-        .map(|(k, row)| indented(row, if k == 0 { first } else { rest }))
-        .collect()
 }
 
 #[cfg(test)]
@@ -701,6 +741,7 @@ mod tests {
     const NOTHING: &Line = &Line {
         tail: Vec::new(),
         hang: None,
+        under: Vec::new(),
         broken: false,
     };
 
@@ -1042,6 +1083,29 @@ mod tests {
             printed(&["        one two three"], 14, None),
             ["         one", " two three"]
         );
+        // The bars of a lead go on in them, as a quote's.
+        assert_eq!(
+            printed(&["│ ", "  • ", "one two three four"], 14, Some(1)),
+            [" │   • one two", " │     three", " │     four"]
+        );
+        // But not when they are too far in to.
+        assert_eq!(
+            printed(&["│     ", "one two three"], 12, Some(0)),
+            [" │     one", " two three"]
+        );
+    }
+
+    #[test]
+    fn a_rule_reaches_the_right_margin() {
+        let ruled = |before: &str, width: usize| {
+            let mut line = Line::default();
+            line.push(Style::Plain, before, width);
+            let room = line.room(width);
+            line.push(Style::Plain, &"─".repeat(room), width);
+            line.end(width).iter().map(plain).collect::<Vec<_>>()
+        };
+        assert_eq!(ruled("", 12), [" ──────────"]);
+        assert_eq!(ruled("│ ", 12), [" │ ────────"]);
     }
 
     #[test]

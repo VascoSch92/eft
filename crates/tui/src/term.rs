@@ -175,6 +175,13 @@ impl Tui {
         self.tail.lead();
     }
 
+    /// Prints a rule in `style`, from what the line holds so far to the
+    /// right margin. What follows it goes on the same line.
+    pub fn rule(&mut self, style: Style) {
+        let room = self.tail.room(self.width);
+        self.print(style, &"─".repeat(room));
+    }
+
     /// Prints `text` on a line of its own, in the title's colours.
     pub fn title(&mut self, text: &str) {
         let mut done = Vec::new();
