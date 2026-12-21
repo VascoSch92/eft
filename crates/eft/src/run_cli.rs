@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::SeqCst};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -49,8 +49,9 @@ use serde_json::Value;
 use tui::{Colors, Style, Tui};
 use types::{
     BlobRef, Body, CallId, CallState, Claims, Commit, ConversationId, ConversationState, EndReason,
-    Event, Risk, Timestamp,
+    Event, Risk, Seq, Timestamp,
 };
+use versions::Versions;
 
 use crate::exit_codes;
 use crate::markdown::{Markdown, Piece};
@@ -149,7 +150,7 @@ pub struct RunArgs {
     #[arg(long, value_name = "ID", conflicts_with = "workspace")]
     resume: Option<String>,
     /// Run this version of the agent: a commit of its source, by any name
-    /// git has for it [default: the latest].
+    /// git has for it [default: the latest, taken anew before each turn].
     #[arg(long, value_name = "COMMIT")]
     version: Option<String>,
     /// Read whole lines, as the terminal gives them, without the box.
@@ -202,15 +203,8 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     let version = args.version.map(Commit);
     let harness =
         Harness::load(&source, version.as_ref(), secrets.clone()).map_err(|e| e.to_string())?;
-    let model = harness.model();
-    if let Some(key) = &model.key
-        && secrets.resolve(&key.secret).is_none()
-    {
-        let name = &key.secret;
-        return Err(format!(
-            "the model's key, the secret `{name}`, is not set; run `eft secret set {name}`"
-        ));
-    }
+    keyed(&harness, &secrets)?;
+    let model = harness.model().name.clone();
     let (conv, how) = match &args.resume {
         Some(id) => (harness.resume(&ConversationId(id.clone())), "resumed"),
         None => {
@@ -226,9 +220,9 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     let conv = Arc::new(conv.map_err(|e| e.to_string())?);
     let id = conv.id().0.clone();
     let _ = HINT.set(format!("to go on: eft run --resume {id}\n"));
-    let _ = CONVERSATION.set(conv.clone());
+    *stopped() = Some(conv.clone());
 
-    let mut chat = Chat::new(conv)?;
+    let mut chat = Chat::new(harness, conv)?;
     let workspace = chat.catch_up()?;
     // A version you named is run as it is, whatever is not committed.
     let warning = (version.is_none() && uncommitted(&source)).then(|| {
@@ -245,7 +239,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
             tui.set_commands(&COMMANDS);
             tui.title("eft");
         }
-        let about = format!("model: {} · /help for help\n", clean(&model.name));
+        let about = format!("model: {} · /help for help\n", clean(&model));
         chat.screen.say(Kind::Header, &about);
         if let Some(warning) = warning {
             chat.screen.say(Kind::Error, &warning);
@@ -256,7 +250,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
         say(&format!(
             "conversation  {id} ({how})\nworkspace     {}\nmodel         {}\n",
             clean(&workspace),
-            clean(&model.name)
+            clean(&model)
         ));
         if let Some(warning) = warning {
             say(&warning);
@@ -283,8 +277,25 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
             return Ok(ExitCode::SUCCESS);
         };
         if !line.trim().is_empty() {
+            // A version you named is the one that runs, whatever comes.
+            if version.is_none() {
+                chat.renew(&source, &secrets)?;
+            }
             chat.turn(&line)?;
         }
+    }
+}
+
+/// Fails if the key of the model of `harness` is not among `secrets`.
+fn keyed(harness: &Harness, secrets: &FileSecrets) -> Result<(), String> {
+    match &harness.model().key {
+        Some(key) if secrets.resolve(&key.secret).is_none() => {
+            let name = &key.secret;
+            Err(format!(
+                "the model's key, the secret `{name}`, is not set; run `eft secret set {name}`"
+            ))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -515,8 +526,17 @@ struct Ask {
 
 struct Chat {
     conv: Arc<Conversation>,
+    /// The version of the agent that runs its turns.
+    harness: Harness,
+    /// A version that did not load or start: said once, and not tried
+    /// again.
+    refused: Option<Commit>,
+    /// Whether the agent's source could not be read: said once.
+    lost: bool,
     /// Every event of the conversation, from the first.
     events: Subscription,
+    /// The last event that was read.
+    seen: Seq,
     /// Wakes `wait` when `events` has more.
     waker: Waker,
     woken: RawFd,
@@ -555,14 +575,18 @@ struct Chat {
 }
 
 impl Chat {
-    fn new(conv: Arc<Conversation>) -> Result<Chat, String> {
+    fn new(harness: Harness, conv: Arc<Conversation>) -> Result<Chat, String> {
         let (woken, wake) = pipe().map_err(|e| format!("a pipe: {e}"))?;
         WAKE.store(wake, SeqCst);
         // Subscribed before the first send, so no event is missed.
         let events = conv.subscribe(1).map_err(|e| e.to_string())?;
         Ok(Chat {
             conv,
+            harness,
+            refused: None,
+            lost: false,
             events,
+            seen: 0,
             waker: Waker::from(Arc::new(Wakeup(wake))),
             woken,
             // SAFETY: isatty only reads its argument.
@@ -603,12 +627,104 @@ impl Chat {
         loop {
             return match self.events.poll_next(&mut cx) {
                 Poll::Pending => Ok(None),
-                Poll::Ready(Some(Ok(SubscriptionItem::Event(e)))) => Ok(Some(e)),
+                Poll::Ready(Some(Ok(SubscriptionItem::Event(e)))) => {
+                    self.seen = e.seq;
+                    Ok(Some(e))
+                }
                 // It goes on from storage.
                 Poll::Ready(Some(Ok(SubscriptionItem::Lagged { .. }))) => continue,
                 Poll::Ready(Some(Err(e))) => Err(e.to_string()),
                 Poll::Ready(None) => Err("the log was closed".into()),
             };
+        }
+    }
+
+    /// Takes the agent's version as it is now, if that is another than the
+    /// one that runs: a candidate landed, or you rolled back. This is
+    /// between two turns, so each turn runs on one version (V7). With a
+    /// version that does not load or start, the one that ran goes on.
+    fn renew(&mut self, source: &Path, secrets: &Arc<FileSecrets>) -> Result<(), String> {
+        let short = |c: &Commit| c.0.get(..12).unwrap_or(&c.0).to_string();
+        let ran = self.harness.version().clone();
+        let now = match Versions::open(source).and_then(|v| v.head()) {
+            Ok(now) => now,
+            Err(e) => {
+                if !std::mem::replace(&mut self.lost, true) {
+                    let text =
+                        format!("the agent's source: {e}; version {} goes on\n", short(&ran));
+                    self.screen.say(Kind::Error, &text);
+                }
+                return Ok(());
+            }
+        };
+        self.lost = false;
+        if now == ran || Some(&now) == self.refused.as_ref() {
+            return Ok(());
+        }
+        let id = self.conv.id().clone();
+        let said = |e: eft::Error| e.to_string();
+        let load = || -> Result<(Harness, Conversation, Subscription), String> {
+            let harness = Harness::load(source, Some(&now), secrets.clone()).map_err(said)?;
+            keyed(&harness, secrets)?;
+            let conv = harness.resume(&id).map_err(said)?;
+            // It reads on where the old one stopped.
+            let events = conv.subscribe(self.seen + 1).map_err(said)?;
+            Ok((harness, conv, events))
+        };
+        let (harness, conv, events) = match load() {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                self.refuse(now, "load", &e);
+                return Ok(());
+            }
+        };
+        // The old one gives the conversation up, and the new one takes
+        // it. A version that loads may still not start, as with two
+        // plugins that have a tool of one name: then the old one takes
+        // the conversation again.
+        self.hand(conv, events);
+        if let Err(e) = self.conv.start() {
+            let old = self.harness.resume(&id).map_err(said)?;
+            let events = old.subscribe(self.seen + 1).map_err(said)?;
+            self.hand(old, events);
+            self.refuse(now, "start", &e.to_string());
+            return Ok(());
+        }
+        let text = format!("the agent is now version {}\n", short(&now));
+        self.screen.say(Kind::Header, &text);
+        (self.harness, self.refused) = (harness, None);
+        Ok(())
+    }
+
+    /// Says once that the version `new` does not `load` or `start`, and
+    /// why. It is not tried again.
+    fn refuse(&mut self, new: Commit, what: &str, why: &str) {
+        let short = |c: &Commit| c.0.get(..12).unwrap_or(&c.0).to_string();
+        let text = format!(
+            "version {} of the agent does not {what}, so version {} goes on: {}\n",
+            short(&new),
+            short(self.harness.version()),
+            clean(why)
+        );
+        self.screen.say(Kind::Error, &text);
+        self.refused = Some(new);
+    }
+
+    /// Makes `conv` the conversation's handle, read from `events`. The
+    /// handle before it is dropped: its worker ends, and gives up the
+    /// lease.
+    fn hand(&mut self, conv: Conversation, events: Subscription) {
+        let conv = Arc::new(conv);
+        self.events = events;
+        *stopped() = Some(conv.clone());
+        let mut old = std::mem::replace(&mut self.conv, conv);
+        loop {
+            // Ctrl-C's thread may hold it for a moment.
+            match Arc::try_unwrap(old) {
+                Ok(conv) => break drop(conv),
+                Err(held) => old = held,
+            }
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -1705,7 +1821,12 @@ static CLOSED: AtomicBool = AtomicBool::new(false);
 /// How to go on with the conversation, said on the way out.
 static HINT: OnceLock<String> = OnceLock::new();
 /// The conversation Ctrl-C stops.
-static CONVERSATION: OnceLock<Arc<Conversation>> = OnceLock::new();
+static CONVERSATION: Mutex<Option<Arc<Conversation>>> = Mutex::new(None);
+
+/// The conversation Ctrl-C stops, to read or to set.
+fn stopped() -> std::sync::MutexGuard<'static, Option<Arc<Conversation>>> {
+    CONVERSATION.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 extern "C" fn on_sigint(_: libc::c_int) {
     let fd = SIGNALS.load(SeqCst);
@@ -1755,8 +1876,7 @@ fn on_ctrl_c() -> io::Result<()> {
             }
             // Stopping takes a lock the turn's start may hold: not here,
             // so a second Ctrl-C is never kept waiting.
-            if let Some(conv) = CONVERSATION.get() {
-                let conv = conv.clone();
+            if let Some(conv) = stopped().clone() {
                 thread::spawn(move || conv.stop());
             }
         }

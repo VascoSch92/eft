@@ -70,6 +70,19 @@ pub fn component(module: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("{e:#}"))
 }
 
+/// What a crate of a commit is built from, and where its component is
+/// kept.
+struct Recipe {
+    /// `plugins/<name>`.
+    path: String,
+    toolchain: Object,
+    /// The hashes of the directories `wit/` and `plugins/<name>/`.
+    wit: String,
+    krate: String,
+    /// The file in `kept`, named by the hash of the three.
+    file: PathBuf,
+}
+
 impl Versions {
     /// The component of `krate`, the directory `plugins/<name>/` of
     /// `commit`. It is built once and kept in `kept`, unless it is one of
@@ -82,61 +95,79 @@ impl Versions {
         kept: &Path,
         shipped: &[Shipped<'_>],
     ) -> Result<Vec<u8>, Error> {
-        let path = format!("plugins/{name}");
-        let failed = |why: String| Error::Build(name.into(), why);
+        let r = self.recipe(commit, name, krate, kept)?;
+        if let Ok(component) = fs::read(&r.file) {
+            return Ok(component);
+        }
+        let build = || -> Result<Vec<u8>, String> {
+            let (wit, krate) = (self.files(&r.wit)?, self.files(&r.krate)?);
+            let ready = shipped.iter().find(|s| {
+                s.toolchain == r.toolchain.bytes && same(&wit, s.wit) && same(&krate, s.krate)
+            });
+            let component = match ready {
+                Some(shipped) => shipped.component.to_vec(),
+                None => compile(&r, &wit, &krate, kept)?,
+            };
+            keep(kept, &r.file, &component)?;
+            Ok(component)
+        };
+        build().map_err(|why| Error::Build(name.into(), why))
+    }
+
+    /// Builds `krate`, the directory `plugins/<name>/` of `commit`, anew,
+    /// and keeps its component. `false` if the crate does not build into
+    /// one file: the build is not what is kept for it or, with nothing
+    /// kept, two builds differ. What is kept is then left as it was.
+    pub(crate) fn rebuilt(
+        &self,
+        commit: &Commit,
+        name: &str,
+        krate: &Object,
+        kept: &Path,
+    ) -> Result<bool, Error> {
+        let r = self.recipe(commit, name, krate, kept)?;
+        let build = || -> Result<bool, String> {
+            let (wit, krate) = (self.files(&r.wit)?, self.files(&r.krate)?);
+            let new = compile(&r, &wit, &krate, kept)?;
+            let other = match fs::read(&r.file) {
+                Ok(kept) => kept,
+                Err(_) => compile(&r, &wit, &krate, kept)?,
+            };
+            if new != other {
+                return Ok(false);
+            }
+            keep(kept, &r.file, &new)?;
+            Ok(true)
+        };
+        build().map_err(|why| Error::Build(name.into(), why))
+    }
+
+    /// What `krate`, the directory `plugins/<name>/` of `commit`, is built
+    /// from.
+    fn recipe(
+        &self,
+        commit: &Commit,
+        name: &str,
+        krate: &Object,
+        kept: &Path,
+    ) -> Result<Recipe, Error> {
         let need = |path: &str, kind: &str| match self.at(commit, path)? {
             Some(o) if o.kind == kind => Ok(o),
-            _ => Err(failed(format!(
-                "the commit has no {path}, which a crate is built with"
-            ))),
+            _ => Err(Error::Build(
+                name.into(),
+                format!("the commit has no {path}, which a crate is built with"),
+            )),
         };
         let (toolchain, wit) = (need(TOOLCHAIN, "blob")?, need(WIT, "tree")?);
         let key = format!("{RECIPE}\n{}\n{}\n{}", toolchain.id, wit.id, krate.id);
         let key = event_log::line_digest(key.as_bytes()).0;
-        let file = kept.join(format!("{}.wasm", key.trim_start_matches("sha256:")));
-        if let Ok(component) = fs::read(&file) {
-            return Ok(component);
-        }
-
-        let build = || -> Result<Vec<u8>, String> {
-            let keep = |e: std::io::Error| format!("{}: {e}", kept.display());
-            fs::create_dir_all(kept).map_err(keep)?;
-            let (wit, krate) = (self.files(&wit.id)?, self.files(&krate.id)?);
-            let ready = shipped.iter().find(|s| {
-                s.toolchain == toolchain.bytes && same(&wit, s.wit) && same(&krate, s.krate)
-            });
-            let component = match ready {
-                Some(shipped) => shipped.component.to_vec(),
-                None => {
-                    sweep(kept);
-                    // A new directory each time, so nothing built before
-                    // is used. It is in `kept`, not where the system keeps
-                    // temporary files: cargo reads the `.cargo/config.toml`
-                    // and the `Cargo.toml` of every directory above it,
-                    // and anyone may write those of `/tmp`.
-                    let dir = tempfile::Builder::new().prefix(BUILD).tempdir_in(kept);
-                    let dir = dir.map_err(keep)?;
-                    // Cargo names files by their real path.
-                    let root = fs::canonicalize(dir.path()).map_err(keep)?;
-                    write(&root.join(TOOLCHAIN), &toolchain.bytes)?;
-                    for (file, bytes) in &wit {
-                        write(&root.join(WIT).join(file), bytes)?;
-                    }
-                    for (file, bytes) in &krate {
-                        write(&root.join(&path).join(file), bytes)?;
-                    }
-                    component(&cargo(&root, &root.join(&path))?)?
-                }
-            };
-            // Written whole or not at all: another eft may be reading it,
-            // and the machine may stop.
-            let mut whole = tempfile::NamedTempFile::new_in(kept).map_err(keep)?;
-            whole.write_all(&component).map_err(keep)?;
-            whole.as_file().sync_all().map_err(keep)?;
-            whole.persist(&file).map_err(|e| keep(e.error))?;
-            Ok(component)
-        };
-        build().map_err(failed)
+        Ok(Recipe {
+            path: format!("plugins/{name}"),
+            toolchain,
+            wit: wit.id,
+            krate: krate.id.clone(),
+            file: kept.join(format!("{}.wasm", key.trim_start_matches("sha256:"))),
+        })
     }
 
     /// The files of the directory `tree`, each with its path in it.
@@ -178,6 +209,46 @@ impl Versions {
 fn same(files: &[(String, Vec<u8>)], shipped: Files<'_>) -> bool {
     let has = |(path, bytes): &(&str, &[u8])| files.iter().any(|(p, b)| p == path && b == bytes);
     files.len() == shipped.len() && shipped.iter().all(has)
+}
+
+/// Builds a crate from its files in a new directory in `kept`, and returns
+/// its component. Nothing that was built before is used.
+fn compile(
+    r: &Recipe,
+    wit: &[(String, Vec<u8>)],
+    krate: &[(String, Vec<u8>)],
+    kept: &Path,
+) -> Result<Vec<u8>, String> {
+    let keep = |e: std::io::Error| format!("{}: {e}", kept.display());
+    fs::create_dir_all(kept).map_err(keep)?;
+    sweep(kept);
+    // It is in `kept`, not where the system keeps temporary files: cargo
+    // reads the `.cargo/config.toml` and the `Cargo.toml` of every
+    // directory above it, and anyone may write those of `/tmp`.
+    let dir = tempfile::Builder::new().prefix(BUILD).tempdir_in(kept);
+    let dir = dir.map_err(keep)?;
+    // Cargo names files by their real path.
+    let root = fs::canonicalize(dir.path()).map_err(keep)?;
+    write(&root.join(TOOLCHAIN), &r.toolchain.bytes)?;
+    for (file, bytes) in wit {
+        write(&root.join(WIT).join(file), bytes)?;
+    }
+    for (file, bytes) in krate {
+        write(&root.join(&r.path).join(file), bytes)?;
+    }
+    component(&cargo(&root, &root.join(&r.path))?)
+}
+
+/// Keeps `component` as `file` in `kept`. It is written whole or not at
+/// all: another eft may be reading it, and the machine may stop.
+fn keep(kept: &Path, file: &Path, component: &[u8]) -> Result<(), String> {
+    let keep = |e: std::io::Error| format!("{}: {e}", kept.display());
+    fs::create_dir_all(kept).map_err(keep)?;
+    let mut whole = tempfile::NamedTempFile::new_in(kept).map_err(keep)?;
+    whole.write_all(component).map_err(keep)?;
+    whole.as_file().sync_all().map_err(keep)?;
+    whole.persist(file).map_err(|e| keep(e.error))?;
+    Ok(())
 }
 
 /// Removes from `kept` the directories of builds that were stopped.
@@ -237,6 +308,9 @@ fn cargo(root: &Path, krate: &Path) -> Result<Vec<u8>, String> {
         // The library only: a program in the crate is built under the
         // library's name, and takes its place.
         .args(["build", "--lib", "--release", "--locked"])
+        // What it says is read and kept, not shown as it comes: no
+        // colours, whatever `CARGO_TERM_COLOR` asks for.
+        .args(["--color", "never"])
         .args(["--target", TARGET, "--target-dir"])
         .arg(&target)
         .current_dir(krate)

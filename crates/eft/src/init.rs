@@ -156,7 +156,8 @@ fn make(dir: &Path, manifest: &str, plugins: &[Plugin]) -> Result<String, String
     write(dir.join(".gitignore"), b"target/\n")?;
     // No templates, hooks, signing or identity of yours: none is needed,
     // and any could make the commit fail.
-    git(dir, &["init", "-q", "--template="])?;
+    // `main` is the agent's history, whatever your git names a first branch.
+    git(dir, &["init", "-q", "--template=", "-b", "main"])?;
     let config = [
         "-c",
         "user.name=eft",

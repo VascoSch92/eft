@@ -22,11 +22,15 @@ use std::sync::{Mutex, PoisonError};
 use agent_loop::{LoadedPlugin, Plugins};
 use host::Host;
 use serde::Deserialize;
-use types::{Commit, Digest};
+use types::{CandId, Commit, Digest};
 
 mod build;
+mod bump;
+mod gate;
 
 pub use build::{Files, Shipped, component};
+pub use bump::{Bumped, Upstream};
+pub use gate::{Candidate, Passed, Rejected, SUPERSEDED, brief};
 
 /// What to do with an `eft.toml` made before eft built messages.
 const UPGRADE: &str = "[plugins] has no `messages`, the plugin that builds what the model sees. \
@@ -48,6 +52,8 @@ pub enum Error {
     Plugin(String, host::LoadError),
     /// The plugin with this name is a crate, and it was not built.
     Build(String, String),
+    /// The gate did not pass this candidate.
+    Rejected(CandId, Rejected),
 }
 
 impl fmt::Display for Error {
@@ -57,6 +63,7 @@ impl fmt::Display for Error {
             Error::Manifest(why) => write!(f, "eft.toml: {why}"),
             Error::Plugin(name, e) => write!(f, "plugin `{name}`: {e}"),
             Error::Build(name, why) => write!(f, "plugin `{name}` was not built: {why}"),
+            Error::Rejected(id, why) => write!(f, "candidate `{}`: {why}", id.0),
         }
     }
 }
@@ -133,6 +140,8 @@ const NO_COMMIT: &str = "fatal: Needed a single revision";
 
 /// The source, a git repo. Each of its commits is one version.
 pub struct Versions {
+    /// The source, where its files are.
+    source: PathBuf,
     /// The source's `.git`. Git is given it and looks for no other, so a
     /// `.git` that is no repo is never taken for a repo around it.
     git_dir: PathBuf,
@@ -144,18 +153,24 @@ impl Versions {
     /// Opens the source at `path`, which must be a git repo itself, not a
     /// directory inside one.
     pub fn open(path: &Path) -> Result<Versions, Error> {
-        let git_dir = path.join(".git");
+        // Whole, as git runs in the source and not where eft was started.
+        let whole = |e: std::io::Error| Error::Source(format!("{}: {e}", path.display()));
+        let source = std::path::absolute(path).map_err(whole)?;
+        let git_dir = source.join(".git");
         if !git_dir.exists() {
             let why = format!("{} is not a git repo", path.display());
             return Err(Error::Source(why));
         }
         Ok(Versions {
+            source,
             git_dir,
             objects: Mutex::new(None),
         })
     }
 
-    /// The latest version: the commit at `HEAD`.
+    /// The version that runs: the commit at `HEAD`. That is the last one
+    /// of `main`, unless [`rollback`](Versions::rollback) put it on an
+    /// earlier one.
     pub fn head(&self) -> Result<Commit, Error> {
         self.resolve("HEAD")
     }
@@ -217,32 +232,7 @@ impl Versions {
         shipped: &[Shipped<'_>],
     ) -> Result<Plugins, Error> {
         let s = self.manifest(commit)?.plugins;
-        let load = |name: &String| -> Result<(Digest, Vec<u8>), Error> {
-            let odd = |c: char| c == '/' || c == '\\' || c.is_control();
-            if name.is_empty() || name.starts_with('.') || name.contains(odd) {
-                return Err(Error::Manifest(format!("`{name}` is not a plugin name")));
-            }
-            let file = format!("plugins/{name}.wasm");
-            let krate = self.at(commit, &format!("plugins/{name}"))?;
-            let krate = krate.filter(|dir| dir.kind == "tree");
-            let hash = &commit.0[..12];
-            let bytes = match (self.at(commit, &file)?, krate) {
-                // Which of the two would be the plugin? With the built
-                // file, a change to the crate would change nothing.
-                (Some(_), Some(_)) => {
-                    let why = format!("commit {hash} has both {file} and plugins/{name}/");
-                    return Err(Error::Source(why));
-                }
-                (Some(built), None) if built.kind == "blob" => built.bytes,
-                (Some(_), None) => return Err(Error::Source(format!("{file} is not a file"))),
-                (None, Some(krate)) => self.built(commit, name, &krate, kept, shipped)?,
-                (None, None) => {
-                    let why = format!("commit {hash} has no {file}, and no plugins/{name}/");
-                    return Err(Error::Source(why));
-                }
-            };
-            Ok((event_log::line_digest(&bytes), bytes))
-        };
+        let load = |name: &String| self.plugin(commit, name, kept, shipped);
         fn named<T>(
             name: &str,
             (artifact, bytes): (Digest, Vec<u8>),
@@ -279,6 +269,42 @@ impl Versions {
             plugins.models.insert(n.clone(), adapter);
         }
         Ok(plugins)
+    }
+
+    /// The component of the plugin `name` of `commit`, and its hash: the
+    /// built file `plugins/<name>.wasm`, or what the crate `plugins/<name>/`
+    /// builds into.
+    pub(crate) fn plugin(
+        &self,
+        commit: &Commit,
+        name: &str,
+        kept: &Path,
+        shipped: &[Shipped<'_>],
+    ) -> Result<(Digest, Vec<u8>), Error> {
+        let odd = |c: char| c == '/' || c == '\\' || c.is_control();
+        if name.is_empty() || name.starts_with('.') || name.contains(odd) {
+            return Err(Error::Manifest(format!("`{name}` is not a plugin name")));
+        }
+        let file = format!("plugins/{name}.wasm");
+        let krate = self.at(commit, &format!("plugins/{name}"))?;
+        let krate = krate.filter(|dir| dir.kind == "tree");
+        let hash = &commit.0[..12];
+        let bytes = match (self.at(commit, &file)?, krate) {
+            // Which of the two would be the plugin? With the built
+            // file, a change to the crate would change nothing.
+            (Some(_), Some(_)) => {
+                let why = format!("commit {hash} has both {file} and plugins/{name}/");
+                return Err(Error::Source(why));
+            }
+            (Some(built), None) if built.kind == "blob" => built.bytes,
+            (Some(_), None) => return Err(Error::Source(format!("{file} is not a file"))),
+            (None, Some(krate)) => self.built(commit, name, &krate, kept, shipped)?,
+            (None, None) => {
+                let why = format!("commit {hash} has no {file}, and no plugins/{name}/");
+                return Err(Error::Source(why));
+            }
+        };
+        Ok((event_log::line_digest(&bytes), bytes))
     }
 
     /// The file at `path` in `commit`, byte for byte.
@@ -331,6 +357,10 @@ impl Versions {
 /// `git` on the repo at `git_dir`. It gets no `GIT_*` variable: in a git
 /// hook, `GIT_DIR` names another repo. It speaks English, so that what it
 /// says can be read.
+///
+/// It runs in the repo, not where eft was started. Git reads the
+/// directory it runs in, and that one may be gone: a candidate's is, once
+/// the candidate has landed.
 fn git(git_dir: &Path) -> Command {
     let mut git = Command::new("git");
     for (name, _) in std::env::vars_os() {
@@ -339,6 +369,9 @@ fn git(git_dir: &Path) -> Command {
         }
     }
     git.env("LC_ALL", "C").arg("--git-dir").arg(git_dir);
+    if let Some(repo) = git_dir.parent() {
+        git.current_dir(repo);
+    }
     git
 }
 
