@@ -153,13 +153,16 @@ impl Versions {
     /// Opens the source at `path`, which must be a git repo itself, not a
     /// directory inside one.
     pub fn open(path: &Path) -> Result<Versions, Error> {
-        let git_dir = path.join(".git");
+        // Whole, as git runs in the source and not where eft was started.
+        let whole = |e: std::io::Error| Error::Source(format!("{}: {e}", path.display()));
+        let source = std::path::absolute(path).map_err(whole)?;
+        let git_dir = source.join(".git");
         if !git_dir.exists() {
             let why = format!("{} is not a git repo", path.display());
             return Err(Error::Source(why));
         }
         Ok(Versions {
-            source: path.to_path_buf(),
+            source,
             git_dir,
             objects: Mutex::new(None),
         })
@@ -354,6 +357,10 @@ impl Versions {
 /// `git` on the repo at `git_dir`. It gets no `GIT_*` variable: in a git
 /// hook, `GIT_DIR` names another repo. It speaks English, so that what it
 /// says can be read.
+///
+/// It runs in the repo, not where eft was started. Git reads the
+/// directory it runs in, and that one may be gone: a candidate's is, once
+/// the candidate has landed.
 fn git(git_dir: &Path) -> Command {
     let mut git = Command::new("git");
     for (name, _) in std::env::vars_os() {
@@ -362,6 +369,9 @@ fn git(git_dir: &Path) -> Command {
         }
     }
     git.env("LC_ALL", "C").arg("--git-dir").arg(git_dir);
+    if let Some(repo) = git_dir.parent() {
+        git.current_dir(repo);
+    }
     git
 }
 

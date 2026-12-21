@@ -151,6 +151,9 @@ fn cand(command: Cand) -> Result<(), String> {
         Cand::Submit { id } => {
             let tag = eft::submit(&source, &CandId(id.clone())).map_err(|e| e.to_string())?;
             println!("Candidate {id} passed. It is on main, as {tag}.");
+            if std::env::current_dir().is_err() {
+                println!("You are in its directory, which is gone now: `cd` out of it.");
+            }
             let all = versions.candidates().map_err(said)?;
             if let Some(dir) = all.into_iter().find(|c| c.id.0 == id).and_then(|c| c.dir) {
                 let dir = dir.display();
