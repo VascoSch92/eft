@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod cand_cli;
 mod init;
 mod list_cli;
 mod log_cli;
@@ -44,12 +45,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Take what this eft ships into the agent's source.
+    Bump(cand_cli::BumpArgs),
+    /// Make, check and remove candidates: changes to the agent.
+    Cand(cand_cli::CandArgs),
     /// Make the agent's source, ~/.eft/source, and the store.
     Init(init::InitArgs),
     /// List the conversations.
     List(list_cli::ListArgs),
     /// Show, verify and tail conversation logs.
     Log(log_cli::LogArgs),
+    /// Run an earlier version of the agent, or the latest again.
+    Rollback(cand_cli::RollbackArgs),
     /// Chat with the agent in the terminal.
     #[cfg(unix)]
     Run(run_cli::RunArgs),
@@ -61,9 +68,12 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Command::Bump(args) => cand_cli::bump(args),
+        Command::Cand(args) => cand_cli::run(args),
         Command::Init(args) => init::run(args),
         Command::List(args) => list_cli::run(args),
         Command::Log(args) => log_cli::run(args),
+        Command::Rollback(args) => cand_cli::rollback(args),
         #[cfg(unix)]
         Command::Run(args) => run_cli::run(args),
         #[cfg(unix)]

@@ -13,5 +13,6 @@ host = { path = "../host" }
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27.0"
 toml = "1.2.3"
+toml_edit = "0.25.21"
 types = { path = "../types" }
 wit-component = "0.263.0"

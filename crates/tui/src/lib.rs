@@ -30,7 +30,7 @@ mod select;
 mod term;
 mod transcript;
 
-pub use draw::{Colors, Style};
+pub use draw::{Align, Colors, Grid, Spans, Style};
 pub use input::Command;
 #[cfg(unix)]
 pub use term::{Tui, restore_and_print};

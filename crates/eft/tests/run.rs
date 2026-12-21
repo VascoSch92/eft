@@ -1483,6 +1483,146 @@ fn a_version_runs_the_commit_it_names_and_the_log_says_which() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn a_new_version_of_the_agent_runs_from_the_next_turn_on() {
+    let h = home();
+    // Eight replies. The model writes each of the first six only when
+    // the test lets it.
+    let texts = [
+        "One.", "Two.", "Three.", "Four.", "Five.", "Six.", "Seven.", "Eight.",
+    ];
+    let (waits, go): (Vec<_>, Vec<_>) = texts[..6].iter().map(|t| held(reply(t, &[]))).unzip();
+    let rest = texts[6..].iter().map(|t| now(reply(t, &[])));
+    let (port, arrivals, server) = serve(waits.into_iter().chain(rest).collect());
+    source(&h, port, 60_000);
+    let source = h.home.join(".eft/source");
+    let path = source.join("eft.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    let head = || {
+        let git = Command::new("git")
+            .arg("-C")
+            .arg(&source)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8(git.stdout).unwrap().trim().to_string()
+    };
+    // Commits `manifest` as the agent's next version.
+    let commit = |manifest: String| {
+        fs::write(&path, manifest).unwrap();
+        git(&source, &["commit", "-q", "-a", "-m", "next"]);
+        head()
+    };
+    let old = head();
+
+    // Eight messages. While the model writes its first reply, a version
+    // lands that names another model. Then, one with each reply: a
+    // version that does not load, as it binds a plugin that is not there;
+    // one that loads and does not start, with a tool bound twice; and
+    // one whose model has a key that is not set. Nothing lands with the
+    // fifth reply, so the last of them is found again. With the sixth
+    // the source can no longer be read.
+    let mut child = eft(&h, &["--plain"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"1\n2\n3\n4\n5\n6\n7\n8\n").unwrap();
+    drop(stdin);
+    // Lets the model write the reply it was asked for, after `lands`.
+    let mut go = go.into_iter();
+    let mut during = |lands: &dyn Fn() -> String| {
+        arrivals.recv_timeout(WAIT).unwrap();
+        let landed = lands();
+        go.next().unwrap().send(()).unwrap();
+        landed
+    };
+    let new = during(&|| commit(manifest.replace("\"scripted\"", "\"newer\"")));
+    let tools = "\"tool-shell\"]";
+    let broken = during(&|| commit(manifest.replace(tools, "\"tool-shell\", \"none\"]")));
+    let twice = during(&|| commit(manifest.replace(tools, "\"tool-shell\", \"tool-shell\"]")));
+    let keyless = during(&|| commit(manifest.replace("secret = \"model\"", "secret = \"other\"")));
+    during(&String::new);
+    let at = source.join(".git/HEAD");
+    let on = fs::read_to_string(&at).unwrap();
+    during(&|| {
+        fs::write(&at, "nothing\n").unwrap();
+        String::new()
+    });
+    let out = ended(child);
+    fs::write(&at, on).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        out.stdout,
+        texts.map(|t| format!("{t}\n")).concat().as_bytes(),
+        "{stderr}"
+    );
+
+    // The turn that ran when the version landed ended on the old one. The
+    // next ones run the new one, and none of those after it.
+    let bodies = server.join().unwrap();
+    let models: Vec<bool> = bodies.iter().map(|b| b.contains("\"newer\"")).collect();
+    assert_eq!(models, [false, true, true, true, true, true, true, true]);
+    let id = resume_id(&stderr);
+    let log = h.log(&["show", &id, "--kind", "turn.ended", "--json"]);
+    let ran = |line: &str| {
+        let event: Value = serde_json::from_str(line).unwrap();
+        event["body"]["commit"].as_str().unwrap().to_string()
+    };
+    let ran: Vec<String> = log.lines().map(ran).collect();
+    assert_eq!(ran[0], old);
+    assert_eq!(ran[1..], vec![new.clone(); 7]);
+    // Each is said once, with why.
+    let once = |text: &str| assert_eq!(stderr.matches(text).count(), 1, "{text}\n{stderr}");
+    once(&format!("the agent is now version {}\n", &new[..12]));
+    once("the agent is now");
+    let not = |version: &str, what: &str, why: &str| {
+        let goes = &new[..12];
+        let version = &version[..12];
+        once(&format!(
+            "version {version} of the agent does not {what}, so version {goes} goes on: {why}"
+        ));
+    };
+    not(&broken, "load", "");
+    not(&twice, "start", "");
+    not(
+        &keyless,
+        "load",
+        "the model's key, the secret `other`, is not set",
+    );
+    once("the agent's source: ");
+    once(&format!("; version {} goes on\n", &new[..12]));
+
+    // A version you name is the one that runs, whatever lands.
+    let (first, one) = held(reply("One.", &[]));
+    let (again, arrivals, server) = serve(vec![first, now(reply("Two.", &[]))]);
+    let served = manifest.replace(&format!(":{port}/"), &format!(":{again}/"));
+    assert_ne!(served, manifest);
+    let pinned = commit(served.clone());
+    let mut child = eft(&h, &["--plain", "--version", &pinned])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"1\n2\n").unwrap();
+    drop(stdin);
+    arrivals.recv_timeout(WAIT).unwrap();
+    commit(served.replace("\"scripted\"", "\"newer\""));
+    one.send(()).unwrap();
+    let out = ended(child);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.stdout, b"One.\nTwo.\n", "{stderr}");
+    assert!(!stderr.contains("the agent is now"), "{stderr}");
+    let bodies = server.join().unwrap();
+    assert!(bodies.iter().all(|b| b.contains("\"scripted\"")));
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn openai_gets_its_reasoning_back_and_each_request_continues_the_last() {
     let h = home();
     let (a, b) = (h.work.join("a.txt"), h.work.join("b.txt"));
@@ -1840,6 +1980,73 @@ fn a_drag_selects_text_and_puts_it_on_the_clipboard() {
     s.send("x");
     s.until("no selection", |screen| !reversed(screen, y, 7));
     s.send("\x7f\x04");
+    assert_eq!(s.end().0, 0);
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_table_is_drawn_to_fit_the_screen_and_again_after_a_resize() {
+    let h = home();
+    let text = "Here is what is in it:\n\n| File | Type | Lines |\n|---|---|--:|\n\
+        | `hello.py` | Python script | 10 |\n| `poem.md` | **Markdown** | 246 |\n\nThat is all.";
+    let (port, _, server) = serve(vec![now(reply(text, &[]))]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((30, 80)), false);
+    s.shows("· idle");
+    s.send("What is in it?\r");
+    let shown = s.until("the reply's end", |screen| {
+        rows(screen).iter().any(|r| r == " That is all.")
+    });
+    let at = shown
+        .iter()
+        .position(|r| r == " Here is what is in it:")
+        .unwrap();
+    assert_eq!(
+        shown[at..at + 10],
+        [
+            " Here is what is in it:",
+            "",
+            " ╭──────────┬───────────────┬───────╮",
+            " │ File     │ Type          │ Lines │",
+            " ├──────────┼───────────────┼───────┤",
+            " │ hello.py │ Python script │    10 │",
+            " │ poem.md  │ Markdown      │   246 │",
+            " ╰──────────┴───────────────┴───────╯",
+            "",
+            " That is all.",
+        ],
+        "{shown:?}"
+    );
+    {
+        let s_ = s.screen.0.lock().unwrap();
+        let cell = |row: usize, col| s_.term.screen().cell(row as u16, col).unwrap().clone();
+        // The header is bold, and code is code.
+        assert!(cell(at + 3, 3).bold() && !cell(at + 5, 3).bold());
+        assert_eq!(cell(at + 5, 3).fgcolor(), vt100::Color::Rgb(86, 182, 194));
+    }
+
+    // Too narrow for its columns, each row is a list of its cells.
+    s.resize(30, 30);
+    let shown = s.until("the table as lists", |screen| {
+        rows(screen).iter().any(|r| r == " Lines: 246")
+    });
+    let at = shown.iter().position(|r| r == " File: hello.py").unwrap();
+    assert_eq!(
+        shown[at..at + 7],
+        [
+            " File: hello.py",
+            " Type: Python script",
+            " Lines: 10",
+            "",
+            " File: poem.md",
+            " Type: Markdown",
+            " Lines: 246",
+        ],
+        "{shown:?}"
+    );
+    s.send("\x04");
     assert_eq!(s.end().0, 0);
     assert_eq!(server.join().unwrap().len(), 1);
 }
