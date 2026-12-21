@@ -37,7 +37,7 @@ pub enum Style {
 }
 
 impl Style {
-    fn rgb(self) -> Option<(u8, u8, u8)> {
+    pub(crate) fn rgb(self) -> Option<(u8, u8, u8)> {
         match self {
             Style::Plain | Style::Bold | Style::Italic | Style::Strike | Style::Link => None,
             Style::Code => Some((86, 182, 194)),
@@ -196,7 +196,7 @@ fn cells(text: &str, style: Style, breaks: bool) -> Vec<Item> {
         .collect()
 }
 
-fn cell(text: &str, style: Style) -> Cell {
+pub(crate) fn cell(text: &str, style: Style) -> Cell {
     Cell {
         text: text.to_string(),
         width: text.width(),
@@ -244,12 +244,9 @@ fn wrap(items: Vec<Item>, width: usize, indent: usize) -> Vec<Row> {
     rows
 }
 
-/// What the live part of the screen shows: the start of a line printed
-/// above the box, an empty row, the box, the status line, and the menu of
-/// commands while there is one.
+/// What the live part of the screen shows: an empty row, the box, the
+/// status line, and the menu of commands while there is one.
 pub struct View<'a> {
-    /// What was printed after the last newline.
-    pub tail: &'a Line,
     pub prompt: &'a str,
     pub prompt_style: Style,
     pub input: &'a Input,
@@ -260,12 +257,8 @@ pub struct View<'a> {
 /// don't fit, the bottom ones are kept, and always the cursor's.
 pub fn frame(view: &View, width: usize, height: usize) -> Vec<Row> {
     let width = width.max(1);
-    let mut rows = Vec::new();
-    if !view.tail.is_empty() {
-        rows.extend(view.tail.rows(width));
-    }
     // What is printed does not touch the box.
-    rows.push(Row::new());
+    let mut rows = vec![Row::new()];
     let boxed = width >= 5;
     let inner = if boxed { width - 4 } else { width };
     let content = text_rows(view, inner);
@@ -470,7 +463,12 @@ fn indentation(spans: &[(Style, String)]) -> usize {
 /// The line is broken between words, and the spaces it is broken at are
 /// left out. A word too long for a row starts a row and is cut. So the
 /// rows before the last don't change when the line gets longer.
-fn flow(spans: &[(Style, String)], width: usize, first: usize, rest: usize) -> (Vec<Row>, usize) {
+pub(crate) fn flow(
+    spans: &[(Style, String)],
+    width: usize,
+    first: usize,
+    rest: usize,
+) -> (Vec<Row>, usize) {
     let room = |indent: usize| width.saturating_sub(indent).max(1);
     let wide = |cells: &[Cell]| cells.iter().map(|c| c.width).sum::<usize>();
     let mut rows = vec![Row::new()];
@@ -738,16 +736,8 @@ mod tests {
             .collect()
     }
 
-    const NOTHING: &Line = &Line {
-        tail: Vec::new(),
-        hang: None,
-        under: Vec::new(),
-        broken: false,
-    };
-
     fn view<'a>(input: &'a Input, status: &'a str) -> View<'a> {
         View {
-            tail: NOTHING,
             prompt: "❯ ",
             prompt_style: Style::Plain,
             input,
@@ -828,17 +818,13 @@ mod tests {
     fn what_could_take_over_the_terminal_is_shown_escaped() {
         let mut i = Input::default();
         i.key(Key::Paste("a\tb".into()));
-        let mut tail = Line::default();
-        tail.push(Style::Plain, "\x1b[2J\r\u{202e}x", 40);
         let v = View {
-            tail: &tail,
             prompt: "\x07? ",
             ..view(&i, "s\x1b]0;t\x07")
         };
         assert_eq!(
             texts(&frame(&v, 40, 10)),
             [
-                " \\x1b[2J\\x0d\\u{202e}x",
                 "",
                 "╭──────────────────────────────────────╮",
                 "│ \\x07? a    b█                        │",

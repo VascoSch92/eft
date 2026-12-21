@@ -1671,9 +1671,10 @@ fn a_reply_is_shown_while_the_model_writes_it() {
         " Four, I think.",
     ];
     assert_eq!(shown[at..at + 5], whole, "{shown:?}");
-    // And an empty line above the box.
-    assert_eq!(shown[at + 5], "", "{shown:?}");
-    assert!(shown[at + 6].starts_with('╭'), "{shown:?}");
+    // Then how long the turn took, and an empty line above the box.
+    let end = worked(&shown[at + 5..at + 8]);
+    assert_eq!(end, ["", " Worked for …", ""], "{shown:?}");
+    assert!(shown[at + 8].starts_with('╭'), "{shown:?}");
     assert!(!shown.iter().any(|r| r.contains("tokens")), "{shown:?}");
     s.send("Sure?\r");
     s.shows("Yes.");
@@ -1727,8 +1728,8 @@ fn the_models_text_is_shown_as_the_markdown_it_is() {
         s.send("How is it?\r");
         let shown = s.until("the reply, and the turn's end", |screen| {
             let r = rows(screen);
-            r.iter().filter(|r| *r == " Try *.rs").count() == turn
-                && r.iter().any(|r| r.ends_with(" · idle"))
+            let ended = r.iter().filter(|r| r.starts_with(" Worked for ")).count();
+            r.iter().filter(|r| *r == " Try *.rs").count() == turn && ended == turn
         });
         println!("{}", shown.join("\n"));
         let at = shown.iter().rposition(|r| r == " Status").unwrap();
@@ -1762,8 +1763,9 @@ fn the_models_text_is_shown_as_the_markdown_it_is() {
             ],
             "turn {turn}"
         );
-        assert_eq!(shown[at + 18], "", "turn {turn}: {shown:?}");
-        assert!(shown[at + 19].starts_with('╭'), "turn {turn}: {shown:?}");
+        let end = worked(&shown[at + 18..at + 21]);
+        assert_eq!(end, ["", " Worked for …", ""], "turn {turn}: {shown:?}");
+        assert!(shown[at + 21].starts_with('╭'), "turn {turn}: {shown:?}");
         let s_ = s.screen.0.lock().unwrap();
         let cell = |row: usize, col| s_.term.screen().cell(row as u16, col).unwrap().clone();
         let code = vt100::Color::Rgb(86, 182, 194);
@@ -1780,6 +1782,15 @@ fn the_models_text_is_shown_as_the_markdown_it_is() {
         assert_eq!(cell(at + 15, 1).fgcolor(), dim, "turn {turn}");
         assert!(cell(at + 13, 5).underline() && !cell(at + 13, 11).underline());
     }
+    // On a wider screen, the rules reach its right margin, and the quote
+    // fits on a row.
+    s.resize(40, 50);
+    let rule = format!(" {}", "─".repeat(48));
+    let shown = s.until("the rules, 50 wide", |screen| {
+        rows(screen).iter().filter(|r| **r == rule).count() == 2
+    });
+    let quote = " │ a quote long enough to need a second row";
+    assert!(shown.iter().any(|r| r == quote), "{shown:?}");
     s.send("\x04");
     assert_eq!(s.end().0, 0);
     assert_eq!(server.join().unwrap().len(), 2);
@@ -2250,6 +2261,27 @@ fn inside(cols: usize, text: &str) -> String {
     format!("│ {text}{} │", " ".repeat(cols - 4 - width))
 }
 
+/// `rows`, with the line that ends a turn the same each time: its time
+/// changes.
+fn worked(rows: &[String]) -> Vec<String> {
+    let same = |r: &String| match r.starts_with(" Worked for ") {
+        true => " Worked for …".to_string(),
+        false => r.clone(),
+    };
+    rows.iter().map(same).collect()
+}
+
+/// What the terminal reports of the mouse to the program.
+fn mouse(s: &Session) -> vt100::MouseProtocolMode {
+    s.screen
+        .0
+        .lock()
+        .unwrap()
+        .term
+        .screen()
+        .mouse_protocol_mode()
+}
+
 /// `eft run` as a terminal starts it: `TERM` says what the terminal is, and
 /// `COLORTERM` that it has 24-bit colour.
 fn boxed(h: &Home, args: &[&str]) -> Command {
@@ -2267,6 +2299,16 @@ fn given_back(s: &Session) {
     let s_ = s.screen.0.lock().unwrap();
     let screen = s_.term.screen();
     assert!(!screen.hide_cursor(), "the cursor is hidden");
+    assert!(
+        !screen.alternate_screen(),
+        "the viewer's screen is still shown"
+    );
+    let mouse = screen.mouse_protocol_mode();
+    assert_eq!(
+        mouse,
+        vt100::MouseProtocolMode::None,
+        "the mouse is still taken"
+    );
     assert!(!screen.bracketed_paste(), "bracketed paste is on");
     let shown = rows(screen);
     let last = shown.last_non_empty();
@@ -2399,7 +2441,7 @@ fn the_colours_follow_colorterm_and_no_color() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn tool_calls_are_counted_on_one_line_and_ctrl_o_shows_them_all() {
+fn tool_calls_are_counted_on_one_line_and_a_click_opens_them() {
     let h = home();
     let a = h.work.join("a.txt");
     fs::write(&a, "hello\nworld\n").unwrap();
@@ -2419,69 +2461,70 @@ fn tool_calls_are_counted_on_one_line_and_ctrl_o_shows_them_all() {
     let shown = s.shows("· idle");
     println!("{}", shown.join("\n"));
     let at = shown.iter().position(|r| r == " ❯ Read a.txt.").unwrap();
-    // One line for the three calls, and nothing of each.
+    // One line for the three calls, and nothing of each. eft has the
+    // whole screen, and the mouse.
     assert_eq!(
         shown[at + 1..at + 5],
-        ["", " - 3 tool calls", "", " Read them."]
+        ["", " ▸ 3 tool calls", "", " Read them."]
     );
+    assert!(s.screen.0.lock().unwrap().term.screen().alternate_screen());
+    assert_eq!(mouse(&s), vt100::MouseProtocolMode::PressRelease);
 
-    s.send("\x0f");
-    let shown = s.shows("╭ 3 tool calls ");
+    // A click on the line opens it where it is, on the calls in full;
+    // the rest moves down. The terminal counts from 1.
+    let y = at + 2 + 1;
+    s.send(&format!("\x1b[<0;4;{y}M\x1b[<0;4;{y}m"));
+    let shown = s.shows("▾ 3 tool calls");
     println!("{}", shown.join("\n"));
-    let at = shown
-        .iter()
-        .position(|r| r.starts_with(" ╭ 3 tool calls "))
-        .unwrap();
-    let rows: Vec<&str> = shown[at + 1..]
-        .iter()
-        .take_while(|r| !r.starts_with(" ╰"))
-        .map(|r| {
-            r.trim_start_matches(" │ ")
-                .trim_end_matches(" │")
-                .trim_end()
-        })
-        .collect();
-    println!("{rows:#?}");
-    let has = |want: &str| rows.contains(&want);
+    assert_eq!(shown[at + 2], " ▾ 3 tool calls");
+    let has = |want: &str| shown.contains(&want.to_string());
     let work = h.work.display();
-    assert!(has(&format!("fs read  {}", a.display())), "{rows:?}");
-    assert!(has(&format!("fs list  {work}")), "{rows:?}");
-    assert!(has(&format!("fs read  {}", gone.display())), "{rows:?}");
-    assert!(has("         hello") && has("         world"), "{rows:?}");
+    assert!(has(&format!("    fs read  {}", a.display())), "{shown:?}");
+    assert!(has(&format!("    fs list  {work}")), "{shown:?}");
     assert!(
-        rows.iter()
-            .any(|r| r.starts_with("         failed: No such file")),
-        "{rows:?}"
+        has(&format!("    fs read  {}", gone.display())),
+        "{shown:?}"
     );
-    assert_eq!(
-        rows.iter().filter(|r| **r == "         done").count(),
-        2,
-        "{rows:?}"
+    assert!(
+        has("             hello") && has("             world"),
+        "{shown:?}"
     );
+    let failed = |r: &&String| r.starts_with("             failed: No such file");
+    assert!(shown.iter().any(|r| failed(&r)), "{shown:?}");
+    let done = shown.iter().filter(|r| *r == "             done").count();
+    assert_eq!(done, 2, "{shown:?}");
+    let below = shown.iter().position(|r| r == " Read them.").unwrap();
+    assert!(below > at + 10, "{shown:?}");
 
-    // The next calls count on a line of their own, and Ctrl-O shows them
-    // after the first, the first first.
+    // Another click closes it; a click on text does nothing.
+    s.send(&format!("\x1b[<0;4;{y}M\x1b[<0;4;{y}m"));
+    s.shows("▸ 3 tool calls");
+    s.send("\x1b[<0;4;1M\x1b[<0;4;1m");
+
+    // The next calls count on a line of their own. Ctrl-O opens the last
+    // line of calls, and closes it.
     s.send("List.\r");
     s.shows("Listed.");
     s.shows("· idle");
     s.send("\x0f");
-    let shown = s.shows("╭ 4 tool calls ");
-    let at = shown
-        .iter()
-        .rposition(|r| r.starts_with(" ╭ 4 tool calls "))
-        .unwrap();
-    let tools: Vec<&str> = shown[at + 1..]
-        .iter()
-        .take_while(|r| !r.starts_with(" ╰"))
-        .filter_map(|r| r.strip_prefix(" │ fs "))
-        .map(|r| &r[..4])
-        .collect();
-    assert_eq!(tools, ["read", "list", "read", "list"], "{shown:?}");
+    let shown = s.shows("▾ 1 tool call");
+    assert!(shown.iter().any(|r| r == " ▸ 3 tool calls"), "{shown:?}");
+    assert!(has(&format!("    fs list  {work}")), "{shown:?}");
+    s.send("\x0f");
+    s.shows("▸ 1 tool call");
+
+    // On the way out, the conversation is printed on the terminal's own
+    // screen, so it stays in its history.
     s.send("\x04");
     assert_eq!(s.end().0, 0);
+    given_back(&s);
     let history = s.history();
-    let counts: Vec<&String> = history.iter().filter(|r| r.starts_with(" - ")).collect();
-    assert_eq!(counts, [" - 3 tool calls", " - 1 tool call"], "{history:?}");
+    let counts: Vec<&String> = history
+        .iter()
+        .filter(|r| r.contains(" tool call"))
+        .collect();
+    assert_eq!(counts, [" ▸ 3 tool calls", " ▸ 1 tool call"], "{history:?}");
+    assert!(history.iter().any(|r| r == " Listed."), "{history:?}");
     assert_eq!(server.join().unwrap().len(), 4);
 }
 
@@ -2520,7 +2563,7 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
             String::new(),
             " ❯ Copy a.txt to b.txt, in capitals.".into(),
             String::new(),
-            " - 2 tool calls".into(),
+            " ▸ 2 tool calls".into(),
             String::new(),
             format!(" ask: fs would write {}, a new file, 6 bytes:", b.display()),
             "     HELLO".into(),
@@ -2562,11 +2605,12 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
         assert_eq!(fg(k, 1), vt100::Color::Default);
     }
     assert_eq!(shown[k - 2..k], [format!(" {CHOOSE}allow"), String::new()]);
-    assert_eq!(shown[k + 1], "");
-    assert_eq!(shown[k + 2], top(cols));
-    assert_eq!(shown[k + 3], inside(cols, "❯  "));
-    assert_eq!(shown[k + 4], bottom(cols));
-    assert!(shown[k + 5].ends_with(" · idle"), "{}", shown[k + 5]);
+    // How long the turn took, then the box.
+    assert_eq!(worked(&shown[k + 1..k + 4]), ["", " Worked for …", ""]);
+    assert_eq!(shown[k + 4], top(cols));
+    assert_eq!(shown[k + 5], inside(cols, "❯  "));
+    assert_eq!(shown[k + 6], bottom(cols));
+    assert!(shown[k + 7].ends_with(" · idle"), "{}", shown[k + 7]);
     s.send("\x04");
     let (code, _) = s.end();
     assert_eq!(code, 0);
@@ -3115,9 +3159,35 @@ fn a_message_typed_during_a_turn_is_sent_after_it() {
     assert_eq!(s.end().0, 0);
     let history = s.history();
     let k = history.iter().position(|r| r == " ❯ one").unwrap();
-    assert_eq!(
-        history[k..k + 7],
-        [" ❯ one", "", " First.", "", " ❯ two", "", " Second."]
+    // Each turn ends with how long it took, and when.
+    let shown = [
+        " ❯ one",
+        "",
+        " First.",
+        "",
+        " Worked for …",
+        "",
+        " ❯ two",
+        "",
+        " Second.",
+        "",
+        " Worked for …",
+    ];
+    assert_eq!(worked(&history[k..k + 11]), shown);
+    // How long in seconds, then the time of day: ` Worked for 0s · done 9:09 AM`.
+    let line = &history[k + 4];
+    let rest = line.strip_prefix(" Worked for ").unwrap();
+    let (took, when) = rest.split_once(" · done ").unwrap();
+    assert!(
+        took.ends_with('s') && took[..took.len() - 1].parse::<u32>().is_ok(),
+        "{line}"
+    );
+    let (time, half) = when.split_once(' ').unwrap();
+    assert!(["AM", "PM"].contains(&half), "{line}");
+    let (hour, min) = time.split_once(':').unwrap();
+    assert!(
+        (1..=12).contains(&hour.parse::<u32>().unwrap()) && min.len() == 2,
+        "{line}"
     );
     let bodies = server.join().unwrap();
     assert!(bodies[1].contains("\"two\""), "{}", bodies[1]);
@@ -3188,8 +3258,11 @@ fn help_shows_the_keys_in_a_frame_and_other_commands_are_not_sent() {
     s.send("/help\r");
     let shown = s.shows("Is one message, and never answers an ask");
     println!("{}", shown.join("\n"));
-    let at = shown.iter().position(|r| r == " Hello.").unwrap();
-    // Set apart from the reply and the box, its columns lined up.
+    let at = shown
+        .iter()
+        .position(|r| r.starts_with(" Worked for "))
+        .unwrap();
+    // Set apart from what is above and the box, its columns lined up.
     let help = [
         "",
         " ╭ help ──────────────────────────────────────────────────────────────────╮",
@@ -3201,11 +3274,11 @@ fn help_shows_the_keys_in_a_frame_and_other_commands_are_not_sent() {
         shown[at + 12],
         " │ /quit, Ctrl-D      Leave (Ctrl-D only when the box is empty)           │"
     );
-    assert!(shown[at + 19].starts_with(" ╰─") && shown[at + 19].ends_with("─╯"));
-    assert_eq!([&shown[at + 20], &shown[at + 21]], ["", &top(80)]);
+    assert!(shown[at + 21].starts_with(" ╰─") && shown[at + 21].ends_with("─╯"));
+    assert_eq!([&shown[at + 22], &shown[at + 23]], ["", &top(80)]);
     let wide = |r: &String| r.chars().count();
     assert!(
-        shown[at + 2..at + 20]
+        shown[at + 2..at + 22]
             .iter()
             .all(|r| wide(r) == wide(&shown[at + 2]))
     );
@@ -3356,6 +3429,139 @@ fn sigterm_and_sighup_give_the_terminal_back() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn the_screen_survives_ctrl_z_and_a_resize_and_ctrl_c_leaves_the_conversation() {
+    let h = home();
+    let a = h.work.join("a.txt");
+    fs::write(&a, "hello\n").unwrap();
+    let (port, _, _) = serve(vec![now(reply("", &[read(&a)])), now(reply("Read.", &[]))]);
+    source(&h, port, 60_000);
+
+    // A shell with job control, as you would run eft from.
+    let cmd = boxed(&h, &[]);
+    let eft = cmd.get_program().to_owned();
+    let script = r#"set -m
+"$EFT" run
+echo "eft is stopped"
+read -r line
+fg
+echo "eft ended: $?""#;
+    let mut sh = Command::new("bash");
+    sh.args(["--noprofile", "--norc", "-i", "-c", script])
+        .env("EFT", eft)
+        .current_dir(&h.work);
+    for (k, v) in cmd.get_envs() {
+        match v {
+            Some(v) => sh.env(k, v),
+            None => sh.env_remove(k),
+        };
+    }
+    let mut s = Session::spawn(sh, Some((20, 64)), false);
+    s.shows("· idle");
+    s.send("Read a.txt.\r");
+    s.shows("Read.");
+    s.shows("· idle");
+    s.send("\x0f");
+    s.shows("▾ 1 tool call");
+
+    // Ctrl-Z gives all back, the mouse too; fg takes the screen again, as
+    // it was.
+    s.send("\x1a");
+    s.shows("eft is stopped");
+    given_back(&s);
+    s.send("\r");
+    let shown = s.until("the screen again", |screen| {
+        screen.alternate_screen() && rows(screen).iter().any(|r| r == " ▾ 1 tool call")
+    });
+    assert!(shown.iter().any(|r| r == &top(64)), "{shown:?}");
+    assert_eq!(mouse(&s), vt100::MouseProtocolMode::PressRelease);
+
+    // A resize draws all of it again at the new size.
+    s.resize(16, 50);
+    let shown = s.until("the box, 50 wide", |screen| {
+        rows(screen).iter().any(|r| r == &top(50))
+    });
+    assert!(shown.iter().all(|r| r.chars().count() <= 50), "{shown:?}");
+
+    // Ctrl-C twice leaves at once, gives all back, and leaves the
+    // conversation on the terminal's screen.
+    s.send("\x03");
+    s.send("\x03");
+    s.shows("eft ended: 3");
+    let (code, _) = s.end();
+    assert_eq!(code, 0);
+    given_back(&s);
+    let history = s.history();
+    assert!(history.iter().any(|r| r == " Read."), "{history:?}");
+    assert!(history.iter().any(|r| r == " ▾ 1 tool call"), "{history:?}");
+    assert_eq!(s.mode(), s.before);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_long_conversation_keeps_the_box_at_the_bottom_and_scrolls() {
+    let h = home();
+    let items: Vec<String> = (1..=20).map(|k| format!("- item {k}")).collect();
+    let (port, _, server) = serve(vec![
+        now(reply(&items.join("\n"), &[])),
+        now(reply("Again.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((14, 60)), false);
+    // Short, it starts at the top, the box just under it.
+    let shown = s.shows("· idle");
+    assert_eq!(shown[..2], [" eft", " model: scripted · /help for help"]);
+    assert_eq!(shown[3], top(60), "{shown:?}");
+    s.send("List them.\r");
+    s.shows("• item 20");
+    // Long, the box is at the bottom, with the end above it.
+    let shown = s.until("the turn's end", |screen| {
+        rows(screen).iter().any(|r| r.starts_with(" Worked for "))
+    });
+    println!("{}", shown.join("\n"));
+    let at = shown.iter().position(|r| r == &top(60)).unwrap();
+    assert_eq!(at, 10, "{shown:?}");
+    assert!(shown[0].starts_with("   • item"), "{shown:?}");
+    assert!(!shown.iter().any(|r| r == " eft"), "{shown:?}");
+
+    // The wheel scrolls back, as far as the start.
+    for _ in 0..10 {
+        s.send("\x1b[<64;5;3M");
+    }
+    let shown = s.until("the start", |screen| rows(screen)[0] == " eft");
+    assert_eq!(shown[10], top(60), "the box stays: {shown:?}");
+    // Page Down goes a page down, to the end at most; what you send shows
+    // the end too.
+    s.send("\x1b[6~");
+    s.until("a page down", |screen| rows(screen)[0] == "   • item 5");
+    for _ in 0..5 {
+        s.send("\x1b[6~");
+    }
+    s.until("the end", |screen| {
+        rows(screen)[8].starts_with(" Worked for ")
+    });
+    s.send("\x1b[<64;5;3M");
+    s.until("scrolled back", |screen| {
+        !rows(screen)[8].starts_with(" Worked for ")
+    });
+    s.send("More.\r");
+    s.shows("Again.");
+    let shown = s.until("the second turn's end", |screen| {
+        rows(screen)[8].starts_with(" Worked for ")
+    });
+    assert_eq!(shown[6], " Again.", "{shown:?}");
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    // All of it, on the terminal's own screen.
+    let history = s.history();
+    for want in [" eft", "   • item 1", "   • item 20", " Again."] {
+        assert!(history.iter().any(|r| r == want), "{want}: {history:?}");
+    }
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn ctrl_z_gives_the_terminal_back_and_fg_takes_it_again() {
     let h = home();
     let (port, _, _) = serve(vec![]);
@@ -3420,26 +3626,30 @@ fn escape_sequences_in_the_box_come_out_escaped() {
     s.send("allow\r");
     s.shows("Done.");
     s.shows("· idle");
-    // What the command printed is in the details.
-    s.send("\x0f");
-    let shown = s.shows("╭ 1 tool call ");
+    let shown = s.shows("· idle");
     println!("{}", shown.join("\n"));
     assert_eq!(shown[0], " eft", "the screen was not cleared");
-    for text in [
-        r"\x1b[2J\x1b]0;pwned\x07 hi \u{202e}txt\x0dX",
-        r"\x1b[31mred\x1b[0m",
-    ] {
-        assert!(
-            shown.iter().any(|r| r.contains(text)),
-            "{text} in {shown:?}"
-        );
-    }
+    let evil = r"\x1b[2J\x1b]0;pwned\x07 hi \u{202e}txt\x0dX";
+    assert!(
+        shown.iter().any(|r| r.strip_prefix(' ') == Some(evil)),
+        "{shown:?}"
+    );
+
+    // What the command printed is in its line of calls, escaped too.
+    s.send("\x0f");
+    let shown = s.shows("▾ 1 tool call");
+    let red = r"\x1b[31mred\x1b[0m";
+    assert!(shown.iter().any(|r| r.contains(red)), "{shown:?}");
     s.send("\x04");
     assert_eq!(s.end().0, 0);
+    // Nothing eft wrote could take over the terminal: not on its own
+    // screen, nor in the conversation printed on the way out.
     let bytes = s.shown();
     for raw in ["\x1b[2J", "\x1b]", "\x07", "\u{202e}", "\x1b[31m", "\r X"] {
         assert!(!bytes.contains(raw), "{raw:?} reached the terminal");
     }
+    let history = s.history();
+    assert!(history.iter().any(|r| r.contains(red)), "{history:?}");
     assert_eq!(server.join().unwrap().len(), 2);
 }
 

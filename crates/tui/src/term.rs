@@ -4,22 +4,38 @@
 use std::fmt::Write;
 use std::io;
 use std::os::fd::RawFd;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicU8, Ordering::SeqCst};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::Event;
-use crate::draw::{self, Colors, Line, Row, Style, View};
+use crate::draw::{self, Colors, Style, View};
 use crate::input::{Command, Done, Input};
-use crate::keys::Decoder;
+use crate::keys::{Decoder, Key, Mouse, MouseDid};
+use crate::transcript::{Fold, Layout, Logged, Transcript};
 
 const IN: RawFd = libc::STDIN_FILENO;
 const OUT: RawFd = libc::STDOUT_FILENO;
 
-/// Turns bracketed paste on and hides the terminal's cursor.
-const TAKE: &[u8] = b"\x1b[?2004h\x1b[?25l";
-/// From the top left of the box, where the cursor is kept: erases the box,
-/// and gives back the look, the cursor and plain paste.
-const GIVE: &[u8] = b"\x1b[?2026l\r\x1b[J\x1b[0m\x1b[?25h\x1b[?2004l";
+/// Takes the whole screen, a screen of its own, cleared, with lines that
+/// don't wrap at the edge; takes the mouse, its buttons and its wheel,
+/// reported in the SGR form; turns bracketed paste on and hides the
+/// terminal's cursor.
+const TAKE: &[u8] = b"\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?25l\x1b[H\x1b[J";
+/// Gives all of that back: the look, the mouse, the screen as it was, with
+/// the cursor where it was, the cursor and plain paste.
+const GIVE: &[u8] =
+    b"\x1b[?2026l\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[?2004l";
+
+/// How many rows the wheel scrolls.
+const WHEEL: isize = 3;
+
+/// The conversation: here, not in the [`Tui`], so that whatever leaves can
+/// print it on the screen the terminal had, from any thread.
+static CONVERSATION: Mutex<Transcript> = Mutex::new(Transcript::new());
+
+fn conversation() -> MutexGuard<'static, Transcript> {
+    CONVERSATION.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The terminal's mode before, and the one the box needs.
 static MODES: OnceLock<(libc::termios, libc::termios)> = OnceLock::new();
@@ -32,7 +48,7 @@ const DRAWING: u8 = 2;
 /// The write end of the pipe that says a signal came.
 static POKE: AtomicI32 = AtomicI32::new(-1);
 
-/// Gives the terminal back: erases the box, shows the cursor, turns
+/// Gives the terminal back: leaves the whole screen, shows the cursor, turns
 /// bracketed paste off and sets the mode it had. Returns whether the box
 /// was there; once it is gone, this does nothing, and no frame is drawn
 /// again. Async-signal-safe: it only writes, sleeps and calls tcsetattr,
@@ -74,7 +90,29 @@ fn give() {
     }
 }
 
-/// The box, on stdin and stdout, which are a terminal.
+/// Gives the terminal back, as [`restore`] does, then prints the
+/// conversation on the screen the terminal had, so that it stays in its
+/// history. Returns whether the box was there. Not for a signal handler:
+/// it waits a little for the conversation, which a thread may hold.
+pub fn restore_and_print() -> bool {
+    if !hold() {
+        return false;
+    }
+    give();
+    let mut out = String::new();
+    {
+        let t = conversation();
+        for row in t.rows(size().0) {
+            out.push_str(&draw::render(&row.cells, t.colors));
+            out.push_str("\r\n");
+        }
+    }
+    write_all(out.as_bytes());
+    true
+}
+
+/// The box, on stdin and stdout, which are a terminal: the whole screen,
+/// with the conversation above the box, from the top down.
 pub struct Tui {
     colors: Colors,
     input: Input,
@@ -82,8 +120,15 @@ pub struct Tui {
     prompt: String,
     prompt_style: Style,
     status: String,
-    /// What was printed after the last newline.
-    tail: Line,
+    /// The conversation's rows, as last laid out.
+    layout: Layout,
+    /// The first of its rows shown, when scrolled back; none when the end
+    /// is shown, as it grows.
+    top: Option<usize>,
+    /// What the last drawing showed: the first of the conversation's rows,
+    /// how many of them, and each row of the screen.
+    shown: (usize, usize),
+    drawn: Vec<String>,
     width: usize,
     height: usize,
     /// Readable when a signal came: a resize, or a return from Ctrl-Z.
@@ -127,6 +172,7 @@ impl Tui {
             return Err(e);
         }
         write_all(TAKE);
+        *conversation() = Transcript::with(colors);
         let (width, height) = size();
         let mut tui = Tui {
             colors,
@@ -135,98 +181,97 @@ impl Tui {
             prompt: "❯ ".into(),
             prompt_style: Style::Plain,
             status: String::new(),
-            tail: Line::default(),
+            layout: Layout::default(),
+            top: None,
+            shown: (0, 0),
+            drawn: Vec::new(),
             width,
             height,
             signals,
         };
-        tui.draw("");
+        tui.draw();
         Ok(tui)
     }
 
-    /// Prints `text` above the box, for good, a column in. A line not
-    /// ended yet waits just above the box for the rest. One too long for
-    /// the screen is broken between words, and its other rows start under
-    /// its first word; of those, the full ones go up.
+    /// Prints `text` above the box, a column in. A line not ended yet
+    /// waits for the rest. One too long for the screen is broken between
+    /// words, and its other rows start under its first word.
     pub fn print(&mut self, style: Style, text: &str) {
-        let mut done = Vec::new();
-        let mut parts = text.split('\n').peekable();
-        while let Some(part) = parts.next() {
-            done.extend(self.tail.push(style, part, self.width));
-            if parts.peek().is_some() {
-                done.extend(self.tail.end(self.width));
+        {
+            let mut t = conversation();
+            let mut parts = text.split('\n').peekable();
+            while let Some(part) = parts.next() {
+                t.text(style, part);
+                if parts.peek().is_some() {
+                    t.end(Logged::End);
+                }
             }
         }
-        self.draw(&self.rendered(&done));
+        self.draw();
     }
 
-    /// Puts `text`, which has no newline, in place of the line not ended
-    /// yet: a line that changes, as a count. What of that line went up
-    /// already stays.
-    pub fn replace_line(&mut self, style: Style, text: &str) {
-        self.tail = Line::default();
-        self.print(style, text);
+    /// Puts fold `k`'s line in place of the line not ended yet: `fold`'s
+    /// line, which opens on its rows.
+    pub fn fold_line(&mut self, k: usize, fold: Fold) {
+        {
+            let mut t = conversation();
+            t.fold_line(k);
+            t.set_fold(k, fold);
+        }
+        self.draw();
+    }
+
+    /// Sets what fold `k` shows: its line, and the rows it opens on.
+    pub fn set_fold(&mut self, k: usize, fold: Fold) {
+        conversation().set_fold(k, fold);
+        self.draw();
     }
 
     /// Prints `text`, which has no newline, as the start of a line: the
     /// other rows of the line start under what comes after it.
     pub fn lead(&mut self, style: Style, text: &str) {
         self.print(style, text);
-        self.tail.lead();
+        conversation().lead();
     }
 
     /// Prints a rule in `style`, from what the line holds so far to the
     /// right margin. What follows it goes on the same line.
     pub fn rule(&mut self, style: Style) {
-        let room = self.tail.room(self.width);
-        self.print(style, &"─".repeat(room));
+        conversation().rule(style);
+        self.draw();
     }
 
     /// Prints `text` on a line of its own, in the title's colours.
     pub fn title(&mut self, text: &str) {
-        let mut done = Vec::new();
-        for (style, c) in draw::gradient(text) {
-            done.extend(self.tail.push(style, &c, self.width));
-        }
-        done.extend(self.tail.end(self.width));
-        self.draw(&self.rendered(&done));
+        conversation().end(Logged::Title(text.to_string()));
+        self.draw();
     }
 
     /// Prints `rows`, a name and what it means each, in a frame with a
     /// title. A line not ended yet ends first.
     pub fn table(&mut self, title: &str, rows: &[(&str, &str)]) {
-        let mut done = Vec::new();
-        if !self.tail.is_empty() {
-            done.extend(self.tail.end(self.width));
-        }
-        done.extend(draw::table(title, rows, self.width));
-        self.draw(&self.rendered(&done));
+        let owned = rows.iter().map(|(a, b)| (a.to_string(), b.to_string()));
+        conversation().end(Logged::Table(title.to_string(), owned.collect()));
+        self.draw();
     }
 
     /// Whether nothing waits above the box for the rest of its line.
     pub fn at_line_start(&self) -> bool {
-        self.tail.is_empty()
-    }
-
-    /// `rows` as the bytes that print them for good.
-    fn rendered(&self, rows: &[Row]) -> String {
-        rows.iter()
-            .map(|row| format!("{}\r\n", draw::render(row, self.colors)))
-            .collect()
+        conversation().at_line_start()
     }
 
     /// What the box starts with, `❯ ` at first.
     pub fn set_prompt(&mut self, prompt: &str, style: Style) {
         self.prompt = prompt.into();
         self.prompt_style = style;
-        self.draw("");
+        self.draw();
     }
 
     /// Sets the status line. Nothing is drawn if it already says so.
     pub fn set_status(&mut self, status: &str) {
         if self.status != status {
             self.status = status.into();
-            self.draw("");
+            self.draw();
         }
     }
 
@@ -234,13 +279,13 @@ impl Tui {
     /// type starts one.
     pub fn set_commands(&mut self, commands: &'static [Command]) {
         self.input.set_commands(commands);
-        self.draw("");
+        self.draw();
     }
 
     /// Puts `text` in the box, with the cursor at its end.
     pub fn set_text(&mut self, text: &str) {
         self.input.set(text);
-        self.draw("");
+        self.draw();
     }
 
     /// Whether only what is typed goes in the box: a paste is dropped, and
@@ -250,7 +295,7 @@ impl Tui {
     /// as it was.
     pub fn only_typed(&mut self, on: bool) {
         self.input.only_typed(on);
-        self.draw("");
+        self.draw();
     }
 
     /// Drops what was typed and not read yet, and a key or paste half
@@ -308,10 +353,31 @@ impl Tui {
         let pasted = self.input.pasted(&keys);
         let mut events = Vec::new();
         for key in keys.into_iter().skip(pasted) {
+            // The mouse and the page keys move the conversation.
+            let page = self.shown.1.max(1) as isize;
+            match key {
+                Key::Mouse(m) => {
+                    self.mouse(m);
+                    continue;
+                }
+                Key::PageUp => {
+                    self.scroll(-page);
+                    continue;
+                }
+                Key::PageDown => {
+                    self.scroll(page);
+                    continue;
+                }
+                _ => {}
+            }
             match self.input.key(key) {
-                Some(Done::Line(line)) => events.push(Event::Line(line)),
+                Some(Done::Line(line)) => {
+                    // What you send is shown, at the end.
+                    self.top = None;
+                    events.push(Event::Line(line));
+                }
                 Some(Done::Leave) => events.push(Event::Leave),
-                Some(Done::CtrlO) => events.push(Event::CtrlO),
+                Some(Done::CtrlO) => self.open_last(),
                 Some(Done::PasteDropped) => {
                     events.push(Event::PasteDropped);
                     // What came with the paste is not typed either: the
@@ -323,7 +389,7 @@ impl Tui {
                 None => {}
             }
         }
-        self.draw("");
+        self.draw();
         Ok(events)
     }
 
@@ -332,7 +398,7 @@ impl Tui {
         self.signals
     }
 
-    /// After a resize or a return from Ctrl-Z: draws the box again.
+    /// After a resize or a return from Ctrl-Z: draws all of it again.
     pub fn signaled(&mut self) -> Vec<Event> {
         let mut buf = [0u8; 64];
         // SAFETY: reads into a valid buffer; the pipe doesn't block.
@@ -340,7 +406,8 @@ impl Tui {
         let size = size();
         let resized = size != (self.width, self.height);
         (self.width, self.height) = size;
-        self.draw("");
+        self.drawn.clear();
+        self.draw();
         if resized {
             vec![Event::Resize]
         } else {
@@ -348,47 +415,121 @@ impl Tui {
         }
     }
 
-    /// Writes `done`, what is printed for good, then the box under it,
-    /// and puts the cursor back at the box's top left.
-    fn draw(&mut self, done: &str) {
+    /// A click opens or closes the fold whose line it is on, which stays
+    /// where it is on the screen; the wheel scrolls.
+    fn mouse(&mut self, m: Mouse) {
+        match m.what {
+            MouseDid::WheelUp => self.scroll(-WHEEL),
+            MouseDid::WheelDown => self.scroll(WHEEL),
+            MouseDid::Click => {
+                let (top, shown) = self.shown;
+                let row = usize::from(m.row);
+                if row >= shown {
+                    return;
+                }
+                let at = top + row;
+                let Some(k) = self
+                    .layout
+                    .rows
+                    .get(at)
+                    .filter(|r| r.head)
+                    .and_then(|r| r.fold)
+                else {
+                    return;
+                };
+                conversation().toggle(k);
+                self.top = Some(top);
+            }
+        }
+    }
+
+    /// Ctrl-O: opens the last fold, or closes it, and shows its line.
+    fn open_last(&mut self) {
+        let Some(k) = conversation().last_fold() else {
+            return;
+        };
+        conversation().toggle(k);
+        self.lay_out();
+        // Its line at the top, or the end if that is all there is below.
+        self.top = self
+            .layout
+            .rows
+            .iter()
+            .position(|r| r.head && r.fold == Some(k));
+    }
+
+    /// Scrolls the conversation `by` rows, down when more than 0.
+    fn scroll(&mut self, by: isize) {
+        let (top, shown) = self.shown;
+        let most = self.layout.rows.len().saturating_sub(shown);
+        let at = self.top.unwrap_or(top).min(most);
+        self.top = Some(at.saturating_add_signed(by).min(most));
+    }
+
+    /// Lays out what of the conversation changed.
+    fn lay_out(&mut self) {
+        conversation().lay_out(&mut self.layout, self.width);
+    }
+
+    /// Draws the screen: the conversation from the top, then an empty row,
+    /// the box, the status line, and the menu while there is one. When the
+    /// conversation is too long for the room above the box, the box is at
+    /// the bottom, and the end of the conversation is shown, or where it
+    /// was scrolled to. Only the rows that changed are written.
+    fn draw(&mut self) {
+        self.lay_out();
         let view = View {
-            tail: &self.tail,
             prompt: &self.prompt,
             prompt_style: self.prompt_style,
             input: &self.input,
             status: &self.status,
         };
-        let rows = draw::frame(&view, self.width, self.height);
-        // Drawn at once where the terminal can, so it never shows half.
-        let mut out = String::from("\x1b[?2026h\r\x1b[J");
-        out.push_str(done);
-        for (k, row) in rows.iter().enumerate() {
-            if k > 0 {
-                out.push_str("\r\n");
+        let live = draw::frame(&view, self.width, self.height);
+        let room = self.height.saturating_sub(live.len());
+        let most = self.layout.rows.len().saturating_sub(room);
+        // Scrolled back to the end: it follows the end again.
+        let top = match self.top {
+            Some(t) if t < most => t,
+            _ => {
+                self.top = None;
+                most
             }
-            out.push_str(&draw::render(row, self.colors));
-        }
-        out.push('\r');
-        if rows.len() > 1 {
-            let _ = write!(out, "\x1b[{}A", rows.len() - 1);
+        };
+        let shown = (self.layout.rows.len() - top).min(room);
+        self.shown = (top, shown);
+        let conversation = self.layout.rows[top..top + shown].iter().map(|r| &r.cells);
+        let screen: Vec<String> = conversation
+            .chain(live.iter())
+            .map(|row| draw::render(row, self.colors))
+            .chain(std::iter::repeat(String::new()))
+            .take(self.height)
+            .collect();
+        // Drawn at once where the terminal can, so it never shows half.
+        let mut out = String::from("\x1b[?2026h");
+        for (y, row) in screen.iter().enumerate() {
+            if self.drawn.get(y) != Some(row) {
+                let _ = write!(out, "\x1b[{};1H{row}\x1b[K", y + 1);
+            }
         }
         out.push_str("\x1b[?2026l");
-        // Not once the terminal is given back, nor while it is.
-        if STATE.compare_exchange(ON, DRAWING, SeqCst, SeqCst).is_ok() {
-            write_all(out.as_bytes());
-            let _ = STATE.compare_exchange(DRAWING, ON, SeqCst, SeqCst);
-        }
+        self.drawn = screen;
+        guarded(out.as_bytes());
+    }
+}
+
+/// Writes `bytes`, but not once the terminal is given back, nor while it
+/// is: a signal handler waits for the write to end.
+fn guarded(bytes: &[u8]) {
+    if STATE.compare_exchange(ON, DRAWING, SeqCst, SeqCst).is_ok() {
+        write_all(bytes);
+        let _ = STATE.compare_exchange(DRAWING, ON, SeqCst, SeqCst);
     }
 }
 
 impl Drop for Tui {
-    /// Leaves a line not ended yet above, and gives the terminal back.
+    /// Gives the terminal back, with the conversation on its screen.
     fn drop(&mut self) {
-        if !self.tail.is_empty() {
-            let done = self.tail.end(self.width);
-            self.draw(&self.rendered(&done));
-        }
-        restore();
+        restore_and_print();
     }
 }
 
