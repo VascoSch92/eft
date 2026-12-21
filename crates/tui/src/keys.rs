@@ -32,6 +32,27 @@ pub enum Key {
     CtrlD,
     /// Ctrl-O.
     CtrlO,
+    PageUp,
+    PageDown,
+    /// A mouse button or the wheel, where the terminal reports them.
+    Mouse(Mouse),
+}
+
+/// What the mouse did, and where: the column and the row from the top
+/// left, from 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mouse {
+    pub what: MouseDid,
+    pub col: u16,
+    pub row: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseDid {
+    /// The left button went down.
+    Click,
+    WheelUp,
+    WheelDown,
 }
 
 /// Where a bracketed paste ends; it starts with `ESC [ 200 ~`.
@@ -184,8 +205,35 @@ fn escape(bytes: &[u8]) -> Parsed {
     }
 }
 
+/// A mouse report in the SGR form: `button;column;row`, from 1, then `M`
+/// for a press or `m` for a release. Only a left click and the wheel make
+/// a key; a release, a drag or another button makes none.
+fn mouse(params: &[u8], last: u8) -> Option<Key> {
+    let text = std::str::from_utf8(params).ok()?;
+    let mut parts = text.split(';').map(|p| p.parse::<u16>().ok());
+    let (button, col, row) = (parts.next()??, parts.next()??, parts.next()??);
+    if last != b'M' || parts.next().is_some() {
+        return None;
+    }
+    // Shift, Alt and Ctrl add 4, 8 and 16: they don't change what it is.
+    let what = match button & !(4 | 8 | 16) {
+        0 => MouseDid::Click,
+        64 => MouseDid::WheelUp,
+        65 => MouseDid::WheelDown,
+        _ => return None,
+    };
+    Some(Key::Mouse(Mouse {
+        what,
+        col: col.checked_sub(1)?,
+        row: row.checked_sub(1)?,
+    }))
+}
+
 /// A control sequence, `n` bytes long.
 fn csi(params: &[u8], last: u8, n: usize) -> Parsed {
+    if let Some(sgr) = params.strip_prefix(b"<") {
+        return Parsed::Key(mouse(sgr, last), n);
+    }
     // Modifiers come after a `;`: Ctrl-Right is still Right.
     let first = params.split(|&b| b == b';').next().unwrap_or(&[]);
     let key = match (last, first) {
@@ -198,6 +246,8 @@ fn csi(params: &[u8], last: u8, n: usize) -> Parsed {
         (b'~', b"1" | b"7") => Some(Key::Home),
         (b'~', b"4" | b"8") => Some(Key::End),
         (b'~', b"3") => Some(Key::Delete),
+        (b'~', b"5") => Some(Key::PageUp),
+        (b'~', b"6") => Some(Key::PageDown),
         (b'~', b"200") => return Parsed::PasteStart(n),
         (b'~', b"201") => Some(Key::PasteEnd),
         _ => None,
@@ -306,6 +356,30 @@ mod tests {
         let mut d = Decoder::default();
         assert_eq!(d.feed(b"a\x1b"), [Key::Char('a')]);
         assert_eq!(d.feed(b"\rb"), [Key::Newline, Key::Char('b')]);
+    }
+
+    #[test]
+    fn the_mouse_and_page_keys() {
+        let at = |what, col, row| Key::Mouse(Mouse { what, col, row });
+        assert_eq!(
+            keys(b"\x1b[<0;5;3M\x1b[<0;5;3m\x1b[<64;1;1M\x1b[<65;80;24M\x1b[<16;2;2M"),
+            [
+                at(MouseDid::Click, 4, 2),
+                at(MouseDid::WheelUp, 0, 0),
+                at(MouseDid::WheelDown, 79, 23),
+                at(MouseDid::Click, 1, 1),
+            ]
+        );
+        // A drag, the right button, and broken reports make nothing.
+        assert_eq!(
+            keys(b"\x1b[<32;5;3M\x1b[<2;5;3M\x1b[<0;0;3M\x1b[<0;1;3;4Mq"),
+            [Key::Char('q')]
+        );
+        assert_eq!(keys(b"\x1b[5~\x1b[6~"), [Key::PageUp, Key::PageDown]);
+        // A report cut in two waits for its rest.
+        let mut d = Decoder::default();
+        assert_eq!(d.feed(b"\x1b[<0;1"), []);
+        assert_eq!(d.feed(b";2M"), [at(MouseDid::Click, 0, 1)]);
     }
 
     #[test]

@@ -33,7 +33,7 @@ pub enum Style {
 }
 
 impl Style {
-    fn rgb(self) -> Option<(u8, u8, u8)> {
+    pub(crate) fn rgb(self) -> Option<(u8, u8, u8)> {
         match self {
             Style::Plain | Style::Bold | Style::Italic => None,
             Style::Code => Some((86, 182, 194)),
@@ -463,7 +463,12 @@ fn indentation(spans: &[(Style, String)]) -> usize {
 /// The line is broken between words, and the spaces it is broken at are
 /// left out. A word too long for a row starts a row and is cut. So the
 /// rows before the last don't change when the line gets longer.
-fn flow(spans: &[(Style, String)], width: usize, first: usize, rest: usize) -> (Vec<Row>, usize) {
+pub(crate) fn flow(
+    spans: &[(Style, String)],
+    width: usize,
+    first: usize,
+    rest: usize,
+) -> (Vec<Row>, usize) {
     let room = |indent: usize| width.saturating_sub(indent).max(1);
     let wide = |cells: &[Cell]| cells.iter().map(|c| c.width).sum::<usize>();
     let mut rows = vec![Row::new()];
