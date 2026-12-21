@@ -7,22 +7,34 @@
 //! hashes, and a crate is built once. A crate that eft ships is not built
 //! at all while the three are as eft ships them: eft has its component.
 //!
-//! Building runs `cargo`. Cargo runs the crate's build script and macros,
-//! and those of every crate it depends on, as you and outside any sandbox,
-//! and it fetches the crates that the crate's `Cargo.lock` names. A crate
-//! is code that runs on your machine when you load a commit that binds it.
+//! Building runs `cargo`, twice. First it fetches the crates that the
+//! crate's `Cargo.lock` names. Then it builds, and that runs the crate's
+//! build script and macros, and those of every crate it depends on. Both
+//! are held to the directory of the build by [`gateway::confine`]: they
+//! read the system's files and the compiler, and write nowhere else. Only
+//! the fetch has the network, and no code of the crate runs in it: a
+//! crate with a `.cargo` of its own, which could name a program for cargo
+//! to run there, is not built. Each build has a cargo home of its own in
+//! its directory, so nothing that one build wrote is read by another, and
+//! none of your environment: your cargo's configuration is not read.
+//! What a build leaves is then read without following a link.
 //!
-//! Two things outside the commit can still change what is built, and are
-//! no part of the hash: your cargo's own configuration, and a cargo that
-//! is not rustup's, which does not read the pin. A file is written without
-//! its executable bit.
+//! That holds on macOS, with the Command Line Tools. Elsewhere there is no
+//! sandbox yet, and a build runs as you: a crate is then code that runs on
+//! your machine when you load a commit that binds it.
+//!
+//! One thing outside the commit can still change what is built, and is no
+//! part of the hash: a compiler that is not rustup's, which does not read
+//! the pin. A file is written without its executable bit.
 
+use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
+use gateway::confine::{Reach, confined};
 use types::Commit;
 
 use crate::{Error, Object, Versions, git};
@@ -36,7 +48,7 @@ const TARGET: &str = "wasm32-unknown-unknown";
 
 /// Changes when the way a crate is built does, so that nothing built
 /// another way is taken for what this way builds.
-const RECIPE: &str = "eft build 1";
+const RECIPE: &str = "eft build 2";
 
 /// The start of the name of a directory that a crate is built in.
 const BUILD: &str = ".build-";
@@ -236,6 +248,14 @@ fn compile(
     for (file, bytes) in krate {
         write(&root.join(&r.path).join(file), bytes)?;
     }
+    // Cargo would read it as its configuration, and run a program that it
+    // names when it fetches. The file system says whether the crate has
+    // one: on some, `.Cargo` is it too.
+    if fs::symlink_metadata(root.join(&r.path).join(".cargo")).is_ok() {
+        return Err("the crate has a `.cargo` of its own: \
+                    how cargo is set up is not a crate's to say"
+            .into());
+    }
     component(&cargo(&root, &root.join(&r.path))?)
 }
 
@@ -278,57 +298,116 @@ fn write(file: &Path, bytes: &[u8]) -> Result<(), String> {
     wrote.map_err(|e| format!("{}: {e}", file.display()))
 }
 
-/// Builds the crate at `krate`, which is under `root`, and returns its
-/// module.
-fn cargo(root: &Path, krate: &Path) -> Result<Vec<u8>, String> {
-    let mut cargo = Command::new("cargo");
-    // The commit decides the build, not what a cargo that runs eft set:
-    // `RUSTUP_TOOLCHAIN` would be the compiler in place of the pinned one.
-    // Your proxy and your registries stay.
-    let decides = |n: &str| {
-        let starts = ["RUSTC", "CARGO_BUILD_", "CARGO_PROFILE_", "CARGO_TARGET_"];
-        matches!(n, "RUSTUP_TOOLCHAIN" | "RUSTFLAGS" | "CARGO_INCREMENTAL")
-            || starts.iter().any(|s| n.starts_with(s))
-    };
-    for (name, _) in std::env::vars_os() {
-        if decides(&name.to_string_lossy()) {
-            cargo.env_remove(&name);
-        }
-    }
-    // As `plugins/build.sh`: no path of this machine in what is built.
-    // The flags are separated by 0x1f, so a path may contain spaces.
-    let mut flags = format!("--remap-path-prefix={}=/source", root.display());
-    let home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
-    let home = home.or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo")));
-    if let Some(home) = home {
-        flags += &format!("\x1f--remap-path-prefix={}=/cargo", home.display());
-    }
-    let target = root.join("target");
-    let out = cargo
-        // The library only: a program in the crate is built under the
-        // library's name, and takes its place.
-        .args(["build", "--lib", "--release", "--locked"])
-        // What it says is read and kept, not shown as it comes: no
-        // colours, whatever `CARGO_TERM_COLOR` asks for.
-        .args(["--color", "never"])
-        .args(["--target", TARGET, "--target-dir"])
-        .arg(&target)
-        .current_dir(krate)
-        .env("CARGO_ENCODED_RUSTFLAGS", flags)
+/// Where the compiler that `root` pins is. This runs as you: it is your
+/// rustup, which reads the pin of the directory it is run in, and gets
+/// the compiler if you don't have it.
+fn sysroot(root: &Path) -> Result<PathBuf, String> {
+    let out = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        // The commit decides the compiler, not a cargo that runs eft.
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .current_dir(root)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("cargo: {e}"))?;
+        .map_err(|e| format!("rustc: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    // The crate chose its name, so its module is the one file built.
-    let built = target.join(TARGET).join("release");
-    let files = fs::read_dir(&built).map_err(|e| format!("{}: {e}", built.display()))?;
-    let mut modules = files
-        .filter_map(|f| Some(f.ok()?.path()))
-        .filter(|f| f.extension().is_some_and(|x| x == "wasm"));
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    fs::canonicalize(&sysroot).map_err(|e| format!("{}: {e}", sysroot.display()))
+}
+
+/// Builds the crate at `krate`, which is under `root`, and returns its
+/// module.
+fn cargo(root: &Path, krate: &Path) -> Result<Vec<u8>, String> {
+    let sysroot = sysroot(root)?;
+    let bin = sysroot.join("bin");
+    // What cargo and the programs it runs keep is kept in `root`.
+    let (home, tmp) = (root.join("home"), root.join("tmp"));
+    for dir in [&home, &tmp] {
+        fs::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    // It is the cargo beside the pinned compiler, and no pin in the crate
+    // is read. It gets none of your environment: a variable may hold a
+    // secret, and may change what is built.
+    let run = |network: bool, args: &[&str], with: &[(&str, &OsStr)]| -> Result<Output, String> {
+        let reach = Reach {
+            read: &[&sysroot],
+            write: &[root],
+            network,
+        };
+        let mut cargo = match confined(&reach) {
+            Some(mut held) => {
+                held.arg(bin.join("cargo"));
+                held
+            }
+            // No sandbox on this system yet: it runs as you.
+            None => {
+                let mut plain = Command::new(bin.join("cargo"));
+                plain.env_clear();
+                plain
+            }
+        };
+        // What it says is read and kept, not shown as it comes: no
+        // colours.
+        cargo.args(args).args(["--locked", "--color", "never"]);
+        cargo.env("HOME", &home).env("TMPDIR", &tmp);
+        let path = std::env::join_paths([bin.as_path(), "/usr/bin".as_ref(), "/bin".as_ref()]);
+        cargo.env("PATH", path.map_err(|e| e.to_string())?);
+        // Your proxy stays: without it the fetch may reach nothing.
+        let proxy = ["http_proxy", "https_proxy", "all_proxy", "no_proxy"];
+        for name in proxy.iter().flat_map(|n| [n.to_string(), n.to_uppercase()]) {
+            if let (true, Some(to)) = (network, std::env::var_os(&name)) {
+                cargo.env(name, to);
+            }
+        }
+        cargo.envs(with.iter().copied());
+        let out = cargo.current_dir(krate).stdin(Stdio::null()).output();
+        let out = out.map_err(|e| format!("cargo: {e}"))?;
+        match out.status.success() {
+            true => Ok(out),
+            false => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        }
+    };
+    run(true, &["fetch"], &[])?;
+
+    // As `plugins/build.sh`: no path of this machine in what is built.
+    // The flags are separated by 0x1f, so a path may contain spaces. The
+    // last one that fits a path is the one taken.
+    let flags = format!(
+        "--remap-path-prefix={}=/source\x1f--remap-path-prefix={}=/cargo",
+        root.display(),
+        home.join(".cargo").display()
+    );
+    let target = root.join("target");
+    // The library only: a program in the crate is built under the
+    // library's name, and takes its place.
+    let build = [
+        "build",
+        "--lib",
+        "--release",
+        "--offline",
+        "--target",
+        TARGET,
+    ];
+    let with = [
+        ("CARGO_ENCODED_RUSTFLAGS", flags.as_ref()),
+        ("CARGO_TARGET_DIR", target.as_ref()),
+    ];
+    run(false, &build, &with)?;
+    // The crate chose its name, so its module is the one file built. A
+    // build may leave a link there that leads out of `root`: it is not
+    // followed, and is no file.
+    let files = gateway::files_in(root, &["target", TARGET, "release"]);
+    let files = files.map_err(|e| format!("{}: {e}", target.display()))?;
+    let wasm = |name: &OsStr| Path::new(name).extension().is_some_and(|x| x == "wasm");
+    let mut modules = files.into_iter().filter(|(name, _)| wasm(name));
     match (modules.next(), modules.next()) {
-        (Some(module), None) => fs::read(&module).map_err(|e| e.to_string()),
+        (Some((_, mut file)), None) => {
+            let mut module = Vec::new();
+            let read = file.read_to_end(&mut module);
+            read.map(|_| module).map_err(|e| e.to_string())
+        }
         _ => Err("the crate does not build one .wasm file: \
                   it needs crate-type = [\"cdylib\"]"
             .into()),

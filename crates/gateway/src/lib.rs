@@ -22,7 +22,8 @@
 //! is followed, and so is a link put in place of a file before `read_file`
 //! opens it. For a listing or a search, only a directory above theirs is
 //! on that path. A command is not bound by any of this: what it reaches is
-//! up to the sandbox backend.
+//! up to the sandbox backend. [`confine`] holds a program to a few
+//! directories by the system's sandbox; no backend uses it yet.
 //!
 //! A claim to a directory reads what is below it, but no name
 //! that often holds secrets, such as `.env`: a listing and a search leave
@@ -44,10 +45,14 @@
 #[path = "../../../plugins/policy-base/src/secret_names.rs"]
 mod secret_names;
 
+pub mod confine;
 #[cfg(unix)]
 mod ignore;
 #[cfg(unix)]
 mod walk;
+
+#[cfg(unix)]
+pub use walk::files_in;
 
 use std::fmt;
 use std::fs::{self, OpenOptions};

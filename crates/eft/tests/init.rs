@@ -58,10 +58,10 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-/// `eft run` at `home` with nothing to read, and a `cargo` that leaves
-/// `home/built` and fails.
+/// `eft run` at `home` with nothing to read, and a `rustc` that leaves
+/// `home/built` and fails: a build asks it first where the compiler is.
 fn run(home: &Path) -> Output {
-    failing(&home.join("bin/cargo"), &home.join("built"));
+    failing(&home.join("bin/rustc"), &home.join("built"));
     let path = std::env::var("PATH").unwrap();
     eft(home, &["run", "--plain"])
         .env("PATH", format!("{}:{path}", home.join("bin").display()))

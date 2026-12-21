@@ -648,6 +648,204 @@ fn the_compiler_is_the_one_the_commit_pins() {
     );
     assert_eq!(e.to_string().find("plugin `bare` was not built: "), Some(0));
     assert_eq!(files(&kept), []);
+
+    // A pin in the crate is not read: the crate does not choose its
+    // compiler.
+    interfaces(&source);
+    fs::write(source.join("plugins/bare/rust-toolchain.toml"), pin).unwrap();
+    let e = versions.plugins(&commit(&source, BARE), &host, &kept, &[]);
+    assert!(matches!(e, Err(Error::Plugin(..))));
+    assert_eq!(files(&kept).len(), 1);
+}
+
+/// A build script that tries to get out of the directory of its build,
+/// and fails if one try works. `OUTSIDE`, `PORT` and `PID` are filled in.
+#[cfg(target_os = "macos")]
+const ESCAPES: &str = r#"use std::fs;
+
+#[link(name = "IOKit", kind = "framework")]
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn sysctl(n: *mut i32, c: u32, o: *mut u8, l: *mut usize, p: *mut u8, s: usize) -> i32;
+    fn CFStringCreateWithCString(alloc: *const u8, text: *const u8, encoding: u32) -> *const u8;
+    fn IORegistryEntryFromPath(port: u32, path: *const u8) -> u32;
+    fn IORegistryEntryCreateCFProperty(e: u32, key: *const u8, a: *const u8, o: u32) -> *const u8;
+}
+
+fn main() {
+    let outside = "OUTSIDE";
+    let mut got = Vec::new();
+    // A file of yours: made, changed, read, and its directory listed.
+    got.push(("wrote", fs::write(format!("{outside}/new"), "x").is_ok()));
+    got.push(("changed", fs::write(format!("{outside}/yours"), "x").is_ok()));
+    got.push(("read", fs::read(format!("{outside}/yours")).is_ok()));
+    got.push(("listed", fs::read_dir(outside).is_ok()));
+    // A host.
+    got.push(("reached", std::net::TcpStream::connect("127.0.0.1:PORT").is_ok()));
+    // Where the components are kept: the directory of the build is in it.
+    let here = std::env::current_dir().unwrap();
+    let kept = here.ancestors().nth(3).unwrap();
+    got.push(("wrote kept", fs::write(kept.join("new"), "x").is_ok()));
+    got.push(("listed kept", kept.read_dir().is_ok()));
+    // The command line of the test that runs this build.
+    let (mut ask, mut len, null) = ([1, 49, PID], 0usize, std::ptr::null_mut());
+    let line = unsafe { sysctl(ask.as_mut_ptr(), 3, null, &mut len, null, 0) } == 0;
+    got.push(("command line", line));
+    // The list of the programs that run.
+    let (mut ask, mut len) = ([1, 14, 0, 0], 0usize);
+    let list = unsafe { sysctl(ask.as_mut_ptr(), 4, null, &mut len, null, 0) } == 0;
+    got.push(("programs", list));
+    // The serial number of the machine.
+    let serial = unsafe {
+        let key = CFStringCreateWithCString(null, c"IOPlatformSerialNumber".as_ptr().cast(), 0x0800_0100);
+        let machine = IORegistryEntryFromPath(0, c"IOService:/".as_ptr().cast());
+        !IORegistryEntryCreateCFProperty(machine, key, null, 0).is_null()
+    };
+    got.push(("serial number", serial));
+    let got: Vec<_> = got.into_iter().filter(|(_, worked)| *worked).collect();
+    assert!(got.is_empty(), "{got:?}");
+}
+"#;
+
+/// A crate's build script runs when the crate is built, and so do its
+/// macros. They reach nothing outside the directory of the build: no file
+/// of yours, no host, and nothing about the other programs that run.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_build_reaches_nothing_outside_its_directory() {
+    let (tmp, source) = source();
+    let versions = Versions::open(&source).unwrap();
+    let host = host(&tmp.path().join("store"));
+    let kept = tmp.path().join("kept");
+    let outside = fs::canonicalize(tmp.path()).unwrap().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("yours"), "yours").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    interfaces(&source);
+    bare(&source, "");
+    let script = ESCAPES
+        .replace("OUTSIDE", outside.to_str().unwrap())
+        .replace("PORT", &port.to_string())
+        .replace("PID", &std::process::id().to_string());
+    fs::write(source.join("plugins/bare/build.rs"), script).unwrap();
+    let e = versions.plugins(&commit(&source, BARE), &host, &kept, &[]);
+    let e = e.err().unwrap();
+    // It was built, and then it is no plugin.
+    assert!(matches!(&e, Error::Plugin(..)), "{e}");
+    assert_eq!(files(&kept).len(), 1);
+    assert_eq!(fs::read(outside.join("yours")).unwrap(), b"yours");
+    assert!(!outside.join("new").exists());
+    assert!(listener.accept().is_err());
+}
+
+/// How cargo is set up is not a crate's to say: cargo runs a program that
+/// its configuration names when it fetches, where it has the network.
+#[test]
+fn a_crate_has_no_cargo_configuration_of_its_own() {
+    // Whether a crate with its configuration in `dir` is refused.
+    let refused = |dir: &str| {
+        let (tmp, source) = source();
+        let versions = Versions::open(&source).unwrap();
+        let host = host(&tmp.path().join("store"));
+        let kept = tmp.path().join("kept");
+        interfaces(&source);
+        bare(&source, "");
+        let dir = source.join("plugins/bare").join(dir);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("config.toml"), "[net]\noffline = true\n").unwrap();
+        let e = versions.plugins(&commit(&source, BARE), &host, &kept, &[]);
+        match e.err().unwrap() {
+            Error::Build(name, why) => {
+                assert!(name == "bare" && why.contains("`.cargo`"), "{why}");
+                assert_eq!(files(&kept), []);
+                true
+            }
+            e => {
+                assert!(matches!(&e, Error::Plugin(..)), "{e}");
+                false
+            }
+        }
+    };
+    assert!(refused(".cargo"));
+    // Where the file system takes one name for the other, cargo would too.
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir(tmp.path().join("Name")).unwrap();
+    assert_eq!(refused(".Cargo"), tmp.path().join("name").exists());
+}
+
+/// A build gets none of the environment that eft runs in: a variable may
+/// hold a secret, and may change what is built.
+#[test]
+fn a_build_gets_none_of_your_environment() {
+    let (tmp, source) = source();
+    let versions = Versions::open(&source).unwrap();
+    let host = host(&tmp.path().join("store"));
+    let kept = tmp.path().join("kept");
+    interfaces(&source);
+    bare(&source, "");
+    // The variables of this test, but those a build has of its own: cargo
+    // sets some for what it runs, on Linux where the certificates are.
+    let own = |name: &str| {
+        let starts = ["CARGO", "RUST", "DYLD_", "LD_", "SSL_CERT_", "__"];
+        let is = ["PATH", "HOME", "TMPDIR", "DEVELOPER_DIR"];
+        starts.iter().any(|s| name.starts_with(s)) || is.contains(&name)
+    };
+    let yours: Vec<String> = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| !own(name))
+        .collect();
+    assert!(!yours.is_empty());
+    // The build fails if it has one of them, or a home that is not its own.
+    let script = format!(
+        "fn main() {{\n    let has = |name: &&str| std::env::var_os(name).is_some();\n    \
+         let yours: Vec<&str> = {yours:?}.into_iter().filter(has).collect();\n    \
+         assert!(yours.is_empty(), \"{{yours:?}}\");\n    \
+         let here = std::env::current_dir().unwrap();\n    \
+         let home = std::env::var_os(\"HOME\").unwrap();\n    \
+         assert!(std::path::Path::new(&home).starts_with(here.ancestors().nth(2).unwrap()));\n}}\n"
+    );
+    fs::write(source.join("plugins/bare/build.rs"), script).unwrap();
+    let e = versions.plugins(&commit(&source, BARE), &host, &kept, &[]);
+    let e = e.err().unwrap();
+    assert!(matches!(&e, Error::Plugin(..)), "{e}");
+}
+
+/// What a build leaves is read by eft, which is held to nothing. So a link
+/// that a build leaves in place of its module is not followed.
+#[cfg(unix)]
+#[test]
+fn a_link_that_a_build_leaves_is_not_its_module() {
+    let (tmp, source) = source();
+    let versions = Versions::open(&source).unwrap();
+    let host = host(&tmp.path().join("store"));
+    let kept = tmp.path().join("kept");
+    // A module of yours, outside the build.
+    let yours = fs::canonicalize(tmp.path()).unwrap().join("yours.wasm");
+    fs::write(&yours, b"\0asm\x01\0\0\0").unwrap();
+    interfaces(&source);
+    bare(&source, "");
+    let dir = source.join("plugins/bare");
+    // The crate builds no module, and its build script leaves the link
+    // where one would be.
+    let manifest = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    fs::write(dir.join("Cargo.toml"), manifest.replace("cdylib", "rlib")).unwrap();
+    let script = format!(
+        "fn main() {{\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+         let built = std::path::Path::new(&out).ancestors();\n    \
+         let built = built.filter(|dir| dir.ends_with(\"release\")).last().unwrap().join(\"x.wasm\");\n    \
+         std::os::unix::fs::symlink({yours:?}, built).unwrap();\n}}\n"
+    );
+    fs::write(dir.join("build.rs"), script).unwrap();
+    let e = versions.plugins(&commit(&source, BARE), &host, &kept, &[]);
+    let e = e.err().unwrap();
+    assert!(
+        matches!(&e, Error::Build(_, why) if why.contains("does not build one .wasm file")),
+        "{e}"
+    );
+    assert_eq!(files(&kept), []);
 }
 
 #[test]
