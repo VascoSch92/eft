@@ -1,0 +1,66 @@
+---
+source: crates/eft/src/run_cli.rs
+expression: "all.join(\"\\n\")"
+---
+── done ──
+fs read  │ a.txt
+         │ done
+         │ hello
+         │ world
+
+── refused, with a reason that says so ──
+fs write │ /etc/hosts
+         │ refused: you said no
+
+── refused, with a reason that does not ──
+fs write │ /etc/hosts
+         │ refused: it writes outside the workspace
+
+── failed ──
+fs read  │ a.txt
+         │ failed: no such file
+
+── a shell call and its exit code ──
+shell    │ make test (in /app)
+         │ done · exit code 2
+         │ 1 passed
+         │ 1 failed
+
+── output long enough to be cut ──
+shell    │ seq 30 (in /app)
+         │ done · exit code 0
+         │ line 0
+         │ line 1
+         │ line 2
+         │ line 3
+         │ line 4
+         │ line 5
+         │ line 6
+         │ line 7
+         │ line 8
+         │ line 9
+         │ line 10
+         │ line 11
+         │ line 12
+         │ line 13
+         │ line 14
+         │ line 15
+         │ line 16
+         │ line 17
+         │ line 18
+         │ line 19
+         │ … 10 more lines
+
+── a line too long, and one that takes over the terminal ──
+fs read  │ a.txt
+         │ done
+         │ word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word ...
+         │ \x1b[2J\u{202e}gone
+
+── running ──
+shell    │ sleep 5 ... (in /app)
+         │ running
+
+── waiting ──
+fs read  │ a.txt
+         │ waiting

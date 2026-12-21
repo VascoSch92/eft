@@ -968,62 +968,10 @@ impl Chat {
             if !rows.is_empty() {
                 rows.push(Default::default());
             }
-            rows.extend(self.call_rows(call));
+            let output = call.output.as_ref().map(|o| self.text(o));
+            rows.extend(call_rows(call, output));
         }
         tui::Fold { head, rows }
-    }
-
-    /// What `call` did, how it ended, and what it gave, as rows of a name
-    /// and what it means.
-    fn call_rows(&self, call: &Call) -> Vec<(String, String)> {
-        let mut rows: Vec<(String, String)> = Vec::new();
-        // The tool, and for a file its operation, then what it is on.
-        let what = summary(&call.tool, &call.args);
-        let words = if call.tool == "fs" { 2 } else { 1 };
-        let at = what.match_indices(' ').nth(words - 1).map(|(k, _)| k);
-        let (tool, what) = at.map_or((what.as_str(), ""), |k| (&what[..k], &what[k + 1..]));
-        rows.push((tool.into(), what.into()));
-        let output = call.output.as_ref().map(|o| self.text(o));
-        let shell: Option<Value> = (call.tool == "shell")
-            .then(|| serde_json::from_str(output.as_deref().unwrap_or("")).ok())
-            .flatten();
-        let mut state = match call.state {
-            None if call.running => "running".to_string(),
-            None => "waiting".into(),
-            Some(CallState::Done) => "done".into(),
-            Some(CallState::Refused) => "refused".into(),
-            Some(CallState::Failed) => "failed".into(),
-            Some(CallState::Cancelled) => "cancelled".into(),
-            Some(other) => format!("{other:?}").to_lowercase(),
-        };
-        if let Some(why) = &call.reason {
-            // A reason may say the state already.
-            let why = clean(why);
-            state = match why.strip_prefix(&format!("{state}: ")) {
-                Some(_) => why,
-                None => format!("{state}: {why}"),
-            };
-        }
-        if let Some(code) = shell.as_ref().and_then(|v| v["exit_code"].as_i64()) {
-            state.push_str(&format!(" · exit code {code}"));
-        }
-        rows.push((String::new(), state));
-        let text = match &shell {
-            Some(v) => {
-                let s = |key: &str| v[key].as_str().unwrap_or("").to_string();
-                s("stdout") + &s("stderr")
-            }
-            None => output.unwrap_or_default(),
-        };
-        let lines: Vec<&str> = text.trim_end().lines().collect();
-        for line in lines.iter().take(OUTPUT_LINES) {
-            rows.push((String::new(), cut(&clean(line), SUMMARY_CHARS * 2)));
-        }
-        if lines.len() > OUTPUT_LINES {
-            let more = format!("… {} more lines", lines.len() - OUTPUT_LINES);
-            rows.push((String::new(), more));
-        }
-        rows
     }
 
     /// Takes a line you sent in the box: a command, an answer, or a
@@ -1524,6 +1472,58 @@ fn end_part(screen: &mut Screen, s: &mut Stream) {
     if !screen.fresh() {
         screen.say(Kind::Doing, "\n");
     }
+}
+
+/// What `call` did, how it ended, and `output`, what it gave, as rows of
+/// a name and what it means.
+fn call_rows(call: &Call, output: Option<String>) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    // The tool, and for a file its operation, then what it is on.
+    let what = summary(&call.tool, &call.args);
+    let words = if call.tool == "fs" { 2 } else { 1 };
+    let at = what.match_indices(' ').nth(words - 1).map(|(k, _)| k);
+    let (tool, what) = at.map_or((what.as_str(), ""), |k| (&what[..k], &what[k + 1..]));
+    rows.push((tool.into(), what.into()));
+    let shell: Option<Value> = (call.tool == "shell")
+        .then(|| serde_json::from_str(output.as_deref().unwrap_or("")).ok())
+        .flatten();
+    let mut state = match call.state {
+        None if call.running => "running".to_string(),
+        None => "waiting".into(),
+        Some(CallState::Done) => "done".into(),
+        Some(CallState::Refused) => "refused".into(),
+        Some(CallState::Failed) => "failed".into(),
+        Some(CallState::Cancelled) => "cancelled".into(),
+        Some(other) => format!("{other:?}").to_lowercase(),
+    };
+    if let Some(why) = &call.reason {
+        // A reason may say the state already.
+        let why = clean(why);
+        state = match why.strip_prefix(&format!("{state}: ")) {
+            Some(_) => why,
+            None => format!("{state}: {why}"),
+        };
+    }
+    if let Some(code) = shell.as_ref().and_then(|v| v["exit_code"].as_i64()) {
+        state.push_str(&format!(" · exit code {code}"));
+    }
+    rows.push((String::new(), state));
+    let text = match &shell {
+        Some(v) => {
+            let s = |key: &str| v[key].as_str().unwrap_or("").to_string();
+            s("stdout") + &s("stderr")
+        }
+        None => output.unwrap_or_default(),
+    };
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    for line in lines.iter().take(OUTPUT_LINES) {
+        rows.push((String::new(), cut(&clean(line), SUMMARY_CHARS * 2)));
+    }
+    if lines.len() > OUTPUT_LINES {
+        let more = format!("… {} more lines", lines.len() - OUTPUT_LINES);
+        rows.push((String::new(), more));
+    }
+    rows
 }
 
 /// One line about a call: the tool and what it touches.
@@ -2122,6 +2122,101 @@ mod tests {
         let all: Vec<String> = cases
             .iter()
             .map(|(name, call)| format!("── {name} ──\n{}", describe(call)))
+            .collect();
+        insta::assert_snapshot!(all.join("\n"));
+    }
+
+    #[test]
+    fn what_a_fold_shows_of_each_call() {
+        use serde_json::json;
+        let call = |tool: &str, args: Value, state: Option<CallState>, reason: Option<&str>| Call {
+            tool: tool.into(),
+            args: args.to_string(),
+            claims: None,
+            running: false,
+            asked: false,
+            state,
+            reason: reason.map(Into::into),
+            output: None,
+        };
+        let read = json!({"op": "read_file", "path": "a.txt"});
+        let write = json!({"op": "write_file", "path": "/etc/hosts", "content": "x"});
+        let shell = |command: &str| json!({"command": command, "cwd": "/app"});
+        let shell_output = |code: i64, stdout: &str, stderr: &str| {
+            Some(json!({"exit_code": code, "stdout": stdout, "stderr": stderr}).to_string())
+        };
+        let many: String = (0..30).map(|k| format!("line {k}\n")).collect();
+        let cases = [
+            (
+                "done",
+                call("fs", read.clone(), Some(CallState::Done), None),
+                Some("hello\nworld\n".to_string()),
+            ),
+            (
+                "refused, with a reason that says so",
+                call(
+                    "fs",
+                    write.clone(),
+                    Some(CallState::Refused),
+                    Some("refused: you said no"),
+                ),
+                None,
+            ),
+            (
+                "refused, with a reason that does not",
+                call(
+                    "fs",
+                    write,
+                    Some(CallState::Refused),
+                    Some("it writes outside the workspace"),
+                ),
+                None,
+            ),
+            (
+                "failed",
+                call(
+                    "fs",
+                    read.clone(),
+                    Some(CallState::Failed),
+                    Some("no such file"),
+                ),
+                None,
+            ),
+            (
+                "a shell call and its exit code",
+                call("shell", shell("make test"), Some(CallState::Done), None),
+                shell_output(2, "1 passed\n", "1 failed\n"),
+            ),
+            (
+                "output long enough to be cut",
+                call("shell", shell("seq 30"), Some(CallState::Done), None),
+                shell_output(0, &many, ""),
+            ),
+            (
+                "a line too long, and one that takes over the terminal",
+                call("fs", read.clone(), Some(CallState::Done), None),
+                Some(format!("{}\n\x1b[2J\u{202e}gone", "word ".repeat(60))),
+            ),
+            (
+                "running",
+                Call {
+                    running: true,
+                    ..call("shell", shell("sleep 5\necho done"), None, None)
+                },
+                None,
+            ),
+            ("waiting", call("fs", read, None, None), None),
+        ];
+        let all: Vec<String> = cases
+            .into_iter()
+            .map(|(name, call, output)| {
+                let rows = call_rows(&call, output);
+                let rows: Vec<String> = rows
+                    .iter()
+                    .map(|(name, what)| format!("{name:8} │ {what}"))
+                    .collect();
+                format!("── {name} ──\n{}\n", rows.join("\n"))
+            })
             .collect();
         insta::assert_snapshot!(all.join("\n"));
     }

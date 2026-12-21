@@ -25,6 +25,7 @@
 pub mod draw;
 pub mod input;
 pub mod keys;
+mod screen;
 mod select;
 #[cfg(unix)]
 mod term;

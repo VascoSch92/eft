@@ -1,0 +1,41 @@
+---
+source: crates/tui/src/screen.rs
+expression: "screens(&conversation(1), |_| None, selection)"
+---
+24×80, rows 0..10 of 10, following the end:
+ [#98e68c|e][#40c8b4|f][#5a96f5|t]                                                                            ┊
+ [d|model: anthropic/claude · /help for help]                                                                 ┊
+                                                                                                              ┊
+ [you|❯ Question 0: what does a.txt say?]                                                                     ┊
+                                                                                                              ┊
+[d| ▸ 1 tool call · fs read a.txt]                                                                            ┊
+                                                                                                              ┊
+ Answer [sel|0: it says hello.]                                                                               ┊
+ [d,sel|Worked for 2][d|s · done 9:00 AM]                                                                     ┊
+                                                                                                              ┊
+                                                                                                              ┊
+[border|╭──────────────────────────────────────────────────────────────────────────────╮]                     ┊
+[border|│ ]❯ █                                                                         [border| │]            ┊
+[border|╰──────────────────────────────────────────────────────────────────────────────╯]                     ┊
+[d|~/app · conv_1 · idle]                                                                                     ┊
+                                                                                                              ┊
+                                                                                                              ┊
+                                                                                                              ┊
+                                                                                                              ┊
+                                                                                                              ┊
+                                                                                                              ┊
+                                                                                                              ┊
+                                                                                                              ┊
+                                                                                                              ┊
+
+10×40, rows 6..11 of 11, following the end:
+[d| ▸ 1 tool call · fs read a.txt]                        ┊
+                                                          ┊
+ Answer [sel|0: it says hello.]                           ┊
+ [d,sel|Worked for 2][d|s · done 9:00 AM]                 ┊
+                                                          ┊
+                                                          ┊
+[border|╭──────────────────────────────────────╮]         ┊
+[border|│ ]❯ █                                 [border| │]┊
+[border|╰──────────────────────────────────────╯]         ┊
+[d|~/app · conv_1 · idle]                                 ┊

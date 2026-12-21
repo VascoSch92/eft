@@ -1,0 +1,41 @@
+---
+source: crates/tui/src/screen.rs
+expression: "screens(&conversation(6), |_| Some(3), None)"
+---
+24×80, rows 3..22 of 45, scrolled:
+ [you|❯ Question 0: what does a.txt say?]                                                         ┊
+                                                                                                  ┊
+[d| ▸ 1 tool call · fs read a.txt]                                                                ┊
+                                                                                                  ┊
+ Answer 0: it says hello.                                                                         ┊
+ [d|Worked for 2s · done 9:00 AM]                                                                 ┊
+                                                                                                  ┊
+ [you|❯ Question 1: what does a.txt say?]                                                         ┊
+                                                                                                  ┊
+[d| ▸ 1 tool call · fs read a.txt]                                                                ┊
+                                                                                                  ┊
+ Answer 1: it says hello.                                                                         ┊
+ [d|Worked for 2s · done 9:00 AM]                                                                 ┊
+                                                                                                  ┊
+ [you|❯ Question 2: what does a.txt say?]                                                         ┊
+                                                                                                  ┊
+[d| ▸ 1 tool call · fs read a.txt]                                                                ┊
+                                                                                                  ┊
+ Answer 2: it says hello.                                                                         ┊
+                                                                                                  ┊
+[border|╭──────────────────────────────────────────────────────────────────────────────╮]         ┊
+[border|│ ]❯ █                                                                         [border| │]┊
+[border|╰──────────────────────────────────────────────────────────────────────────────╯]         ┊
+[d|~/app · conv_1 · idle]                                                                         ┊
+
+10×40, rows 3..8 of 46, scrolled:
+                                                          ┊
+ [you|❯ Question 0: what does a.txt say?]                 ┊
+                                                          ┊
+[d| ▸ 1 tool call · fs read a.txt]                        ┊
+                                                          ┊
+                                                          ┊
+[border|╭──────────────────────────────────────╮]         ┊
+[border|│ ]❯ █                                 [border| │]┊
+[border|╰──────────────────────────────────────╯]         ┊
+[d|~/app · conv_1 · idle]                                 ┊
