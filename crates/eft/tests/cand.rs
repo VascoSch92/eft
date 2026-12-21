@@ -142,9 +142,17 @@ fn a_candidate_that_passes_is_the_agent_and_one_that_does_not_says_why() {
     // Nothing moved yet.
     assert_eq!(git(&source, &["rev-parse", "main"]), first);
 
-    let said = says(home, &["cand", "submit", &id]);
-    let tag = said.split_once(", as ").unwrap().1.trim_end_matches(".\n");
-    assert!(said.starts_with(&format!("Candidate {id} passed.")) && tag.starts_with("h/"));
+    // Submitted from its own directory, which is gone once it has landed.
+    let out = eft_in(&dir, home, &["cand", "submit", &id]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    let (passed, gone) = said.split_once('\n').unwrap();
+    let tag = passed.split_once(", as ").unwrap().1.trim_end_matches('.');
+    assert!(passed.starts_with(&format!("Candidate {id} passed.")) && tag.starts_with("h/"));
+    assert_eq!(
+        gone,
+        "You are in its directory, which is gone now: `cd` out of it.\n"
+    );
     assert_eq!(
         git(&source, &["rev-parse", "main", "HEAD", tag]),
         [&tip[..]; 3].join("\n")
