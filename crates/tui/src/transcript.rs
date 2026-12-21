@@ -341,6 +341,125 @@ impl Transcript {
     }
 }
 
+/// What prints above the box: [`crate::Tui`], or [`Printed`], which keeps
+/// it for a test.
+pub trait Print {
+    /// Prints `text` above the box, a column in. A line not ended yet
+    /// waits for the rest. One too long for the screen is broken between
+    /// words, and its other rows start under its first word.
+    fn print(&mut self, style: Style, text: &str);
+
+    /// Prints `text`, which has no newline, as the start of a line: the
+    /// other rows of the line start under what comes after it.
+    fn lead(&mut self, style: Style, text: &str);
+
+    /// Prints a rule in `style`, from what the line holds so far to the
+    /// right margin. What follows it goes on the same line.
+    fn rule(&mut self, style: Style);
+
+    /// Prints `grid`, a table, on lines of its own, as wide as there is
+    /// room for. A line not ended yet ends first.
+    fn grid(&mut self, grid: draw::Grid);
+
+    /// Prints `rows`, a name and what it means each, in a frame with a
+    /// title. A line not ended yet ends first.
+    fn table(&mut self, title: &str, rows: &[(&str, &str)]);
+
+    /// Puts fold `k`'s line in place of the line not ended yet: `fold`'s
+    /// line, which opens on its rows.
+    fn fold_line(&mut self, k: usize, fold: Fold);
+
+    /// Whether nothing waits above the box for the rest of its line.
+    fn at_line_start(&self) -> bool;
+}
+
+impl Print for Transcript {
+    fn print(&mut self, style: Style, text: &str) {
+        let mut parts = text.split('\n').peekable();
+        while let Some(part) = parts.next() {
+            self.text(style, part);
+            if parts.peek().is_some() {
+                self.end(Logged::End);
+            }
+        }
+    }
+
+    fn lead(&mut self, style: Style, text: &str) {
+        self.print(style, text);
+        Transcript::lead(self);
+    }
+
+    fn rule(&mut self, style: Style) {
+        Transcript::rule(self, style);
+    }
+
+    fn grid(&mut self, grid: draw::Grid) {
+        self.end(Logged::Grid(grid));
+    }
+
+    fn table(&mut self, title: &str, rows: &[(&str, &str)]) {
+        let owned = rows.iter().map(|(a, b)| (a.to_string(), b.to_string()));
+        self.end(Logged::Table(title.to_string(), owned.collect()));
+    }
+
+    fn fold_line(&mut self, k: usize, fold: Fold) {
+        Transcript::fold_line(self, k);
+        self.set_fold(k, fold);
+    }
+
+    fn at_line_start(&self) -> bool {
+        Transcript::at_line_start(self)
+    }
+}
+
+/// What is printed above the box, kept as the box keeps it, with no
+/// terminal: for tests of what prints there.
+#[derive(Default)]
+pub struct Printed(Transcript);
+
+impl Default for Transcript {
+    fn default() -> Transcript {
+        Transcript::new()
+    }
+}
+
+impl Printed {
+    /// Its rows on a screen `width` wide, its folds closed.
+    pub fn rows(&self, width: usize) -> Vec<draw::Row> {
+        self.0.rows(width).into_iter().map(|r| r.cells).collect()
+    }
+}
+
+impl Print for Printed {
+    fn print(&mut self, style: Style, text: &str) {
+        self.0.print(style, text);
+    }
+
+    fn lead(&mut self, style: Style, text: &str) {
+        Print::lead(&mut self.0, style, text);
+    }
+
+    fn rule(&mut self, style: Style) {
+        Print::rule(&mut self.0, style);
+    }
+
+    fn grid(&mut self, grid: draw::Grid) {
+        self.0.grid(grid);
+    }
+
+    fn table(&mut self, title: &str, rows: &[(&str, &str)]) {
+        self.0.table(title, rows);
+    }
+
+    fn fold_line(&mut self, k: usize, fold: Fold) {
+        Print::fold_line(&mut self.0, k, fold);
+    }
+
+    fn at_line_start(&self) -> bool {
+        Print::at_line_start(&self.0)
+    }
+}
+
 /// `text` escaped, in rows at most `width` wide, broken between words.
 /// Empty text is one empty row.
 fn wrapped(text: &str, width: usize) -> Vec<String> {

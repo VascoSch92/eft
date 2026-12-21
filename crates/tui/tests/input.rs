@@ -12,7 +12,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use tui::{Colors, Event, Style, Tui};
+use tui::{Colors, Event, Print, Style, Tui};
 
 /// Set in the child, to what it does before it reads.
 const CHILD: &str = "TUI_INPUT_CHILD";

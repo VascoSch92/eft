@@ -32,6 +32,6 @@ versions = { path = "../versions" }
 libc = "0.2.191"
 
 [dev-dependencies]
-insta = "1.49.0"
+insta = { version = "1.49.0", features = ["glob"] }
 tempfile = "3.27.0"
 vt100 = "0.18.1"

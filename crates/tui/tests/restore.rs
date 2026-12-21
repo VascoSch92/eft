@@ -10,7 +10,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
-use tui::{Colors, Style, Tui};
+use tui::{Colors, Print, Style, Tui};
 
 /// Set in the child, to how it fails.
 const CHILD: &str = "TUI_RESTORE_CHILD";

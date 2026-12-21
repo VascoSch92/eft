@@ -34,7 +34,7 @@ pub use draw::{Align, Colors, Grid, Spans, Style};
 pub use input::Command;
 #[cfg(unix)]
 pub use term::{Tui, restore_and_print};
-pub use transcript::Fold;
+pub use transcript::{Fold, Print, Printed};
 
 /// What you did.
 #[derive(Clone, Debug, PartialEq, Eq)]

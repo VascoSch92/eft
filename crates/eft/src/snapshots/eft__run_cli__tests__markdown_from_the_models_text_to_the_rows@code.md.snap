@@ -1,0 +1,33 @@
+---
+source: crates/eft/src/run_cli.rs
+expression: "shown.join(\"\\n\")"
+input_file: crates/eft/tests/markdown/code.md
+---
+width 40:
+ Run this:                                  ┊
+                                            ┊
+ [c|  cargo test --workspace --locked]      ┊
+ [c|  for f in *.rs; do echo "$f"; done]    ┊
+                                            ┊
+ Then this, which has a line far longer     ┊
+ than the screen is wide so that it has     ┊
+ to be shown somehow:                       ┊
+                                            ┊
+ [c|  a_very_long_identifier_that_does_not_]┊
+   [c|fit =]                                ┊
+   [c|another_very_long_identifier_that_doe]┊
+   [c|s_not_fit_either]                     ┊
+ [c|      indented]                         ┊
+
+width 80:
+ Run this:                                                                          ┊
+                                                                                    ┊
+ [c|  cargo test --workspace --locked]                                              ┊
+ [c|  for f in *.rs; do echo "$f"; done]                                            ┊
+                                                                                    ┊
+ Then this, which has a line far longer than the screen is wide so that it has      ┊
+ to be shown somehow:                                                               ┊
+                                                                                    ┊
+ [c|  a_very_long_identifier_that_does_not_fit =]                                   ┊
+   [c|another_very_long_identifier_that_does_not_fit_either]                        ┊
+ [c|      indented]                                                                 ┊

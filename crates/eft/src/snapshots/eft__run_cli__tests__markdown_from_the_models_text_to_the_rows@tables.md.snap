@@ -1,0 +1,48 @@
+---
+source: crates/eft/src/run_cli.rs
+expression: "shown.join(\"\\n\")"
+input_file: crates/eft/tests/markdown/tables.md
+---
+width 40:
+ [border|╭───────┬──────┬──────╮]                                                       ┊
+ [border|│] [b|Name]  [border|│] [b|Kind] [border|│] [b|Size] [border|│]                ┊
+ [border|├───────┼──────┼──────┤]                                                       ┊
+ [border|│] [c|a.txt] [border|│] file [border|│]   12 [border|│]                        ┊
+ [border|│] src   [border|│] dir  [border|│] 4096 [border|│]                            ┊
+ [border|╰───────┴──────┴──────╯]                                                       ┊
+                                                                                        ┊
+ [border|╭─────────────┬────────────┬─────────╮]                                        ┊
+ [border|│] [b|Option]      [border|│] [b|What it]    [border|│] [b|Default] [border|│] ┊
+ [border|│]             [border|│] [b|does]       [border|│]         [border|│]         ┊
+ [border|├─────────────┼────────────┼─────────┤]                                        ┊
+ [border|│] [c|--locked]    [border|│] Fails if   [border|│] off     [border|│]         ┊
+ [border|│]             [border|│] the lock   [border|│]         [border|│]             ┊
+ [border|│]             [border|│] file is    [border|│]         [border|│]             ┊
+ [border|│]             [border|│] out of     [border|│]         [border|│]             ┊
+ [border|│]             [border|│] date,      [border|│]         [border|│]             ┊
+ [border|│]             [border|│] instead of [border|│]         [border|│]             ┊
+ [border|│]             [border|│] updating   [border|│]         [border|│]             ┊
+ [border|│]             [border|│] it         [border|│]         [border|│]             ┊
+ [border|├─────────────┼────────────┼─────────┤]                                        ┊
+ [border|│] [c|--workspace] [border|│] Runs every [border|│] off     [border|│]         ┊
+ [border|│]             [border|│] package in [border|│]         [border|│]             ┊
+ [border|│]             [border|│] the        [border|│]         [border|│]             ┊
+ [border|│]             [border|│] workspace  [border|│]         [border|│]             ┊
+ [border|╰─────────────┴────────────┴─────────╯]                                        ┊
+
+width 80:
+ [border|╭───────┬──────┬──────╮]                                                                                               ┊
+ [border|│] [b|Name]  [border|│] [b|Kind] [border|│] [b|Size] [border|│]                                                        ┊
+ [border|├───────┼──────┼──────┤]                                                                                               ┊
+ [border|│] [c|a.txt] [border|│] file [border|│]   12 [border|│]                                                                ┊
+ [border|│] src   [border|│] dir  [border|│] 4096 [border|│]                                                                    ┊
+ [border|╰───────┴──────┴──────╯]                                                                                               ┊
+                                                                                                                                ┊
+ [border|╭─────────────┬────────────────────────────────────────────────────┬─────────╮]                                        ┊
+ [border|│] [b|Option]      [border|│] [b|What it does]                                       [border|│] [b|Default] [border|│] ┊
+ [border|├─────────────┼────────────────────────────────────────────────────┼─────────┤]                                        ┊
+ [border|│] [c|--locked]    [border|│] Fails if the lock file is out of date, instead of  [border|│] off     [border|│]         ┊
+ [border|│]             [border|│] updating it                                        [border|│]         [border|│]             ┊
+ [border|├─────────────┼────────────────────────────────────────────────────┼─────────┤]                                        ┊
+ [border|│] [c|--workspace] [border|│] Runs every package in the workspace                [border|│] off     [border|│]         ┊
+ [border|╰─────────────┴────────────────────────────────────────────────────┴─────────╯]                                        ┊

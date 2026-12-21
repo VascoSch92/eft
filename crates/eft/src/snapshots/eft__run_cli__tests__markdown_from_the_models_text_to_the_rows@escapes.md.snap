@@ -1,0 +1,17 @@
+---
+source: crates/eft/src/run_cli.rs
+expression: "shown.join(\"\\n\")"
+input_file: crates/eft/tests/markdown/escapes.md
+---
+width 40:
+ Text that tries \x1b[2Jto clear the        ┊
+ screen, \x1b]0;a title\x07 to set the      ┊
+ title, and \u{202e}to turn text around.    ┊
+                                            ┊
+ [b|\x1b[31mA red heading]                  ┊
+
+width 80:
+ Text that tries \x1b[2Jto clear the screen, \x1b]0;a title\x07 to set the          ┊
+ title, and \u{202e}to turn text around.                                            ┊
+                                                                                    ┊
+ [b|\x1b[31mA red heading]                                                          ┊

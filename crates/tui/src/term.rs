@@ -12,7 +12,7 @@ use crate::draw::{self, Colors, Grid, Style, View};
 use crate::input::{Command, Done, Input};
 use crate::keys::{Decoder, Key, Mouse, MouseDid};
 use crate::select::{self, Selection};
-use crate::transcript::{Fold, Layout, Logged, Transcript};
+use crate::transcript::{Fold, Layout, Logged, Print, Transcript};
 
 const IN: RawFd = libc::STDIN_FILENO;
 const OUT: RawFd = libc::STDOUT_FILENO;
@@ -201,58 +201,9 @@ impl Tui {
         Ok(tui)
     }
 
-    /// Prints `text` above the box, a column in. A line not ended yet
-    /// waits for the rest. One too long for the screen is broken between
-    /// words, and its other rows start under its first word.
-    pub fn print(&mut self, style: Style, text: &str) {
-        {
-            let mut t = conversation();
-            let mut parts = text.split('\n').peekable();
-            while let Some(part) = parts.next() {
-                t.text(style, part);
-                if parts.peek().is_some() {
-                    t.end(Logged::End);
-                }
-            }
-        }
-        self.draw();
-    }
-
-    /// Puts fold `k`'s line in place of the line not ended yet: `fold`'s
-    /// line, which opens on its rows.
-    pub fn fold_line(&mut self, k: usize, fold: Fold) {
-        {
-            let mut t = conversation();
-            t.fold_line(k);
-            t.set_fold(k, fold);
-        }
-        self.draw();
-    }
-
     /// Sets what fold `k` shows: its line, and the rows it opens on.
     pub fn set_fold(&mut self, k: usize, fold: Fold) {
         conversation().set_fold(k, fold);
-        self.draw();
-    }
-
-    /// Prints `text`, which has no newline, as the start of a line: the
-    /// other rows of the line start under what comes after it.
-    pub fn lead(&mut self, style: Style, text: &str) {
-        self.print(style, text);
-        conversation().lead();
-    }
-
-    /// Prints a rule in `style`, from what the line holds so far to the
-    /// right margin. What follows it goes on the same line.
-    pub fn rule(&mut self, style: Style) {
-        conversation().rule(style);
-        self.draw();
-    }
-
-    /// Prints `grid`, a table, on lines of its own, as wide as there is
-    /// room for. A line not ended yet ends first.
-    pub fn grid(&mut self, grid: Grid) {
-        conversation().end(Logged::Grid(grid));
         self.draw();
     }
 
@@ -260,19 +211,6 @@ impl Tui {
     pub fn title(&mut self, text: &str) {
         conversation().end(Logged::Title(text.to_string()));
         self.draw();
-    }
-
-    /// Prints `rows`, a name and what it means each, in a frame with a
-    /// title. A line not ended yet ends first.
-    pub fn table(&mut self, title: &str, rows: &[(&str, &str)]) {
-        let owned = rows.iter().map(|(a, b)| (a.to_string(), b.to_string()));
-        conversation().end(Logged::Table(title.to_string(), owned.collect()));
-        self.draw();
-    }
-
-    /// Whether nothing waits above the box for the rest of its line.
-    pub fn at_line_start(&self) -> bool {
-        conversation().at_line_start()
     }
 
     /// What the box starts with, `❯ ` at first.
@@ -576,6 +514,42 @@ impl Tui {
         out.push_str("\x1b[?2026l");
         self.drawn = screen;
         guarded(out.as_bytes());
+    }
+}
+
+impl Print for Tui {
+    fn print(&mut self, style: Style, text: &str) {
+        conversation().print(style, text);
+        self.draw();
+    }
+
+    fn lead(&mut self, style: Style, text: &str) {
+        Print::lead(&mut *conversation(), style, text);
+        self.draw();
+    }
+
+    fn rule(&mut self, style: Style) {
+        Print::rule(&mut *conversation(), style);
+        self.draw();
+    }
+
+    fn grid(&mut self, grid: Grid) {
+        conversation().grid(grid);
+        self.draw();
+    }
+
+    fn table(&mut self, title: &str, rows: &[(&str, &str)]) {
+        conversation().table(title, rows);
+        self.draw();
+    }
+
+    fn fold_line(&mut self, k: usize, fold: Fold) {
+        Print::fold_line(&mut *conversation(), k, fold);
+        self.draw();
+    }
+
+    fn at_line_start(&self) -> bool {
+        Print::at_line_start(&*conversation())
     }
 }
 

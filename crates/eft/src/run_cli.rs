@@ -46,7 +46,7 @@ use eft::{Chunk, Conversation, ConversationSpec, FileSecrets, Harness, UserAnswe
 use event_log::{Content, Subscription, SubscriptionItem};
 use gateway::{Pipe, Secrets};
 use serde_json::Value;
-use tui::{Colors, Style, Tui};
+use tui::{Colors, Print, Style, Tui};
 use types::{
     BlobRef, Body, CallId, CallState, Claims, Commit, ConversationId, ConversationState, EndReason,
     Event, Risk, Seq, Timestamp,
@@ -322,14 +322,14 @@ fn home_short(path: &str) -> String {
 }
 
 /// How the chat is shown.
-enum Screen {
+enum Screen<T = Tui> {
     /// Lines, as the terminal shows them: the model's text on stdout, the
     /// rest on stderr, and what you type echoed by the terminal.
     Lines,
     /// The box, under the conversation, the kind of what the last line
     /// above it started with, and whether that line counts the tool calls
     /// that run now: it changes while they come.
-    Boxed(Box<Tui>, Option<Kind>, bool),
+    Boxed(Box<T>, Option<Kind>, bool),
 }
 
 /// What a piece of text is: in the box, each looks its own way, and an
@@ -363,7 +363,7 @@ impl Kind {
     }
 }
 
-impl Screen {
+impl<T: Print> Screen<T> {
     /// Shows `text`: on stderr, or above the box.
     fn say(&mut self, kind: Kind, text: &str) {
         self.put(kind, Piece::Text(kind.style(), text.to_string()));
@@ -401,7 +401,7 @@ impl Screen {
         // A line starts: a rule and a table each start one, and text does
         // if it is more than a line's end.
         if tui.at_line_start() && text.is_none_or(|t| !t.trim_matches('\n').is_empty()) {
-            set_apart(tui, last, kind);
+            set_apart(&mut **tui, last, kind);
         }
         match piece {
             Piece::Text(style, text) => tui.print(style, &text),
@@ -438,7 +438,7 @@ impl Screen {
             if !tui.at_line_start() {
                 tui.print(Style::Plain, "\n");
             }
-            set_apart(tui, last, Kind::Doing);
+            set_apart(&mut **tui, last, Kind::Doing);
         }
         tui.fold_line(group, fold);
     }
@@ -471,7 +471,9 @@ impl Screen {
             Screen::Boxed(tui, _, counting) => *counting || tui.at_line_start(),
         }
     }
+}
 
+impl Screen {
     /// Asks for an answer: after what is shown, or at the start of the box.
     fn prompt(&mut self, text: &str) {
         match self {
@@ -1453,7 +1455,7 @@ impl Chat {
 
 /// Shows what came since last time: what a command printed, stdout and
 /// stderr alike, or what a model wrote.
-fn print_stream(screen: &mut Screen, s: &mut Stream) {
+fn print_stream(screen: &mut Screen<impl Print>, s: &mut Stream) {
     let mut text = String::new();
     while let Ok(chunk) = s.rx.try_recv() {
         match chunk.pipe {
@@ -1469,7 +1471,7 @@ fn print_stream(screen: &mut Screen, s: &mut Stream) {
 
 /// Shows a piece of the reply a model writes, as the whole reply is shown
 /// once it is there: its reasoning under `thinking`, then its text.
-fn print_piece(screen: &mut Screen, s: &mut Stream, part: Pipe, piece: &str) {
+fn print_piece(screen: &mut Screen<impl Print>, s: &mut Stream, part: Pipe, piece: &str) {
     if s.part != Some(part) {
         end_part(screen, s);
         (s.part, s.shown) = (Some(part), false);
@@ -1512,7 +1514,7 @@ fn print_piece(screen: &mut Screen, s: &mut Stream, part: Pipe, piece: &str) {
 }
 
 /// Ends the line of the part of the model's reply that was shown last.
-fn end_part(screen: &mut Screen, s: &mut Stream) {
+fn end_part(screen: &mut Screen<impl Print>, s: &mut Stream) {
     if !s.shown {
         return;
     }
@@ -1887,7 +1889,7 @@ fn on_ctrl_c() -> io::Result<()> {
 
 /// Starts a line of `kind` in the box: after one of another kind, an empty
 /// line sets it apart.
-fn set_apart(tui: &mut tui::Tui, last: &mut Option<Kind>, kind: Kind) {
+fn set_apart(tui: &mut impl Print, last: &mut Option<Kind>, kind: Kind) {
     if last.is_some_and(|last| last != kind) {
         tui.print(Style::Plain, "\n");
     }
@@ -2136,5 +2138,93 @@ mod tests {
             "{short}"
         );
         assert_eq!(shorten("a\nb\n"), "a\nb\n");
+    }
+
+    fn stream() -> (std::sync::mpsc::Sender<Chunk>, Stream) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stream = Stream {
+            rx,
+            cut: Vec::new(),
+            part: None,
+            shown: false,
+            held: String::new(),
+            thought: false,
+            said: false,
+            markdown: Markdown::default(),
+        };
+        (tx, stream)
+    }
+
+    fn printed(screen: Screen<tui::Printed>) -> tui::Printed {
+        match screen {
+            Screen::Boxed(printed, ..) => *printed,
+            Screen::Lines => unreachable!(),
+        }
+    }
+
+    /// `text`, a reply of the model, as the box shows it: through the
+    /// stream, the Markdown and the screen, in pieces of `size` bytes or
+    /// a little more, so as not to cut a character.
+    fn reply(text: &str, size: usize) -> tui::Printed {
+        let (_tx, mut s) = stream();
+        let mut screen = Screen::Boxed(Box::default(), None, false);
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut k = size.min(rest.len());
+            while !rest.is_char_boundary(k) {
+                k += 1;
+            }
+            print_piece(&mut screen, &mut s, Pipe::Text, &rest[..k]);
+            rest = &rest[k..];
+        }
+        end_part(&mut screen, &mut s);
+        printed(screen)
+    }
+
+    /// Each reply in `tests/markdown` at 40 and 80 columns: what it looks
+    /// like, and that it looks the same however it comes in pieces.
+    #[test]
+    fn markdown_from_the_models_text_to_the_rows() {
+        insta::glob!("../tests/markdown", "*.md", |path| {
+            let text = std::fs::read_to_string(path).unwrap();
+            let whole = reply(&text, text.len());
+            let shown: Vec<String> = [40, 80]
+                .map(|w| {
+                    for size in [1, 7] {
+                        let cut = reply(&text, size).rows(w);
+                        assert_eq!(cut, whole.rows(w), "{path:?} in pieces of {size}");
+                    }
+                    format!("width {w}:\n{}", tui::draw::snapshot(&whole.rows(w), w))
+                })
+                .into();
+            insta::assert_snapshot!(shown.join("\n"));
+        });
+    }
+
+    /// What you sent, the model's thinking, its tool calls, its reply and
+    /// an error: each kind set apart from the one before by an empty line.
+    #[test]
+    fn kinds_are_set_apart_by_an_empty_line() {
+        let (_tx, mut s) = stream();
+        let mut screen: Screen<tui::Printed> = Screen::Boxed(Box::default(), None, false);
+        screen.item(Kind::You, PROMPT, "What does a.txt say?");
+        print_piece(&mut screen, &mut s, Pipe::Reasoning, "I should read it.");
+        let fold = tui::Fold {
+            head: "1 tool call".into(),
+            rows: vec![("fs read".into(), "a.txt".into())],
+        };
+        screen.count_calls(0, fold);
+        print_piece(
+            &mut screen,
+            &mut s,
+            Pipe::Text,
+            "It says **hello**.\n\n- one\n- two",
+        );
+        end_part(&mut screen, &mut s);
+        screen.say_line(Kind::Doing, "Worked for 2s · done 9:00 AM");
+        screen.say_line(Kind::Error, "error: the model said no more");
+        screen.table("help", &[("Esc", "Stop the turn")]);
+        let rows = printed(screen).rows(60);
+        insta::assert_snapshot!(tui::draw::snapshot(&rows, 60));
     }
 }
