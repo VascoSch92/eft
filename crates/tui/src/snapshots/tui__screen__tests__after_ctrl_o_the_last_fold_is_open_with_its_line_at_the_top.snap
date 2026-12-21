@@ -1,0 +1,41 @@
+---
+source: crates/tui/src/screen.rs
+expression: "screens(&t, head, None)"
+---
+24×80, rows 29..48 of 48, following the end:
+ [d|Worked for 2s · done 9:00 AM]                                                                 ┊
+                                                                                                  ┊
+ [you|❯ Question 4: what does a.txt say?]                                                         ┊
+                                                                                                  ┊
+[d| ▸ 1 tool call · fs read a.txt]                                                                ┊
+                                                                                                  ┊
+ Answer 4: it says hello.                                                                         ┊
+ [d|Worked for 2s · done 9:00 AM]                                                                 ┊
+                                                                                                  ┊
+ [you|❯ Question 5: what does a.txt say?]                                                         ┊
+                                                                                                  ┊
+[d| ▾ 1 tool call · fs read a.txt]                                                                ┊
+    [c|fs read]  a.txt                                                                            ┊
+             done                                                                                 ┊
+             hello                                                                                ┊
+                                                                                                  ┊
+ Answer 5: it says hello.                                                                         ┊
+ [d|Worked for 2s · done 9:00 AM]                                                                 ┊
+                                                                                                  ┊
+                                                                                                  ┊
+[border|╭──────────────────────────────────────────────────────────────────────────────╮]         ┊
+[border|│ ]❯ █                                                                         [border| │]┊
+[border|╰──────────────────────────────────────────────────────────────────────────────╯]         ┊
+[d|~/app · conv_1 · idle]                                                                         ┊
+
+10×40, rows 41..46 of 49, scrolled:
+[d| ▾ 1 tool call · fs read a.txt]                        ┊
+    [c|fs read]  a.txt                                    ┊
+             done                                         ┊
+             hello                                        ┊
+                                                          ┊
+                                                          ┊
+[border|╭──────────────────────────────────────╮]         ┊
+[border|│ ]❯ █                                 [border| │]┊
+[border|╰──────────────────────────────────────╯]         ┊
+[d|~/app · conv_1 · idle]                                 ┊

@@ -11,6 +11,7 @@ use crate::Event;
 use crate::draw::{self, Colors, Grid, Style, View};
 use crate::input::{Command, Done, Input};
 use crate::keys::{Decoder, Key, Mouse, MouseDid};
+use crate::screen::screen;
 use crate::select::{self, Selection};
 use crate::transcript::{Fold, Layout, Logged, Transcript};
 
@@ -524,10 +525,8 @@ impl Tui {
     }
 
     /// Draws the screen: the conversation from the top, then an empty row,
-    /// the box, the status line, and the menu while there is one. When the
-    /// conversation is too long for the room above the box, the box is at
-    /// the bottom, and the end of the conversation is shown, or where it
-    /// was scrolled to. Only the rows that changed are written.
+    /// the box, the status line, and the menu while there is one, as
+    /// [`screen`] lays them out. Only the rows that changed are written.
     fn draw(&mut self) {
         self.lay_out();
         let view = View {
@@ -537,34 +536,18 @@ impl Tui {
             status: &self.status,
         };
         let live = draw::frame(&view, self.width, self.height);
-        let room = self.height.saturating_sub(live.len());
-        let most = self.layout.rows.len().saturating_sub(room);
-        // Scrolled back to the end: it follows the end again.
-        let top = match self.top {
-            Some(t) if t < most => t,
-            _ => {
-                self.top = None;
-                most
-            }
-        };
-        let shown = (self.layout.rows.len() - top).min(room);
-        self.shown = (top, shown);
-        // What the mouse selected, reversed.
-        let conversation = self.layout.rows[top..top + shown]
+        let shown = screen(
+            &self.layout.rows,
+            self.top,
+            self.selection.as_ref(),
+            live,
+            self.height,
+        );
+        (self.top, self.shown) = (shown.top, shown.shown);
+        let screen: Vec<String> = shown
+            .rows
             .iter()
-            .zip(top..)
-            .map(|(r, y)| {
-                let mut cells = r.cells.clone();
-                if let Some(s) = &self.selection {
-                    s.mark(y, &mut cells);
-                }
-                cells
-            });
-        let screen: Vec<String> = conversation
-            .chain(live)
-            .map(|row| draw::render(&row, self.colors))
-            .chain(std::iter::repeat(String::new()))
-            .take(self.height)
+            .map(|row| draw::render(row, self.colors))
             .collect();
         // Drawn at once where the terminal can, so it never shows half.
         let mut out = String::from("\x1b[?2026h");
