@@ -446,6 +446,88 @@ pub fn render(row: &Row, colors: Colors) -> String {
     out
 }
 
+/// `rows` as text with their look, for snapshot tests. Cells that look the
+/// same are in `[tag|…]`, as `[b|bold]`, `[c|code]` or `[d,sel|dim and
+/// selected]`, and plain ones as they are. The cursor is `█` on a space,
+/// or its cell in `[…]`. Each row ends with `┊`, as far after column
+/// `width` as the longest tags of the rows push it, so that it lines up
+/// and padding shows; a row too wide says by how much.
+#[doc(hidden)]
+pub fn snapshot(rows: &[Row], width: usize) -> String {
+    let tag = |c: &Cell| {
+        let style = match c.style {
+            Style::Plain => None,
+            Style::Dim => Some("d".to_string()),
+            Style::Bold => Some("b".into()),
+            Style::Italic => Some("i".into()),
+            Style::Strike => Some("s".into()),
+            Style::Link => Some("l".into()),
+            Style::Code => Some("c".into()),
+            Style::Math => Some("m".into()),
+            Style::Border => Some("border".into()),
+            Style::You => Some("you".into()),
+            Style::Ask => Some("ask".into()),
+            Style::Error => Some("error".into()),
+            Style::Rgb(r, g, b) => Some(format!("#{r:02x}{g:02x}{b:02x}")),
+        };
+        let parts: Vec<String> = style
+            .into_iter()
+            .chain(c.selected.then(|| "sel".into()))
+            .collect();
+        parts.join(",")
+    };
+    // Each row's text and tags, and how wide its cells are.
+    let mut lines = Vec::new();
+    for row in rows {
+        let mut out = String::new();
+        let mut k = 0;
+        while k < row.len() {
+            let c = &row[k];
+            if c.cursor {
+                match c.text.as_str() {
+                    " " => out.push('█'),
+                    text => {
+                        let _ = write!(out, "[{text}]");
+                    }
+                }
+                k += 1;
+                continue;
+            }
+            let look = tag(c);
+            let end = (k..row.len())
+                .find(|&j| row[j].cursor || tag(&row[j]) != look)
+                .unwrap_or(row.len());
+            let text: String = row[k..end].iter().map(|c| c.text.as_str()).collect();
+            match look.as_str() {
+                "" => out.push_str(&text),
+                look => {
+                    let _ = write!(out, "[{look}|{text}]");
+                }
+            }
+            k = end;
+        }
+        let used: usize = row.iter().map(|c| c.width).sum();
+        lines.push((out, used));
+    }
+    // Tags and the cursor's brackets take columns the cells don't.
+    let edge = lines
+        .iter()
+        .map(|(text, used)| width + text.width().saturating_sub(*used))
+        .max()
+        .unwrap_or(width);
+    let mut out = String::new();
+    for (text, used) in lines {
+        out.push_str(&text);
+        out.push_str(&" ".repeat(edge.saturating_sub(text.width())));
+        out.push('┊');
+        if used > width {
+            let _ = write!(out, " {} too wide", used - width);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// The cells of a line printed above the box: `spans`, escaped. A
 /// newline in them is escaped too.
 fn line(spans: &[(Style, String)]) -> impl Iterator<Item = Cell> {
@@ -907,6 +989,17 @@ mod tests {
             input,
             status,
         }
+    }
+
+    #[test]
+    fn a_snapshot_shows_the_look_the_cursor_and_a_row_too_wide() {
+        let mut row = text_cells("ab", Style::Bold);
+        row.push(Cell {
+            cursor: true,
+            ..cell("c", Style::Plain)
+        });
+        let rows = [row, text_cells("toolong", Style::Plain)];
+        assert_eq!(snapshot(&rows, 4), "[b|ab][c] ┊\ntoolong   ┊ 3 too wide\n");
     }
 
     #[test]

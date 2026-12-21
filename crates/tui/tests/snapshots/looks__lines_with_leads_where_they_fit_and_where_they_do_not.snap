@@ -1,0 +1,126 @@
+---
+source: crates/tui/tests/looks.rs
+expression: "all.join(\"\\n---\\n\\n\")"
+---
+width 6:
+a line┊
+long  ┊
+enough┊
+that  ┊
+it has┊
+to be ┊
+broken┊
+betwee┊
+n its ┊
+words ┊
+
+width 12:
+ a line long┊
+ enough that┊
+ it has to  ┊
+ be broken  ┊
+ between its┊
+ words      ┊
+
+width 40:
+ a line long enough that it has to be   ┊
+ broken between its words               ┊
+
+---
+
+width 6:
+    in┊
+dented┊
+: a   ┊
+line  ┊
+long  ┊
+enough┊
+that  ┊
+it has┊
+to be ┊
+broken┊
+betwee┊
+n its ┊
+words ┊
+
+width 12:
+     indente┊
+     d: a   ┊
+     line   ┊
+     long   ┊
+     enough ┊
+     that it┊
+     has to ┊
+     be     ┊
+     broken ┊
+     between┊
+     its    ┊
+     words  ┊
+
+width 40:
+     indented: a line long enough that  ┊
+     it has to be broken between its    ┊
+     words                              ┊
+
+---
+
+width 6:
+[d|│ ][i|a]   ┊
+[d|│] [i|line]┊
+[d|│] [i|long]┊
+[d|│] [i|enou]┊
+[d|│] [i|gh]  ┊
+[d|│] [i|that]┊
+[d|│] [i|it]  ┊
+[d|│] [i|has] ┊
+[d|│] [i|to]  ┊
+[d|│] [i|be]  ┊
+[d|│] [i|brok]┊
+[d|│] [i|en]  ┊
+[d|│] [i|betw]┊
+[d|│] [i|een] ┊
+[d|│] [i|its] ┊
+[d|│] [i|word]┊
+[d|│] [i|s]   ┊
+
+width 12:
+ [d|│ ][i|a line]   ┊
+ [d|│] [i|long]     ┊
+ [d|│] [i|enough]   ┊
+ [d|│] [i|that it]  ┊
+ [d|│] [i|has to be]┊
+ [d|│] [i|broken]   ┊
+ [d|│] [i|between]  ┊
+ [d|│] [i|its words]┊
+
+width 40:
+ [d|│ ][i|a line long enough that it has to be] ┊
+ [d|│] [i|broken between its words]             ┊
+
+---
+
+width 6:
+[d|│ ]  • ┊
+a line    ┊
+long      ┊
+enough    ┊
+that      ┊
+it has    ┊
+to be     ┊
+broken    ┊
+betwee    ┊
+n its     ┊
+words     ┊
+
+width 12:
+ [d|│ ]  • a    ┊
+ line long      ┊
+ enough that    ┊
+ it has to      ┊
+ be broken      ┊
+ between its    ┊
+ words          ┊
+
+width 40:
+ [d|│ ]  • a line long enough that it has to┊
+ [d|│]     be broken between its words      ┊

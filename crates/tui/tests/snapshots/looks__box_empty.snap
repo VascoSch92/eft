@@ -1,0 +1,52 @@
+---
+source: crates/tui/tests/looks.rs
+expression: "boxed(&i, \"~/app · conv_1 · idle\", 10)"
+---
+width 1:
+     ┊
+❯    ┊
+     ┊
+█    ┊
+[d|…]┊
+
+width 4:
+        ┊
+❯ █     ┊
+[d|…dle]┊
+
+width 5:
+                       ┊
+[border|╭───╮]         ┊
+[border|│ ]❯[border| │]┊
+[border|│ ] [border| │]┊
+[border|│ ]█[border| │]┊
+[border|╰───╯]         ┊
+[d|…idle]              ┊
+
+width 8:
+                          ┊
+[border|╭──────╮]         ┊
+[border|│ ]❯ █ [border| │]┊
+[border|╰──────╯]         ┊
+[d|… · idle]              ┊
+
+width 20:
+                                      ┊
+[border|╭──────────────────╮]         ┊
+[border|│ ]❯ █             [border| │]┊
+[border|╰──────────────────╯]         ┊
+[d|…app · conv_1 · idle]              ┊
+
+width 40:
+                                                          ┊
+[border|╭──────────────────────────────────────╮]         ┊
+[border|│ ]❯ █                                 [border| │]┊
+[border|╰──────────────────────────────────────╯]         ┊
+[d|~/app · conv_1 · idle]                                 ┊
+
+width 80:
+                                                                                                  ┊
+[border|╭──────────────────────────────────────────────────────────────────────────────╮]         ┊
+[border|│ ]❯ █                                                                         [border| │]┊
+[border|╰──────────────────────────────────────────────────────────────────────────────╯]         ┊
+[d|~/app · conv_1 · idle]                                                                         ┊

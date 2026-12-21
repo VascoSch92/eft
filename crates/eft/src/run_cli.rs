@@ -2035,6 +2035,98 @@ mod tests {
     }
 
     #[test]
+    fn what_each_kind_of_ask_says() {
+        use serde_json::json;
+        let call = |tool: &str, args: String, claims: Option<Claims>| Call {
+            tool: tool.into(),
+            args,
+            claims,
+            running: false,
+            asked: false,
+            state: None,
+            reason: None,
+            output: None,
+        };
+        let fs = |args: Value| call("fs", args.to_string(), None);
+        let long: String = (0..60).map(|k| format!("line {k}\n")).collect();
+        let claimed = Claims {
+            reads: vec!["fs:/app/a.txt".into()],
+            writes: vec!["fs:/app/b.txt".into(), "net:\nexample.com".into()],
+            risk: Risk::Reversible,
+        };
+        let cases = [
+            (
+                "shell",
+                call(
+                    "shell",
+                    json!({"command": "ls -la\nwc -l a.txt", "cwd": "/app"}).to_string(),
+                    None,
+                ),
+            ),
+            (
+                "a write of a new file",
+                fs(json!({"op": "write_file", "path": "notes.md", "content": "# Notes\nfirst\n"})),
+            ),
+            (
+                "a write replacing a version",
+                fs(json!({"op": "write_file", "path": "notes.md", "content": "new", "version": 3})),
+            ),
+            (
+                "an edit",
+                fs(json!({"op": "edit_file", "path": "a.rs", "old_text": "let a = 1;", "new_text": "let a = 2;\nlet b = 3;"})),
+            ),
+            (
+                "an edit with no old text",
+                fs(json!({"op": "edit_file", "path": "a.rs", "old_text": "", "new_text": "fn main() {}"})),
+            ),
+            (
+                "an edit with no new text",
+                fs(json!({"op": "edit_file", "path": "a.rs", "old_text": "fn main() {}", "new_text": ""})),
+            ),
+            ("a read", fs(json!({"op": "read_file", "path": "src/main.rs"}))),
+            ("a list", fs(json!({"op": "list_dir", "path": "src"}))),
+            (
+                "a search",
+                fs(json!({"op": "search_text", "path": "src", "text": "fn main"})),
+            ),
+            (
+                "an unknown tool",
+                call("web", json!({"url": "https://example.com", "depth": 2}).to_string(), None),
+            ),
+            ("args that are not JSON", call("fs", "not json {".into(), None)),
+            (
+                "with claims",
+                call("fs", json!({"op": "read_file", "path": "a.txt"}).to_string(), Some(claimed)),
+            ),
+            (
+                "text that tries to take over the terminal",
+                call(
+                    "shell",
+                    json!({"command": "printf '\x1b[2J\x1b]0;owned\x07'", "cwd": "/app\nask: fs would read x"}).to_string(),
+                    None,
+                ),
+            ),
+            (
+                "a tool whose name takes over the terminal",
+                call("web\x1b[2J", "{}".into(), None),
+            ),
+            (
+                "a path with a newline and bidi characters",
+                fs(json!({"op": "read_file", "path": "a\nask: fs would read b\u{202e}txt.exe"})),
+            ),
+            (
+                "text long enough to be cut",
+                fs(json!({"op": "write_file", "path": "long.txt", "content": long})),
+            ),
+        ];
+        let all: Vec<String> = cases
+            .iter()
+            .map(|(name, call)| format!("── {name} ──\n{}", describe(call)))
+            .collect();
+        insta::assert_snapshot!(all.join("\n"));
+    }
+
+    #[test]
     fn shorten_marks_what_it_leaves_out() {
         let long: String = (0..100).map(|k| format!("line {k}\n")).collect();
         let short = shorten(&long);

@@ -1,0 +1,156 @@
+---
+source: crates/tui/src/transcript.rs
+expression: "format!(\"folds closed:\\n\\n{closed}\\n\\nfolds open:\\n\\n{open}\")"
+---
+folds closed:
+
+width 30:
+ [#98e68c|e][#40c8b4|f][#5a96f5|t]                          ┊
+ [d|model: anthropic/claude ·]                              ┊
+ [d|/help for help]                                         ┊
+                                                            ┊
+ [you|❯ Read a.txt and then tell me]                        ┊
+   [you|what it says.]                                      ┊
+                                                            ┊
+ [d|I should read the file first,]                          ┊
+ [d|then answer.]                                           ┊
+                                                            ┊
+[d| ▸ 2 tool calls · fs read…]                              ┊
+                                                            ┊
+ [b|Status]                                                 ┊
+                                                            ┊
+ It says [c|hello], on three                                ┊
+ lines. In short:                                           ┊
+   • the first says who it is                               ┊
+     for, at some length                                    ┊
+ [d|│ ][i|a quote, long enough to be]                       ┊
+ [d|│] [i|broken in two]                                    ┊
+ [d|Worked for 25s · done 9:00 AM]                          ┊
+                                                            ┊
+ [error|error: the model said no]                           ┊
+ [error|more: rate limited]                                 ┊
+
+width 60:
+ [#98e68c|e][#40c8b4|f][#5a96f5|t]                                                        ┊
+ [d|model: anthropic/claude · /help for help]                                             ┊
+                                                                                          ┊
+ [you|❯ Read a.txt and then tell me what it says.]                                        ┊
+                                                                                          ┊
+ [d|I should read the file first, then answer.]                                           ┊
+                                                                                          ┊
+[d| ▸ 2 tool calls · fs read a.txt, shell wc -l a.txt]                                    ┊
+                                                                                          ┊
+ [b|Status]                                                                               ┊
+                                                                                          ┊
+ It says [c|hello], on three lines. In short:                                             ┊
+   • the first says who it is for, at some length                                         ┊
+ [d|│ ][i|a quote, long enough to be broken in two]                                       ┊
+ [d|Worked for 25s · done 9:00 AM]                                                        ┊
+                                                                                          ┊
+ [error|error: the model said no more: rate limited]                                      ┊
+
+width 100:
+ [#98e68c|e][#40c8b4|f][#5a96f5|t]                                                                                                ┊
+ [d|model: anthropic/claude · /help for help]                                                                                     ┊
+                                                                                                                                  ┊
+ [you|❯ Read a.txt and then tell me what it says.]                                                                                ┊
+                                                                                                                                  ┊
+ [d|I should read the file first, then answer.]                                                                                   ┊
+                                                                                                                                  ┊
+[d| ▸ 2 tool calls · fs read a.txt, shell wc -l a.txt]                                                                            ┊
+                                                                                                                                  ┊
+ [b|Status]                                                                                                                       ┊
+                                                                                                                                  ┊
+ It says [c|hello], on three lines. In short:                                                                                     ┊
+   • the first says who it is for, at some length                                                                                 ┊
+ [d|│ ][i|a quote, long enough to be broken in two]                                                                               ┊
+ [d|Worked for 25s · done 9:00 AM]                                                                                                ┊
+                                                                                                                                  ┊
+ [error|error: the model said no more: rate limited]                                                                              ┊
+
+
+folds open:
+
+width 30:
+ [#98e68c|e][#40c8b4|f][#5a96f5|t]                          ┊
+ [d|model: anthropic/claude ·]                              ┊
+ [d|/help for help]                                         ┊
+                                                            ┊
+ [you|❯ Read a.txt and then tell me]                        ┊
+   [you|what it says.]                                      ┊
+                                                            ┊
+ [d|I should read the file first,]                          ┊
+ [d|then answer.]                                           ┊
+                                                            ┊
+[d| ▾ 2 tool calls · fs read…]                              ┊
+    [c|fs read]  a.txt                                      ┊
+             done                                           ┊
+                                                            ┊
+    [c|shell]    wc -l a.txt (in                            ┊
+             ~/app)                                         ┊
+             done · exit code                               ┊
+             0                                              ┊
+             3 a.txt                                        ┊
+                                                            ┊
+ [b|Status]                                                 ┊
+                                                            ┊
+ It says [c|hello], on three                                ┊
+ lines. In short:                                           ┊
+   • the first says who it is                               ┊
+     for, at some length                                    ┊
+ [d|│ ][i|a quote, long enough to be]                       ┊
+ [d|│] [i|broken in two]                                    ┊
+ [d|Worked for 25s · done 9:00 AM]                          ┊
+                                                            ┊
+ [error|error: the model said no]                           ┊
+ [error|more: rate limited]                                 ┊
+
+width 60:
+ [#98e68c|e][#40c8b4|f][#5a96f5|t]                                                        ┊
+ [d|model: anthropic/claude · /help for help]                                             ┊
+                                                                                          ┊
+ [you|❯ Read a.txt and then tell me what it says.]                                        ┊
+                                                                                          ┊
+ [d|I should read the file first, then answer.]                                           ┊
+                                                                                          ┊
+[d| ▾ 2 tool calls · fs read a.txt, shell wc -l a.txt]                                    ┊
+    [c|fs read]  a.txt                                                                    ┊
+             done                                                                         ┊
+                                                                                          ┊
+    [c|shell]    wc -l a.txt (in ~/app)                                                   ┊
+             done · exit code 0                                                           ┊
+             3 a.txt                                                                      ┊
+                                                                                          ┊
+ [b|Status]                                                                               ┊
+                                                                                          ┊
+ It says [c|hello], on three lines. In short:                                             ┊
+   • the first says who it is for, at some length                                         ┊
+ [d|│ ][i|a quote, long enough to be broken in two]                                       ┊
+ [d|Worked for 25s · done 9:00 AM]                                                        ┊
+                                                                                          ┊
+ [error|error: the model said no more: rate limited]                                      ┊
+
+width 100:
+ [#98e68c|e][#40c8b4|f][#5a96f5|t]                                                                                                ┊
+ [d|model: anthropic/claude · /help for help]                                                                                     ┊
+                                                                                                                                  ┊
+ [you|❯ Read a.txt and then tell me what it says.]                                                                                ┊
+                                                                                                                                  ┊
+ [d|I should read the file first, then answer.]                                                                                   ┊
+                                                                                                                                  ┊
+[d| ▾ 2 tool calls · fs read a.txt, shell wc -l a.txt]                                                                            ┊
+    [c|fs read]  a.txt                                                                                                            ┊
+             done                                                                                                                 ┊
+                                                                                                                                  ┊
+    [c|shell]    wc -l a.txt (in ~/app)                                                                                           ┊
+             done · exit code 0                                                                                                   ┊
+             3 a.txt                                                                                                              ┊
+                                                                                                                                  ┊
+ [b|Status]                                                                                                                       ┊
+                                                                                                                                  ┊
+ It says [c|hello], on three lines. In short:                                                                                     ┊
+   • the first says who it is for, at some length                                                                                 ┊
+ [d|│ ][i|a quote, long enough to be broken in two]                                                                               ┊
+ [d|Worked for 25s · done 9:00 AM]                                                                                                ┊
+                                                                                                                                  ┊
+ [error|error: the model said no more: rate limited]                                                                              ┊

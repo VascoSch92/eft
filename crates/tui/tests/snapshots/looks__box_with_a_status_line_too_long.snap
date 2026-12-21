@@ -1,0 +1,52 @@
+---
+source: crates/tui/tests/looks.rs
+expression: "boxed(&i, status, 10)"
+---
+width 1:
+     ┊
+❯    ┊
+     ┊
+█    ┊
+[d|…]┊
+
+width 4:
+        ┊
+❯ █     ┊
+[d|…ait]┊
+
+width 5:
+                       ┊
+[border|╭───╮]         ┊
+[border|│ ]❯[border| │]┊
+[border|│ ] [border| │]┊
+[border|│ ]█[border| │]┊
+[border|╰───╯]         ┊
+[d|…wait]              ┊
+
+width 8:
+                          ┊
+[border|╭──────╮]         ┊
+[border|│ ]❯ █ [border| │]┊
+[border|╰──────╯]         ┊
+[d|…es wait]              ┊
+
+width 20:
+                                      ┊
+[border|╭──────────────────╮]         ┊
+[border|│ ]❯ █             [border| │]┊
+[border|╰──────────────────╯]         ┊
+[d|…g · 2 messages wait]              ┊
+
+width 40:
+                                                          ┊
+[border|╭──────────────────────────────────────╮]         ┊
+[border|│ ]❯ █                                 [border| │]┊
+[border|╰──────────────────────────────────────╯]         ┊
+[d|…9 · ⠋ 1m05s · working · 2 messages wait]              ┊
+
+width 80:
+                                                                                                  ┊
+[border|╭──────────────────────────────────────────────────────────────────────────────╮]         ┊
+[border|│ ]❯ █                                                                         [border| │]┊
+[border|╰──────────────────────────────────────────────────────────────────────────────╯]         ┊
+[d|~/projects/a/long/path · conv_01JE7Q9 · ⠋ 1m05s · working · 2 messages wait]                   ┊

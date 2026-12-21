@@ -1,0 +1,73 @@
+---
+source: crates/tui/tests/looks.rs
+expression: "boxed(&i, \"idle\", 8)"
+---
+width 1:
+     ┊
+❯    ┊
+     ┊
+/    ┊
+█    ┊
+[d|…]┊
+[d| ]┊
+[b| ]┊
+
+width 4:
+        ┊
+❯ /█    ┊
+[d|idle]┊
+[d| /he]┊
+[d| /hi]┊
+[d| /mo]┊
+[d| /ne]┊
+[b| /qu]┊
+
+width 5:
+                       ┊
+[border|╭───╮]         ┊
+[border|│ ]❯[border| │]┊
+[border|│ ] [border| │]┊
+[border|│ ]/[border| │]┊
+[border|│ ]█[border| │]┊
+[border|╰───╯]         ┊
+[d|idle]               ┊
+
+width 8:
+                          ┊
+[border|╭──────╮]         ┊
+[border|│ ]❯ /█[border| │]┊
+[border|╰──────╯]         ┊
+[d|idle]                  ┊
+[d| /model ]              ┊
+[d| /new   ]              ┊
+[b| /quit  ]              ┊
+
+width 20:
+                                      ┊
+[border|╭──────────────────╮]         ┊
+[border|│ ]❯ /█            [border| │]┊
+[border|╰──────────────────╯]         ┊
+[d|idle]                              ┊
+[d| /model    ·  Say wh]              ┊
+[d| /new      ·  Start ]              ┊
+[b| /quit     ·  Leave]               ┊
+
+width 40:
+                                                          ┊
+[border|╭──────────────────────────────────────╮]         ┊
+[border|│ ]❯ /█                                [border| │]┊
+[border|╰──────────────────────────────────────╯]         ┊
+[d|idle]                                                  ┊
+[d| /model    ·  Say which model answers]                 ┊
+[d| /new      ·  Start another conversation]              ┊
+[b| /quit     ·  Leave]                                   ┊
+
+width 80:
+                                                                                                  ┊
+[border|╭──────────────────────────────────────────────────────────────────────────────╮]         ┊
+[border|│ ]❯ /█                                                                        [border| │]┊
+[border|╰──────────────────────────────────────────────────────────────────────────────╯]         ┊
+[d|idle]                                                                                          ┊
+[d| /model    ·  Say which model answers]                                                         ┊
+[d| /new      ·  Start another conversation]                                                      ┊
+[b| /quit     ·  Leave]                                                                           ┊

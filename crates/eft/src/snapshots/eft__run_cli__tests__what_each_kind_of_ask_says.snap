@@ -1,0 +1,129 @@
+---
+source: crates/eft/src/run_cli.rs
+expression: "all.join(\"\\n\")"
+---
+── shell ──
+ask: shell would run this command, in /app:
+    ls -la
+    wc -l a.txt
+  claims: none declared, so it may touch anything
+
+── a write of a new file ──
+ask: fs would write notes.md, a new file, 14 bytes:
+    # Notes
+    first
+  claims: none declared, so it may touch anything
+
+── a write replacing a version ──
+ask: fs would write notes.md, replacing version 3, 3 bytes:
+    new
+  claims: none declared, so it may touch anything
+
+── an edit ──
+ask: fs would edit a.rs, replacing:
+    let a = 1;
+  with:
+    let a = 2;
+    let b = 3;
+  claims: none declared, so it may touch anything
+
+── an edit with no old text ──
+ask: fs would edit a.rs, replacing nothing
+  with:
+    fn main() {}
+  claims: none declared, so it may touch anything
+
+── an edit with no new text ──
+ask: fs would edit a.rs, replacing:
+    fn main() {}
+  with nothing
+  claims: none declared, so it may touch anything
+
+── a read ──
+ask: fs would read src/main.rs
+  claims: none declared, so it may touch anything
+
+── a list ──
+ask: fs would list src
+  claims: none declared, so it may touch anything
+
+── a search ──
+ask: fs would search src for this text:
+    fn main
+  claims: none declared, so it may touch anything
+
+── an unknown tool ──
+ask: web would run with these arguments:
+    {
+      "depth": 2,
+      "url": "https://example.com"
+    }
+  claims: none declared, so it may touch anything
+
+── args that are not JSON ──
+ask: fs would run with these arguments:
+    not json {
+  claims: none declared, so it may touch anything
+
+── with claims ──
+ask: fs would read a.txt
+  claims: reads fs:/app/a.txt; writes fs:/app/b.txt, net:\nexample.com; reversible
+
+── text that tries to take over the terminal ──
+ask: shell would run this command, in /app\nask: fs would read x:
+    printf '\x1b[2J\x1b]0;owned\x07'
+  claims: none declared, so it may touch anything
+
+── a tool whose name takes over the terminal ──
+ask: web\x1b[2J would run with these arguments:
+    {}
+  claims: none declared, so it may touch anything
+
+── a path with a newline and bidi characters ──
+ask: fs would read a\nask: fs would read b\u{202e}txt.exe
+  claims: none declared, so it may touch anything
+
+── text long enough to be cut ──
+ask: fs would write long.txt, a new file, 470 bytes:
+    line 0
+    line 1
+    line 2
+    line 3
+    line 4
+    line 5
+    line 6
+    line 7
+    line 8
+    line 9
+    line 10
+    line 11
+    line 12
+    line 13
+    line 14
+    line 15
+    line 16
+    line 17
+    line 18
+    line 19
+    line 20
+    line 21
+    line 22
+    line 23
+    line 24
+    line 25
+    line 26
+    line 27
+    line 28
+    line 29
+    line 30
+    line 31
+    line 32
+    line 33
+    line 34
+    line 35
+    line 36
+    line 37
+    line 38
+    line 39
+    [cut here: 20 more lines, 160 more bytes, not shown]
+  claims: none declared, so it may touch anything

@@ -1,0 +1,71 @@
+---
+source: crates/tui/tests/looks.rs
+expression: "boxed_with(&i, prompt, Style::Ask, \"asking\", 10)"
+---
+width 1:
+[ask|e]┊
+[ask|d]┊
+[ask|i]┊
+[ask|t]┊
+[ask|?]┊
+[ask| ]┊
+a      ┊
+l      ┊
+█      ┊
+[d|…]  ┊
+
+width 4:
+          ┊
+[ask|allo]┊
+[ask|w, d]┊
+[ask|eny ]┊
+[ask|or e]┊
+[ask|dit?]┊
+[ask| ]al█┊
+[d|…ing]  ┊
+
+width 5:
+[border|│ ][ask|d][border| │]┊
+[border|│ ][ask|i][border| │]┊
+[border|│ ][ask|t][border| │]┊
+[border|│ ][ask|?][border| │]┊
+[border|│ ][ask| ][border| │]┊
+[border|│ ]a[border| │]      ┊
+[border|│ ]l[border| │]      ┊
+[border|│ ]█[border| │]      ┊
+[border|╰───╯]               ┊
+[d|…king]                    ┊
+
+width 8:
+                                ┊
+[border|╭──────╮]               ┊
+[border|│ ][ask|allo][border| │]┊
+[border|│ ][ask|w, d][border| │]┊
+[border|│ ][ask|eny ][border| │]┊
+[border|│ ][ask|or e][border| │]┊
+[border|│ ][ask|dit?][border| │]┊
+[border|│ ][ask| ]al█[border| │]┊
+[border|╰──────╯]               ┊
+[d|asking]                      ┊
+
+width 20:
+                                            ┊
+[border|╭──────────────────╮]               ┊
+[border|│ ][ask|allow, deny or e][border| │]┊
+[border|│ ][ask|dit? ]al█        [border| │]┊
+[border|╰──────────────────╯]               ┊
+[d|asking]                                  ┊
+
+width 40:
+                                                                ┊
+[border|╭──────────────────────────────────────╮]               ┊
+[border|│ ][ask|allow, deny or edit? ]al█            [border| │]┊
+[border|╰──────────────────────────────────────╯]               ┊
+[d|asking]                                                      ┊
+
+width 80:
+                                                                                                        ┊
+[border|╭──────────────────────────────────────────────────────────────────────────────╮]               ┊
+[border|│ ][ask|allow, deny or edit? ]al█                                                    [border| │]┊
+[border|╰──────────────────────────────────────────────────────────────────────────────╯]               ┊
+[d|asking]                                                                                              ┊
