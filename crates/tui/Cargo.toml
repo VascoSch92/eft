@@ -8,9 +8,6 @@ publish = false
 
 [dependencies]
 unicode-width = "0.2.3"
-# Draws the full-screen viewer. Only its crossterm backend, which only
-# writes: the keys come through our own decoder.
-ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

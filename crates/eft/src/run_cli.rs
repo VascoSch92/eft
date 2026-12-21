@@ -77,7 +77,7 @@ const SHOWN_CHARS: usize = 4000;
 /// What a line about a call shows of a command or arguments, at most.
 const SUMMARY_CHARS: usize = 100;
 
-/// What Ctrl-O shows of a call's output, at most.
+/// What the line of a call's group opens on of its output, at most.
 const OUTPUT_LINES: usize = 20;
 
 const PROMPT: &str = "❯ ";
@@ -91,7 +91,7 @@ const NO_PASTE: &str = "a paste never answers an ask, so it was dropped: type yo
 const COMMANDS: [tui::Command; 2] = [("/help", "Show the keys"), ("/quit", "Leave")];
 
 /// What `/help` shows, in the box: a key or a word, and what it does.
-const HELP: [(&str, &str); 16] = [
+const HELP: [(&str, &str); 18] = [
     ("Enter", "Send the message"),
     (
         "Ctrl-J, Alt-Enter",
@@ -112,10 +112,9 @@ const HELP: [(&str, &str); 16] = [
     ("/help", "Show this"),
     ("/quit, Ctrl-D", "Leave (Ctrl-D only when the box is empty)"),
     ("Ctrl-C", "Stop a turn; a second one leaves at once"),
-    (
-        "Ctrl-O",
-        "The conversation in full: a click opens tool calls",
-    ),
+    ("A click", "Opens or closes the tool calls on a line"),
+    ("Ctrl-O", "Opens or closes the last tool calls"),
+    ("Wheel, PgUp, PgDn", "Scroll the conversation"),
     (
         "During a turn",
         "What you send waits, and is sent when the turn ends",
@@ -410,7 +409,7 @@ impl Screen {
 
     /// Shows how many tool calls of `group` ran since anything else was
     /// shown, on a line that changes with each one. It ends when anything
-    /// else comes. Ctrl-O shows the group in its place.
+    /// else comes. A click on it opens the group's calls.
     fn count_calls(&mut self, group: usize, n: usize) {
         let text = format!("- {n} tool call{}", if n == 1 { "" } else { "s" });
         if let Screen::Boxed(tui, _, true) = self {
@@ -524,8 +523,9 @@ struct Chat {
     eof: bool,
     calls: HashMap<CallId, Call>,
     /// The tool calls since eft run started, in the groups that a line
-    /// counts, the first first, for Ctrl-O.
+    /// counts, the first first, and the group of each.
     groups: Vec<Vec<CallId>>,
+    group_of: HashMap<CallId, usize>,
     streams: HashMap<CallId, Stream>,
     asking: Option<Ask>,
     /// Why the last call failed, for a turn that fails without saying why.
@@ -566,6 +566,7 @@ impl Chat {
             eof: false,
             calls: HashMap::new(),
             groups: Vec::new(),
+            group_of: HashMap::new(),
             streams: HashMap::new(),
             asking: None,
             failure: None,
@@ -648,13 +649,24 @@ impl Chat {
                     let text = format!("Worked for {took} · {word} {}", clock());
                     self.screen.say_line(Kind::Doing, &text);
                 }
+                let call = e.call.clone();
                 self.show(e);
+                // What the call's line opens on.
+                if let Some(id) = call {
+                    self.sync(&id);
+                }
                 if ours && let Some(reason) = ended {
                     TURN.store(false, SeqCst);
-                    // Ctrl-O shows the tool calls after the turn too.
+                    // The tool calls open after the turn too.
                     self.calls.retain(|_, c| c.tool != agent_loop::MODEL_TOOL);
-                    for call in self.calls.values_mut() {
-                        call.running = false;
+                    let mut stopped = Vec::new();
+                    for (id, call) in self.calls.iter_mut() {
+                        if std::mem::take(&mut call.running) {
+                            stopped.push(id.clone());
+                        }
+                    }
+                    for id in &stopped {
+                        self.sync(id);
                     }
                     self.streams.clear();
                     self.end_ask();
@@ -791,7 +803,6 @@ impl Chat {
                     tui::Event::Leave => self.eof = true,
                     tui::Event::Resize => {}
                     tui::Event::PasteDropped => self.screen.say_line(Kind::Ask, NO_PASTE),
-                    tui::Event::CtrlO => self.details(),
                 }
             }
             self.status();
@@ -813,38 +824,31 @@ impl Chat {
         Ok(())
     }
 
-    /// Opens the viewer on the conversation since eft run started, as it
-    /// was shown, where each line that counts tool calls opens on them in
-    /// full.
-    fn details(&mut self) {
-        let folds = self
-            .groups
-            .iter()
-            .map(|group| {
-                let calls: Vec<&Call> = group.iter().filter_map(|id| self.calls.get(id)).collect();
-                let n = calls.len();
-                let what: Vec<String> = calls.iter().map(|c| summary(&c.tool, &c.args)).collect();
-                let head = format!(
-                    "{n} tool call{} · {}",
-                    if n == 1 { "" } else { "s" },
-                    what.join(", ")
-                );
-                let mut rows = Vec::new();
-                for call in calls {
-                    if !rows.is_empty() {
-                        rows.push(Default::default());
-                    }
-                    rows.extend(self.call_rows(call));
-                }
-                tui::Fold { head, rows }
-            })
-            .collect();
-        if let Screen::Boxed(tui, ..) = &mut self.screen
-            && let Err(e) = tui.view("conversation", folds)
-        {
-            self.screen
-                .say_line(Kind::Error, &format!("the viewer: {e}"));
+    /// Shows anew what the line of `id`'s group opens on.
+    fn sync(&mut self, id: &CallId) {
+        let Some(&k) = self.group_of.get(id) else {
+            return;
+        };
+        let fold = self.fold(k);
+        if let Screen::Boxed(tui, ..) = &mut self.screen {
+            tui.set_fold(k, fold);
         }
+    }
+
+    /// The line of group `k`, and its calls in full, which it opens on.
+    fn fold(&self, k: usize) -> tui::Fold {
+        let group = self.groups.get(k).map(Vec::as_slice).unwrap_or_default();
+        let calls: Vec<&Call> = group.iter().filter_map(|id| self.calls.get(id)).collect();
+        let n = calls.len();
+        let head = format!("{n} tool call{}", if n == 1 { "" } else { "s" });
+        let mut rows = Vec::new();
+        for call in calls {
+            if !rows.is_empty() {
+                rows.push(Default::default());
+            }
+            rows.extend(self.call_rows(call));
+        }
+        tui::Fold { head, rows }
     }
 
     /// What `call` did, how it ended, and what it gave, as rows of a name
@@ -1015,11 +1019,12 @@ impl Chat {
                 if p.tool != agent_loop::MODEL_TOOL {
                     if let Screen::Boxed(..) = self.screen {
                         // One line counts the calls that come together;
-                        // Ctrl-O opens them.
+                        // A click on it opens them.
                         if !self.screen.counting() {
                             self.groups.push(Vec::new());
                         }
                         let k = self.groups.len() - 1;
+                        self.group_of.insert(id.clone(), k);
                         let group = &mut self.groups[k];
                         group.push(id.clone());
                         let n = group.len();
@@ -1080,7 +1085,7 @@ impl Chat {
                 if let Some(call) = self.calls.get_mut(&id) {
                     call.output = Some(r.output.clone());
                 }
-                // A command that failed says how; in the box, Ctrl-O does.
+                // A command that failed says how; in the box, its line does.
                 let lines = matches!(self.screen, Screen::Lines);
                 if lines && self.calls.get(&id).is_some_and(|c| c.tool == "shell") {
                     let out: Option<Value> = serde_json::from_str(&self.text(&r.output)).ok();
@@ -1134,7 +1139,7 @@ impl Chat {
         if state != CallState::Cancelled {
             self.failure.clone_from(&reason);
         }
-        // In the box, Ctrl-O shows it, but the end of a call you were
+        // In the box, its group's line opens on it, but the end of a call you were
         // asked about is shown with the ask.
         if !model && (asked || matches!(self.screen, Screen::Lines)) {
             let why = reason
@@ -1334,7 +1339,7 @@ fn print_stream(screen: &mut Screen, s: &mut Stream) {
             part => print_piece(screen, s, part, &String::from_utf8_lossy(&chunk.bytes)),
         }
     }
-    // In the box, Ctrl-O shows it.
+    // In the box, its group's line opens on it.
     if let Screen::Lines = screen {
         screen.say(Kind::Doing, &clean(&text));
     }
@@ -1757,8 +1762,9 @@ fn on_ctrl_c() -> io::Result<()> {
 /// Leaves at once, with the exit code for Ctrl-C: no turn is waited for.
 /// Async-signal-safe: no lock, no allocation.
 fn leave() -> ! {
-    // The box, if it is there, is erased, and leaves a fresh line.
-    if !tui::restore() {
+    // The box, if it is there, gives the screen back with the
+    // conversation on it; else a fresh line.
+    if !tui::restore_and_print() {
         raw_say("\n");
     }
     if let Some(hint) = HINT.get() {

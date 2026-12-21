@@ -1,12 +1,15 @@
 //! A small terminal UI: text printed above an input box, and a status line
 //! under it, with a menu of commands while you type one.
 //!
-//! It is inline, not full screen: what is printed stays in the terminal's
-//! own scrollback, and only the box and the status line, at the bottom, are
-//! drawn again. What is printed starts a column in, and a line too long
-//! for the screen is broken between words. The cursor you see is drawn in the box; the terminal's own
-//! is hidden and kept at the top left of the box, so the box can be drawn
-//! again from there, after a resize too.
+//! It takes the whole screen. What is printed is kept ([`transcript`]) and
+//! drawn from the top down, the box just under it; once it is longer than
+//! the room above the box, the box is at the bottom and the end of what is
+//! printed is shown, or where the wheel or Page Up scrolled to. Some lines
+//! are folds, which a click opens on the rows under them. When it ends,
+//! what was printed is printed again on the screen the terminal had, so
+//! it stays in the terminal's history. What is printed starts a column in,
+//! and a line too long for the screen is broken between words. The cursor
+//! you see is drawn in the box; the terminal's own is hidden.
 //!
 //! The crate knows nothing of what is said: it is given text, and returns
 //! what you did ([`Event`]). Control characters in the text it is given are
@@ -22,13 +25,13 @@ pub mod input;
 pub mod keys;
 #[cfg(unix)]
 mod term;
-pub mod viewer;
+pub mod transcript;
 
 pub use draw::{Colors, Style};
 pub use input::Command;
 #[cfg(unix)]
-pub use term::{Tui, restore};
-pub use viewer::Fold;
+pub use term::{Tui, restore, restore_and_print};
+pub use transcript::Fold;
 
 /// What you did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +45,4 @@ pub enum Event {
     /// A paste was dropped: the box takes only what is typed, as
     /// [`Tui::only_typed`] said.
     PasteDropped,
-    /// Ctrl-O.
-    CtrlO,
 }

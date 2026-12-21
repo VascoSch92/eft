@@ -189,7 +189,7 @@ fn cells(text: &str, style: Style, breaks: bool) -> Vec<Item> {
         .collect()
 }
 
-fn cell(text: &str, style: Style) -> Cell {
+pub(crate) fn cell(text: &str, style: Style) -> Cell {
     Cell {
         text: text.to_string(),
         width: text.width(),
