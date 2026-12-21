@@ -1,0 +1,15 @@
+---
+source: crates/tui/tests/looks.rs
+expression: out
+---
+cells:
+plain [d|dim] [border|border] [you|you] [ask|ask] [error|error] [b|bold] [i|italic] [s|strike] [l|link] [c|code] [m|math] [#010203|rgb] [c,sel|picked]█┊
+
+None:
+plain dim border you ask error \e[1mbold\e[0m \e[3mitalic\e[0m \e[9mstrike\e[0m \e[4mlink\e[0m code math rgb \e[7mpicked \e[0m
+
+Indexed:
+plain \e[38;5;245mdim\e[0m \e[38;5;241mborder\e[0m \e[38;5;176myou\e[0m \e[38;5;180mask\e[0m \e[38;5;167merror\e[0m \e[1mbold\e[0m \e[3mitalic\e[0m \e[9mstrike\e[0m \e[4mlink\e[0m \e[38;5;73mcode\e[0m \e[38;5;108mmath\e[0m \e[38;5;16mrgb\e[0m \e[38;5;73;7mpicked\e[0m\e[7m \e[0m
+
+True:
+plain \e[38;2;138;138;138mdim\e[0m \e[38;2;98;98;98mborder\e[0m \e[38;2;198;120;221myou\e[0m \e[38;2;229;192;123mask\e[0m \e[38;2;232;112;112merror\e[0m \e[1mbold\e[0m \e[3mitalic\e[0m \e[9mstrike\e[0m \e[4mlink\e[0m \e[38;2;86;182;194mcode\e[0m \e[38;2;152;195;121mmath\e[0m \e[38;2;1;2;3mrgb\e[0m \e[38;2;86;182;194;7mpicked\e[0m\e[7m \e[0m

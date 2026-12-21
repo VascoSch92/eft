@@ -1,0 +1,76 @@
+---
+source: crates/tui/tests/looks.rs
+expression: "boxed(&i, \"idle\", 10)"
+---
+width 1:
+o    ┊
+n    ┊
+e    ┊
+     ┊
+l    ┊
+i    ┊
+n    ┊
+e    ┊
+█    ┊
+[d|…]┊
+
+width 4:
+n te    ┊
+ll m    ┊
+e wh    ┊
+at i    ┊
+t sa    ┊
+ys,     ┊
+in o    ┊
+ne l    ┊
+ine█    ┊
+[d|idle]┊
+
+width 5:
+[border|│ ]n[border| │]┊
+[border|│ ]e[border| │]┊
+[border|│ ] [border| │]┊
+[border|│ ]l[border| │]┊
+[border|│ ]i[border| │]┊
+[border|│ ]n[border| │]┊
+[border|│ ]e[border| │]┊
+[border|│ ]█[border| │]┊
+[border|╰───╯]         ┊
+[d|idle]               ┊
+
+width 8:
+[border|│ ]ll m[border| │]┊
+[border|│ ]e wh[border| │]┊
+[border|│ ]at i[border| │]┊
+[border|│ ]t sa[border| │]┊
+[border|│ ]ys, [border| │]┊
+[border|│ ]in o[border| │]┊
+[border|│ ]ne l[border| │]┊
+[border|│ ]ine█[border| │]┊
+[border|╰──────╯]         ┊
+[d|idle]                  ┊
+
+width 20:
+                                      ┊
+[border|╭──────────────────╮]         ┊
+[border|│ ]❯ Read a.txt and[border| │]┊
+[border|│ ]   then tell me [border| │]┊
+[border|│ ]  what it says, [border| │]┊
+[border|│ ]  in one line█  [border| │]┊
+[border|╰──────────────────╯]         ┊
+[d|idle]                              ┊
+
+width 40:
+                                                          ┊
+[border|╭──────────────────────────────────────╮]         ┊
+[border|│ ]❯ Read a.txt and then tell me what i[border| │]┊
+[border|│ ]  t says, in one line█              [border| │]┊
+[border|╰──────────────────────────────────────╯]         ┊
+[d|idle]                                                  ┊
+
+width 80:
+                                                                                                  ┊
+[border|╭──────────────────────────────────────────────────────────────────────────────╮]         ┊
+[border|│ ]❯ Read a.txt and then tell me what it says, in one line█                    [border| │]┊
+[border|╰──────────────────────────────────────────────────────────────────────────────╯]         ┊
+[d|idle]                                                                                          ┊

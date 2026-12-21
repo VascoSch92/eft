@@ -1,0 +1,24 @@
+---
+source: crates/tui/tests/looks.rs
+expression: "boxed(&i, \"idle\", 1)"
+---
+width 1:
+[t]┊
+
+width 4:
+[t]wo ┊
+
+width 5:
+[border|│ ][t][border| │]┊
+
+width 8:
+[border|│ ][t]wo [border| │]┊
+
+width 20:
+[border|│ ]  [t]wo           [border| │]┊
+
+width 40:
+[border|│ ]  [t]wo                               [border| │]┊
+
+width 80:
+[border|│ ]  [t]wo                                                                       [border| │]┊

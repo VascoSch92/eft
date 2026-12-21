@@ -27,6 +27,11 @@ cargo test --workspace
 cargo run -p eft
 ```
 
+How the terminal UI looks is checked with [insta](https://insta.rs)
+snapshots, in the `snapshots/` folders of `tui` and `eft`. When a change
+moves them, `cargo test` fails; `cargo insta review` (from
+`cargo install cargo-insta`) shows the difference, to accept or fix.
+
 The plugins are built apart:
 
 ```sh

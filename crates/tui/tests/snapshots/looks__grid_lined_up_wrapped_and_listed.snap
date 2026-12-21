@@ -1,0 +1,33 @@
+---
+source: crates/tui/tests/looks.rs
+expression: "at_widths(&[12, 30, 60], |w| draw::grid(&grid, w))"
+---
+width 12:
+ [b|Name: ][c|a.txt]┊
+ [b|Kind: ]file     ┊
+ [b|Size: ]12       ┊
+                    ┊
+ [b|Name: ]a        ┊
+ folder with        ┊
+ a [b|long] name    ┊
+ [b|Kind: ]dir      ┊
+ [b|Size: ]4096     ┊
+
+width 30:
+ [border|╭────────────┬──────┬──────╮]                                        ┊
+ [border|│] [b|Name]       [border|│] [b|Kind] [border|│] [b|Size] [border|│] ┊
+ [border|├────────────┼──────┼──────┤]                                        ┊
+ [border|│] [c|a.txt]      [border|│] file [border|│]   12 [border|│]         ┊
+ [border|├────────────┼──────┼──────┤]                                        ┊
+ [border|│] a folder   [border|│] dir  [border|│] 4096 [border|│]             ┊
+ [border|│] with a     [border|│]      [border|│]      [border|│]             ┊
+ [border|│] [b|long] name  [border|│]      [border|│]      [border|│]         ┊
+ [border|╰────────────┴──────┴──────╯]                                        ┊
+
+width 60:
+ [border|╭───────────────────────────┬──────┬──────╮]                                                       ┊
+ [border|│] [b|Name]                      [border|│] [b|Kind] [border|│] [b|Size] [border|│]                ┊
+ [border|├───────────────────────────┼──────┼──────┤]                                                       ┊
+ [border|│] [c|a.txt]                     [border|│] file [border|│]   12 [border|│]                        ┊
+ [border|│] a folder with a [b|long] name [border|│] dir  [border|│] 4096 [border|│]                        ┊
+ [border|╰───────────────────────────┴──────┴──────╯]                                                       ┊

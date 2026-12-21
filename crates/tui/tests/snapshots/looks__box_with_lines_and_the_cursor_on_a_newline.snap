@@ -1,0 +1,81 @@
+---
+source: crates/tui/tests/looks.rs
+expression: "boxed(&i, \"idle\", 10)"
+---
+width 1:
+█┊
+s┊
+e┊
+c┊
+o┊
+n┊
+d┊
+ ┊
+f┊
+o┊
+
+width 4:
+❯ fi    ┊
+rst     ┊
+line    ┊
+█       ┊
+seco    ┊
+nd      ┊
+        ┊
+four    ┊
+th      ┊
+[d|idle]┊
+
+width 5:
+[border|│ ]█[border| │]┊
+[border|│ ]s[border| │]┊
+[border|│ ]e[border| │]┊
+[border|│ ]c[border| │]┊
+[border|│ ]o[border| │]┊
+[border|│ ]n[border| │]┊
+[border|│ ]d[border| │]┊
+[border|│ ] [border| │]┊
+[border|│ ]f[border| │]┊
+[border|│ ]o[border| │]┊
+
+width 8:
+[border|│ ]rst [border| │]┊
+[border|│ ]line[border| │]┊
+[border|│ ]█   [border| │]┊
+[border|│ ]seco[border| │]┊
+[border|│ ]nd  [border| │]┊
+[border|│ ]    [border| │]┊
+[border|│ ]four[border| │]┊
+[border|│ ]th  [border| │]┊
+[border|╰──────╯]         ┊
+[d|idle]                  ┊
+
+width 20:
+                                      ┊
+[border|╭──────────────────╮]         ┊
+[border|│ ]❯ first line█   [border| │]┊
+[border|│ ]  second        [border| │]┊
+[border|│ ]                [border| │]┊
+[border|│ ]  fourth        [border| │]┊
+[border|╰──────────────────╯]         ┊
+[d|idle]                              ┊
+
+width 40:
+                                                          ┊
+[border|╭──────────────────────────────────────╮]         ┊
+[border|│ ]❯ first line█                       [border| │]┊
+[border|│ ]  second                            [border| │]┊
+[border|│ ]                                    [border| │]┊
+[border|│ ]  fourth                            [border| │]┊
+[border|╰──────────────────────────────────────╯]         ┊
+[d|idle]                                                  ┊
+
+width 80:
+                                                                                                  ┊
+[border|╭──────────────────────────────────────────────────────────────────────────────╮]         ┊
+[border|│ ]❯ first line█                                                               [border| │]┊
+[border|│ ]  second                                                                    [border| │]┊
+[border|│ ]                                                                            [border| │]┊
+[border|│ ]  fourth                                                                    [border| │]┊
+[border|╰──────────────────────────────────────────────────────────────────────────────╯]         ┊
+[d|idle]                                                                                          ┊

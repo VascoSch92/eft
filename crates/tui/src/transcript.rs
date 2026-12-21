@@ -456,6 +456,76 @@ mod tests {
     }
 
     #[test]
+    fn a_conversation_at_three_widths_with_its_folds_closed_and_open() {
+        use Logged::*;
+        let mut t = Transcript::new();
+        t.end(Title("eft".into()));
+        t.text(Style::Dim, "model: anthropic/claude · /help for help");
+        t.end(End);
+        t.end(End);
+        t.text(Style::You, "❯ ");
+        t.lead();
+        t.text(Style::You, "Read a.txt and then tell me what it says.");
+        t.end(End);
+        t.end(End);
+        t.text(Style::Dim, "I should read the file first, then answer.");
+        t.end(End);
+        t.end(End);
+        t.text(Style::Dim, "- 2 tool calls");
+        t.fold_line(0);
+        t.set_fold(
+            0,
+            fold(
+                "2 tool calls · fs read a.txt, shell wc -l a.txt",
+                &[
+                    ("fs read", "a.txt"),
+                    ("", "done"),
+                    ("", ""),
+                    ("shell", "wc -l a.txt (in ~/app)"),
+                    ("", "done · exit code 0"),
+                    ("", "3 a.txt"),
+                ],
+            ),
+        );
+        t.end(End);
+        t.end(End);
+        t.text(Style::Bold, "Status");
+        t.end(End);
+        t.end(End);
+        t.text(Style::Plain, "It says ");
+        t.text(Style::Code, "hello");
+        t.text(Style::Plain, ", on three lines. In short:");
+        t.end(End);
+        t.text(Style::Plain, "  • ");
+        t.lead();
+        t.text(Style::Plain, "the first says who it is for, at some length");
+        t.end(End);
+        t.text(Style::Dim, "│ ");
+        t.lead();
+        t.text(Style::Italic, "a quote, long enough to be broken in two");
+        t.end(End);
+        t.text(Style::Dim, "Worked for 25s · done 9:00 AM");
+        t.end(End);
+        t.end(End);
+        t.text(Style::Error, "error: the model said no more: rate limited");
+        t.end(End);
+        let at = |t: &Transcript| {
+            [30, 60, 100]
+                .map(|w| {
+                    let rows: Vec<draw::Row> = t.rows(w).into_iter().map(|r| r.cells).collect();
+                    format!("width {w}:\n{}", draw::snapshot(&rows, w))
+                })
+                .join("\n")
+        };
+        let closed = at(&t);
+        t.toggle(0);
+        let open = at(&t);
+        insta::assert_snapshot!(format!(
+            "folds closed:\n\n{closed}\n\nfolds open:\n\n{open}"
+        ));
+    }
+
+    #[test]
     fn an_open_fold_shows_its_rows_lined_up_and_wrapped() {
         let mut t = Transcript::new();
         t.fold_line(0);

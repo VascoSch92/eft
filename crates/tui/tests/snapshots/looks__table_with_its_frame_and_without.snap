@@ -1,0 +1,33 @@
+---
+source: crates/tui/tests/looks.rs
+expression: "at_widths(&[12, 30, 60], |w| draw::table(\"keys\", &rows, w))"
+---
+width 12:
+ [c|Enter]  Send┊
+ [c|Ctrl-J]  A  ┊
+ new line       ┊
+ [c|Ctrl-O]     ┊
+ Open or        ┊
+ close the      ┊
+ last tool      ┊
+ calls, or      ┊
+ all of them    ┊
+ [c|Esc]  Stop  ┊
+ the turn       ┊
+
+width 30:
+ [c|Enter]  Send                  ┊
+ [c|Ctrl-J]  A new line           ┊
+ [c|Ctrl-O]  Open or close the    ┊
+ last tool calls, or all of       ┊
+ them                             ┊
+ [c|Esc]  Stop the turn           ┊
+
+width 60:
+ [border|╭ ][b|keys][border| ───────────────────────────────────────────────────╮]┊
+ [border|│ ][c|Enter]   Send                                           [border| │]┊
+ [border|│ ][c|Ctrl-J]  A new line                                     [border| │]┊
+ [border|│ ][c|Ctrl-O]  Open or close the last tool calls, or all of   [border| │]┊
+ [border|│ ]        them                                           [border| │]    ┊
+ [border|│ ][c|Esc]     Stop the turn                                  [border| │]┊
+ [border|╰─────────────────────────────────────────────────────────╯]             ┊
