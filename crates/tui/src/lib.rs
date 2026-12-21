@@ -22,11 +22,13 @@ pub mod input;
 pub mod keys;
 #[cfg(unix)]
 mod term;
+pub mod viewer;
 
 pub use draw::{Colors, Style};
 pub use input::Command;
 #[cfg(unix)]
 pub use term::{Tui, restore};
+pub use viewer::Fold;
 
 /// What you did.
 #[derive(Clone, Debug, PartialEq, Eq)]

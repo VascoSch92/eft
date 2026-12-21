@@ -5,12 +5,13 @@ use std::fmt::Write;
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicU8, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering::SeqCst};
 
 use crate::Event;
 use crate::draw::{self, Colors, Line, Row, Style, View};
 use crate::input::{Command, Done, Input};
 use crate::keys::Decoder;
+use crate::viewer::{Fold, Logged, Then, Viewer};
 
 const IN: RawFd = libc::STDIN_FILENO;
 const OUT: RawFd = libc::STDOUT_FILENO;
@@ -20,6 +21,15 @@ const TAKE: &[u8] = b"\x1b[?2004h\x1b[?25l";
 /// From the top left of the box, where the cursor is kept: erases the box,
 /// and gives back the look, the cursor and plain paste.
 const GIVE: &[u8] = b"\x1b[?2026l\r\x1b[J\x1b[0m\x1b[?25h\x1b[?2004l";
+
+/// Takes the whole screen for the viewer, with the mouse: its buttons and
+/// its wheel, reported in the SGR form.
+const ENTER_VIEW: &[u8] = b"\x1b[?1049h\x1b[?1000h\x1b[?1006h";
+/// Gives the mouse and the screen back, and the cursor where it was.
+const LEAVE_VIEW: &[u8] = b"\x1b[?1006l\x1b[?1000l\x1b[?1049l";
+
+/// The viewer is open: the terminal shows it, and the mouse is ours.
+static VIEWING: AtomicBool = AtomicBool::new(false);
 
 /// The terminal's mode before, and the one the box needs.
 static MODES: OnceLock<(libc::termios, libc::termios)> = OnceLock::new();
@@ -67,6 +77,9 @@ fn hold() -> bool {
 }
 
 fn give() {
+    if VIEWING.load(SeqCst) {
+        write_all(LEAVE_VIEW);
+    }
     write_all(GIVE);
     if let Some((saved, _)) = MODES.get() {
         // SAFETY: tcsetattr reads a valid termios.
@@ -84,6 +97,10 @@ pub struct Tui {
     status: String,
     /// What was printed after the last newline.
     tail: Line,
+    /// What was printed above the box, for the viewer, and where in it
+    /// the line not ended yet starts.
+    log: Vec<Logged>,
+    log_line: usize,
     width: usize,
     height: usize,
     /// Readable when a signal came: a resize, or a return from Ctrl-Z.
@@ -136,6 +153,8 @@ impl Tui {
             prompt_style: Style::Plain,
             status: String::new(),
             tail: Line::default(),
+            log: Vec::new(),
+            log_line: 0,
             width,
             height,
             signals,
@@ -153,11 +172,38 @@ impl Tui {
         let mut parts = text.split('\n').peekable();
         while let Some(part) = parts.next() {
             done.extend(self.tail.push(style, part, self.width));
+            self.log_text(style, part);
             if parts.peek().is_some() {
                 done.extend(self.tail.end(self.width));
+                self.log_end(Logged::End);
             }
         }
         self.draw(&self.rendered(&done));
+    }
+
+    /// Logs `text`, with what came just before if it looks the same.
+    fn log_text(&mut self, style: Style, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let in_line = self.log.len() > self.log_line;
+        match self.log.last_mut() {
+            Some(Logged::Text(last, t)) if *last == style && in_line => t.push_str(text),
+            _ => self.log.push(Logged::Text(style, text.to_string())),
+        }
+    }
+
+    /// Logs what ends a line.
+    fn log_end(&mut self, logged: Logged) {
+        self.log.push(logged);
+        self.log_line = self.log.len();
+    }
+
+    /// Says that the line not ended yet is fold `k`'s: the viewer shows
+    /// the fold in its place.
+    pub fn fold_line(&mut self, k: usize) {
+        self.log.truncate(self.log_line);
+        self.log.push(Logged::Fold(k));
     }
 
     /// Puts `text`, which has no newline, in place of the line not ended
@@ -165,6 +211,7 @@ impl Tui {
     /// already stays.
     pub fn replace_line(&mut self, style: Style, text: &str) {
         self.tail = Line::default();
+        self.log.truncate(self.log_line);
         self.print(style, text);
     }
 
@@ -173,6 +220,7 @@ impl Tui {
     pub fn lead(&mut self, style: Style, text: &str) {
         self.print(style, text);
         self.tail.lead();
+        self.log.push(Logged::Lead);
     }
 
     /// Prints `text` on a line of its own, in the title's colours.
@@ -182,6 +230,7 @@ impl Tui {
             done.extend(self.tail.push(style, &c, self.width));
         }
         done.extend(self.tail.end(self.width));
+        self.log_end(Logged::Title(text.to_string()));
         self.draw(&self.rendered(&done));
     }
 
@@ -193,6 +242,8 @@ impl Tui {
             done.extend(self.tail.end(self.width));
         }
         done.extend(draw::table(title, rows, self.width));
+        let owned = rows.iter().map(|(a, b)| (a.to_string(), b.to_string()));
+        self.log_end(Logged::Table(title.to_string(), owned.collect()));
         self.draw(&self.rendered(&done));
     }
 
@@ -366,11 +417,157 @@ impl Tui {
             let _ = write!(out, "\x1b[{}A", rows.len() - 1);
         }
         out.push_str("\x1b[?2026l");
-        // Not once the terminal is given back, nor while it is.
-        if STATE.compare_exchange(ON, DRAWING, SeqCst, SeqCst).is_ok() {
-            write_all(out.as_bytes());
-            let _ = STATE.compare_exchange(DRAWING, ON, SeqCst, SeqCst);
+        guarded(out.as_bytes());
+    }
+
+    /// Shows what was printed above the box in the full-screen viewer,
+    /// with `folds` where [`Tui::fold_line`] said, until you close it, then
+    /// draws the box again as it was. The mouse is ours only meanwhile.
+    pub fn view(&mut self, title: &str, folds: Vec<Fold>) -> io::Result<()> {
+        let mut viewer = Viewer::new(title, self.log.clone(), folds);
+        VIEWING.store(true, SeqCst);
+        guarded(ENTER_VIEW);
+        let result = self.run_viewer(&mut viewer);
+        VIEWING.store(false, SeqCst);
+        guarded(LEAVE_VIEW);
+        self.draw("");
+        result
+    }
+
+    fn run_viewer(&mut self, viewer: &mut Viewer) -> io::Result<()> {
+        let backend = Whole(ratatui::backend::CrosstermBackend::new(Frames::default()));
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        terminal.clear()?;
+        let mut buf = [0u8; 4096];
+        loop {
+            terminal.draw(|f| viewer.render(f, self.colors))?;
+            let mut fds = [IN, self.signals].map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            // SAFETY: two valid pollfds.
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if fds[1].revents != 0 {
+                // A resize, or a return from Ctrl-Z: all of it again.
+                // SAFETY: reads into a valid buffer; the pipe doesn't block.
+                while unsafe { libc::read(self.signals, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+                (self.width, self.height) = size();
+                terminal.clear()?;
+            }
+            if fds[0].revents == 0 {
+                continue;
+            }
+            // SAFETY: reads into a valid buffer.
+            let n = unsafe { libc::read(IN, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                match e.kind() {
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => continue,
+                    _ => return Err(e),
+                }
+            }
+            let bytes = &buf[..n as usize];
+            // Escape alone, as one read holds it, is the key itself: no
+            // sequence starts with it.
+            if n == 0 || bytes == b"\x1b" {
+                return Ok(());
+            }
+            for key in self.keys.feed(bytes) {
+                if viewer.key(&key) == Then::Close {
+                    return Ok(());
+                }
+            }
         }
+    }
+}
+
+/// Writes `bytes`, but not once the terminal is given back, nor while it
+/// is: a signal handler waits for the write to end.
+fn guarded(bytes: &[u8]) {
+    if STATE.compare_exchange(ON, DRAWING, SeqCst, SeqCst).is_ok() {
+        write_all(bytes);
+        let _ = STATE.compare_exchange(DRAWING, ON, SeqCst, SeqCst);
+    }
+}
+
+/// The viewer's backend: crossterm's, which only writes, but for the
+/// cursor's position. Crossterm would ask the terminal for it and read the
+/// answer from stdin, around our own reads; on the whole screen it is the
+/// top left, which ratatui only needs to put it back after a clear.
+struct Whole(ratatui::backend::CrosstermBackend<Frames>);
+
+impl ratatui::backend::Backend for Whole {
+    type Error = io::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+    {
+        self.0.draw(content)
+    }
+
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        self.0.hide_cursor()
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        self.0.show_cursor()
+    }
+
+    fn get_cursor_position(&mut self) -> io::Result<ratatui::layout::Position> {
+        Ok(ratatui::layout::Position::ORIGIN)
+    }
+
+    fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+        &mut self,
+        position: P,
+    ) -> io::Result<()> {
+        self.0.set_cursor_position(position)
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.0.clear()
+    }
+
+    fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> io::Result<()> {
+        self.0.clear_region(clear_type)
+    }
+
+    fn size(&self) -> io::Result<ratatui::layout::Size> {
+        self.0.size()
+    }
+
+    fn window_size(&mut self) -> io::Result<ratatui::backend::WindowSize> {
+        self.0.window_size()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        ratatui::backend::Backend::flush(&mut self.0)
+    }
+}
+
+/// Where ratatui writes a frame: it is kept, and written at once, guarded,
+/// when ratatui flushes.
+#[derive(Default)]
+struct Frames(Vec<u8>);
+
+impl io::Write for Frames {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        guarded(&self.0);
+        self.0.clear();
+        Ok(())
     }
 }
 
@@ -490,6 +687,9 @@ fn take() {
         // SAFETY: tcsetattr reads a valid termios.
         unsafe { libc::tcsetattr(IN, libc::TCSANOW, raw) };
         write_all(TAKE);
+        if VIEWING.load(SeqCst) {
+            write_all(ENTER_VIEW);
+        }
         poke();
     }
 }

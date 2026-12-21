@@ -39,7 +39,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::Args;
 use eft::{Chunk, Conversation, ConversationSpec, FileSecrets, Harness, UserAnswer};
@@ -112,7 +112,10 @@ const HELP: [(&str, &str); 16] = [
     ("/help", "Show this"),
     ("/quit, Ctrl-D", "Leave (Ctrl-D only when the box is empty)"),
     ("Ctrl-C", "Stop a turn; a second one leaves at once"),
-    ("Ctrl-O", "Show every tool call in full"),
+    (
+        "Ctrl-O",
+        "The conversation in full: a click opens tool calls",
+    ),
     (
         "During a turn",
         "What you send waits, and is sent when the turn ends",
@@ -405,19 +408,22 @@ impl Screen {
         }
     }
 
-    /// Shows how many tool calls ran since anything else was shown, on a
-    /// line that changes with each one. It ends when anything else comes.
-    fn count_calls(&mut self, n: usize) {
+    /// Shows how many tool calls of `group` ran since anything else was
+    /// shown, on a line that changes with each one. It ends when anything
+    /// else comes. Ctrl-O shows the group in its place.
+    fn count_calls(&mut self, group: usize, n: usize) {
         let text = format!("- {n} tool call{}", if n == 1 { "" } else { "s" });
         if let Screen::Boxed(tui, _, true) = self {
-            return tui.replace_line(Style::Dim, &text);
+            tui.replace_line(Style::Dim, &text);
+            return tui.fold_line(group);
         }
         if !self.fresh() {
             self.say(Kind::Doing, "\n");
         }
         self.say(Kind::Doing, &text);
-        if let Screen::Boxed(_, _, counting) = self {
+        if let Screen::Boxed(tui, _, counting) = self {
             *counting = true;
+            tui.fold_line(group);
         }
     }
 
@@ -517,10 +523,9 @@ struct Chat {
     /// Stdin has ended.
     eof: bool,
     calls: HashMap<CallId, Call>,
-    /// How many tool calls the line that counts them counts.
-    counted: usize,
-    /// Every tool call since eft run started, the first first, for Ctrl-O.
-    every: Vec<CallId>,
+    /// The tool calls since eft run started, in the groups that a line
+    /// counts, the first first, for Ctrl-O.
+    groups: Vec<Vec<CallId>>,
     streams: HashMap<CallId, Stream>,
     asking: Option<Ask>,
     /// Why the last call failed, for a turn that fails without saying why.
@@ -560,8 +565,7 @@ impl Chat {
             typed: Vec::new(),
             eof: false,
             calls: HashMap::new(),
-            counted: 0,
-            every: Vec::new(),
+            groups: Vec::new(),
             streams: HashMap::new(),
             asking: None,
             failure: None,
@@ -630,6 +634,19 @@ impl Chat {
                 if JSON.load(SeqCst) {
                     let line = serde_json::to_string(&e).map_err(|e| e.to_string())?;
                     put(&format!("{line}\n"));
+                }
+                // How long it took, before the status says it is over.
+                if ours
+                    && let Some(reason) = ended
+                    && let Screen::Boxed(..) = self.screen
+                {
+                    let word = match reason {
+                        EndReason::Completed => "done",
+                        _ => "ended",
+                    };
+                    let took = took(self.since.elapsed());
+                    let text = format!("Worked for {took} · {word} {}", clock());
+                    self.screen.say_line(Kind::Doing, &text);
                 }
                 self.show(e);
                 if ours && let Some(reason) = ended {
@@ -796,72 +813,91 @@ impl Chat {
         Ok(())
     }
 
-    /// Shows every tool call since eft run started in full, the first
-    /// first: what each did, how it ended, and what it gave.
+    /// Opens the viewer on the conversation since eft run started, as it
+    /// was shown, where each line that counts tool calls opens on them in
+    /// full.
     fn details(&mut self) {
-        if self.every.is_empty() {
-            self.screen.say_line(Kind::Doing, "no tool calls yet");
-            return;
-        }
-        let mut rows: Vec<(String, String)> = Vec::new();
-        for id in &self.every {
-            let Some(call) = self.calls.get(id) else {
-                continue;
-            };
-            if !rows.is_empty() {
-                rows.push(Default::default());
-            }
-            // The tool, and for a file its operation, then what it is on.
-            let what = summary(&call.tool, &call.args);
-            let words = if call.tool == "fs" { 2 } else { 1 };
-            let at = what.match_indices(' ').nth(words - 1).map(|(k, _)| k);
-            let (tool, what) = at.map_or((what.as_str(), ""), |k| (&what[..k], &what[k + 1..]));
-            rows.push((tool.into(), what.into()));
-            let output = call.output.as_ref().map(|o| self.text(o));
-            let shell: Option<Value> = (call.tool == "shell")
-                .then(|| serde_json::from_str(output.as_deref().unwrap_or("")).ok())
-                .flatten();
-            let mut state = match call.state {
-                None if call.running => "running".to_string(),
-                None => "waiting".into(),
-                Some(CallState::Done) => "done".into(),
-                Some(CallState::Refused) => "refused".into(),
-                Some(CallState::Failed) => "failed".into(),
-                Some(CallState::Cancelled) => "cancelled".into(),
-                Some(other) => format!("{other:?}").to_lowercase(),
-            };
-            if let Some(why) = &call.reason {
-                // A reason may say the state already.
-                let why = clean(why);
-                state = match why.strip_prefix(&format!("{state}: ")) {
-                    Some(_) => why,
-                    None => format!("{state}: {why}"),
-                };
-            }
-            if let Some(code) = shell.as_ref().and_then(|v| v["exit_code"].as_i64()) {
-                state.push_str(&format!(" · exit code {code}"));
-            }
-            rows.push((String::new(), state));
-            let text = match &shell {
-                Some(v) => {
-                    let s = |key: &str| v[key].as_str().unwrap_or("").to_string();
-                    s("stdout") + &s("stderr")
+        let folds = self
+            .groups
+            .iter()
+            .map(|group| {
+                let calls: Vec<&Call> = group.iter().filter_map(|id| self.calls.get(id)).collect();
+                let n = calls.len();
+                let what: Vec<String> = calls.iter().map(|c| summary(&c.tool, &c.args)).collect();
+                let head = format!(
+                    "{n} tool call{} · {}",
+                    if n == 1 { "" } else { "s" },
+                    what.join(", ")
+                );
+                let mut rows = Vec::new();
+                for call in calls {
+                    if !rows.is_empty() {
+                        rows.push(Default::default());
+                    }
+                    rows.extend(self.call_rows(call));
                 }
-                None => output.unwrap_or_default(),
-            };
-            let lines: Vec<&str> = text.trim_end().lines().collect();
-            for line in lines.iter().take(OUTPUT_LINES) {
-                rows.push((String::new(), cut(&clean(line), SUMMARY_CHARS * 2)));
-            }
-            if lines.len() > OUTPUT_LINES {
-                let more = format!("… {} more lines", lines.len() - OUTPUT_LINES);
-                rows.push((String::new(), more));
-            }
+                tui::Fold { head, rows }
+            })
+            .collect();
+        if let Screen::Boxed(tui, ..) = &mut self.screen
+            && let Err(e) = tui.view("conversation", folds)
+        {
+            self.screen
+                .say_line(Kind::Error, &format!("the viewer: {e}"));
         }
-        let n = self.every.len();
-        let title = format!("{n} tool call{}", if n == 1 { "" } else { "s" });
-        let rows: Vec<(&str, &str)> = rows.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-        self.screen.table(&title, &rows);
+    }
+
+    /// What `call` did, how it ended, and what it gave, as rows of a name
+    /// and what it means.
+    fn call_rows(&self, call: &Call) -> Vec<(String, String)> {
+        let mut rows: Vec<(String, String)> = Vec::new();
+        // The tool, and for a file its operation, then what it is on.
+        let what = summary(&call.tool, &call.args);
+        let words = if call.tool == "fs" { 2 } else { 1 };
+        let at = what.match_indices(' ').nth(words - 1).map(|(k, _)| k);
+        let (tool, what) = at.map_or((what.as_str(), ""), |k| (&what[..k], &what[k + 1..]));
+        rows.push((tool.into(), what.into()));
+        let output = call.output.as_ref().map(|o| self.text(o));
+        let shell: Option<Value> = (call.tool == "shell")
+            .then(|| serde_json::from_str(output.as_deref().unwrap_or("")).ok())
+            .flatten();
+        let mut state = match call.state {
+            None if call.running => "running".to_string(),
+            None => "waiting".into(),
+            Some(CallState::Done) => "done".into(),
+            Some(CallState::Refused) => "refused".into(),
+            Some(CallState::Failed) => "failed".into(),
+            Some(CallState::Cancelled) => "cancelled".into(),
+            Some(other) => format!("{other:?}").to_lowercase(),
+        };
+        if let Some(why) = &call.reason {
+            // A reason may say the state already.
+            let why = clean(why);
+            state = match why.strip_prefix(&format!("{state}: ")) {
+                Some(_) => why,
+                None => format!("{state}: {why}"),
+            };
+        }
+        if let Some(code) = shell.as_ref().and_then(|v| v["exit_code"].as_i64()) {
+            state.push_str(&format!(" · exit code {code}"));
+        }
+        rows.push((String::new(), state));
+        let text = match &shell {
+            Some(v) => {
+                let s = |key: &str| v[key].as_str().unwrap_or("").to_string();
+                s("stdout") + &s("stderr")
+            }
+            None => output.unwrap_or_default(),
+        };
+        let lines: Vec<&str> = text.trim_end().lines().collect();
+        for line in lines.iter().take(OUTPUT_LINES) {
+            rows.push((String::new(), cut(&clean(line), SUMMARY_CHARS * 2)));
+        }
+        if lines.len() > OUTPUT_LINES {
+            let more = format!("… {} more lines", lines.len() - OUTPUT_LINES);
+            rows.push((String::new(), more));
+        }
+        rows
     }
 
     /// Takes a line you sent in the box: a command, an answer, or a
@@ -977,15 +1013,17 @@ impl Chat {
             Body::CallProposed(p) => {
                 let args = self.text(&p.args);
                 if p.tool != agent_loop::MODEL_TOOL {
-                    self.every.push(id.clone());
                     if let Screen::Boxed(..) = self.screen {
                         // One line counts the calls that come together;
-                        // Ctrl-O shows them all.
+                        // Ctrl-O opens them.
                         if !self.screen.counting() {
-                            self.counted = 0;
+                            self.groups.push(Vec::new());
                         }
-                        self.counted += 1;
-                        self.screen.count_calls(self.counted);
+                        let k = self.groups.len() - 1;
+                        let group = &mut self.groups[k];
+                        group.push(id.clone());
+                        let n = group.len();
+                        self.screen.count_calls(k, n);
                     } else {
                         let text = summary(&p.tool, &args);
                         self.screen.item(Kind::Doing, "- ", &text);
@@ -1594,6 +1632,35 @@ fn uncommitted(source: &Path) -> bool {
     out.is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
 }
 
+/// How long `d` is, as `25s`, `1m 5s` or `1h 2m`.
+fn took(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, s / 60 % 60),
+    }
+}
+
+/// The time of day here, as `9:00 AM`.
+fn clock() -> String {
+    // SAFETY: time takes a null pointer; localtime_r writes into a tm.
+    let (hour, min) = unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return String::new();
+        }
+        (tm.tm_hour, tm.tm_min)
+    };
+    let half = if hour < 12 { "AM" } else { "PM" };
+    let hour = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{hour}:{min:02} {half}")
+}
+
 fn now_ms() -> u64 {
     let since = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1786,6 +1853,26 @@ fn pipe() -> io::Result<(RawFd, RawFd)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn took_says_how_long_in_the_largest_units() {
+        let at = |s| took(Duration::from_secs(s));
+        assert_eq!(at(0), "0s");
+        assert_eq!(at(25), "25s");
+        assert_eq!(at(65), "1m 5s");
+        assert_eq!(at(3599), "59m 59s");
+        assert_eq!(at(3720), "1h 2m");
+    }
+
+    #[test]
+    fn the_clock_is_hours_and_minutes_with_am_or_pm() {
+        let c = clock();
+        let (time, half) = c.split_once(' ').unwrap();
+        assert!(half == "AM" || half == "PM", "{c}");
+        let (h, m) = time.split_once(':').unwrap();
+        assert!((1..=12).contains(&h.parse::<u32>().unwrap()), "{c}");
+        assert!(m.len() == 2 && m.parse::<u32>().unwrap() < 60, "{c}");
+    }
 
     #[test]
     fn clean_escapes_what_could_take_over_the_terminal() {
