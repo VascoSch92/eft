@@ -6,6 +6,10 @@
 set -eu
 cd "$(dirname "$0")"
 plugins="$(pwd -P)"
+# When this build began. eft embeds a plugin's source with its component,
+# and only if the source did not change since.
+mkdir -p target/components
+: > target/components/began
 ./modules.sh
 # Wrapped by the code that wraps a crate of the agent's source. It is run
 # from the repository's root: .cargo/config.toml here is for the plugins.

@@ -111,8 +111,8 @@ impl fmt::Display for Error {
             Error::Plugin(name, e) => {
                 write!(f, "plugin `{name}`: {e}")?;
                 let fresh = format!(
-                    "put this eft's plugins/{name}.wasm in the source, as `eft init` writes it, \
-                     and commit"
+                    "put this eft's plugins/{name}/ in the source in its place, as `eft init` \
+                     writes it, and commit"
                 );
                 match e {
                     host::LoadError::Export(x) if x == "build" => write!(

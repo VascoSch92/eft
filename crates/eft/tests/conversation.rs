@@ -1191,7 +1191,7 @@ fn a_source_from_before_eft_built_messages_says_what_to_do() {
     let other = format!("messages = \"policy-base\"\n{models}");
     let e = load_plugins(&d, &other).err().unwrap().to_string();
     assert!(
-        e.contains("put this eft's plugins/policy-base.wasm in the source"),
+        e.contains("put this eft's plugins/policy-base/ in the source in its place"),
         "{e}"
     );
     let new = format!("messages = \"context-basic\"\n{models}");

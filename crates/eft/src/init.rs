@@ -152,6 +152,8 @@ fn make(dir: &Path, manifest: &str, plugins: &[Plugin]) -> Result<String, String
         write(dir.join("wit").join(name), bytes)?;
     }
     write(dir.join(TOOLCHAIN_FILE), TOOLCHAIN)?;
+    // What cargo leaves when a plugin is built or checked in the source.
+    write(dir.join(".gitignore"), b"target/\n")?;
     // No templates, hooks, signing or identity of yours: none is needed,
     // and any could make the commit fail.
     git(dir, &["init", "-q", "--template="])?;
@@ -165,7 +167,8 @@ fn make(dir: &Path, manifest: &str, plugins: &[Plugin]) -> Result<String, String
         "-c",
         "core.hooksPath=/dev/null",
     ];
-    let add = ["add", "-f", "eft.toml", "plugins", "wit", TOOLCHAIN_FILE];
+    let files = [".gitignore", "eft.toml", "plugins", "wit", TOOLCHAIN_FILE];
+    let add = [&["add", "-f"][..], &files].concat();
     git(dir, &[&config[..], &add].concat())?;
     let commit = ["commit", "-q", "-m", "eft init"];
     git(dir, &[&config[..], &commit].concat())?;

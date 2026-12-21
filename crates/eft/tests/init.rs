@@ -89,13 +89,17 @@ fn load(home: &Path) -> String {
     fs::read_to_string(source.join("eft.toml")).unwrap()
 }
 
-/// The files below `dir`, each with its path in it. What a build leaves
-/// in a crate of eft's own repo is none of them.
+/// The files below `dir`, each with its path in it. What a build, a
+/// Finder or an editor leaves in a crate of eft's own repo is none of them.
 fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     fn below(dir: &Path, files: &mut Vec<PathBuf>) {
         for entry in fs::read_dir(dir).unwrap() {
-            match entry.unwrap().path() {
-                path if path.ends_with("target") => {}
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name == "target" || name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            match entry.path() {
                 path if path.is_dir() => below(&path, files),
                 path => files.push(path),
             }
@@ -334,7 +338,7 @@ fn init_writes_the_plugins_as_crates_and_what_a_crate_is_built_with() {
     let source = home.join(".eft/source");
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let pin = "rust-toolchain.toml";
-    let mut whole = vec!["eft.toml".to_string(), pin.to_string()];
+    let mut whole = vec![".gitignore".into(), "eft.toml".into(), pin.to_string()];
     for name in DEFAULTS {
         let krate = files(&repo.join("plugins").join(name));
         assert!(krate.iter().any(|(f, _)| f.ends_with("Cargo.lock")));

@@ -496,8 +496,6 @@ fn a_crate_is_built_once_for_what_it_is_built_with() {
     }
 }
 
-/// What is built holds no path of where it was built. A build script is
-/// what puts one there: the code it makes is named by its whole path.
 /// The files below `dir`, each with its path in it.
 fn below(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut files = Vec::new();
@@ -596,6 +594,8 @@ fn a_crate_is_not_built_while_it_is_as_it_was_shipped() {
     assert!(kept == (name, built));
 }
 
+/// What is built holds no path of where it was built. A build script is
+/// what puts one there: the code it makes is named by its whole path.
 #[test]
 fn a_crate_builds_into_the_same_file_wherever_it_is_built() {
     let (tmp, source) = source();

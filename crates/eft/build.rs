@@ -34,31 +34,26 @@ fn main() {
     println!("cargo::rerun-if-changed={}", watch.display());
 
     // What a component was built from: its crate, and what every crate is
-    // built with.
+    // built with. `plugins/build.sh` leaves `began` when it starts, so a
+    // source that changed since, or a build that did not finish, is seen:
+    // eft would ship a crate with what the crate does not build into.
     let with = [repo.join("wit"), repo.join("rust-toolchain.toml")];
+    let began = changed(&built.join("began"));
     let mut entries = String::new();
-    let mut whole = true;
+    let mut whole = began.is_some();
     for name in NAMES {
         let krate = plugins.join(name);
         let mut files = vec![krate.join("Cargo.toml"), krate.join("Cargo.lock")];
         below(&krate.join("src"), &mut files);
         files.sort();
         let component = built.join(format!("{}.wasm", name.replace('-', "_")));
-        for from in files.iter().chain(&with) {
+        // The directory too: a file may be added to it.
+        for from in files.iter().chain(&with).chain([&krate.join("src")]) {
             println!("cargo::rerun-if-changed={}", from.display());
         }
-        // A component older than its source is of another source: eft
-        // would ship a crate with what the crate does not build into.
-        let made = changed(&component);
-        let stale = |from: &PathBuf| made.is_none() || changed(from) > made;
-        if files.iter().chain(&with).any(stale) {
+        let newer = |from: &PathBuf| changed(from) > began;
+        if changed(&component) < began || files.iter().chain(&with).any(newer) {
             whole = false;
-            if made.is_some() {
-                println!(
-                    "cargo::warning={} is older than its source: run plugins/build.sh",
-                    component.display()
-                );
-            }
             continue;
         }
         let files: String = files
@@ -76,16 +71,24 @@ fn main() {
     let code = if whole {
         format!("{{\nconst P: &[Plugin] = &[\n{entries}];\nSome(P)\n}}")
     } else {
+        if began.is_some() {
+            println!(
+                "cargo::warning=the plugins changed since plugins/build.sh built them, \
+                 or it did not finish: run it again"
+            );
+        }
         "None".to_string()
     };
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("plugins.rs");
     fs::write(out, code).unwrap();
 }
 
-/// Adds the files below `dir` to `files`.
+/// Adds the files below `dir` to `files`. One whose name starts with a
+/// dot is none of the crate: it is what a Finder or an editor left.
 fn below(dir: &Path, files: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         match entry.path() {
+            _ if entry.file_name().to_string_lossy().starts_with('.') => {}
             path if path.is_dir() => below(&path, files),
             path => files.push(path),
         }
