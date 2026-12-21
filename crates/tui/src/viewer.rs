@@ -320,7 +320,6 @@ impl Viewer {
                 out.push(Row::of(k, false, spans));
             }
         }
-        out.push(Row::of(k, false, Vec::new()));
     }
 }
 
@@ -549,7 +548,6 @@ mod tests {
                 "",
                 "    shell    ls",
                 "             done · exit code 0",
-                "",
                 " ▸ 1 tool call · fs list .",
             ]
         );
@@ -617,9 +615,9 @@ mod tests {
         assert_eq!(
             shown[3..6],
             [
+                "│ ▸ call 28                  │",
                 "│ ▾ call 29                  │",
                 "│    x  y                    │",
-                "│                            │",
             ]
         );
     }

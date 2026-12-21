@@ -1671,9 +1671,10 @@ fn a_reply_is_shown_while_the_model_writes_it() {
         " Four, I think.",
     ];
     assert_eq!(shown[at..at + 5], whole, "{shown:?}");
-    // And an empty line above the box.
-    assert_eq!(shown[at + 5], "", "{shown:?}");
-    assert!(shown[at + 6].starts_with('╭'), "{shown:?}");
+    // Then how long the turn took, and an empty line above the box.
+    let end = worked(&shown[at + 5..at + 8]);
+    assert_eq!(end, ["", " Worked for …", ""], "{shown:?}");
+    assert!(shown[at + 8].starts_with('╭'), "{shown:?}");
     assert!(!shown.iter().any(|r| r.contains("tokens")), "{shown:?}");
     s.send("Sure?\r");
     s.shows("Yes.");
@@ -1726,8 +1727,8 @@ fn the_models_text_is_shown_as_the_markdown_it_is() {
         s.send("How is it?\r");
         let shown = s.until("the reply, and the turn's end", |screen| {
             let r = rows(screen);
-            r.iter().filter(|r| *r == " Try *.rs").count() == turn
-                && r.iter().any(|r| r.ends_with(" · idle"))
+            let ended = r.iter().filter(|r| r.starts_with(" Worked for ")).count();
+            r.iter().filter(|r| *r == " Try *.rs").count() == turn && ended == turn
         });
         println!("{}", shown.join("\n"));
         let at = shown.iter().rposition(|r| r == " Status").unwrap();
@@ -1752,8 +1753,9 @@ fn the_models_text_is_shown_as_the_markdown_it_is() {
             ],
             "turn {turn}"
         );
-        assert_eq!(shown[at + 11], "", "turn {turn}: {shown:?}");
-        assert!(shown[at + 12].starts_with('╭'), "turn {turn}: {shown:?}");
+        let end = worked(&shown[at + 11..at + 14]);
+        assert_eq!(end, ["", " Worked for …", ""], "turn {turn}: {shown:?}");
+        assert!(shown[at + 14].starts_with('╭'), "turn {turn}: {shown:?}");
         let s_ = s.screen.0.lock().unwrap();
         let cell = |row: usize, col| s_.term.screen().cell(row as u16, col).unwrap().clone();
         let code = vt100::Color::Rgb(86, 182, 194);
@@ -2236,10 +2238,11 @@ fn inside(cols: usize, text: &str) -> String {
 
 /// Whether the viewer is shown: on the whole screen, in its frame.
 fn viewing(screen: &vt100::Screen) -> bool {
+    // The keys are its last row: once they are there, all of it is.
+    let shown = rows(screen);
     screen.alternate_screen()
-        && rows(screen)
-            .iter()
-            .any(|r| r.starts_with("┌ conversation "))
+        && shown.iter().any(|r| r.starts_with("┌ conversation "))
+        && shown.iter().any(|r| r.starts_with(" ↑↓ tool calls "))
 }
 
 /// What is in the viewer's frame, a row each, without its sides.
@@ -2623,11 +2626,12 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
         assert_eq!(fg(k, 1), vt100::Color::Default);
     }
     assert_eq!(shown[k - 2..k], [format!(" {CHOOSE}allow"), String::new()]);
-    assert_eq!(shown[k + 1], "");
-    assert_eq!(shown[k + 2], top(cols));
-    assert_eq!(shown[k + 3], inside(cols, "❯  "));
-    assert_eq!(shown[k + 4], bottom(cols));
-    assert!(shown[k + 5].ends_with(" · idle"), "{}", shown[k + 5]);
+    // How long the turn took, then the box.
+    assert_eq!(worked(&shown[k + 1..k + 4]), ["", " Worked for …", ""]);
+    assert_eq!(shown[k + 4], top(cols));
+    assert_eq!(shown[k + 5], inside(cols, "❯  "));
+    assert_eq!(shown[k + 6], bottom(cols));
+    assert!(shown[k + 7].ends_with(" · idle"), "{}", shown[k + 7]);
     s.send("\x04");
     let (code, _) = s.end();
     assert_eq!(code, 0);

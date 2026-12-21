@@ -635,6 +635,19 @@ impl Chat {
                     let line = serde_json::to_string(&e).map_err(|e| e.to_string())?;
                     put(&format!("{line}\n"));
                 }
+                // How long it took, before the status says it is over.
+                if ours
+                    && let Some(reason) = ended
+                    && let Screen::Boxed(..) = self.screen
+                {
+                    let word = match reason {
+                        EndReason::Completed => "done",
+                        _ => "ended",
+                    };
+                    let took = took(self.since.elapsed());
+                    let text = format!("Worked for {took} · {word} {}", clock());
+                    self.screen.say_line(Kind::Doing, &text);
+                }
                 self.show(e);
                 if ours && let Some(reason) = ended {
                     TURN.store(false, SeqCst);
@@ -646,15 +659,6 @@ impl Chat {
                     self.streams.clear();
                     self.end_ask();
                     self.state = "idle".into();
-                    if let Screen::Boxed(..) = self.screen {
-                        let word = match reason {
-                            EndReason::Completed => "done",
-                            _ => "ended",
-                        };
-                        let took = took(self.since.elapsed());
-                        let text = format!("Worked for {took} · {word} {}", clock());
-                        self.screen.say_line(Kind::Doing, &text);
-                    }
                     self.status();
                     return Ok(reason);
                 }
