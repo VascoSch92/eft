@@ -56,26 +56,26 @@ mod seatbelt {
     use super::Reach;
 
     /// The system's own files: its programs and libraries, what they are
-    /// set up with, and the developer tools.
-    const SYSTEM: [&str; 5] = [
+    /// set up with, the links that say which program a name stands for,
+    /// and the developer tools.
+    const SYSTEM: [&str; 6] = [
         "/usr",
         "/bin",
         "/System",
         "/private/etc",
+        "/private/var/select",
         "/Library/Developer",
     ];
 
     /// The devices a program reads. The terminal is none of them.
     const DEVICES: [&str; 4] = ["/dev/null", "/dev/urandom", "/dev/random", "/dev/zero"];
 
-    /// Files that programs of the system read to find the developer
-    /// tools: the link to the ones you chose, which `cc` of `/usr/bin`
-    /// runs, and whether you agreed to their licence. And the link to the
-    /// shell that `sh` is.
-    const CHOSEN: [&str; 3] = [
+    /// The links to the developer tools you chose, where the system
+    /// keeps one now and where it did: `cc` of `/usr/bin` runs the one
+    /// there.
+    const TOOLS: [&str; 2] = [
+        "/private/var/select/developer_dir",
         "/private/var/db/xcode_select_link",
-        "/Library/Preferences/com.apple.dt.Xcode.plist",
-        "/private/var/select/sh",
     ];
 
     /// The links of `/` that a path may start with.
@@ -87,7 +87,7 @@ mod seatbelt {
     /// The rules of `reach`, as Seatbelt reads them.
     pub fn profile(reach: &Reach<'_>) -> OsString {
         let mut read: Vec<PathBuf> = SYSTEM.iter().map(PathBuf::from).collect();
-        if let Ok(tools) = fs::canonicalize(CHOSEN[0]) {
+        for tools in TOOLS.iter().filter_map(|link| fs::canonicalize(link).ok()) {
             // An Xcode is one bundle, and its tools read the rest of it.
             let bundle = tools
                 .ancestors()
@@ -122,7 +122,7 @@ mod seatbelt {
         allow(rules, "file-read-metadata", "literal", &seen);
         allow(rules, "file-read*", "subpath", &read);
         allow(rules, "file-read*", "literal", &["/"]);
-        allow(rules, "file-read*", "literal", &CHOSEN);
+        allow(rules, "file-read*", "literal", &TOOLS);
         allow(rules, "file-read*", "literal", &DEVICES);
         allow(rules, "file-write*", "subpath", reach.write);
         allow(rules, "file-write*", "literal", &["/dev/null"]);
