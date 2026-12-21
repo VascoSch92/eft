@@ -284,18 +284,18 @@ fn a_candidate_that_passes_is_the_agent_and_one_that_does_not_says_why() {
     fs::write(&policy, &yours).unwrap();
     git(&source, &["commit", "-q", "-a", "-m", "yours"]);
     let before = git(&source, &["rev-parse", "main"]);
-    // On this machine cargo fails. That is not the policy's doing: it
-    // is not unbound, and nothing moves.
+    // On this machine nothing is built: the compiler is not there. That
+    // is not the policy's doing: it is not unbound, and nothing moves.
     let bin = home.join("bin");
     fs::create_dir_all(&bin).unwrap();
     fs::write(
-        bin.join("cargo"),
+        bin.join("rustc"),
         "#!/bin/sh\necho 'error: no network' >&2\nexit 101\n",
     )
     .unwrap();
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(bin.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(bin.join("rustc"), fs::Permissions::from_mode(0o755)).unwrap();
     }
     let path = std::env::var("PATH").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_eft"))

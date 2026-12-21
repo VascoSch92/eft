@@ -648,6 +648,59 @@ fn the_compiler_is_the_one_the_commit_pins() {
     );
     assert_eq!(e.to_string().find("plugin `bare` was not built: "), Some(0));
     assert_eq!(files(&kept), []);
+
+    // A pin in the crate is not read: the crate does not choose its
+    // compiler.
+    interfaces(&source);
+    fs::write(source.join("plugins/bare/rust-toolchain.toml"), pin).unwrap();
+    let e = versions.plugins(&commit(&source, BARE), &host, &kept, &[]);
+    assert!(matches!(e, Err(Error::Plugin(..))));
+    assert_eq!(files(&kept).len(), 1);
+}
+
+/// A crate's build script runs when the crate is built, and so do its
+/// macros. They reach nothing outside the directory of the build: no file
+/// of yours, and no host.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_build_reaches_nothing_outside_its_directory() {
+    let (tmp, source) = source();
+    let versions = Versions::open(&source).unwrap();
+    let host = host(&tmp.path().join("store"));
+    let kept = tmp.path().join("kept");
+    let outside = fs::canonicalize(tmp.path()).unwrap().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("yours"), "yours").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    interfaces(&source);
+    bare(&source, "");
+    // The build fails if one of these works. The last two are about
+    // where the components are kept: the directory of the build is in it.
+    let script = format!(
+        "fn main() {{\n    let outside = {outside:?};\n    \
+         let wrote = std::fs::write(format!(\"{{outside}}/new\"), \"x\").is_ok();\n    \
+         let changed = std::fs::write(format!(\"{{outside}}/yours\"), \"x\").is_ok();\n    \
+         let read = std::fs::read(format!(\"{{outside}}/yours\")).is_ok();\n    \
+         let listed = std::fs::read_dir(outside).is_ok();\n    \
+         let reached = std::net::TcpStream::connect(\"127.0.0.1:{port}\").is_ok();\n    \
+         let here = std::env::current_dir().unwrap();\n    \
+         let kept = here.ancestors().nth(3).unwrap();\n    \
+         let kept = [std::fs::write(kept.join(\"new\"), \"x\").is_ok(), kept.read_dir().is_ok()];\n    \
+         let got = [wrote, changed, read, listed, reached, kept[0], kept[1]];\n    \
+         assert_eq!(got, [false; 7]);\n}}\n"
+    );
+    fs::write(source.join("plugins/bare/build.rs"), script).unwrap();
+    let e = versions.plugins(&commit(&source, BARE), &host, &kept, &[]);
+    let e = e.err().unwrap();
+    // It was built, and then it is no plugin.
+    assert!(matches!(&e, Error::Plugin(..)), "{e}");
+    assert_eq!(files(&kept).len(), 1);
+    assert_eq!(fs::read(outside.join("yours")).unwrap(), b"yours");
+    assert!(!outside.join("new").exists());
+    assert!(listener.accept().is_err());
 }
 
 #[test]
