@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicI32, AtomicU8, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::Event;
-use crate::draw::{self, Colors, Line, Style, View};
+use crate::draw::{self, Colors, Style, View};
 use crate::input::{Command, Done, Input};
 use crate::keys::{Decoder, Key, Mouse, MouseDid};
 use crate::transcript::{Fold, Layout, Logged, Transcript};
@@ -48,7 +48,7 @@ const DRAWING: u8 = 2;
 /// The write end of the pipe that says a signal came.
 static POKE: AtomicI32 = AtomicI32::new(-1);
 
-/// Gives the terminal back: erases the box, shows the cursor, turns
+/// Gives the terminal back: leaves the whole screen, shows the cursor, turns
 /// bracketed paste off and sets the mode it had. Returns whether the box
 /// was there; once it is gone, this does nothing, and no frame is drawn
 /// again. Async-signal-safe: it only writes, sleeps and calls tcsetattr,
@@ -99,31 +99,15 @@ pub fn restore_and_print() -> bool {
         return false;
     }
     give();
-    let mut held = None;
-    for _ in 0..200 {
-        match CONVERSATION.try_lock() {
-            Ok(t) => {
-                held = Some(t);
-                break;
-            }
-            Err(std::sync::TryLockError::Poisoned(e)) => {
-                held = Some(e.into_inner());
-                break;
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                std::thread::sleep(std::time::Duration::from_millis(1))
-            }
-        }
-    }
-    if let Some(t) = held {
-        let (width, _) = size();
-        let mut out = String::new();
-        for row in t.rows(width) {
+    let mut out = String::new();
+    {
+        let t = conversation();
+        for row in t.rows(size().0) {
             out.push_str(&draw::render(&row.cells, t.colors));
             out.push_str("\r\n");
         }
-        write_all(out.as_bytes());
     }
+    write_all(out.as_bytes());
     true
 }
 
@@ -136,8 +120,6 @@ pub struct Tui {
     prompt: String,
     prompt_style: Style,
     status: String,
-    /// What was printed after the last newline.
-    tail: Line,
     /// The conversation's rows, as last laid out.
     layout: Layout,
     /// The first of its rows shown, when scrolled back; none when the end
@@ -199,7 +181,6 @@ impl Tui {
             prompt: "❯ ".into(),
             prompt_style: Style::Plain,
             status: String::new(),
-            tail: Line::default(),
             layout: Layout::default(),
             top: None,
             shown: (0, 0),
@@ -220,10 +201,8 @@ impl Tui {
             let mut t = conversation();
             let mut parts = text.split('\n').peekable();
             while let Some(part) = parts.next() {
-                self.tail.push(style, part, self.width);
                 t.text(style, part);
                 if parts.peek().is_some() {
-                    self.tail.end(self.width);
                     t.end(Logged::End);
                 }
             }
@@ -231,10 +210,14 @@ impl Tui {
         self.draw();
     }
 
-    /// Says that the line not ended yet is fold `k`'s, a line that opens
-    /// on what [`Tui::set_fold`] gives: it is shown in its place.
-    pub fn fold_line(&mut self, k: usize) {
-        conversation().fold_line(k);
+    /// Puts fold `k`'s line in place of the line not ended yet: `fold`'s
+    /// line, which opens on its rows.
+    pub fn fold_line(&mut self, k: usize, fold: Fold) {
+        {
+            let mut t = conversation();
+            t.fold_line(k);
+            t.set_fold(k, fold);
+        }
         self.draw();
     }
 
@@ -244,33 +227,15 @@ impl Tui {
         self.draw();
     }
 
-    /// Whether fold `k` is open.
-    pub fn is_open(&self, k: usize) -> bool {
-        conversation().is_open(k)
-    }
-
-    /// Puts `text`, which has no newline, in place of the line not ended
-    /// yet: a line that changes, as a count.
-    pub fn replace_line(&mut self, style: Style, text: &str) {
-        self.tail = Line::default();
-        conversation().drop_line();
-        self.print(style, text);
-    }
-
     /// Prints `text`, which has no newline, as the start of a line: the
     /// other rows of the line start under what comes after it.
     pub fn lead(&mut self, style: Style, text: &str) {
         self.print(style, text);
-        self.tail.lead();
         conversation().lead();
     }
 
     /// Prints `text` on a line of its own, in the title's colours.
     pub fn title(&mut self, text: &str) {
-        for (style, c) in draw::gradient(text) {
-            self.tail.push(style, &c, self.width);
-        }
-        self.tail.end(self.width);
         conversation().end(Logged::Title(text.to_string()));
         self.draw();
     }
@@ -278,7 +243,6 @@ impl Tui {
     /// Prints `rows`, a name and what it means each, in a frame with a
     /// title. A line not ended yet ends first.
     pub fn table(&mut self, title: &str, rows: &[(&str, &str)]) {
-        self.tail = Line::default();
         let owned = rows.iter().map(|(a, b)| (a.to_string(), b.to_string()));
         conversation().end(Logged::Table(title.to_string(), owned.collect()));
         self.draw();
@@ -286,7 +250,7 @@ impl Tui {
 
     /// Whether nothing waits above the box for the rest of its line.
     pub fn at_line_start(&self) -> bool {
-        self.tail.is_empty()
+        conversation().at_line_start()
     }
 
     /// What the box starts with, `❯ ` at first.
@@ -385,9 +349,18 @@ impl Tui {
             // The mouse and the page keys move the conversation.
             let page = self.shown.1.max(1) as isize;
             match key {
-                Key::Mouse(m) => self.mouse(m),
-                Key::PageUp => self.scroll(-page),
-                Key::PageDown => self.scroll(page),
+                Key::Mouse(m) => {
+                    self.mouse(m);
+                    continue;
+                }
+                Key::PageUp => {
+                    self.scroll(-page);
+                    continue;
+                }
+                Key::PageDown => {
+                    self.scroll(page);
+                    continue;
+                }
                 _ => {}
             }
             match self.input.key(key) {
@@ -498,9 +471,7 @@ impl Tui {
     /// was scrolled to. Only the rows that changed are written.
     fn draw(&mut self) {
         self.lay_out();
-        let tail = Line::default();
         let view = View {
-            tail: &tail,
             prompt: &self.prompt,
             prompt_style: self.prompt_style,
             input: &self.input,

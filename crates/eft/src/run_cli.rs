@@ -369,13 +369,9 @@ impl Screen {
         if std::mem::take(counting) {
             tui.print(Style::Plain, "\n");
         }
-        // A line of another kind than the last: an empty one sets it
-        // apart. A line's end starts no line.
+        // A line's end starts no line.
         if tui.at_line_start() && !text.trim_matches('\n').is_empty() {
-            if last.is_some_and(|last| last != kind) {
-                tui.print(Style::Plain, "\n");
-            }
-            *last = Some(kind);
+            set_apart(tui, last, kind);
         }
         let style = style.unwrap_or(match kind {
             Kind::Plain => Style::Plain,
@@ -407,23 +403,20 @@ impl Screen {
         }
     }
 
-    /// Shows how many tool calls of `group` ran since anything else was
-    /// shown, on a line that changes with each one. It ends when anything
-    /// else comes. A click on it opens the group's calls.
-    fn count_calls(&mut self, group: usize, n: usize) {
-        let text = format!("- {n} tool call{}", if n == 1 { "" } else { "s" });
-        if let Screen::Boxed(tui, _, true) = self {
-            tui.replace_line(Style::Dim, &text);
-            return tui.fold_line(group);
+    /// Shows `fold`, the line of `group`, which counts its tool calls:
+    /// a line that changes with each one, and ends when anything else
+    /// comes. A click on it opens the group's calls.
+    fn count_calls(&mut self, group: usize, fold: tui::Fold) {
+        let Screen::Boxed(tui, last, counting) = self else {
+            return;
+        };
+        if !std::mem::replace(counting, true) {
+            if !tui.at_line_start() {
+                tui.print(Style::Plain, "\n");
+            }
+            set_apart(tui, last, Kind::Doing);
         }
-        if !self.fresh() {
-            self.say(Kind::Doing, "\n");
-        }
-        self.say(Kind::Doing, &text);
-        if let Screen::Boxed(tui, _, counting) = self {
-            *counting = true;
-            tui.fold_line(group);
-        }
+        tui.fold_line(group, fold);
     }
 
     /// Whether the line of the tool calls still counts them.
@@ -1016,24 +1009,8 @@ impl Chat {
         match e.body {
             Body::CallProposed(p) => {
                 let args = self.text(&p.args);
-                if p.tool != agent_loop::MODEL_TOOL {
-                    if let Screen::Boxed(..) = self.screen {
-                        // One line counts the calls that come together;
-                        // A click on it opens them.
-                        if !self.screen.counting() {
-                            self.groups.push(Vec::new());
-                        }
-                        let k = self.groups.len() - 1;
-                        self.group_of.insert(id.clone(), k);
-                        let group = &mut self.groups[k];
-                        group.push(id.clone());
-                        let n = group.len();
-                        self.screen.count_calls(k, n);
-                    } else {
-                        let text = summary(&p.tool, &args);
-                        self.screen.item(Kind::Doing, "- ", &text);
-                    }
-                }
+                let shown = p.tool != agent_loop::MODEL_TOOL;
+                let text = summary(&p.tool, &args);
                 let call = Call {
                     tool: p.tool,
                     args,
@@ -1044,7 +1021,23 @@ impl Chat {
                     reason: None,
                     output: None,
                 };
-                self.calls.insert(id, call);
+                self.calls.insert(id.clone(), call);
+                if shown {
+                    if let Screen::Boxed(..) = self.screen {
+                        // One line counts the calls that come together;
+                        // A click on it opens them.
+                        if !self.screen.counting() {
+                            self.groups.push(Vec::new());
+                        }
+                        let k = self.groups.len() - 1;
+                        self.group_of.insert(id.clone(), k);
+                        self.groups[k].push(id);
+                        let fold = self.fold(k);
+                        self.screen.count_calls(k, fold);
+                    } else {
+                        self.screen.item(Kind::Doing, "- ", &text);
+                    }
+                }
             }
             Body::CallDeclared(d) => {
                 let args = self.text(&d.args);
@@ -1759,8 +1752,17 @@ fn on_ctrl_c() -> io::Result<()> {
     Ok(())
 }
 
+/// Starts a line of `kind` in the box: after one of another kind, an empty
+/// line sets it apart.
+fn set_apart(tui: &mut tui::Tui, last: &mut Option<Kind>, kind: Kind) {
+    if last.is_some_and(|last| last != kind) {
+        tui.print(Style::Plain, "\n");
+    }
+    *last = Some(kind);
+}
+
 /// Leaves at once, with the exit code for Ctrl-C: no turn is waited for.
-/// Async-signal-safe: no lock, no allocation.
+/// Not for a signal handler: it takes the conversation's lock to print it.
 fn leave() -> ! {
     // The box, if it is there, gives the screen back with the
     // conversation on it; else a fresh line.

@@ -34,11 +34,11 @@ const INDENT: usize = 4;
 
 /// The log, the folds it has lines for, and which of them are open.
 pub(crate) struct Transcript {
-    pub log: Vec<Logged>,
+    log: Vec<Logged>,
     /// Where in the log the line not ended yet starts.
-    pub line: usize,
-    pub folds: Vec<Fold>,
-    pub open: Vec<bool>,
+    line: usize,
+    folds: Vec<Fold>,
+    open: Vec<bool>,
     pub colors: Colors,
     /// The first place in the log that changed since it was last laid
     /// out, or a fold's line there.
@@ -105,6 +105,11 @@ impl Transcript {
         self.changed(self.line);
         self.log.push(logged);
         self.line = self.log.len();
+    }
+
+    /// Whether nothing waits for the rest of its line.
+    pub fn at_line_start(&self) -> bool {
+        self.log.len() == self.line
     }
 
     /// Forgets the line not ended yet.
@@ -235,17 +240,13 @@ impl Transcript {
                     out.extend(text(line.end(width)));
                 }
                 Logged::Table(title, rows) => {
-                    if !line.is_empty() {
-                        out.extend(text(line.end(width)));
-                    }
+                    out.extend(text(end(&mut line, width)));
                     let rows: Vec<(&str, &str)> =
                         rows.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
                     out.extend(text(draw::table(title, &rows, width)));
                 }
                 Logged::Fold(k) => {
-                    if !line.is_empty() {
-                        out.extend(text(line.end(width)));
-                    }
+                    out.extend(text(end(&mut line, width)));
                     self.fold_rows(*k, width, out);
                     folded = true;
                 }
@@ -328,6 +329,17 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
 }
 
 /// The first row of `text` on `width` columns, with `…` if there is more.
+/// Ends `line` if anything of it is there; it is empty after, even if it
+/// only said how it goes on.
+fn end(line: &mut draw::Line, width: usize) -> Vec<draw::Row> {
+    let line = std::mem::take(line);
+    if line.is_empty() {
+        Vec::new()
+    } else {
+        line.rows(width)
+    }
+}
+
 fn one_row(text: &str, width: usize) -> String {
     let rows = wrapped(text, width);
     match rows.len() {
@@ -342,12 +354,6 @@ fn one_row(text: &str, width: usize) -> String {
             let first = rows.first().map(draw::plain).unwrap_or_default();
             format!("{}…", first.trim_end())
         }
-    }
-}
-
-impl Default for Transcript {
-    fn default() -> Transcript {
-        Transcript::new()
     }
 }
 
@@ -544,6 +550,19 @@ mod tests {
             assert_eq!(bit, t.texts(width), "step {step}");
         }
         assert!(layout.rows.len() > 100);
+    }
+
+    #[test]
+    fn a_table_ends_a_line_that_only_said_how_it_goes_on() {
+        let mut t = Transcript::new();
+        let mut layout = Layout::default();
+        t.lead();
+        t.end(Logged::Table("t".into(), vec![("a".into(), "b".into())]));
+        t.lay_out(&mut layout, 20);
+        t.text(Style::Plain, "  x a longer piece of text that wraps");
+        t.lay_out(&mut layout, 20);
+        let bit: Vec<String> = layout.rows.iter().map(|r| draw::plain(&r.cells)).collect();
+        assert_eq!(bit, t.texts(20));
     }
 
     #[test]

@@ -25,12 +25,12 @@ pub mod input;
 pub mod keys;
 #[cfg(unix)]
 mod term;
-pub mod transcript;
+mod transcript;
 
 pub use draw::{Colors, Style};
 pub use input::Command;
 #[cfg(unix)]
-pub use term::{Tui, restore, restore_and_print};
+pub use term::{Tui, restore_and_print};
 pub use transcript::Fold;
 
 /// What you did.
