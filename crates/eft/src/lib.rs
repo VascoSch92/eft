@@ -70,7 +70,7 @@ use types::{CallId, ConversationId};
 pub use agent_loop::{Model, UserAnswer};
 pub use conversation::{Chunk, Conversation, Watch};
 pub use gateway::Pipe;
-pub use harness::{ConversationSpec, Harness, default_source};
+pub use harness::{ConversationSpec, Harness, default_source, submit};
 #[cfg(unix)]
 pub use secrets::{FileSecrets, default_secrets};
 
@@ -87,6 +87,8 @@ pub enum Error {
     Plugin(String, host::LoadError),
     /// The plugin with this name is a crate, and it was not built.
     Build(String, String),
+    /// The gate did not pass a candidate: which, and why.
+    Rejected(String),
     Log(event_log::Error),
     Loop(agent_loop::Error),
     Gateway(gateway::GatewayError),
@@ -133,6 +135,7 @@ impl fmt::Display for Error {
                 }
             }
             Error::Build(name, why) => write!(f, "plugin `{name}` was not built: {why}"),
+            Error::Rejected(why) => f.write_str(why),
             Error::Log(e) => write!(f, "log: {e}"),
             Error::Loop(e) => write!(f, "the loop: {e}"),
             Error::Gateway(e) => write!(f, "the gateway: {e}"),
@@ -183,6 +186,7 @@ impl From<versions::Error> for Error {
             versions::Error::Manifest(why) => Error::Manifest(why),
             versions::Error::Plugin(name, e) => Error::Plugin(name, e),
             versions::Error::Build(name, why) => Error::Build(name, why),
+            e @ versions::Error::Rejected(..) => Error::Rejected(e.to_string()),
         }
     }
 }

@@ -22,11 +22,13 @@ use std::sync::{Mutex, PoisonError};
 use agent_loop::{LoadedPlugin, Plugins};
 use host::Host;
 use serde::Deserialize;
-use types::{Commit, Digest};
+use types::{CandId, Commit, Digest};
 
 mod build;
+mod gate;
 
 pub use build::{Files, Shipped, component};
+pub use gate::{Candidate, Passed, Rejected, SUPERSEDED};
 
 /// What to do with an `eft.toml` made before eft built messages.
 const UPGRADE: &str = "[plugins] has no `messages`, the plugin that builds what the model sees. \
@@ -48,6 +50,8 @@ pub enum Error {
     Plugin(String, host::LoadError),
     /// The plugin with this name is a crate, and it was not built.
     Build(String, String),
+    /// The gate did not pass this candidate.
+    Rejected(CandId, Rejected),
 }
 
 impl fmt::Display for Error {
@@ -57,6 +61,7 @@ impl fmt::Display for Error {
             Error::Manifest(why) => write!(f, "eft.toml: {why}"),
             Error::Plugin(name, e) => write!(f, "plugin `{name}`: {e}"),
             Error::Build(name, why) => write!(f, "plugin `{name}` was not built: {why}"),
+            Error::Rejected(id, why) => write!(f, "candidate `{}`: {why}", id.0),
         }
     }
 }
@@ -133,6 +138,8 @@ const NO_COMMIT: &str = "fatal: Needed a single revision";
 
 /// The source, a git repo. Each of its commits is one version.
 pub struct Versions {
+    /// The source, where its files are.
+    source: PathBuf,
     /// The source's `.git`. Git is given it and looks for no other, so a
     /// `.git` that is no repo is never taken for a repo around it.
     git_dir: PathBuf,
@@ -150,12 +157,15 @@ impl Versions {
             return Err(Error::Source(why));
         }
         Ok(Versions {
+            source: path.to_path_buf(),
             git_dir,
             objects: Mutex::new(None),
         })
     }
 
-    /// The latest version: the commit at `HEAD`.
+    /// The version that runs: the commit at `HEAD`. That is the last one
+    /// of `main`, unless [`rollback`](Versions::rollback) put it on an
+    /// earlier one.
     pub fn head(&self) -> Result<Commit, Error> {
         self.resolve("HEAD")
     }
