@@ -1,0 +1,21 @@
+---
+source: crates/eft/src/run_cli.rs
+expression: "shown.join(\"\\n\")"
+input_file: crates/eft/tests/markdown/math.md
+---
+width 40:
+ The roots of [m|ax² + bx + c = 0] are [m|x =]  ┊
+ [m|(-b ± √(b² - 4ac))/2a].                     ┊
+                                                ┊
+     [m|f(x) = (x + 1)²]                        ┊
+     [m|     = x² + 2x + 1]                     ┊
+                                                ┊
+ That costs $5, not $10.                        ┊
+
+width 80:
+ The roots of [m|ax² + bx + c = 0] are [m|x = (-b ± √(b² - 4ac))/2a].                   ┊
+                                                                                        ┊
+     [m|f(x) = (x + 1)²]                                                                ┊
+     [m|     = x² + 2x + 1]                                                             ┊
+                                                                                        ┊
+ That costs $5, not $10.                                                                ┊

@@ -1,0 +1,32 @@
+---
+source: crates/eft/src/run_cli.rs
+expression: "shown.join(\"\\n\")"
+input_file: crates/eft/tests/markdown/headings.md
+---
+width 40:
+ [b|Status]                                 ┊
+                                            ┊
+ All is well.                               ┊
+                                            ┊
+ [b|What changed]                           ┊
+                                            ┊
+ The parser now reads tables, and the       ┊
+ box shows them in a frame.                 ┊
+                                            ┊
+ [b|A heading long enough that it has to be]┊
+ [b|broken across rows on a narrow screen]  ┊
+                                            ┊
+ Text under it.                             ┊
+
+width 80:
+ [b|Status]                                                                         ┊
+                                                                                    ┊
+ All is well.                                                                       ┊
+                                                                                    ┊
+ [b|What changed]                                                                   ┊
+                                                                                    ┊
+ The parser now reads tables, and the box shows them in a frame.                    ┊
+                                                                                    ┊
+ [b|A heading long enough that it has to be broken across rows on a narrow screen]  ┊
+                                                                                    ┊
+ Text under it.                                                                     ┊

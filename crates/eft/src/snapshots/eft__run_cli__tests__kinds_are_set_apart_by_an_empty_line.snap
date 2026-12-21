@@ -1,0 +1,23 @@
+---
+source: crates/eft/src/run_cli.rs
+expression: "tui::draw::snapshot(&rows, 60)"
+---
+ [you|❯ What does a.txt say?]                                                     ┊
+                                                                                  ┊
+ [d|thinking]                                                                     ┊
+ [d|  I should read it.]                                                          ┊
+                                                                                  ┊
+[d| ▸ 1 tool call]                                                                ┊
+                                                                                  ┊
+ It says [b|hello].                                                               ┊
+                                                                                  ┊
+   • one                                                                          ┊
+   • two                                                                          ┊
+                                                                                  ┊
+ [d|Worked for 2s · done 9:00 AM]                                                 ┊
+                                                                                  ┊
+ [error|error: the model said no more]                                            ┊
+                                                                                  ┊
+ [border|╭ ][b|help][border| ──────────────╮]                                     ┊
+ [border|│ ][c|Esc]  Stop the turn[border| │]                                     ┊
+ [border|╰────────────────────╯]                                                  ┊

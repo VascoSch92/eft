@@ -1,0 +1,38 @@
+---
+source: crates/eft/src/run_cli.rs
+expression: "shown.join(\"\\n\")"
+input_file: crates/eft/tests/markdown/lists.md
+---
+width 40:
+ Steps:                                 ┊
+                                        ┊
+   • read the file                      ┊
+   • count its lines, which takes a     ┊
+     little while on a file as large as ┊
+     this one is                        ┊
+     • nested under the second          ┊
+     • and another                      ┊
+   ☐ a box not ticked                   ┊
+   ☒ a box ticked                       ┊
+                                        ┊
+   1. first                             ┊
+   2. second, with a longer text that   ┊
+      has to wrap onto the next row of  ┊
+      the screen                        ┊
+   10. tenth                            ┊
+
+width 80:
+ Steps:                                                                         ┊
+                                                                                ┊
+   • read the file                                                              ┊
+   • count its lines, which takes a little while on a file as large as this one ┊
+     is                                                                         ┊
+     • nested under the second                                                  ┊
+     • and another                                                              ┊
+   ☐ a box not ticked                                                           ┊
+   ☒ a box ticked                                                               ┊
+                                                                                ┊
+   1. first                                                                     ┊
+   2. second, with a longer text that has to wrap onto the next row of the      ┊
+      screen                                                                    ┊
+   10. tenth                                                                    ┊

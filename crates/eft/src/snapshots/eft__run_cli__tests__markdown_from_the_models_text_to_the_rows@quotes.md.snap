@@ -1,0 +1,27 @@
+---
+source: crates/eft/src/run_cli.rs
+expression: "shown.join(\"\\n\")"
+input_file: crates/eft/tests/markdown/quotes.md
+---
+width 40:
+ [d|│ ]A quote, long enough that it has to      ┊
+ [d|│] be broken across rows, keeps its bar     ┊
+ [d|│] on each of them.                         ┊
+ [d|│ ]                                         ┊
+ [d|│ ]  • a list in the quote                  ┊
+ [d|│ ]  • and [b|bold] in it                   ┊
+                                                ┊
+ [d|──────────────────────────────────────]     ┊
+                                                ┊
+ Text after a rule.                             ┊
+
+width 80:
+ [d|│ ]A quote, long enough that it has to be broken across rows, keeps its bar on      ┊
+ [d|│] each of them.                                                                    ┊
+ [d|│ ]                                                                                 ┊
+ [d|│ ]  • a list in the quote                                                          ┊
+ [d|│ ]  • and [b|bold] in it                                                           ┊
+                                                                                        ┊
+ [d|──────────────────────────────────────────────────────────────────────────────]     ┊
+                                                                                        ┊
+ Text after a rule.                                                                     ┊
