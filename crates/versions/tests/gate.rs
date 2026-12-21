@@ -440,6 +440,12 @@ fn a_crate_of_a_candidate_builds_into_one_file() {
     commit(&dir);
     assert!(matches!(w.refused(&id), Rejected::Build(name, _) if name == "mine"));
     assert_eq!(kept(&w.kept), base);
+    // What is noted is the error, not what cargo said it compiles.
+    let why = w.found(&id).rejected.unwrap();
+    assert!(
+        why.starts_with("plugin `mine` was not built: error"),
+        "{why}"
+    );
 
     // One that builds: it is kept, built twice to see that it is one file.
     krate(&dir, "mine", "");
