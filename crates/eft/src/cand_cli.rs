@@ -116,6 +116,11 @@ fn cand(command: Cand) -> Result<(), String> {
         Cand::Submit { id } => {
             let tag = eft::submit(&source, &CandId(id.clone())).map_err(|e| e.to_string())?;
             println!("Candidate {id} passed. It is on main, as {tag}.");
+            let all = versions.candidates().map_err(said)?;
+            if let Some(dir) = all.into_iter().find(|c| c.id.0 == id).and_then(|c| c.dir) {
+                let dir = dir.display();
+                println!("Its directory holds more than what landed, and stays:\n  {dir}");
+            }
             let main = versions.resolve("refs/heads/main").map_err(said)?;
             if versions.head().map_err(said)? != main {
                 println!("The agent is rolled back: `eft rollback main` runs the latest.");

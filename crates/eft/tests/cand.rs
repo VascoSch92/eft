@@ -13,6 +13,11 @@ use std::process::{Command, Output, Stdio};
 
 /// Runs eft with `home` as its home, and this machine's compiler.
 fn eft(home: &Path, args: &[&str]) -> Output {
+    eft_in(home, home, args)
+}
+
+/// Runs eft in the directory `dir`.
+fn eft_in(dir: &Path, home: &Path, args: &[&str]) -> Output {
     let own = PathBuf::from(std::env::var_os("HOME").unwrap());
     let or = |name: &str, dir: &str| std::env::var_os(name).unwrap_or(own.join(dir).into());
     Command::new(env!("CARGO_BIN_EXE_eft"))
@@ -20,7 +25,7 @@ fn eft(home: &Path, args: &[&str]) -> Output {
         .env("HOME", home)
         .env("CARGO_HOME", or("CARGO_HOME", ".cargo"))
         .env("RUSTUP_HOME", or("RUSTUP_HOME", ".rustup"))
-        .current_dir(home)
+        .current_dir(dir)
         .stdin(Stdio::null())
         .output()
         .unwrap()
@@ -75,12 +80,8 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
-/// What a candidate changes: its files, and the `eft.toml` it returns.
-type Change<'a> = &'a dyn Fn(&Path, String) -> String;
-
-/// Makes a candidate, changes `eft.toml` in it with `change` and commits.
-/// Returns its id and its directory.
-fn candidate(home: &Path, change: impl Fn(&Path, String) -> String) -> (String, PathBuf) {
+/// Makes a candidate. Returns its id and its directory.
+fn new(home: &Path) -> (String, PathBuf) {
     let said = says(home, &["cand", "new"]);
     let id = said.strip_prefix("Made candidate ").unwrap();
     let id = id.split_once('.').unwrap().0.to_string();
@@ -90,6 +91,16 @@ fn candidate(home: &Path, change: impl Fn(&Path, String) -> String) -> (String, 
         "{said}"
     );
     assert!(said.contains(&format!("{}\n", dir.display())), "{said}");
+    (id, dir)
+}
+
+/// What a candidate changes: its files, and the `eft.toml` it returns.
+type Change<'a> = &'a dyn Fn(&Path, String) -> String;
+
+/// Makes a candidate, changes `eft.toml` in it with `change` and commits.
+/// Returns its id and its directory.
+fn candidate(home: &Path, change: impl Fn(&Path, String) -> String) -> (String, PathBuf) {
+    let (id, dir) = new(home);
     let manifest = fs::read_to_string(dir.join("eft.toml")).unwrap();
     let changed = change(&dir, manifest.clone());
     fs::write(dir.join("eft.toml"), changed).unwrap();
@@ -181,13 +192,32 @@ fn a_candidate_that_passes_is_the_agent_and_one_that_does_not_says_why() {
         assert_eq!(git(&source, &["rev-parse", "main"]), tip);
         ids.push(id);
     }
+    // A submodule is refused too, also when eft is started where a
+    // .gitmodules says to leave it out of what changed.
+    let (id, dir) = new(home);
+    let entry = format!("160000,{tip},sub");
+    git(&dir, &["update-index", "--add", "--cacheinfo", &entry]);
+    git(&dir, &["commit", "-q", "-m", "change"]);
+    let hide = "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n";
+    fs::write(dir.join(".gitmodules"), hide).unwrap();
+    let out = eft_in(&dir, home, &["cand", "submit", &id]);
+    let e = text(&out.stderr);
+    assert!(
+        out.status.code() == Some(1) && e.contains("it changes sub:"),
+        "{e}"
+    );
+    assert_eq!(git(&source, &["rev-parse", "main"]), tip);
+    fs::remove_file(dir.join(".gitmodules")).unwrap();
+    git(&dir, &["reset", "-q", "--hard"]);
+    ids.push(id);
+
     let listed = says(home, &["cand", "list"]);
     assert_eq!(
         listed
             .lines()
             .filter(|l| l.contains("  rejected: it "))
             .count(),
-        3
+        4
     );
     for id in &ids {
         says(home, &["cand", "drop", id]);
@@ -212,4 +242,22 @@ fn a_candidate_that_passes_is_the_agent_and_one_that_does_not_says_why() {
     assert_eq!(git(&source, &["rev-parse", "HEAD"]), tip);
     let e = fails(home, &["rollback", "h/none"]);
     assert!(e.contains("names no commit"), "{e}");
+
+    // A candidate whose directory holds a file that is not committed
+    // lands, and eft says that the directory stays.
+    let (id, dir) = candidate(home, |dir, manifest| {
+        fs::write(dir.join("note"), "").unwrap();
+        manifest.replace(BOTH, "policies = [\"my-policy\", \"policy-base\"]")
+    });
+    git(&dir, &["rm", "-q", "--cached", "note"]);
+    git(&dir, &["commit", "-q", "--amend", "-m", "change"]);
+    let said = says(home, &["cand", "submit", &id]);
+    // Git names the directory by its real path.
+    let real = dir.canonicalize().unwrap();
+    assert!(
+        said.contains(&format!("and stays:\n  {}\n", real.display())),
+        "{said}"
+    );
+    assert!(dir.join("note").exists());
+    assert_ne!(git(&source, &["rev-parse", "main"]), tip);
 }

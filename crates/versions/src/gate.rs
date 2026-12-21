@@ -14,17 +14,21 @@
 //! land, not whether it is better:
 //!
 //! - It changes only what is the loop's: `eft.toml` and the crates of
-//!   plugins that eft does not ship (U1).
-//! - In `eft.toml` it changes only `[plugins]`, and takes no policy out of
-//!   it (T1). The rest is yours: the model, its key, the budget. A policy
-//!   that is added can only refuse more (I4); one that is taken out lets
-//!   more through.
+//!   plugins that eft does not ship (U1), each with a plain name.
+//! - In `eft.toml` it changes only `[plugins]` (T1). The rest is yours:
+//!   the model, its key, the budget.
+//! - It takes no policy out and changes the crate of none. A policy that
+//!   is added can only refuse more (I4); one that is taken out or changed
+//!   may let more through. Nor does it change the crate of the model's
+//!   adapter, which says where the model's key is sent.
 //! - Each crate it changes builds into one file, whenever it is built.
 //!   What is kept for a crate is then what its source builds into.
-//! - Every plugin it binds loads as the kind its slot needs.
+//! - Every plugin it binds loads as the kind its slot needs, and a loop
+//!   can start with them.
 //!
-//! A crate's code runs when it is built, so the first two are checked
-//! before anything is built.
+//! A crate's code runs when it is built, as you and with no sandbox yet.
+//! So the first three are checked before anything is built, and a crate
+//! is only as safe to submit as its code is to run.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -58,6 +62,9 @@ pub struct Candidate {
     pub dir: Option<PathBuf>,
     /// How often `main` moved under it.
     pub superseded: u32,
+    /// The last commit of `main` that was counted for that, or that it
+    /// was made at.
+    seen: Option<String>,
     /// Why the gate refused `commit`, if it did.
     pub rejected: Option<String>,
 }
@@ -90,6 +97,8 @@ pub enum Rejected {
     Waits(CandId),
     /// It changes this path, which is not the loop's.
     Path(String),
+    /// Its plugin has the name of this other one, but for the case.
+    Name(String, String),
     /// It changes this, which only you change.
     Frozen(String),
     /// It changes this crate, which no slot is bound to.
@@ -107,8 +116,8 @@ impl fmt::Display for Rejected {
         match self {
             Rejected::Empty => f.write_str("it has no commit that main lacks"),
             Rejected::Superseded => f.write_str(
-                "main moved under it: rebase it onto main (`git rebase main` in its \
-                 directory) and submit it again",
+                "it does not start at the last commit of main: rebase it onto main \
+                 (`git rebase main` in its directory) and submit it again",
             ),
             Rejected::Waits(id) => write!(
                 f,
@@ -119,39 +128,76 @@ impl fmt::Display for Rejected {
             Rejected::Path(path) => write!(
                 f,
                 "it changes {path}: a candidate changes eft.toml and the crates of its own \
-                 plugins, plugins/<name>/, not what eft ships"
+                 plugins, plugins/<name>/ with a name in lowercase letters, digits, - and \
+                 _, not what eft ships"
+            ),
+            Rejected::Name(name, other) => write!(
+                f,
+                "its plugin `{name}` and plugins/{other} differ only in case, and some \
+                 file systems hold the two as one"
             ),
             Rejected::Frozen(what) => write!(f, "it changes {what}, which only you change"),
             Rejected::Unbound(name) => write!(
                 f,
                 "it changes the crate plugins/{name}/, which eft.toml binds to no slot"
             ),
-            Rejected::Build(name, why) => write!(f, "plugin `{name}` was not built: {why}"),
+            Rejected::Build(name, why) => {
+                write!(f, "plugin `{name}` was not built: {}", plain(why))
+            }
             Rejected::Hash(name) => write!(
                 f,
                 "plugin `{name}` does not build into one file: two builds of it differ, or \
                  a build differs from what is kept for it"
             ),
-            Rejected::Load(why) => f.write_str(why),
+            Rejected::Load(why) => f.write_str(&plain(why)),
         }
     }
 }
 
-/// What `git` says, or why it failed.
-fn said(mut git: Command, what: &str) -> Result<String, Error> {
+/// What `git` wrote, as it wrote it, or why it failed.
+fn wrote(mut git: Command, what: &str) -> Result<Vec<u8>, Error> {
     let out = git
         .output()
         .map_err(|e| Error::Source(format!("git: {e}")))?;
     if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+        return Ok(out.stdout);
     }
     let said = String::from_utf8_lossy(&out.stderr);
     Err(Error::Source(format!("git {what}: {}", said.trim())))
 }
 
-/// The candidate that the others wait for, if there is one (W5).
-fn first(all: &[Candidate]) -> Option<&CandId> {
-    all.iter()
+/// What `git` says, or why it failed.
+fn said(git: Command, what: &str) -> Result<String, Error> {
+    let wrote = wrote(git, what)?;
+    Ok(String::from_utf8_lossy(&wrote).trim().to_string())
+}
+
+/// `text` with nothing in it that a terminal obeys or shows as another
+/// text. A candidate chose its paths, and what its build says.
+fn plain(text: &str) -> String {
+    let mut plain = String::new();
+    for c in text.chars() {
+        if c.is_ascii_graphic() || c == ' ' || c == '\n' {
+            plain.push(c);
+        } else {
+            plain.extend(c.escape_default());
+        }
+    }
+    plain
+}
+
+/// Whether `name` may name a plugin of a candidate: lowercase letters,
+/// digits, `-` and `_`. Every file system holds such a name as it is
+/// written, and no two of them as one.
+fn plain_name(name: &str) -> bool {
+    let start = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    name.starts_with(start) && name.chars().all(|c| start(c) || c == '-' || c == '_')
+}
+
+/// Of these candidates, the one that the others wait for, if there is one
+/// (W5).
+fn first<'a>(all: impl IntoIterator<Item = &'a Candidate>) -> Option<&'a CandId> {
+    all.into_iter()
         .filter(|c| c.superseded >= SUPERSEDED)
         .max_by(|a, b| a.superseded.cmp(&b.superseded).then(b.id.cmp(&a.id)))
         .map(|c| &c.id)
@@ -205,6 +251,29 @@ impl Versions {
         said(config, "config").map(drop)
     }
 
+    /// Counts that `main`, now at `main`, moved under `cand`: once for
+    /// each commit it moved to, however often the candidate is submitted.
+    fn count(&self, cand: &Candidate, main: &Commit) -> Result<(), Error> {
+        if cand.seen.as_deref() == Some(&main.0) {
+            return Ok(());
+        }
+        let n = (cand.superseded + 1).to_string();
+        self.note(&cand.id, "superseded", &n)?;
+        self.note(&cand.id, "seen", &main.0)
+    }
+
+    /// The candidate that the others wait for, if there is one (W5). One
+    /// that has no commit that `main` lacks has nothing to wait for.
+    fn goes_first(&self, all: &[Candidate], main: &Commit) -> Result<Option<CandId>, Error> {
+        let mut open = Vec::new();
+        for cand in all.iter().filter(|c| c.superseded >= SUPERSEDED) {
+            if !self.before(&cand.commit, main)? {
+                open.push(cand);
+            }
+        }
+        Ok(first(open).cloned())
+    }
+
     /// Makes a candidate: a branch at the last commit of `main`, and a
     /// directory in `dir` to change its files in.
     pub fn new_candidate(&self, dir: &Path) -> Result<Candidate, Error> {
@@ -220,8 +289,11 @@ impl Versions {
             .arg(&at)
             .arg(&base.0);
         said(add, "worktree add")?;
+        let id = CandId(id);
+        self.note(&id, "seen", &base.0)?;
         Ok(Candidate {
-            id: CandId(id),
+            id,
+            seen: Some(base.0.clone()),
             commit: base,
             dir: Some(at),
             superseded: 0,
@@ -232,7 +304,7 @@ impl Versions {
     /// The candidates: every branch `cand/<id>`.
     pub fn candidates(&self) -> Result<Vec<Candidate>, Error> {
         let mut refs = git(&self.git_dir);
-        let format = "--format=%(refname:short) %(objectname)";
+        let format = "--format=%(refname) %(objectname)";
         refs.args(["for-each-ref", format, &format!("refs/heads/{BRANCH}")]);
         let refs = said(refs, "for-each-ref")?;
         // What was noted for each: `<key>\n<value>`, each ended by a NUL.
@@ -260,8 +332,11 @@ impl Versions {
             Some(PathBuf::from(path))
         };
         let mut all = Vec::new();
+        let prefix = format!("refs/heads/{BRANCH}");
         for (name, commit) in refs.lines().filter_map(|l| l.split_once(' ')) {
-            let id = name.trim_start_matches(BRANCH);
+            let Some(id) = name.strip_prefix(&prefix) else {
+                continue;
+            };
             let rejected = note(id, "rejected").and_then(|r| r.strip_prefix(commit));
             all.push(Candidate {
                 id: CandId(id.into()),
@@ -271,6 +346,7 @@ impl Versions {
                     .and_then(|n| n.parse().ok())
                     .unwrap_or(0),
                 rejected: rejected.map(|why| why.trim().to_string()),
+                seen: note(id, "seen").map(str::to_string),
             });
         }
         Ok(all)
@@ -292,16 +368,15 @@ impl Versions {
         let Some(cand) = all.iter().find(|c| &c.id == id) else {
             return Err(Error::Source(format!("there is no candidate `{}`", id.0)));
         };
-        let why = match self.check(cand, &all, host, kept, shipped, upstream)? {
+        let base = self.resolve(MAIN)?;
+        let why = match self.check(cand, &all, &base, host, kept, shipped, upstream)? {
             Ok(passed) => return Ok(passed),
             Err(why) => why,
         };
         match &why {
             // It may pass later as it is.
             Rejected::Empty | Rejected::Waits(_) => {}
-            Rejected::Superseded => {
-                self.note(id, "superseded", &(cand.superseded + 1).to_string())?
-            }
+            Rejected::Superseded => self.count(cand, &base)?,
             _ => {
                 let line = why.to_string();
                 let line = line.lines().next().unwrap_or_default();
@@ -311,47 +386,88 @@ impl Versions {
         Err(Error::Rejected(id.clone(), why))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check(
         &self,
         cand: &Candidate,
         all: &[Candidate],
+        base: &Commit,
         host: &Host,
         kept: &Path,
         shipped: &[Shipped<'_>],
         upstream: &[&str],
     ) -> Result<Result<Passed, Rejected>, Error> {
-        if let Some(first) = first(all).filter(|first| **first != cand.id) {
-            return Ok(Err(Rejected::Waits(first.clone())));
+        if let Some(first) = self
+            .goes_first(all, base)?
+            .filter(|first| *first != cand.id)
+        {
+            return Ok(Err(Rejected::Waits(first)));
         }
-        let (base, tip) = (self.resolve(MAIN)?, &cand.commit);
-        if self.before(tip, &base)? {
+        let tip = &cand.commit;
+        if self.before(tip, base)? {
             return Ok(Err(Rejected::Empty));
         }
-        if !self.before(&base, tip)? {
+        if !self.before(base, tip)? {
             return Ok(Err(Rejected::Superseded));
         }
 
         // What it changes. A crate's code runs when it is built, so this
-        // comes before any build.
+        // comes before any build. A submodule is a change like another,
+        // whatever a `.gitmodules` where eft was started says.
         let mut diff = git(&self.git_dir);
         diff.args(["diff", "--name-only", "-z", "--no-renames"])
+            .arg("--ignore-submodules=none")
             .args([&base.0, &tip.0]);
-        let diff = said(diff, "diff")?;
+        let diff = wrote(diff, "diff")?;
         let mut crates = BTreeSet::new();
-        for path in diff.split('\0').filter(|p| !p.is_empty()) {
+        for path in diff.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            // Git gives each path as it is, with nothing cut from it.
+            let shown = plain(&String::from_utf8_lossy(path)).replace('\n', "\\n");
+            let Ok(path) = std::str::from_utf8(path) else {
+                return Ok(Err(Rejected::Path(shown)));
+            };
             let krate = path
                 .strip_prefix("plugins/")
                 .and_then(|p| p.split_once('/'));
             match krate {
-                Some((name, _)) if !upstream.contains(&name) => {
+                Some((name, _)) if upstream.contains(&name) || !plain_name(name) => {
+                    return Ok(Err(Rejected::Path(shown)));
+                }
+                // A file of a crate has a name that a file system holds.
+                Some((name, _)) if !path.contains(char::is_control) => {
                     crates.insert(name.to_string());
                 }
                 None if path == "eft.toml" => {}
-                _ => return Ok(Err(Rejected::Path(path.into()))),
+                _ => return Ok(Err(Rejected::Path(shown))),
             }
         }
-        let new = match self.manifest(tip) {
-            Ok(new) => new.plugins,
+        // On a file system that takes `Mine` and `mine` for one name, the
+        // files of the one would be written into the other.
+        let mut names = git(&self.git_dir);
+        names.args(["ls-tree", "-z", "--name-only", &tip.0, "plugins/"]);
+        let names = wrote(names, "ls-tree")?;
+        for other in names.split(|b| *b == 0) {
+            let other = String::from_utf8_lossy(other);
+            let other = other.trim_start_matches("plugins/");
+            let same = |name: &&String| *name != other && **name == other.to_lowercase();
+            if let Some(name) = crates.iter().find(same) {
+                return Ok(Err(Rejected::Name(name.clone(), plain(other))));
+            }
+        }
+        // A policy that main has stays as it is, and so does the crate
+        // that says where the model's key goes.
+        let old = self.manifest(base)?;
+        for name in &crates {
+            if old.plugins.policies.contains(name) {
+                return Ok(Err(Rejected::Frozen(format!("the policy `{name}`"))));
+            }
+            if *name == old.model.adapter {
+                let what = format!("the model's adapter `{name}`");
+                return Ok(Err(Rejected::Frozen(what)));
+            }
+        }
+        let (adapter, new) = match self.manifest(tip) {
+            Ok(new) => (new.model.adapter, new.plugins),
             Err(e) => return Ok(Err(Rejected::Load(e.to_string()))),
         };
         let rest = |commit: &Commit| -> Result<toml::Table, Error> {
@@ -362,11 +478,11 @@ impl Versions {
             all.remove("plugins");
             Ok(all)
         };
-        if rest(&base)? != rest(tip)? {
+        if rest(base)? != rest(tip)? {
             let what = "eft.toml outside [plugins]";
             return Ok(Err(Rejected::Frozen(what.into())));
         }
-        let old = self.manifest(&base)?.plugins.policies;
+        let old = old.plugins.policies;
         if let Some(gone) = old.iter().find(|p| !new.policies.contains(p)) {
             let what = format!("the policies: it takes `{gone}` out");
             return Ok(Err(Rejected::Frozen(what)));
@@ -391,13 +507,18 @@ impl Versions {
                 Err(e) => return Err(e),
             }
         }
-        if let Err(e) = self.plugins(tip, host, kept, shipped) {
+        // They load, and a loop can start with them.
+        let loaded = match self.plugins(tip, host, kept, shipped) {
+            Ok(loaded) => loaded,
+            Err(e) => return Ok(Err(Rejected::Load(e.to_string()))),
+        };
+        if let Err(e) = loaded.check(&adapter) {
             return Ok(Err(Rejected::Load(e.to_string())));
         }
         Ok(Ok(Passed {
             id: cand.id.clone(),
             commit: tip.clone(),
-            base,
+            base: base.clone(),
         }))
     }
 
@@ -408,8 +529,8 @@ impl Versions {
     pub fn promote(&self, passed: Passed) -> Result<String, Error> {
         let Passed { id, commit, base } = passed;
         let all = self.candidates()?;
-        if let Some(first) = first(&all).filter(|first| **first != id) {
-            return Err(Error::Rejected(id, Rejected::Waits(first.clone())));
+        if let Some(first) = self.goes_first(&all, &base)?.filter(|first| *first != id) {
+            return Err(Error::Rejected(id, Rejected::Waits(first)));
         }
         let cand = all.iter().find(|c| c.id == id);
         let moved = || Ok::<bool, Error>(self.resolve(MAIN)? != base);
@@ -439,31 +560,52 @@ impl Versions {
         };
         if !landed {
             if let Some(cand) = cand {
-                self.note(&id, "superseded", &(cand.superseded + 1).to_string())?;
+                self.count(cand, &self.resolve(MAIN)?)?;
             }
             return Err(Error::Rejected(id, Rejected::Superseded));
         }
 
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let day = date(now.map_or(0, |d| d.as_secs() / 86_400) as i64);
-        let mut tags = git(&self.git_dir);
-        tags.args(["tag", "-l", &format!("h/{day}.*")]);
-        let last = said(tags, "tag")?;
-        let last = last
-            .lines()
-            .filter_map(|t| t.rsplit_once('.')?.1.parse().ok());
-        let tag = format!("h/{day}.{}", last.max().unwrap_or(0u32) + 1);
-        // A plain name for the commit, whatever your git does with the
-        // tags you make: one that is signed asks for a message.
-        let mut name = git(&self.git_dir);
-        name.args(["-c", "tag.gpgSign=false", "tag", &tag, &commit.0]);
-        said(name, "tag")?;
         // Its branch and directory have no more use, unless something
-        // was changed there since.
+        // was changed there since. A directory with files that are not
+        // committed stays, and holds nobody up.
         if cand.is_some_and(|c| c.commit == commit) {
             let _ = self.drop_candidate(&id);
         }
-        Ok(tag)
+        // It landed, whatever becomes of its tag.
+        self.tag(&commit).map_err(|e| {
+            let at = &commit.0[..commit.0.len().min(12)];
+            let why = format!(
+                "candidate `{}` is on main, at {at}, without a tag: {e}",
+                id.0
+            );
+            Error::Source(why)
+        })
+    }
+
+    /// Tags `commit` as the next of today: `h/2026-12-21.1`, then `.2`.
+    fn tag(&self, commit: &Commit) -> Result<String, Error> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let day = date(now.map_or(0, |d| d.as_secs() / 86_400) as i64);
+        let mut tries = 0;
+        loop {
+            let mut tags = git(&self.git_dir);
+            tags.args(["tag", "-l", &format!("h/{day}.*")]);
+            let last = said(tags, "tag")?;
+            let last = last
+                .lines()
+                .filter_map(|t| t.rsplit_once('.')?.1.parse().ok());
+            let tag = format!("h/{day}.{}", last.max().unwrap_or(0u32) + 1);
+            // A plain name for the commit, whatever your git does with
+            // the tags you make: one that is signed asks for a message.
+            let mut name = git(&self.git_dir);
+            name.args(["-c", "tag.gpgSign=false", "tag", &tag, &commit.0]);
+            match said(name, "tag") {
+                Ok(_) => return Ok(tag),
+                // Another eft may have taken the name: then the next.
+                Err(_) if tries < 2 => tries += 1,
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Removes the candidate `id`: its directory and its branch. Not a
@@ -529,6 +671,7 @@ mod tests {
             dir: None,
             superseded,
             rejected: None,
+            seen: None,
         };
         let below = [cand("a", SUPERSEDED - 1), cand("b", 0)];
         assert_eq!(first(&below), None);

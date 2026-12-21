@@ -27,7 +27,7 @@ mod check;
 mod error;
 mod inbox;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -83,6 +83,25 @@ pub struct Plugins {
     pub models: HashMap<String, LoadedPlugin<ModelAdapter>>,
     pub tools: Vec<LoadedPlugin<Tool>>,
     pub policies: Vec<LoadedPlugin<Policy>>,
+}
+
+impl Plugins {
+    /// Whether a loop can start with these and the model adapter
+    /// `adapter`: [`Error::NoAdapter`] if that is none of them, and
+    /// [`Error::DuplicateTool`] if two tools have one name.
+    pub fn check(&self, adapter: &str) -> Result<(), Error> {
+        if !self.models.contains_key(adapter) {
+            return Err(Error::NoAdapter(adapter.into()));
+        }
+        let mut names = HashSet::new();
+        for tool in &self.tools {
+            let name = &tool.plugin.spec().name;
+            if !names.insert(name) {
+                return Err(Error::DuplicateTool(name.clone()));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The model the loop calls.
@@ -267,9 +286,7 @@ impl AgentLoop {
         if !Budget::is_limited(config.budget.model_calls) {
             return Err(Error::UnlimitedModelCalls);
         }
-        if !plugins.models.contains_key(&config.model.adapter) {
-            return Err(Error::NoAdapter(config.model.adapter.clone()));
-        }
+        plugins.check(&config.model.adapter)?;
         let mut tools = Vec::new();
         let mut tool_index = HashMap::new();
         for (i, t) in plugins.tools.iter().enumerate() {
@@ -277,9 +294,7 @@ impl AgentLoop {
             tools.push(
                 json!({"name": s.name, "description": s.description, "parameters": s.parameters}),
             );
-            if tool_index.insert(s.name.clone(), i).is_some() {
-                return Err(Error::DuplicateTool(s.name.clone()));
-            }
+            tool_index.insert(s.name.clone(), i);
         }
         Ok(AgentLoop {
             plugins,

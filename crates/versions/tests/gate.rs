@@ -199,6 +199,31 @@ fn krate(dir: &Path, name: &str, body: &str) {
     fs::write(dir.join("src/lib.rs"), lib).unwrap();
 }
 
+/// Commits a file named `path` in `dir` without writing it there: the
+/// file system here may not hold the name, or may hold it as another.
+/// With the mode `160000` it is a submodule.
+#[cfg(unix)]
+fn plant(dir: &Path, mode: &str, path: &[u8]) -> Commit {
+    use std::os::unix::ffi::OsStringExt;
+    let what = if mode == "160000" {
+        "HEAD"
+    } else {
+        "HEAD:eft.toml"
+    };
+    let mut entry = format!("{mode},{},", git(dir, &["rev-parse", what])).into_bytes();
+    entry.extend_from_slice(path);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["update-index", "--add", "--cacheinfo"])
+        .arg(std::ffi::OsString::from_vec(entry))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    git(dir, &["commit", "-q", "-m", "change"]);
+    Commit(git(dir, &["rev-parse", "HEAD"]))
+}
+
 /// The files in `kept`, by name.
 fn kept(kept: &Path) -> Vec<String> {
     let Ok(dir) = fs::read_dir(kept) else {
@@ -324,11 +349,71 @@ fn a_candidate_changes_only_what_is_the_loops() {
         assert_eq!(w.refused(&id), Rejected::Frozen(what.into()));
         w.versions.drop_candidate(&id).unwrap();
     }
+    // Nor the crate of a policy that main binds, which may then refuse
+    // less, nor the one that says where the model's key goes.
+    let crates = [("p", "the policy `p`"), ("m", "the model's adapter `m`")];
+    for (name, what) in crates {
+        let (id, dir) = w.candidate();
+        krate(&dir, name, "");
+        commit(&dir);
+        assert_eq!(w.refused(&id), Rejected::Frozen(what.into()));
+        w.versions.drop_candidate(&id).unwrap();
+    }
     // An eft.toml that is none.
     let (id, dir) = w.candidate();
     fs::write(dir.join("eft.toml"), "[plugins]\n").unwrap();
     commit(&dir);
     assert!(matches!(w.refused(&id), Rejected::Load(why) if why.starts_with("eft.toml:")));
+    assert!(kept(&w.kept).is_empty());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_candidate_changes_no_path_that_may_be_taken_for_another() {
+    let w = World::bare();
+    // What git holds as a path, and a file system or a terminal may not:
+    // another case of a plugin that eft ships, a tab before the name, a
+    // line end or bytes that are no text in it, what a terminal obeys.
+    // And a submodule, which is no file.
+    let paths: [(&str, &[u8], &str); 8] = [
+        (
+            "100644",
+            b"plugins/Bare/src/lib.rs",
+            "plugins/Bare/src/lib.rs",
+        ),
+        ("100644", b"\teft.toml", "\\teft.toml"),
+        (
+            "100644",
+            b"plugins/a\nb/Cargo.toml",
+            "plugins/a\\nb/Cargo.toml",
+        ),
+        ("100644", b"plugins/mine/a\tb", "plugins/mine/a\\tb"),
+        (
+            "100644",
+            b"plugins/\xff/build.rs",
+            "plugins/\\u{fffd}/build.rs",
+        ),
+        ("100644", b"plugins/mine/\xff", "plugins/mine/\\u{fffd}"),
+        ("100644", b"wit/\x1b[2Kpassed", "wit/\\u{1b}[2Kpassed"),
+        ("160000", b"evil", "evil"),
+    ];
+    for (mode, path, shown) in paths {
+        let (id, dir) = w.candidate();
+        plant(&dir, mode, path);
+        assert_eq!(w.refused(&id), Rejected::Path(shown.into()));
+        let why = w.found(&id).rejected.unwrap();
+        assert!(why.starts_with(&format!("it changes {shown}:")), "{why}");
+    }
+
+    // A plugin of yours, and one of a candidate with its name but for the
+    // case: where the two are one directory, it would write into yours.
+    fs::create_dir_all(w.source.join("plugins/Yours")).unwrap();
+    fs::write(w.source.join("plugins/Yours/file"), "").unwrap();
+    commit(&w.source);
+    let (id, dir) = w.candidate();
+    plant(&dir, "100644", b"plugins/yours/file");
+    let why = w.refused(&id);
+    assert_eq!(why, Rejected::Name("yours".into(), "Yours".into()));
     assert!(kept(&w.kept).is_empty());
 }
 
@@ -414,6 +499,16 @@ fn the_candidate_that_main_moved_under_often_goes_first() {
         (id, dir)
     };
     let waits = |w: &World, id: &CandId| matches!(w.refused(id), Rejected::Waits(_));
+    // One that does not start at main, though main never moved, is not
+    // counted, however often it is submitted.
+    let (off, off_dir) = w.candidate();
+    git(&off_dir, &["commit", "-q", "--amend", "-m", "another"]);
+    for _ in 0..=SUPERSEDED {
+        assert_eq!(w.refused(&off), Rejected::Superseded);
+    }
+    assert_eq!(w.found(&off).superseded, 0);
+    w.versions.drop_candidate(&off).unwrap();
+
     let (old, dir) = binds(&w);
     // You commit on main: the candidate was made for another main.
     for n in 1..=SUPERSEDED {
@@ -430,8 +525,9 @@ fn the_candidate_that_main_moved_under_often_goes_first() {
     let (new, _) = binds(&w);
     assert_eq!(w.refused(&new), Rejected::Waits(old.clone()));
     assert_eq!(w.found(&new).rejected, None);
+    // Submitted again on the same main, it is not counted again.
     assert_eq!(w.refused(&old), Rejected::Superseded);
-    assert_eq!(w.found(&old).superseded, SUPERSEDED + 1);
+    assert_eq!(w.found(&old).superseded, SUPERSEDED);
 
     // Rebased onto main, it is gated as any other: here, up to loading.
     let rebase = ["rebase", "-q", "-X", "theirs", "main"];
@@ -491,6 +587,22 @@ fn what_passes_lands_on_main_as_it_was_checked() {
     assert_eq!(w.versions.promote(passed).unwrap(), format!("h/{day}.2"));
     assert_eq!(w.main(), second);
     assert_eq!(w.found(&id).commit, later);
+
+    // A tag that can't be made does not undo what landed, and the error
+    // says that it landed.
+    let lock = w.source.join(format!(".git/refs/tags/h/{day}.3.lock"));
+    fs::write(&lock, "").unwrap();
+    let e = w.versions.promote(w.gate(&id).unwrap()).err().unwrap();
+    let e = e.to_string();
+    assert!(
+        e.contains("is on main") && e.contains("without a tag"),
+        "{e}"
+    );
+    assert_eq!(
+        (w.main(), w.versions.head().unwrap()),
+        (later.clone(), later)
+    );
+    assert!(w.versions.candidates().unwrap().is_empty());
 }
 
 #[test]
@@ -508,9 +620,10 @@ fn nothing_lands_on_a_main_that_moved_since_the_gate() {
     assert_eq!(w.main(), yours);
     assert_eq!(w.found(&id).superseded, 1);
     assert!(git(&w.source, &["tag", "-l"]).is_empty());
-    // And nothing passes on it before it is rebased.
+    // And nothing passes on it before it is rebased. That main moved
+    // under it is counted once.
     assert_eq!(w.refused(&id), Rejected::Superseded);
-    assert_eq!(w.found(&id).superseded, 2);
+    assert_eq!(w.found(&id).superseded, 1);
 
     // One that passed does not land before the one the others wait for.
     let dir = w.found(&id).dir.unwrap();
@@ -527,10 +640,31 @@ fn nothing_lands_on_a_main_that_moved_since_the_gate() {
         "{e}"
     );
     assert_eq!(w.main(), yours);
+    // With a file that is not committed, its directory stays when it
+    // lands. Then nobody waits for it: it has nothing left to land.
+    fs::write(dir.join("note"), "").unwrap();
     let tag = w.versions.promote(w.gate(&id).unwrap()).unwrap();
     assert_eq!(w.main(), w.versions.resolve(&tag).unwrap());
+    assert!(w.found(&id).superseded >= SUPERSEDED && dir.join("note").exists());
+    assert_eq!(w.refused(&id), Rejected::Empty);
     // The other was made for the main before that.
     assert_eq!(w.refused(&other), Rejected::Superseded);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn what_passes_can_start_a_loop() {
+    let w = World::built();
+    // Plugins that load, and that no loop starts with: one tool twice.
+    let (id, dir) = w.candidate();
+    let twice = manifest("\"tool-fs\", \"tool-fs\"");
+    fs::write(dir.join("eft.toml"), twice).unwrap();
+    commit(&dir);
+    let refused = w.refused(&id);
+    assert!(
+        matches!(&refused, Rejected::Load(e) if e.contains("two tools are named")),
+        "{refused:?}"
+    );
 }
 
 #[test]
