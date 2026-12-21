@@ -338,67 +338,64 @@ enum Kind {
     Error,
 }
 
-/// How [`Screen::put`] shows its text above the box.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Put {
-    Text,
-    /// As the start of a line: see [`Screen::lead`].
-    Lead,
-    /// A rule to the right margin, in place of the text.
-    Rule,
+impl Kind {
+    /// How text of this kind looks.
+    fn style(self) -> Style {
+        match self {
+            Kind::Plain => Style::Plain,
+            Kind::You => Style::You,
+            Kind::Header | Kind::Thought | Kind::Doing => Style::Dim,
+            Kind::Ask => Style::Ask,
+            Kind::Error => Style::Error,
+        }
+    }
 }
 
 impl Screen {
     /// Shows `text`: on stderr, or above the box.
     fn say(&mut self, kind: Kind, text: &str) {
-        self.put(kind, None, text, Put::Text);
+        self.put(kind, Piece::Text(kind.style(), text.to_string()));
     }
 
     /// Shows `text` as the start of a line. In the box, the other rows of
     /// the line start under what comes after it.
     fn lead(&mut self, kind: Kind, text: &str) {
-        self.put(kind, None, text, Put::Lead);
+        self.put(kind, Piece::Lead(kind.style(), text.to_string()));
     }
 
     /// Shows the model's text above the box, as the Markdown it is.
     fn show(&mut self, pieces: Vec<Piece>) {
-        for p in pieces {
-            let (text, put) = match (p.rule, p.lead) {
-                (true, _) => ("─", Put::Rule),
-                (_, true) => (p.text.as_str(), Put::Lead),
-                _ => (p.text.as_str(), Put::Text),
-            };
-            self.put(Kind::Plain, Some(p.style), text, put);
+        for piece in pieces {
+            self.put(Kind::Plain, piece);
         }
     }
 
-    fn put(&mut self, kind: Kind, style: Option<Style>, text: &str, put: Put) {
-        if text.is_empty() {
+    fn put(&mut self, kind: Kind, piece: Piece) {
+        let text = match &piece {
+            Piece::Text(_, text) | Piece::Lead(_, text) => Some(text.as_str()),
+            Piece::Rule(_) | Piece::Table(_) => None,
+        };
+        if text == Some("") {
             return;
         }
         let (tui, last, counting) = match self {
-            Screen::Lines => return say(text),
+            Screen::Lines => return say(text.unwrap_or_default()),
             Screen::Boxed(tui, last, counting) => (tui, last, counting),
         };
         // What comes after the count of the tool calls ends it.
         if std::mem::take(counting) {
             tui.print(Style::Plain, "\n");
         }
-        // A line's end starts no line.
-        if tui.at_line_start() && !text.trim_matches('\n').is_empty() {
+        // A line starts: a rule and a table each start one, and text does
+        // if it is more than a line's end.
+        if tui.at_line_start() && text.is_none_or(|t| !t.trim_matches('\n').is_empty()) {
             set_apart(tui, last, kind);
         }
-        let style = style.unwrap_or(match kind {
-            Kind::Plain => Style::Plain,
-            Kind::You => Style::You,
-            Kind::Header | Kind::Thought | Kind::Doing => Style::Dim,
-            Kind::Ask => Style::Ask,
-            Kind::Error => Style::Error,
-        });
-        match put {
-            Put::Text => tui.print(style, text),
-            Put::Lead => tui.lead(style, text),
-            Put::Rule => tui.rule(style),
+        match piece {
+            Piece::Text(style, text) => tui.print(style, &text),
+            Piece::Lead(style, text) => tui.lead(style, &text),
+            Piece::Rule(style) => tui.rule(style),
+            Piece::Table(grid) => tui.grid(grid),
         }
     }
 
