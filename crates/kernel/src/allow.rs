@@ -14,16 +14,22 @@ use secret_names::may_hold_secret;
 /// Whether `allow` answers yes to an ask about a call with `claims`, in
 /// a conversation that works in `workspace`.
 ///
-/// `edits` covers a call that touches only files and directories inside
-/// the workspace, none with a name that often holds secrets, and destroys
-/// nothing. The gateway does those reads and writes itself, within the
-/// claims, so the call can't touch more. A command claims the whole
-/// workspace and is destructive, so it is not covered.
+/// `edits` covers a call that reads files and directories and writes
+/// files, all inside the workspace, none with a name that often holds
+/// secrets or eft's own (`.eft`), and destroys nothing. The gateway does
+/// those reads and writes itself, within the claims, so the call can't
+/// touch more. A write to a directory would let it write any name below,
+/// a call that names nothing may do what the gateway doesn't see, and a
+/// command claims the whole workspace and is destructive: none of them is
+/// covered.
 pub fn covers(allow: Allow, claims: &Claims, workspace: &str) -> bool {
     match allow {
         Allow::Ask => false,
         Allow::Edits => {
+            let files = |key: &String| key.starts_with("file:");
             claims.risk != Risk::Destructive
+                && !(claims.reads.is_empty() && claims.writes.is_empty())
+                && claims.writes.iter().all(files)
                 && claims
                     .reads
                     .iter()
@@ -35,19 +41,21 @@ pub fn covers(allow: Allow, claims: &Claims, workspace: &str) -> bool {
 }
 
 /// Whether `key` is a file below `root`, or `root` or a directory below
-/// it, and no name below `root` often holds secrets. A root of `/` has
-/// nothing below it here, and an empty one, of a workspace not known,
-/// has nothing at all.
+/// it, and no name below `root` often holds secrets or is `.eft`, where
+/// eft keeps its logs. A root of `/`, or an empty one, of a workspace not
+/// known, has nothing below it here.
 fn inside(key: &str, root: &str) -> bool {
-    if root.is_empty() {
+    if root.is_empty() || root == "/" {
         return false;
     }
     let below = |p: &str| {
         let names = p.strip_prefix(root).and_then(|p| p.strip_prefix('/'));
         names.is_some_and(|names| {
-            names
-                .split('/')
-                .all(|name| !matches!(name, "" | "." | "..") && !may_hold_secret(name))
+            names.split('/').all(|name| {
+                !matches!(name, "" | "." | "..")
+                    && !may_hold_secret(name)
+                    && !name.eq_ignore_ascii_case(".eft")
+            })
         })
     };
     if let Some(p) = key.strip_prefix("file:") {
@@ -107,13 +115,26 @@ mod tests {
             // A secret, or the network.
             claims(&["secret:openai"], &[], Risk::ReadOnly),
             claims(&["net:example.com"], &[], Risk::ReadOnly),
+            // A write to a directory: any name below it, `.env` too.
+            claims(&[], &["dir:/w/"], Risk::Reversible),
+            claims(&[], &["dir:/w/src"], Risk::Reversible),
+            // eft's own logs, where the workspace holds them.
+            claims(&[], &["file:/w/.eft/store/log.jsonl"], Risk::Reversible),
+            claims(&["dir:/w/.eft/"], &[], Risk::ReadOnly),
+            // Nothing named, and not only a read.
+            claims(&[], &[], Risk::Reversible),
         ];
         for c in &no {
             assert!(!covers(Allow::Edits, c, "/w"), "{c:?}");
         }
-        // With no workspace known, nothing is inside it.
+        // With no workspace known, nothing is inside it; nor with `/`,
+        // however a key is spelled.
         for c in &yes {
             assert!(!covers(Allow::Edits, c, ""), "{c:?}");
+        }
+        for key in ["file:/etc/passwd", "file://etc/passwd", "dir://", "dir:/"] {
+            let c = claims(&[key], &[], Risk::ReadOnly);
+            assert!(!covers(Allow::Edits, &c, "/"), "{key}");
         }
     }
 

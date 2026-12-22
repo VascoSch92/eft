@@ -235,14 +235,12 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
         }
     };
     let conv = Arc::new(conv.map_err(|e| e.to_string())?);
-    if let Some(allow) = args.allow {
-        conv.allow(allow).map_err(|e| e.to_string())?;
-    }
     let id = conv.id().0.clone();
     let _ = HINT.set(format!("to go on: eft run --resume {id}\n"));
     *stopped() = Some(conv.clone());
 
     let mut chat = Chat::new(harness, conv)?;
+    chat.allow = args.allow;
     let workspace = chat.catch_up()?;
     // A version you named is run as it is, whatever is not committed.
     let warning = (version.is_none() && uncommitted(&source)).then(|| {
@@ -575,6 +573,10 @@ struct Chat {
     group_of: HashMap<CallId, usize>,
     streams: HashMap<CallId, Stream>,
     asking: Option<Ask>,
+    /// What --allow said, until the first message: sent with it, as
+    /// sending takes the lease, and with it a turn left open by a crash
+    /// runs, which is shown only then.
+    allow: Option<Allow>,
     /// Why the last call failed, for a turn that fails without saying why.
     failure: Option<String>,
     /// Whether the model call that just ended showed its reasoning, and
@@ -620,6 +622,7 @@ impl Chat {
             group_of: HashMap::new(),
             streams: HashMap::new(),
             asking: None,
+            allow: None,
             failure: None,
             streamed: (false, false),
             screen: Screen::Lines,
@@ -761,6 +764,9 @@ impl Chat {
         INTERRUPTS.store(0, SeqCst);
         TURN.store(true, SeqCst);
         self.since = Instant::now();
+        if let Some(allow) = self.allow.take() {
+            self.conv.allow(allow).map_err(|e| e.to_string())?;
+        }
         self.conv.send(text).map_err(|e| e.to_string())?;
         // A turn left open by a crash may run first; ours starts with our
         // message. Its state is logged just after its end.

@@ -399,10 +399,11 @@ impl AgentLoop {
     }
 
     /// Logs what you allow that is still in the inbox, outside a turn: for
-    /// a handle that closes, so that none is lost.
+    /// a handle that closes, so that none is lost. Without the lease it
+    /// logs nothing.
     pub fn log_allowed(&mut self, c: &ConversationId, inbox: &Inbox) -> Result<(), Error> {
         if !self.fences.contains_key(c) {
-            self.recover(c)?;
+            return Ok(());
         }
         self.allow(c, inbox, None).map(drop)
     }

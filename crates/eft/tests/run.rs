@@ -1392,6 +1392,52 @@ fn a_closed_stdout_does_not_end_a_prompt_before_its_turn_ends() {
     assert_eq!(server.join().unwrap().len(), 1);
 }
 
+/// --allow is sent with the first message, and not before: sending takes
+/// the lease, so a turn left open by a crash would run unseen.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn allow_waits_for_the_first_message_on_a_resume() {
+    use event_log::{JsonlStore, LogStore};
+
+    let h = home();
+    let (lost, release) = held(reply("Lost.", &[]));
+    let (port, arrivals, _server) = serve(vec![lost, now(reply("Old.", &[]))]);
+    source(&h, port, 60_000);
+    // eft is killed while the model writes its first reply.
+    let mut first = eft(&h, &["-p", "First."])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    arrivals.recv_timeout(WAIT).unwrap();
+    first.kill().unwrap();
+    let said = String::from_utf8(first.wait_with_output().unwrap().stderr).unwrap();
+    drop(release);
+    let id = said
+        .split_whitespace()
+        .find(|w| w.starts_with("conv_"))
+        .expect(&said);
+
+    // Resumed with --allow, and left with nothing sent.
+    let out = piped(eft(&h, &["--resume", id, "--allow", "all", "--plain"]), "");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let store = JsonlStore::new(h.home.join(".eft/store"));
+    let events = store
+        .read(&types::ConversationId(id.into()), 1, 1_000)
+        .unwrap();
+    let ran = events.iter().any(|e| {
+        matches!(
+            e.body,
+            types::Body::InputAllow(_)
+                | types::Body::ConversationState(types::ConversationState::Recovering)
+        )
+    });
+    assert!(!ran, "{events:#?}");
+    assert!(arrivals.try_recv().is_err(), "the open turn ran");
+}
+
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_prompt_after_a_crash_puts_only_its_own_turn_on_stdout() {
