@@ -2982,6 +2982,83 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
     assert_eq!(server.join().unwrap().len(), 3);
 }
 
+/// /allow says what runs without asking, and sets it: between turns with
+/// the next message, and during a turn from the next step.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn allow_in_the_box_says_and_sets_what_runs_without_asking() {
+    let h = home();
+    let (a, b) = (h.work.join("a.txt"), h.work.join("b.txt"));
+    let (port, _, server) = serve(vec![
+        now(reply("", &[write(&a, "x")])),
+        now(reply("Wrote a.", &[])),
+        now(reply("", &[shell(&h.work, "true")])),
+        now(reply("", &[shell(&h.work, "touch b.txt")])),
+        now(reply("Ran both.", &[])),
+    ]);
+    source(&h, port, 60_000);
+    let idle_after = |text: &'static str| {
+        move |screen: &vt100::Screen| {
+            let r = rows(screen);
+            r.iter().any(|r| r == text) && r.iter().any(|r| r.contains(" · idle"))
+        }
+    };
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((40, 120)), false);
+    s.shows("· idle");
+    s.send("/allow\r");
+    s.shows(" allow ask: every call that asks waits for your answer");
+    s.send("/allow nope\r");
+    s.shows(" /allow takes ask, edits or all, not nope");
+    // Between turns: from the next message, and the status line says it.
+    s.send("/allow edits\r");
+    s.shows(" allow edits, from your next message: reading and writing files");
+    s.shows(" · idle · allow: edits");
+    s.send("Write a.txt.\r");
+    s.until("the first reply", idle_after(" Wrote a."));
+    assert_eq!(fs::read_to_string(&a).unwrap(), "x");
+    // During an ask: from the next step. It doesn't answer the ask.
+    s.send("Run two commands.\r");
+    s.shows("waiting for your answer");
+    s.send("/allow all\r");
+    s.shows(" allow all, from the next step: every call runs without asking");
+    s.send("allow\r");
+    s.until("the second reply", idle_after(" Ran both."));
+    s.shows(" · idle · allow: all");
+    s.send("/allow\r");
+    s.shows(" allow all: every call runs without asking; a policy's deny still refuses");
+    s.send("\x04");
+    let (code, _) = s.end();
+    assert_eq!(code, 0);
+    assert!(b.exists());
+    assert_eq!(server.join().unwrap().len(), 5);
+
+    let store = h.home.join(".eft/store/conversations");
+    let id = fs::read_dir(store)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name();
+    let log = h.log(&["show", id.to_str().unwrap(), "--json"]);
+    let count = |text: &str| log.lines().filter(|l| l.contains(text)).count();
+    assert_eq!(count(r#""state":"Asking""#), 1, "{log}");
+    assert_eq!(count(r#""reason":"you allow edits""#), 1, "{log}");
+    assert_eq!(count(r#""reason":"you allow all""#), 1, "{log}");
+    let allowed: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains(r#""kind":"input.allow""#))
+        .map(|l| {
+            if l.contains(r#""allow":"all""#) {
+                "all"
+            } else {
+                "edits"
+            }
+        })
+        .collect();
+    assert_eq!(allowed, ["edits", "all"]);
+}
+
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_paste_of_three_lines_is_one_message() {
@@ -3581,10 +3658,11 @@ fn a_slash_shows_the_commands_and_enter_runs_the_chosen_one() {
     println!("{}", shown.join("\n"));
     let at = shown.iter().position(|r| r.contains(" · idle")).unwrap();
     assert_eq!(
-        shown[at + 1..at + 4],
+        shown[at + 1..at + 5],
         [
-            " /help  ·  Show the keys",
-            " /quit  ·  Leave",
+            " /allow  ·  What runs without asking: ask, edits or all",
+            " /help   ·  Show the keys",
+            " /quit   ·  Leave",
             " ↑↓ to select  ·  tab to complete  ·  enter to run",
         ]
     );
@@ -3599,8 +3677,8 @@ fn a_slash_shows_the_commands_and_enter_runs_the_chosen_one() {
     s.send("\r");
     let shown = s.shows("Is one message, and never answers an ask");
     assert!(!shown.iter().any(|r| r.contains("enter to run")));
-    // Down, then Enter: the second command, which leaves.
-    s.send("/\x1b[B\r");
+    // Down twice, then Enter: the third command, which leaves.
+    s.send("/\x1b[B\x1b[B\r");
     assert_eq!(s.end().0, 0);
     given_back(&s);
     assert!(server.join().unwrap().is_empty());
@@ -3613,7 +3691,7 @@ fn help_shows_the_keys_in_a_frame_and_other_commands_are_not_sent() {
     let (port, _, server) = serve(vec![now(reply("Hello.", &[]))]);
     source(&h, port, 60_000);
 
-    let mut s = Session::spawn(boxed(&h, &[]), Some((50, 80)), false);
+    let mut s = Session::spawn(boxed(&h, &[]), Some((52, 80)), false);
     s.shows("· idle");
     s.send("Hi.\r");
     s.shows("Hello.");
@@ -3635,17 +3713,21 @@ fn help_shows_the_keys_in_a_frame_and_other_commands_are_not_sent() {
     assert_eq!(shown[at + 1..at + 5], help);
     assert_eq!(
         shown[at + 12],
+        " │ /allow             What runs without asking: ask, edits or all         │"
+    );
+    assert_eq!(
+        shown[at + 13],
         " │ /quit, Ctrl-D      Leave (Ctrl-D only when the box is empty)           │"
     );
     assert_eq!(
-        shown[at + 15],
+        shown[at + 16],
         " │ A drag             Selects text and copies it                          │"
     );
-    assert!(shown[at + 22].starts_with(" ╰─") && shown[at + 22].ends_with("─╯"));
-    assert_eq!([&shown[at + 23], &shown[at + 24]], ["", &top(80)]);
+    assert!(shown[at + 23].starts_with(" ╰─") && shown[at + 23].ends_with("─╯"));
+    assert_eq!([&shown[at + 24], &shown[at + 25]], ["", &top(80)]);
     let wide = |r: &String| r.chars().count();
     assert!(
-        shown[at + 2..at + 23]
+        shown[at + 2..at + 24]
             .iter()
             .all(|r| wide(r) == wide(&shown[at + 2]))
     );
