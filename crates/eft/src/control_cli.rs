@@ -1,6 +1,7 @@
 //! `eft control`: the conversations, the envs and the versions of the agent
 //! on one screen. It only reads.
 
+use std::borrow::Cow;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -286,14 +287,14 @@ impl Control {
     }
 
     /// The text of what is chosen, all its rows, and the first shown.
-    fn text(&self) -> (Vec<Line<'static>>, usize) {
-        let (rows, top) = match &self.open {
-            Some((.., Open::Story(story))) => (story.text(), story.place().1),
+    fn text(&self) -> (Cow<'_, [Line<'static>]>, usize) {
+        let (rows, top): (Cow<[Line]>, usize) = match &self.open {
+            Some((.., Open::Story(story))) => (story.text().into(), story.place().1),
             Some((.., Open::Lines(lines, top))) => {
                 let rows = lines.iter().flat_map(|l| wrapped(l, self.inner.width));
-                (rows.collect(), *top)
+                (rows.collect::<Vec<_>>().into(), *top)
             }
-            None => (Vec::new(), 0),
+            None => (Vec::new().into(), 0),
         };
         // It may be scrolled past the end since it was drawn.
         let most = rows.len().saturating_sub(self.inner.height.into());
