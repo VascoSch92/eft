@@ -57,7 +57,7 @@ fn source() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let source = tmp.path().join("source");
     fs::create_dir_all(&source).unwrap();
-    git(&source, &["init", "-q"]);
+    git(&source, &["init", "-q", "-b", "main"]);
     (tmp, source)
 }
 
@@ -1172,4 +1172,23 @@ fn only_the_plain_files_of_a_crate_are_built() {
         "{e}"
     );
     assert_eq!(files(&kept), []);
+}
+
+#[test]
+fn the_history_is_every_version_of_main_with_its_tags() {
+    let (_tmp, source) = source();
+    let first = commit(&source, &manifest("one", ""));
+    let second = commit(&source, &manifest("two", ""));
+    for (tag, at) in [("h/2026-12-21.1", &first), ("mine", &first)] {
+        git(&source, &["-c", "tag.gpgSign=false", "tag", tag, &at.0]);
+    }
+    let versions = Versions::open(&source).unwrap();
+    // A rollback takes nothing out of it.
+    versions.rollback(&first.0).unwrap();
+    let all = versions.history().unwrap();
+    let seen: Vec<_> = all.iter().map(|v| (&v.commit, v.tags.len())).collect();
+    assert_eq!(seen, [(&second, 0), (&first, 1)]);
+    assert_eq!(all[1].tags, ["h/2026-12-21.1"]);
+    let subject = git(&source, &["log", "-1", "--format=%s", &first.0]);
+    assert_eq!(all[1].subject, subject.trim());
 }

@@ -1,0 +1,179 @@
+//! What `eft control` shows, read from the logs and the agent's source.
+
+use std::path::{Path, PathBuf};
+
+use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore};
+use kernel::Said;
+use types::{Body, Commit, ConversationId, ConversationState, Event, Snapshot, Timestamp};
+use versions::{Manifest, Version, Versions};
+
+/// Bytes read of one message.
+const MESSAGE_BYTES: usize = 4000;
+
+/// All of it, as it was when it was read.
+pub struct Overview {
+    /// The latest first.
+    pub conversations: Vec<Talk>,
+    /// The latest first, or why the source can't be read.
+    pub agent: Result<Agent, String>,
+    /// The logs that can't be read, and why.
+    pub unread: Vec<String>,
+}
+
+/// The agent's source.
+pub struct Agent {
+    /// The version that runs.
+    pub live: Commit,
+    pub versions: Vec<Version>,
+    pub candidates: Vec<Candidate>,
+}
+
+/// A change to the agent that waits for the gate.
+pub struct Candidate {
+    pub id: String,
+    pub commit: Commit,
+    pub dir: Option<PathBuf>,
+    /// Why the gate refused it, if it did.
+    pub rejected: Option<String>,
+}
+
+/// One conversation.
+pub struct Talk {
+    pub id: String,
+    pub state: ConversationState,
+    pub last: Timestamp,
+    pub workspace: Option<String>,
+    pub snapshot: Option<Snapshot>,
+    /// The versions that its turns ran on, each once, in order.
+    pub versions: Vec<Commit>,
+    /// What you sent.
+    pub said: Vec<String>,
+    /// How many tool calls you were asked about, and allowed or denied.
+    pub allowed: usize,
+    pub denied: usize,
+    /// How many tool calls there were.
+    pub calls: usize,
+    /// In and out.
+    pub tokens: u64,
+}
+
+/// What a conversation lacks to be an env: the files it started from, a
+/// task, and a check that says whether the task was done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lacks {
+    /// Its files, and why.
+    Files(String),
+    Task,
+    Check,
+}
+
+impl Talk {
+    pub fn lacks(&self) -> Lacks {
+        match &self.snapshot {
+            None => Lacks::Files("it started before eft kept them".into()),
+            Some(s) if s.commit.is_none() => {
+                Lacks::Files(s.error.clone().unwrap_or_else(|| "unknown".into()))
+            }
+            Some(_) if self.said.is_empty() => Lacks::Task,
+            // Nothing can name one yet.
+            Some(_) => Lacks::Check,
+        }
+    }
+}
+
+impl Overview {
+    pub fn read(store: &Path, source: Option<&Path>) -> Result<Overview, String> {
+        let log = JsonlStore::new(store);
+        let blobs = LocalBlobStore::new(store);
+        let (mut conversations, mut unread) = (Vec::new(), Vec::new());
+        for id in log.conversations().map_err(|e| e.to_string())? {
+            match log.read(&id, 1, u32::MAX) {
+                Ok(events) => conversations.extend(talk(&id, &events, &blobs)),
+                Err(e) => unread.push(format!("{}: {e}", id.0)),
+            }
+        }
+        conversations.sort_by(|a, b| (b.last, &a.id).cmp(&(a.last, &b.id)));
+        let agent = match source {
+            Some(source) => agent(source).map_err(|e| e.to_string()),
+            None => Err("HOME is not set".into()),
+        };
+        Ok(Overview {
+            conversations,
+            agent,
+            unread,
+        })
+    }
+
+    /// The conversations with a turn that ran on `version`.
+    pub fn ran_on(&self, version: &Commit) -> impl Iterator<Item = &Talk> {
+        let version = version.clone();
+        let ran = move |t: &&Talk| t.versions.contains(&version);
+        self.conversations.iter().filter(ran)
+    }
+}
+
+fn agent(source: &Path) -> Result<Agent, versions::Error> {
+    let versions = Versions::open(source)?;
+    let candidates = versions.candidates()?.into_iter().map(|c| Candidate {
+        id: c.id.0,
+        commit: c.commit,
+        dir: c.dir,
+        rejected: c.rejected,
+    });
+    Ok(Agent {
+        live: versions.head()?,
+        versions: versions.history()?,
+        candidates: candidates.collect(),
+    })
+}
+
+/// `eft.toml` of `version`.
+pub fn manifest(source: Option<&Path>, version: &Commit) -> Result<Manifest, String> {
+    let source = source.ok_or("HOME is not set")?;
+    let versions = Versions::open(source).map_err(|e| e.to_string())?;
+    versions.manifest(version).map_err(|e| e.to_string())
+}
+
+/// What the log of `id` says, or `None` for a log with no event.
+fn talk(id: &ConversationId, events: &[Event], blobs: &LocalBlobStore) -> Option<Talk> {
+    let mut t = Talk {
+        id: id.0.clone(),
+        state: ConversationState::Idle,
+        last: events.last()?.ts,
+        workspace: None,
+        snapshot: None,
+        versions: Vec::new(),
+        said: Vec::new(),
+        allowed: 0,
+        denied: 0,
+        calls: 0,
+        tokens: 0,
+    };
+    for e in events {
+        match &e.body {
+            Body::ConversationStarted(s) => {
+                (t.workspace, t.snapshot) = (Some(s.workspace.clone()), s.snapshot.clone());
+            }
+            Body::ConversationState(s) => t.state = s.clone(),
+            Body::InputUser(m) => {
+                t.said
+                    .push(match blobs.get_prefix(&m.message.blob, MESSAGE_BYTES) {
+                        Ok(Content::Present(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                        Ok(Content::Redacted { reason }) => format!("[redacted: {reason}]"),
+                        Ok(Content::Missing) => "[missing]".into(),
+                        Err(e) => format!("[can't be read: {e}]"),
+                    })
+            }
+            Body::ModelResponse(r) => t.tokens += r.tokens.input + r.tokens.output,
+            Body::TurnEnded(end) if !t.versions.contains(&end.commit) => {
+                t.versions.push(end.commit.clone());
+            }
+            _ => {}
+        }
+    }
+    let decided = train::decided(events);
+    let count = |said| decided.iter().filter(|d| d.said == Some(said)).count();
+    (t.allowed, t.denied) = (count(Said::Allow), count(Said::Deny));
+    t.calls = decided.len();
+    Some(t)
+}

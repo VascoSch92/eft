@@ -16,6 +16,16 @@ The design lives in the architecture repo:
 - `plugins/` — the default plugins, each a crate of its own, built for
   `wasm32-unknown-unknown`. `eft init` writes them into the agent's source.
 
+## Control
+
+`eft control` shows the conversations, the envs and the versions of the
+agent on one screen. An env is a conversation whose task could be done
+again: `eft run` keeps the files each one starts from, in `snapshots.git`
+in the store. A check, which would say whether the task was done, can't be
+named yet. A conversation is shown in parts that open and close: what you
+sent, what the agent thought or said before it acted, its tool calls, each
+with what it did, who allowed it and what it gave, and its answer.
+
 ## Build
 
 The toolchain is pinned in `rust-toolchain.toml`; rustup installs it on first use.

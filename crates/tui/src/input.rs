@@ -195,7 +195,7 @@ impl Input {
             Key::CtrlD => {}
             Key::CtrlO => return Some(Done::CtrlO),
             // The screen, not the box, takes them.
-            Key::PageUp | Key::PageDown | Key::Mouse(_) => {}
+            Key::PageUp | Key::PageDown | Key::Escape | Key::Mouse(_) => {}
         }
         None
     }

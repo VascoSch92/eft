@@ -123,6 +123,7 @@ impl Store {
         let c = ConversationId(id.into());
         let started = ConversationStarted {
             workspace: "/w".into(),
+            snapshot: None,
         };
         self.push(&c, at, None, Body::ConversationStarted(started));
         c

@@ -6,10 +6,11 @@
 use std::collections::VecDeque;
 
 use types::{
-    BlobRef, Body, CallDeclared, CallId, CallProposed, CallResult, CallState, CallStateChange,
-    Claims, ConversationId, Decision, Retention, Seq, Timestamp, Vote,
+    Allow, BlobRef, Body, CallDeclared, CallId, CallProposed, CallResult, CallState,
+    CallStateChange, Claims, ConversationId, Decision, Retention, Seq, Timestamp, Vote,
 };
 
+use crate::allow::covers;
 use crate::call::{AnswerKind, Ev, State, next};
 use crate::decide::decide;
 use crate::schedule::{covered, undeclared};
@@ -164,6 +165,9 @@ pub struct Turn {
     /// The seq of the last `Durable`.
     confirmed: Option<Seq>,
     stopped: bool,
+    /// What you allow without asking, and the workspace it is about.
+    allow: Allow,
+    workspace: String,
 }
 
 impl Turn {
@@ -178,7 +182,16 @@ impl Turn {
             unconfirmed: VecDeque::new(),
             confirmed: None,
             stopped: false,
+            allow: Allow::Ask,
+            workspace: String::new(),
         }
+    }
+
+    /// From now on, an ask about a call that `allow` covers in `workspace`
+    /// is answered yes at once, and is logged as granted, with the reason.
+    pub fn allow(&mut self, allow: Allow, workspace: &str) {
+        self.allow = allow;
+        self.workspace = workspace.into();
     }
 
     /// Whether `grant` lets its call act now: this turn made it, and the
@@ -255,6 +268,16 @@ impl Turn {
         let verdict = decide(self.gate.base, &votes);
         let deadline = Timestamp::from_ms(self.now_ms.saturating_add(self.gate.ask_ms));
         let to = self.step(i, Ev::Verdict(verdict, deadline.as_ms()))?;
+        if matches!(to, State::Asking { .. })
+            && covers(self.allow, &self.calls[i].claims, &self.workspace)
+        {
+            // Your answer, given in advance (A6).
+            self.step(i, Ev::Answer(AnswerKind::Allow))
+                .expect("an asking call takes a yes");
+            let reason = format!("you allow {}", self.allow.name());
+            self.record(out, i, Some(verdict), Some(reason), None);
+            return Ok(());
+        }
         let deadline = matches!(to, State::Asking { .. }).then_some(deadline);
         let reason = (to == State::Refused).then(|| "denied by policy".to_string());
         self.record(out, i, Some(verdict), reason, deadline);

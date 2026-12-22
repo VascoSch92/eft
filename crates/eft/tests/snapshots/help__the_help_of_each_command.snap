@@ -10,6 +10,7 @@ Usage: eft <COMMAND>
 Commands:
   bump      Take what this eft ships into the agent's source
   cand      Make, check and remove candidates: changes to the agent
+  control   See the conversations, the envs and the versions of the agent
   init      Make the agent's source, ~/.eft/source, and the store
   list      List the conversations
   log       Show, verify and tail conversation logs
@@ -126,6 +127,43 @@ Arguments:
 
 Options:
   -h, --help  Print help
+
+── eft control --help ──
+See the conversations, the envs and the versions of the agent
+
+Usage: eft control [OPTIONS]
+
+Options:
+      --store <DIR>  The store [default: ~/.eft/store]
+  -h, --help         Print help
+
+Examples:
+  eft control
+
+Three tabs: the conversations; the envs, which are conversations whose
+task could be done again; and the versions of the agent, with the
+candidates. It changes nothing.
+
+An env needs the files its conversation started from, a task, and a
+check. eft keeps the files of each conversation it starts, in
+snapshots.git in the store. There is no way to name a check yet.
+
+The list is on the left, and what is chosen in it on the right. Tab,
+1, 2 and 3 change the tab. Up and Down choose, Enter goes to the right,
+and Escape goes back. r reads all of it again, and q leaves.
+
+A conversation is shown in parts: what you sent, what the agent thought
+or said before it acted, its tool calls, and its answer. Up and Down go
+from part to part, and Enter opens one or closes it; so does a click. a
+opens all of them, n and p go to the next turn and the one before. To
+select text, hold Option or Shift, as your terminal has it.
+
+Exit codes:
+  0  ok
+  1  error
+  2  usage error
+  3  stopped by you: Ctrl-C left eft run
+  4  eft log verify found the log broken
 
 ── eft init --help ──
 Make the agent's source, ~/.eft/source, and the store
@@ -296,6 +334,7 @@ Options:
       --plain             Read whole lines, as the terminal gives them, without the box
   -p, --prompt <PROMPT>   Send this one message, show its turn as --plain does, and exit
       --json              With -p, print each event of the turn as it is logged, one JSON object per line, in place of the model's text
+      --allow <WHAT>      What the agent may do without asking you: ask (nothing), edits or all
   -h, --help              Print help
 
 Examples:
@@ -303,6 +342,7 @@ Examples:
   eft run --workspace ~/code/app
   eft run --resume conv_01JE7Q
   eft run -p 'What does this repo do?'
+  eft run --allow edits
 
 In a terminal, you type in a box under the conversation; /help lists
 the keys. With --plain, or without a terminal, it reads whole lines:
@@ -313,6 +353,12 @@ With -p, it sends one message and exits when the turn ends: with 0 if
 the turn completed, 1 if it failed or its budget was spent, and 3 if
 you stopped it. Stdin is read only for your answer to an ask, in a
 terminal: without one, an ask expires and the call is refused.
+
+--allow answers yes in advance to the asks it covers, for the rest of
+the conversation: edits covers reading and writing files inside the
+workspace, except those that often hold secrets, as .env; all covers
+every call. A policy's deny stays a deny. A resumed conversation keeps
+what it allowed, unless you say again.
 
 Exit codes:
   0  ok

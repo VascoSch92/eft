@@ -46,6 +46,19 @@ fn a_model_response_without_reasoning_still_reads() {
     assert_eq!(serde_json::from_value::<ModelResponse>(old).unwrap(), new);
 }
 
+/// Logs from before snapshots have none, and one that failed says why.
+#[test]
+fn a_started_conversation_reads_with_no_snapshot_and_with_one_that_failed() {
+    let read = |body| serde_json::from_value::<ConversationStarted>(body).unwrap();
+    assert_eq!(read(json!({"workspace": "/w"})).snapshot, None);
+    let failed = read(json!({"workspace": "/w", "snapshot": {"error": "too big", "new": 1}}));
+    let expected = Snapshot {
+        error: Some("too big".into()),
+        ..Snapshot::default()
+    };
+    assert_eq!(failed.snapshot, Some(expected));
+}
+
 fn plugin(name: &str) -> By {
     By::Plugin {
         plugin: name.into(),
@@ -195,6 +208,19 @@ fn examples() -> Vec<Event> {
             By::Kernel,
             Body::ConversationStarted(ConversationStarted {
                 workspace: "/home/me/repo".into(),
+                snapshot: Some(Snapshot {
+                    commit: Some(Commit("5".repeat(40))),
+                    left_out: 2,
+                    error: None,
+                }),
+            }),
+        ),
+        event(
+            21,
+            None,
+            By::Kernel,
+            Body::InputAllow(InputAllow {
+                allow: Allow::Edits,
             }),
         ),
     ]

@@ -48,8 +48,8 @@ use gateway::{Pipe, Secrets};
 use serde_json::Value;
 use tui::{Colors, Print, Style, Tui};
 use types::{
-    BlobRef, Body, CallId, CallState, Claims, Commit, ConversationId, ConversationState, EndReason,
-    Event, Risk, Seq, Timestamp,
+    Allow, BlobRef, Body, CallId, CallState, Claims, Commit, ConversationId, ConversationState,
+    EndReason, Event, Risk, Seq, Timestamp,
 };
 use versions::Versions;
 
@@ -132,7 +132,8 @@ const HELP: [(&str, &str); 19] = [
     "  eft run\n",
     "  eft run --workspace ~/code/app\n",
     "  eft run --resume conv_01JE7Q\n",
-    "  eft run -p 'What does this repo do?'\n\n",
+    "  eft run -p 'What does this repo do?'\n",
+    "  eft run --allow edits\n\n",
     "In a terminal, you type in a box under the conversation; /help lists\n",
     "the keys. With --plain, or without a terminal, it reads whole lines:\n",
     "the model's text goes to stdout, and the rest goes to stderr.\n",
@@ -141,6 +142,11 @@ const HELP: [(&str, &str); 19] = [
     "the turn completed, 1 if it failed or its budget was spent, and 3 if\n",
     "you stopped it. Stdin is read only for your answer to an ask, in a\n",
     "terminal: without one, an ask expires and the call is refused.\n\n",
+    "--allow answers yes in advance to the asks it covers, for the rest of\n",
+    "the conversation: edits covers reading and writing files inside the\n",
+    "workspace, except those that often hold secrets, as .env; all covers\n",
+    "every call. A policy's deny stays a deny. A resumed conversation keeps\n",
+    "what it allowed, unless you say again.\n\n",
     exit_codes!()
 ))]
 pub struct RunArgs {
@@ -164,6 +170,16 @@ pub struct RunArgs {
     /// object per line, in place of the model's text.
     #[arg(long, requires = "prompt")]
     json: bool,
+    /// What the agent may do without asking you: ask (nothing), edits or all.
+    #[arg(long, value_name = "WHAT", value_parser = allowed)]
+    allow: Option<Allow>,
+}
+
+fn allowed(what: &str) -> Result<Allow, String> {
+    [Allow::Ask, Allow::Edits, Allow::All]
+        .into_iter()
+        .find(|a| a.name() == what)
+        .ok_or_else(|| "it is ask, edits or all".into())
 }
 
 fn not_empty(prompt: &str) -> Result<String, String> {
@@ -224,6 +240,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     *stopped() = Some(conv.clone());
 
     let mut chat = Chat::new(harness, conv)?;
+    chat.allow = args.allow;
     let workspace = chat.catch_up()?;
     // A version you named is run as it is, whatever is not committed.
     let warning = (version.is_none() && uncommitted(&source)).then(|| {
@@ -309,7 +326,7 @@ fn boxable() -> bool {
 }
 
 /// `path` with `~` for the home directory.
-fn home_short(path: &str) -> String {
+pub(crate) fn home_short(path: &str) -> String {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     match home
         .as_deref()
@@ -556,6 +573,10 @@ struct Chat {
     group_of: HashMap<CallId, usize>,
     streams: HashMap<CallId, Stream>,
     asking: Option<Ask>,
+    /// What --allow said, until the first message: sent with it, as
+    /// sending takes the lease, and with it a turn left open by a crash
+    /// runs, which is shown only then.
+    allow: Option<Allow>,
     /// Why the last call failed, for a turn that fails without saying why.
     failure: Option<String>,
     /// Whether the model call that just ended showed its reasoning, and
@@ -601,6 +622,7 @@ impl Chat {
             group_of: HashMap::new(),
             streams: HashMap::new(),
             asking: None,
+            allow: None,
             failure: None,
             streamed: (false, false),
             screen: Screen::Lines,
@@ -742,6 +764,9 @@ impl Chat {
         INTERRUPTS.store(0, SeqCst);
         TURN.store(true, SeqCst);
         self.since = Instant::now();
+        if let Some(allow) = self.allow.take() {
+            self.conv.allow(allow).map_err(|e| e.to_string())?;
+        }
         self.conv.send(text).map_err(|e| e.to_string())?;
         // A turn left open by a crash may run first; ours starts with our
         // message. Its state is logged just after its end.
@@ -1529,7 +1554,7 @@ fn call_rows(call: &Call, output: Option<String>) -> Vec<(String, String)> {
 }
 
 /// One line about a call: the tool and what it touches.
-fn summary(tool: &str, args: &str) -> String {
+pub(crate) fn summary(tool: &str, args: &str) -> String {
     let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
     let s = |key: &str| v[key].as_str().map(clean);
     // A path or a search text stays on this line, whatever is in it.
@@ -1688,7 +1713,7 @@ fn shorten(text: &str) -> String {
 }
 
 /// `text` cut after `max` characters, with `...` if it was.
-fn cut(text: &str, max: usize) -> String {
+pub(crate) fn cut(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((k, _)) => format!("{}...", &text[..k]),
         None => text.to_string(),
@@ -1698,7 +1723,7 @@ fn cut(text: &str, max: usize) -> String {
 /// `text` with what could take over the terminal escaped: control
 /// characters other than newline and tab, and the characters that change
 /// the direction of text.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -1762,7 +1787,7 @@ fn uncommitted(source: &Path) -> bool {
 }
 
 /// How long `d` is, as `25s`, `1m 5s` or `1h 2m`.
-fn took(d: Duration) -> String {
+pub(crate) fn took(d: Duration) -> String {
     let s = d.as_secs();
     match s {
         0..60 => format!("{s}s"),

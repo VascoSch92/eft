@@ -151,6 +151,17 @@ pub struct RecipeFile {
 /// Where the recipe is in the source.
 const RECIPE: &str = "train.toml";
 
+/// One version of the agent, as `main` has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub commit: Commit,
+    pub at: Timestamp,
+    /// The tags that the gate gave it, as `h/2026-12-21.1`.
+    pub tags: Vec<String>,
+    /// The first line of its commit message.
+    pub subject: String,
+}
+
 /// What git says of a name that is no commit, when it says no more.
 const NO_COMMIT: &str = "fatal: Needed a single revision";
 
@@ -216,6 +227,42 @@ impl Versions {
             Some(why) => Err(none(&format!(": {why}"))),
             None => Err(none("")),
         }
+    }
+
+    /// Every version `main` has had, the latest first.
+    pub fn history(&self) -> Result<Vec<Version>, Error> {
+        let mut log = git(&self.git_dir);
+        log.args([
+            "log",
+            "-z",
+            "--no-show-signature",
+            "--decorate-refs=refs/tags/h/*",
+        ])
+        .args(["--format=%H%n%ct%n%D%n%s"])
+        .arg("refs/heads/main");
+        let out = log
+            .output()
+            .map_err(|e| Error::Source(format!("git: {e}")))?;
+        if !out.status.success() {
+            let said = String::from_utf8_lossy(&out.stderr);
+            return Err(Error::Source(format!("git log: {}", said.trim())));
+        }
+        // As `tag: h/2026-12-21.1, tag: h/2026-12-21.2`.
+        let tags = |names: &str| -> Vec<String> {
+            let names = names.split(", ").filter_map(|n| n.strip_prefix("tag: "));
+            names.map(Into::into).collect()
+        };
+        let version = |entry: &str| {
+            let mut lines = entry.splitn(4, '\n');
+            Some(Version {
+                commit: Commit(lines.next()?.into()),
+                at: Timestamp::from_ms(lines.next()?.parse::<u64>().ok()? * 1000),
+                tags: tags(lines.next()?),
+                subject: lines.next()?.into(),
+            })
+        };
+        let out = String::from_utf8_lossy(&out.stdout);
+        Ok(out.split('\0').filter_map(version).collect())
     }
 
     /// `eft.toml` at `commit`.

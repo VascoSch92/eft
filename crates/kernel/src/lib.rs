@@ -2,6 +2,7 @@
 //! score of a replayed policy, and the windows of training, as pure
 //! functions.
 
+mod allow;
 mod budget;
 mod call;
 mod decide;
@@ -10,6 +11,7 @@ mod score;
 mod turn;
 mod windows;
 
+pub use allow::covers;
 pub use budget::{Budget, Next, Vetoes, keep_going};
 pub use call::State;
 pub use decide::{admits, counts_as, decide, meet};

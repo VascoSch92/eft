@@ -63,6 +63,7 @@ fn conversation(store: &JsonlStore, at: u64) {
     };
     let started = ConversationStarted {
         workspace: "/w".into(),
+        snapshot: None,
     };
     let declared = CallDeclared {
         tool: "shell".into(),

@@ -60,6 +60,7 @@ mod harness;
 #[cfg(unix)]
 mod secrets;
 pub mod shipped;
+mod snapshot;
 
 use std::fmt;
 use std::io;
