@@ -70,7 +70,7 @@ struct Part {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
-    You,
+    User,
     /// What the model reasoned, and what it said before it called tools.
     Reflection,
     Calls,
@@ -82,11 +82,11 @@ enum Kind {
 impl Kind {
     fn name(self) -> (Style, &'static str) {
         match self {
-            Kind::You => (Style::You, "❯ You"),
-            Kind::Reflection => (Style::Ask, "✻ Reflection"),
-            Kind::Calls => (Style::Code, "⚙ Tool calls"),
-            Kind::Answer => (ANSWER, "● Answer"),
-            Kind::Ended(style) => (style, "■ Ended"),
+            Kind::User => (Style::You, "User"),
+            Kind::Reflection => (Style::Ask, "Reflection"),
+            Kind::Calls => (Style::Code, "Tool calls"),
+            Kind::Answer => (ANSWER, "Answer"),
+            Kind::Ended(style) => (style, "Ended"),
         }
     }
 }
@@ -174,19 +174,10 @@ impl Story {
             }
         }
         let resume = format!("eft run --resume {}", clean(&t.id));
-        // What was said is open, and what was done says it in a line.
-        let mut open = HashSet::new();
-        for (n, turn) in turns.iter().enumerate() {
-            for (k, part) in turn.parts.iter().enumerate() {
-                if !matches!(part.kind, Kind::Reflection | Kind::Calls) {
-                    open.insert((n, k, None));
-                }
-            }
-        }
         Story {
             head: vec![place, facts, vec![(Style::Code, resume)]],
             turns,
-            open,
+            open: HashSet::new(),
             chosen: (0, 0, None),
             top: 0,
             follow: false,
@@ -453,8 +444,12 @@ impl Part {
     /// What its line says of it when it is closed.
     fn preview(&self) -> Vec<(Style, String)> {
         if self.calls.is_empty() {
-            let mut lines = self.text.lines().filter(|l| !l.trim().is_empty());
-            let first = lines.next().unwrap_or("").trim().to_string();
+            // Its first line with a word in it, without the marks of Markdown.
+            let rows = text_rows(self, usize::from(u16::MAX)).into_iter();
+            let mut lines = rows
+                .map(|row| row.iter().map(|s| s.content.as_ref()).collect::<String>())
+                .filter(|l| l.contains(char::is_alphanumeric));
+            let first = lines.next().unwrap_or_default().trim().to_string();
             let more = if lines.next().is_some() { " …" } else { "" };
             return vec![(Style::Dim, first + more)];
         }
@@ -579,7 +574,7 @@ fn text_rows(part: &Part, width: usize) -> Vec<Vec<Span<'static>>> {
     match part.kind {
         Kind::Calls => return Vec::new(),
         Kind::Reflection | Kind::Answer => say(&mut out, &part.text),
-        Kind::You => out.print(Style::Plain, &format!("{}\n", part.text)),
+        Kind::User => out.print(Style::Plain, &format!("{}\n", part.text)),
         Kind::Ended(style) => out.print(style, &format!("{}\n", part.text)),
     }
     out.rows(width).iter().map(spans).collect()
@@ -692,7 +687,7 @@ fn turn(
                 if matches!(e.body, Body::InputSteer(_)) {
                     said.push_str("\n(sent while it worked)");
                 }
-                parts.push(Part::new(Kind::You, said));
+                parts.push(Part::new(Kind::User, said));
             }
             Body::ModelResponse(r) => {
                 let reply: Value = serde_json::from_str(&text(&r.response)).unwrap_or(Value::Null);
@@ -1178,6 +1173,7 @@ mod tests {
         log.model(None, "Done.", &[]);
         log.end(EndReason::Completed, None);
         let mut story = log.story();
+        story.toggle();
         // Every line is seen on the way down, and its first line on the way up.
         let mut seen = texts(&mut story, 12);
         while story.chosen == (0, 0, None) {
@@ -1189,7 +1185,7 @@ mod tests {
         }
         row(&texts(&mut story, 12), "Answer");
         let mut steps = 0;
-        while !texts(&mut story, 12).iter().any(|r| r.contains("❯ You")) {
+        while !texts(&mut story, 12).iter().any(|r| r.contains("▾ User")) {
             story.step(false);
             steps += 1;
             assert!(steps < 20);
