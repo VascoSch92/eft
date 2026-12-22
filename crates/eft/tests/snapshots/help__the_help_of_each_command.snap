@@ -149,7 +149,13 @@ check. eft keeps the files of each conversation it starts, in
 snapshots.git in the store. There is no way to name a check yet.
 
 Tab, 1, 2 and 3 change the tab. Up and Down choose, Enter opens, and
-Escape goes back. r reads all of it again. q leaves.
+Escape goes back. A click does the same. r reads all of it again, and
+q leaves.
+
+A conversation opens turn by turn: what you sent, what the agent said,
+and a line for each tool call, which a click opens on what it did, who
+allowed it and what it gave. To select text, hold Option or Shift, as
+your terminal has it.
 
 Exit codes:
   0  ok

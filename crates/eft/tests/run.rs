@@ -4034,8 +4034,13 @@ fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
     s.until("the keys on the last row", |screen| {
         rows(screen)[7].contains("choose")
     });
-    // The mouse is the terminal's, to select with.
-    assert_eq!(mouse(&s), vt100::MouseProtocolMode::None);
+    // A click on the first tab, then on the conversation.
+    s.resize(20, 90);
+    assert_eq!(mouse(&s), vt100::MouseProtocolMode::ButtonMotion);
+    s.send("\x1b[<0;20;1M");
+    s.shows("What does a.txt say?");
+    s.send("\x1b[<0;5;6M");
+    s.shows("Turn 1");
     s.send("q");
     let (code, _) = s.end();
     assert_eq!(code, 0);

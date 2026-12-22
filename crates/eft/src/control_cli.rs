@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use clap::Args;
 use tui::draw::{Line, Row, one_row};
-use tui::keys::Key;
+use tui::keys::{Key, MouseDid};
 use tui::{Colors, Panel, Spans, Style};
 use types::{Commit, Timestamp};
 use unicode_width::UnicodeWidthStr;
@@ -17,6 +17,7 @@ use crate::list_cli::words;
 use crate::log_cli::clean;
 use crate::overview::{Lacks, Overview, Talk, manifest};
 use crate::run_cli::home_short;
+use crate::story::Story;
 
 /// The widest a column is, but for the last, which has the rest.
 const COLUMN: usize = 28;
@@ -32,7 +33,12 @@ const COLUMN: usize = 28;
     "check. eft keeps the files of each conversation it starts, in\n",
     "snapshots.git in the store. There is no way to name a check yet.\n\n",
     "Tab, 1, 2 and 3 change the tab. Up and Down choose, Enter opens, and\n",
-    "Escape goes back. r reads all of it again. q leaves.\n\n",
+    "Escape goes back. A click does the same. r reads all of it again, and\n",
+    "q leaves.\n\n",
+    "A conversation opens turn by turn: what you sent, what the agent said,\n",
+    "and a line for each tool call, which a click opens on what it did, who\n",
+    "allowed it and what it gave. To select text, hold Option or Shift, as\n",
+    "your terminal has it.\n\n",
     exit_codes!()
 ))]
 pub struct ControlArgs {
@@ -90,6 +96,9 @@ const TABS: [(Tab, &str); 3] = [
     (Tab::Versions, "Versions"),
 ];
 
+/// What the first row starts with, before the tabs.
+const TITLE: &str = " eft control  ";
+
 /// What to do after a key.
 enum Then {
     Stay,
@@ -108,9 +117,24 @@ struct Control {
     tab: Tab,
     /// The row chosen in each tab.
     chosen: [usize; 3],
-    /// What is open: its lines, and how many of its rows are scrolled away.
-    open: Option<(Vec<Spans>, usize)>,
+    /// What is open, and how many of its rows are scrolled away.
+    open: Option<(Open, usize)>,
+    /// The first row of the list that was shown last.
+    top: usize,
 }
+
+/// What a row opens on.
+enum Open {
+    Lines(Vec<Spans>),
+    Story(Story),
+}
+
+/// The rows above what is open, and those above the list.
+const ABOVE: usize = 2;
+const ABOVE_LIST: usize = 5;
+
+/// How far the wheel goes.
+const WHEEL: usize = 3;
 
 /// The list of a tab.
 struct List {
@@ -130,6 +154,7 @@ impl Control {
             tab: Tab::Conversations,
             chosen: [0; 3],
             open: None,
+            top: 0,
         }
     }
 
@@ -152,7 +177,22 @@ impl Control {
             Key::Tab => self.go((self.at() + 1) % TABS.len()),
             Key::Escape | Key::Backspace | Key::Left => self.open = None,
             Key::Enter | Key::Right if self.open.is_none() => {
-                self.open = self.details().map(|lines| (lines, 0));
+                self.open = self.details().map(|open| (open, 0));
+            }
+            Key::Mouse(m) => match m.what {
+                MouseDid::Press => self.click(usize::from(m.col), usize::from(m.row), height),
+                MouseDid::WheelUp => self.step(|n| n.saturating_sub(WHEEL)),
+                MouseDid::WheelDown => self.step(|n| n + WHEEL),
+                MouseDid::Drag | MouseDid::Release => {}
+            },
+            Key::Char(c @ ('a' | 'n' | 'p')) => {
+                if let Some((Open::Story(story), top)) = &mut self.open {
+                    match c {
+                        'a' => story.toggle_all(),
+                        'n' => *top = story.next(*top),
+                        _ => *top = story.previous(*top),
+                    }
+                }
             }
             Key::Up => self.step(|n| n.saturating_sub(1)),
             Key::Down => self.step(|n| n + 1),
@@ -168,6 +208,34 @@ impl Control {
     fn go(&mut self, tab: usize) {
         self.tab = TABS[tab].0;
         self.open = None;
+    }
+
+    /// A click: on a tab, on a row of the list, which opens, or on a line
+    /// of what is open that opens on more.
+    fn click(&mut self, col: usize, row: usize, height: usize) {
+        if row == 0 {
+            let mut end = TITLE.width();
+            for (k, (_, name)) in TABS.iter().enumerate() {
+                let start = end;
+                end += tab(k, name).width();
+                if (start..end).contains(&col) {
+                    return self.go(k);
+                }
+            }
+        } else if row + 1 == height {
+            // The keys.
+        } else if let Some((open, top)) = &mut self.open {
+            if let (Open::Story(story), Some(row)) = (open, row.checked_sub(ABOVE)) {
+                story.click(*top + row);
+            }
+        } else if let Some(row) = row.checked_sub(ABOVE_LIST) {
+            let at = self.top + row;
+            if at < self.list().rows.len() {
+                let tab = self.at();
+                self.chosen[tab] = at;
+                self.open = self.details().map(|open| (open, 0));
+            }
+        }
     }
 
     /// Moves what is open, or the choice. `screen` holds it to the end.
@@ -312,11 +380,20 @@ impl Control {
     }
 
     /// The lines that the chosen row opens on.
-    fn details(&self) -> Option<Vec<Spans>> {
+    fn details(&self) -> Option<Open> {
         let k = self.chosen[self.at()];
         match self.tab {
-            Tab::Conversations => self.seen.conversations.get(k).map(conversation),
-            Tab::Envs => self.envs().get(k).map(|t| env(t, &self.store)),
+            Tab::Conversations => {
+                let t = self.seen.conversations.get(k)?;
+                Some(match Story::read(&self.store, t) {
+                    Ok(story) => Open::Story(story),
+                    Err(e) => Open::Lines(vec![field("conversation", &t.id), field("log", &e)]),
+                })
+            }
+            Tab::Envs => {
+                let envs = self.envs();
+                Some(Open::Lines(env(envs.get(k)?, &self.store)))
+            }
             Tab::Versions => {
                 let agent = self.seen.agent.as_ref().ok()?;
                 match agent.candidates.get(k) {
@@ -330,7 +407,7 @@ impl Control {
                         }
                         out.push(Vec::new());
                         out.push(command(&format!("eft cand submit {}", c.id)));
-                        Some(out)
+                        Some(Open::Lines(out))
                     }
                     None => {
                         let v = agent.versions.get(k - agent.candidates.len())?;
@@ -358,7 +435,7 @@ impl Control {
                         out.push(Vec::new());
                         out.push(command(&format!("eft run --version {}", short(&v.commit))));
                         out.push(command(&format!("eft rollback {}", short(&v.commit))));
-                        Some(out)
+                        Some(Open::Lines(out))
                     }
                 }
             }
@@ -367,25 +444,34 @@ impl Control {
 
     /// The whole screen.
     fn screen(&mut self, width: usize, height: usize) -> Vec<Row> {
-        let mut tabs: Spans = vec![(Style::Bold, " eft control  ".into())];
+        let mut tabs: Spans = vec![(Style::Bold, TITLE.into())];
         for (k, (tab, name)) in TABS.iter().enumerate() {
             let style = if *tab == self.tab {
                 Style::You
             } else {
                 Style::Dim
             };
-            tabs.push((style, format!("  {} {name}", k + 1)));
+            tabs.push((style, self::tab(k, name)));
         }
         let mut rows = vec![
             one_row(&tabs, width),
             one_row(&vec![(Style::Border, "─".repeat(width))], width),
         ];
-        let keys = if let Some((lines, top)) = &mut self.open {
-            let all: Vec<Row> = lines.iter().flat_map(|l| wrapped(l, width)).collect();
-            let room = height.saturating_sub(4);
+        let room = height.saturating_sub(ABOVE + 1);
+        let keys = if let Some((open, top)) = &mut self.open {
+            let (all, keys): (Vec<Row>, _) = match open {
+                Open::Lines(lines) => (
+                    lines.iter().flat_map(|l| wrapped(l, width)).collect(),
+                    " ↑↓ scroll · esc back · q leave",
+                ),
+                Open::Story(story) => (
+                    story.rows(width),
+                    " click a ▸ to open it · a all · n/p next, previous turn · ↑↓ scroll · esc back",
+                ),
+            };
             *top = (*top).min(all.len().saturating_sub(room));
             rows.extend(all.into_iter().skip(*top).take(room));
-            " ↑↓ scroll · esc back · q leave"
+            keys
         } else {
             rows.extend(self.listed(width, height));
             " ↑↓ choose · enter open · tab next · r read again · q leave"
@@ -435,6 +521,7 @@ impl Control {
         let mut out = vec![one_row(&about, width), Row::new(), row(&header, Style::Dim)];
         let room = height.saturating_sub(AROUND).max(1);
         let top = (chosen + 1).saturating_sub(room);
+        self.top = top;
         for (k, (cells, dim)) in list.rows.iter().enumerate().skip(top).take(room) {
             let mut row = row(cells, if *dim { Style::Dim } else { Style::Plain });
             if k == chosen {
@@ -447,35 +534,6 @@ impl Control {
         }
         out
     }
-}
-
-/// What a conversation opens on.
-fn conversation(t: &Talk) -> Vec<Spans> {
-    let ran: Vec<String> = t.versions.iter().map(short).collect();
-    let mut out = vec![
-        field("conversation", &t.id),
-        field("workspace", &place(t)),
-        field("state", &words(&t.state)),
-        field("last activity", &day(t.last)),
-        field("versions", &some(ran.join(", "))),
-        field(
-            "tool calls",
-            &format!(
-                "{}, of which you allowed {} and denied {}",
-                t.calls, t.allowed, t.denied
-            ),
-        ),
-        field("tokens", &t.tokens.to_string()),
-        Vec::new(),
-        title("What you sent"),
-    ];
-    for said in &t.said {
-        out.extend(said.lines().map(|l| vec![(Style::You, clean(l))]));
-        out.push(Vec::new());
-    }
-    out.push(command(&format!("eft run --resume {}", t.id)));
-    out.push(command(&format!("eft log show {} --inline-blobs", t.id)));
-    out
 }
 
 /// What an env opens on: the three things it needs, and how to get its
@@ -514,18 +572,18 @@ fn env(t: &Talk, store: &Path) -> Vec<Spans> {
     out
 }
 
-fn field(name: &str, value: &str) -> Spans {
+pub(crate) fn field(name: &str, value: &str) -> Spans {
     vec![
         (Style::Dim, format!("{name:<15} ")),
         (Style::Plain, clean(value)),
     ]
 }
 
-fn title(text: &str) -> Spans {
+pub(crate) fn title(text: &str) -> Spans {
     vec![(Style::Bold, text.into())]
 }
 
-fn command(text: &str) -> Spans {
+pub(crate) fn command(text: &str) -> Spans {
     vec![(Style::Code, clean(text))]
 }
 
@@ -540,7 +598,11 @@ fn wrapped(spans: &Spans, width: usize) -> Vec<Row> {
     rows
 }
 
-fn count(n: usize, what: &str) -> String {
+fn tab(k: usize, name: &str) -> String {
+    format!("  {} {name}", k + 1)
+}
+
+pub(crate) fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
@@ -548,12 +610,12 @@ fn some(text: String) -> String {
     if text.is_empty() { "-".into() } else { text }
 }
 
-fn short(commit: &Commit) -> String {
+pub(crate) fn short(commit: &Commit) -> String {
     commit.0.get(..8).unwrap_or(&commit.0).into()
 }
 
 /// As `2026-12-21 17:11`, in UTC, as `eft list` has it.
-fn day(at: Timestamp) -> String {
+pub(crate) fn day(at: Timestamp) -> String {
     let at = at.to_string();
     at.get(..16).unwrap_or(&at).replace('T', " ")
 }
@@ -575,7 +637,8 @@ fn task(t: &Talk) -> String {
 mod tests {
     use super::*;
     use crate::overview::{Agent, Candidate};
-    use tui::draw::snapshot;
+    use tui::draw::{plain, snapshot};
+    use tui::keys::Mouse;
     use types::{ConversationState, Snapshot};
     use versions::Version;
 
@@ -677,8 +740,7 @@ mod tests {
     fn what_a_row_of_each_tab_opens_on() {
         let open = [Key::Down, Key::Enter];
         let rows = [
-            // A conversation, and an env with its files.
-            vec![Key::Char('1'), Key::Down, Key::Enter],
+            // An env with its files.
             vec![Key::Char('2'), Key::Enter],
             // An env without them, a candidate, and a version.
             vec![Key::Char('2'), Key::End, Key::Enter],
@@ -720,6 +782,37 @@ mod tests {
         c.seen.conversations.clear();
         after(&mut c, &[Key::Down, Key::Enter], 90, 7);
         assert!(c.open.is_none());
+    }
+
+    #[test]
+    fn a_click_goes_to_a_tab_opens_a_row_and_the_wheel_moves() {
+        let mouse = |what, col, row| Key::Mouse(Mouse { what, col, row });
+        let press = |col, row| mouse(MouseDid::Press, col, row);
+        let mut c = control();
+        let first = plain(&c.screen(90, 12)[0]);
+        for (k, (_, name)) in TABS.iter().enumerate().rev() {
+            let col = first.find(name).unwrap() as u16;
+            c.key(press(col, 0), 12);
+            assert_eq!(c.at(), k, "{name}");
+        }
+        // The rows above the list and the keys under it open nothing.
+        c.key(Key::Char('3'), 12);
+        c.screen(90, 12);
+        for row in [1, 2, 4, 8, 11] {
+            c.key(press(3, row), 12);
+            assert!(c.open.is_none(), "{row}");
+        }
+        c.key(press(3, 6), 12);
+        assert!(plain(&c.screen(90, 12)[2]).contains(&"b".repeat(40)));
+        c.key(Key::Escape, 12);
+        c.key(mouse(MouseDid::WheelUp, 3, 6), 12);
+        assert_eq!(c.chosen[2], 0);
+        // In a list that is scrolled, the row that is seen there.
+        c.key(Key::Char('2'), 7);
+        c.key(Key::End, 7);
+        c.screen(90, 7);
+        c.key(press(3, 5), 7);
+        assert_eq!((c.chosen[1], c.open.is_some()), (3, true));
     }
 
     #[test]

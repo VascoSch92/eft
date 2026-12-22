@@ -1,0 +1,157 @@
+---
+source: crates/eft/src/story.rs
+expression: "shown.join(\"\\n\")"
+---
+ [b|/w/app]                                                                                      ┊
+ [d|2026-12-03 10:15 · 3 turns · 5 tool calls · 360 tokens · you allowed 1, denied]              ┊
+ [d|1 · version aaaaaaaa]                                                                        ┊
+                                                                                                 ┊
+ [b|Turn 1][d| · 2026-12-03 10:15 · 4s · 240 tokens ][border|──────────────────────────────────] ┊
+                                                                                                 ┊
+ [you|❯ Why does the build fail?]                                                                ┊
+ [you|  Fix it.]                                                                                 ┊
+                                                                                                 ┊
+[d| ▸ thought for 7 tokens]                                                                      ┊
+                                                                                                 ┊
+ I'll look at [c|Cargo.toml].                                                                    ┊
+                                                                                                 ┊
+[d| ▸ fs read Cargo.toml]                                                                        ┊
+[d| ▸ shell cargo build · 4s]                                                                    ┊
+ [error|    you allowed it · exit code 101]                                                      ┊
+[d| ▸ fs edit Cargo.toml]                                                                        ┊
+                                                                                                 ┊
+ [b|Fixed.] It was:                                                                              ┊
+                                                                                                 ┊
+   • the edition                                                                                 ┊
+                                                                                                 ┊
+ [b|Turn 2][d| · 2026-12-03 10:15 · 0s · 0 tokens ][border|────────────────────────────────────] ┊
+                                                                                                 ┊
+ [you|❯ Now push it]                                                                             ┊
+                                                                                                 ┊
+[d| ▸ shell git push]                                                                            ┊
+ [ask|    you denied it]                                                                         ┊
+[d| ▸ shell rm -rf /]                                                                            ┊
+ [error|    refused: denied by policy]                                                           ┊
+                                                                                                 ┊
+ [ask|you stopped the turn]                                                                      ┊
+                                                                                                 ┊
+ [b|Turn 3][d| · 2026-12-03 10:15 · 0s · 0 tokens ][border|────────────────────────────────────] ┊
+                                                                                                 ┊
+ [you|❯ Are you there?]                                                                          ┊
+                                                                                                 ┊
+ [error|the turn failed: HTTP 500]                                                               ┊
+                                                                                                 ┊
+ [border|──────────────────────────────────────────────────────────────────────────────]         ┊
+ [d|To go on with it: ][c|eft run --resume conv_1]                                               ┊
+
+ [b|/w/app]                                      ┊
+ [d|2026-12-03 10:15 · 3 turns · 5 tool]         ┊
+ [d|calls · 360 tokens · you allowed 1,]         ┊
+ [d|denied 1 · version aaaaaaaa]                 ┊
+                                                 ┊
+ [b|Turn 1][d| · 2026-12-03 10:15 · 4s ·]        ┊
+ [d|240 tokens ][border|───────────────────────] ┊
+                                                 ┊
+ [you|❯ Why does the build fail?]                ┊
+ [you|  Fix it.]                                 ┊
+                                                 ┊
+[d| ▸ thought for 7 tokens]                      ┊
+                                                 ┊
+ I'll look at [c|Cargo.toml].                    ┊
+                                                 ┊
+[d| ▸ fs read Cargo.toml]                        ┊
+[d| ▸ shell cargo build · 4s]                    ┊
+ [error|    you allowed it · exit code 101]      ┊
+[d| ▸ fs edit Cargo.toml]                        ┊
+                                                 ┊
+ [b|Fixed.] It was:                              ┊
+                                                 ┊
+   • the edition                                 ┊
+                                                 ┊
+ [b|Turn 2][d| · 2026-12-03 10:15 · 0s · 0]      ┊
+ [d|tokens ][border|───────────────────────────] ┊
+                                                 ┊
+ [you|❯ Now push it]                             ┊
+                                                 ┊
+[d| ▸ shell git push]                            ┊
+ [ask|    you denied it]                         ┊
+[d| ▸ shell rm -rf /]                            ┊
+ [error|    refused: denied by policy]           ┊
+                                                 ┊
+ [ask|you stopped the turn]                      ┊
+                                                 ┊
+ [b|Turn 3][d| · 2026-12-03 10:15 · 0s · 0]      ┊
+ [d|tokens ][border|───────────────────────────] ┊
+                                                 ┊
+ [you|❯ Are you there?]                          ┊
+                                                 ┊
+ [error|the turn failed: HTTP 500]               ┊
+                                                 ┊
+ [border|──────────────────────────────────]     ┊
+ [d|To go on with it: ][c|eft run --resume]      ┊
+ [c|conv_1]                                      ┊
+
+ [b|/w/app]                                                                                      ┊
+ [d|2026-12-03 10:15 · 3 turns · 5 tool calls · 360 tokens · you allowed 1, denied]              ┊
+ [d|1 · version aaaaaaaa]                                                                        ┊
+                                                                                                 ┊
+ [b|Turn 1][d| · 2026-12-03 10:15 · 4s · 240 tokens ][border|──────────────────────────────────] ┊
+                                                                                                 ┊
+ [you|❯ Why does the build fail?]                                                                ┊
+ [you|  Fix it.]                                                                                 ┊
+                                                                                                 ┊
+[d| ▾ thought for 7 tokens]                                                                      ┊
+      I should read it first.                                                                    ┊
+                                                                                                 ┊
+ I'll look at [c|Cargo.toml].                                                                    ┊
+                                                                                                 ┊
+[d| ▾ fs read Cargo.toml]                                                                        ┊
+    [c|path]        /w/app/Cargo.toml                                                            ┊
+    [c|decided by]  policy-base: allow: reads inside the workspace                               ┊
+    [c|gave]        [package]                                                                    ┊
+                                                                                                 ┊
+                name = "app"                                                                     ┊
+[d| ▾ shell cargo build · 4s]                                                                    ┊
+    [c|command]     cargo build                                                                  ┊
+    [c|in]          /w/app                                                                       ┊
+    [c|decided by]  policy-base: ask you: runs a command                                         ┊
+                you allowed it                                                                   ┊
+    [c|gave]        error: \x1b[31mno                                                            ┊
+ [error|    you allowed it · exit code 101]                                                      ┊
+[d| ▾ fs edit Cargo.toml]                                                                        ┊
+    [c|path]        /w/app/Cargo.toml                                                            ┊
+    [c|old]         2023                                                                         ┊
+    [c|new]         2024                                                                         ┊
+    [c|decided by]  policy-base: allow: in the workspace                                         ┊
+    [c|gave]        nothing                                                                      ┊
+                                                                                                 ┊
+ [b|Fixed.] It was:                                                                              ┊
+                                                                                                 ┊
+   • the edition                                                                                 ┊
+                                                                                                 ┊
+ [b|Turn 2][d| · 2026-12-03 10:15 · 0s · 0 tokens ][border|────────────────────────────────────] ┊
+                                                                                                 ┊
+ [you|❯ Now push it]                                                                             ┊
+                                                                                                 ┊
+[d| ▾ shell git push]                                                                            ┊
+    [c|command]     git push                                                                     ┊
+    [c|in]          /w/app                                                                       ┊
+    [c|decided by]  policy-base: ask you: runs a command                                         ┊
+                you denied it                                                                    ┊
+ [ask|    you denied it]                                                                         ┊
+[d| ▾ shell rm -rf /]                                                                            ┊
+    [c|command]     rm -rf /                                                                     ┊
+    [c|in]          /w/app                                                                       ┊
+    [c|decided by]  policy-base: deny: destroys                                                  ┊
+ [error|    refused: denied by policy]                                                           ┊
+                                                                                                 ┊
+ [ask|you stopped the turn]                                                                      ┊
+                                                                                                 ┊
+ [b|Turn 3][d| · 2026-12-03 10:15 · 0s · 0 tokens ][border|────────────────────────────────────] ┊
+                                                                                                 ┊
+ [you|❯ Are you there?]                                                                          ┊
+                                                                                                 ┊
+ [error|the turn failed: HTTP 500]                                                               ┊
+                                                                                                 ┊
+ [border|──────────────────────────────────────────────────────────────────────────────]         ┊
+ [d|To go on with it: ][c|eft run --resume conv_1]                                               ┊

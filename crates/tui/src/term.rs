@@ -555,9 +555,6 @@ pub struct Panel {
     signals: RawFd,
 }
 
-/// Gives the mouse back to the terminal, so that a drag selects text.
-const NO_MOUSE: &[u8] = b"\x1b[?1006l\x1b[?1002l";
-
 impl Panel {
     /// Takes the terminal, as [`Tui::start`] does. Ctrl-C ends the
     /// program. Once in a process.
@@ -570,7 +567,6 @@ impl Panel {
             signals,
         };
         install(libc::SIGINT, on_exit)?;
-        guarded(NO_MOUSE);
         Ok(panel)
     }
 
@@ -607,7 +603,6 @@ impl Panel {
         if fds[1].revents != 0 {
             // SAFETY: reads into a valid buffer; the pipe doesn't block.
             while unsafe { libc::read(self.signals, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
-            guarded(NO_MOUSE);
             self.drawn.clear();
             return Ok(Vec::new());
         }

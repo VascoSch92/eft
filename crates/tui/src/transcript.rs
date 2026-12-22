@@ -413,7 +413,7 @@ impl Print for Transcript {
 }
 
 /// What is printed above the box, kept as the box keeps it, with no
-/// terminal: for tests of what prints there.
+/// terminal: for a [`crate::Panel`] to show, and for tests.
 #[derive(Default)]
 pub struct Printed(Transcript);
 
@@ -427,6 +427,22 @@ impl Printed {
     /// Its rows on a screen `width` wide, its folds closed.
     pub fn rows(&self, width: usize) -> Vec<draw::Row> {
         self.0.rows(width).into_iter().map(|r| r.cells).collect()
+    }
+
+    /// Its rows, each with the fold whose line it is, if it is one.
+    pub fn rows_and_folds(&self, width: usize) -> Vec<(Option<usize>, draw::Row)> {
+        let rows = self.0.rows(width).into_iter();
+        rows.map(|r| (r.fold.filter(|_| r.head), r.cells)).collect()
+    }
+
+    /// Opens fold `k`, or closes it.
+    pub fn toggle(&mut self, k: usize) {
+        self.0.toggle(k);
+    }
+
+    /// Opens every fold, or closes it.
+    pub fn open_all(&mut self, open: bool) {
+        self.0.open.fill(open);
     }
 }
 

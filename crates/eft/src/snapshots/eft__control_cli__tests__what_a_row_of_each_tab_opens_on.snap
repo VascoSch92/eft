@@ -2,27 +2,6 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
-[b| eft control  ][you|  1 Conversations][d|  2 Envs  3 Versions]                                       ┊
-[border|──────────────────────────────────────────────────────────────────────────────────────────]     ┊
- [d|conversation    ]conv_full                                                                          ┊
- [d|workspace       ]/w/app                                                                             ┊
- [d|state           ]idle                                                                               ┊
- [d|last activity   ]2026-12-03 10:15                                                                   ┊
- [d|versions        ]bbbbbbbb                                                                           ┊
- [d|tool calls      ]9, of which you allowed 3 and denied 1                                             ┊
- [d|tokens          ]1234                                                                               ┊
-                                                                                                        ┊
- [b|What you sent]                                                                                      ┊
-                                                                                                        ┊
- [you|Write a parser for dates, with tests for leap years]                                              ┊
-                                                                                                        ┊
- [you|Use no crate.]                                                                                    ┊
-                                                                                                        ┊
- [you|Now run them]                                                                                     ┊
-                                                                                                        ┊
-                                                                                                        ┊
-[d| ↑↓ scroll · esc back · q leave]                                                                     ┊
-
 [b| eft control  ][d|  1 Conversations][you|  2 Envs][d|  3 Versions]                                       ┊
 [border|──────────────────────────────────────────────────────────────────────────────────────────]         ┊
  [d|conversation    ]conv_full                                                                              ┊
