@@ -7,6 +7,9 @@
 //! from a commit with the `git` command, never from the files in the
 //! source, so what is not committed is not read.
 //!
+//! `train.toml`, your settings for training, is in the source too. It is
+//! no part of a version: it is read from `main`, as it is now.
+//!
 //! Starting git costs more than what it reads, so the files of every
 //! commit come from one `git cat-file --batch`, which is asked only for
 //! whole hashes. A name that you give is another matter: git reads some
@@ -134,6 +137,19 @@ pub struct BudgetEntry {
     pub tokens: Option<u64>,
     pub wall_ms: Option<u64>,
 }
+
+/// `train.toml` on `main`: your settings for training (docs/11, 11.6). Only
+/// you change it, by a commit. The gate refuses a candidate with a commit
+/// that does (C4).
+pub struct RecipeFile {
+    pub text: String,
+    /// When each commit of `main` changed the file, oldest first. The
+    /// first of them wrote it.
+    pub changed: Vec<Timestamp>,
+}
+
+/// Where the recipe is in the source.
+const RECIPE: &str = "train.toml";
 
 /// One version of the agent, as `main` has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,6 +281,36 @@ impl Versions {
             return Err(Error::Manifest(why));
         }
         Ok(m)
+    }
+
+    /// The recipe, and when it changed. It is read from `main`, which
+    /// keeps every commit: a rollback takes no change of it back.
+    pub fn recipe_file(&self) -> Result<RecipeFile, Error> {
+        let main = self.resolve(gate::MAIN)?;
+        let text = self.read(&main, RECIPE)?;
+        let text = String::from_utf8(text).map_err(|e| Error::Source(format!("{RECIPE}: {e}")))?;
+        // Git has the time in whole seconds. What began in that second
+        // was there when the file changed: the time is the second's end.
+        let time = |line: &str| match line.split(' ').next().map(str::parse::<u64>) {
+            Some(Ok(seconds)) => Ok(Timestamp::from_ms(
+                seconds.saturating_mul(1000).saturating_add(999),
+            )),
+            _ => Err(Error::Source(format!("git rev-list: `{line}` has no time"))),
+        };
+        let changed = self.recipe_changes(&main)?;
+        let changed = changed.lines().map(time).collect::<Result<_, _>>()?;
+        Ok(RecipeFile { text, changed })
+    }
+
+    /// The commits that changed the recipe on the way to `tip`, oldest
+    /// first: on each line the time of one, in seconds, and the commit.
+    /// The way is by first parents, so what a merge brings in changes the
+    /// recipe when it is merged.
+    fn recipe_changes(&self, tip: &Commit) -> Result<String, Error> {
+        let mut list = git(&self.git_dir);
+        list.args(["rev-list", "--reverse", "--first-parent", "--timestamp"]);
+        list.args([&tip.0, "--", RECIPE]);
+        gate::said(list, "rev-list")
     }
 
     /// The plugins that `commit` binds, loaded on `host`. Each name in its

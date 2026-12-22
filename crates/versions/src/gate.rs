@@ -429,6 +429,13 @@ impl Versions {
             return Ok(Err(Rejected::Superseded));
         }
 
+        // The recipe is yours, and its commits say when a gate window
+        // closed (C4). A commit that changes it and another that puts it
+        // back leave the files as they were, and are refused too.
+        if self.recipe_changes(tip)? != self.recipe_changes(base)? {
+            return Ok(Err(Rejected::Path(crate::RECIPE.into())));
+        }
+
         // What it changes. A crate's code runs when it is built, so this
         // comes before any build. A submodule is a change like another,
         // whatever a `.gitmodules` where eft was started says.
