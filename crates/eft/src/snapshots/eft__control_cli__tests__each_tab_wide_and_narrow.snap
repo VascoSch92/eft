@@ -4,12 +4,12 @@ expression: "all.join(\"\\n\")"
 ---
  eft control   1 Conversations   2 Envs   3 Versions                                                          ┊
 ╭ 4 conversations ─────────────────╮╭ Sort the photos ───────────────────────────────────────────────────────╮┊
-│▌ Sort the photos                 ││ /w/app · version bbbbbbbb                                              │┊
-│▌ 2026-12-04 10:15 · 9 calls · /… ││ 0 turns · 9 tool calls · 1.2k tokens · ✓ you allowed 3 · ✗ you denied… │┊
-│                                  ││ eft run --resume conv_big                                              │┊
-│  Write a parser for dates, with… ││                                                                        │┊
-│  2026-12-03 10:15 · 9 calls · /… ││                                                                        │┊
-│                                  ││                                                                        │┊
+│▌ Sort the photos                 ││ Nothing sent · 2026-12-04 10:15                                        │┊
+│▌ 2026-12-04 10:15 · 9 calls · /… ││                                                                        │┊
+│                                  ││ Folder     /w/app                                                      │┊
+│  Write a parser for dates, with… ││ Agent      version bbbbbbbb                                            │┊
+│  2026-12-03 10:15 · 9 calls · /… ││ Approvals  3 allowed, 1 denied                                         │┊
+│                                  ││ Resume     eft run --resume conv_big                                   │┊
 │  (nothing sent)                  ││                                                                        │┊
 │  2026-12-02 10:15 · 9 calls · /… ││                                                                        │┊
 │                                  ││                                                                        │┊

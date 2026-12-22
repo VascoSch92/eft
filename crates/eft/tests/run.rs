@@ -4225,9 +4225,10 @@ fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
     s.shows("1 conversation");
     s.send("\x1b[<0;5;3M");
     s.shows("▸ User");
-    s.send("\x1b[<0;5;8M\x1b[<0;5;8m");
+    s.send("\x1b[<0;5;9M\x1b[<0;5;9m");
     s.shows("▾ User");
-    // A drag over what it opened on: the text in the box is copied.
+    // A drag over what it opened on: the text in the box is copied. It
+    // scrolled a row, to have all of the box in sight.
     s.send("\x1b[<0;4;9M\x1b[<32;50;9M\x1b[<0;50;9m");
     s.shows("Copied");
     // "What does a.txt say?", in base64.
