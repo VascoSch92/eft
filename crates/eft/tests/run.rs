@@ -4109,9 +4109,9 @@ fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
     s.send("\x1b[<0;20;1M");
     s.shows("1 conversation");
     s.send("\x1b[<0;5;3M");
-    s.shows("▾ ❯ You");
+    s.shows("▸ User");
     s.send("\x1b[<0;5;8M");
-    s.shows("▸ ❯ You");
+    s.shows("▾ User");
     s.send("q");
     let (code, _) = s.end();
     assert_eq!(code, 0);
