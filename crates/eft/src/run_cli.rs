@@ -89,9 +89,21 @@ const NO_PASTE: &str = "a paste never answers an ask, so it was dropped: type yo
 
 /// What the box's menu offers when you type `/`. [`Chat::entered`] runs
 /// them.
-const COMMANDS: [tui::Command; 3] = [
-    ("/allow", "What runs without asking: ask, edits or all"),
+const COMMANDS: [tui::Command; 6] = [
     ("/help", "Show the keys"),
+    ("/permissions", "What runs without asking you"),
+    (
+        "/permissions ask",
+        "Ask before each call that a policy asks about",
+    ),
+    (
+        "/permissions edits",
+        "Read and write files in the workspace without asking",
+    ),
+    (
+        "/permissions all",
+        "Run every call without asking; a deny still refuses",
+    ),
     ("/quit", "Leave"),
 ];
 
@@ -115,7 +127,10 @@ const HELP: [(&str, &str); 20] = [
     ),
     ("/", "List the commands: Up, Down, Tab and Enter pick one"),
     ("/help", "Show this"),
-    ("/allow", "What runs without asking: ask, edits or all"),
+    (
+        "/permissions",
+        "What runs without asking: ask, edits or all",
+    ),
     ("/quit, Ctrl-D", "Leave (Ctrl-D only when the box is empty)"),
     ("Ctrl-C", "Stop a turn; a second one leaves at once"),
     ("A click", "Opens or closes the tool calls on a line"),
@@ -578,7 +593,7 @@ struct Chat {
     group_of: HashMap<CallId, usize>,
     streams: HashMap<CallId, Stream>,
     asking: Option<Ask>,
-    /// What --allow or /allow said between two turns, until the next
+    /// What --allow or /permissions said between two turns, until the next
     /// message: sent with it, as sending takes the lease, and with it a
     /// turn left open by a crash runs, which is shown only then.
     allow: Option<Allow>,
@@ -1024,10 +1039,10 @@ impl Chat {
             self.eof = true;
             return;
         }
-        if let Some(what) = command.strip_prefix("/allow")
+        if let Some(what) = command.strip_prefix("/permissions")
             && (what.is_empty() || what.starts_with(char::is_whitespace))
         {
-            self.allow_by_command(what.trim());
+            self.permissions(what.trim());
             return;
         }
         if command.starts_with('/') {
@@ -1043,10 +1058,11 @@ impl Chat {
         }
     }
 
-    /// `/allow what`: sets what runs without asking, or says it if `what`
-    /// is empty. During a turn it is sent now, and lands at the next step;
-    /// between turns, with the next message.
-    fn allow_by_command(&mut self, what: &str) {
+    /// `/permissions what`: sets what runs without asking. With no `what`
+    /// it says what that is, and opens the menu of the choices. During a
+    /// turn it is sent now, and lands at the next step; between turns,
+    /// with the next message.
+    fn permissions(&mut self, what: &str) {
         let means = |a: Allow| match a {
             Allow::Ask => "every call that asks waits for your answer",
             Allow::Edits => {
@@ -1056,22 +1072,29 @@ impl Chat {
         };
         if what.is_empty() {
             let now = self.allowed;
-            let mut text = format!("allow {}: {}", now.name(), means(now));
+            let mut text = format!("permissions: {}, {}", now.name(), means(now));
             if let Some(next) = self.allow.filter(|&a| a != now) {
                 text.push_str(&format!("; {} from your next message", next.name()));
+            }
+            if self.asking.is_some() {
+                // The box takes your answer: no menu, but what to type.
+                text.push_str("; /permissions ask, edits or all changes it");
+            } else if let Screen::Boxed(tui, ..) = &mut self.screen {
+                tui.set_text("/permissions ");
             }
             self.screen.say_line(Kind::Header, &text);
             return;
         }
         let Ok(allow) = allowed(what) else {
-            let text = format!("/allow takes ask, edits or all, not {}", clean(what));
+            let text = format!("/permissions takes ask, edits or all, not {}", clean(what));
             self.screen.say_line(Kind::Error, &text);
             return;
         };
         let when = if TURN.load(SeqCst) {
             self.allow = None;
             if let Err(e) = self.conv.allow(allow) {
-                self.screen.say_line(Kind::Error, &format!("/allow: {e}"));
+                self.screen
+                    .say_line(Kind::Error, &format!("/permissions: {e}"));
                 return;
             }
             "from the next step"
@@ -1079,7 +1102,7 @@ impl Chat {
             self.allow = Some(allow);
             "from your next message"
         };
-        let text = format!("allow {}, {when}: {}", allow.name(), means(allow));
+        let text = format!("permissions: {}, {when}: {}", allow.name(), means(allow));
         self.screen.say_line(Kind::Header, &text);
         self.status();
     }
@@ -1102,7 +1125,7 @@ impl Chat {
         status.push_str(&format!(" · {}", self.state));
         let allow = self.allow.unwrap_or(self.allowed);
         if allow != Allow::Ask {
-            status.push_str(&format!(" · allow: {}", allow.name()));
+            status.push_str(&format!(" · permissions: {}", allow.name()));
         }
         match self.queued.len() {
             0 => {}
