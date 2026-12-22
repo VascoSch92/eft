@@ -9,7 +9,7 @@ use agent_loop::{AgentLoop, Config, Inbox, InboxItem, UserAnswer};
 use event_log::{BlobStore, Content, LogStore, Subscription};
 use gateway::{Gateway, Pipe, SandboxBackend};
 use kernel::Budget;
-use types::{BlobRef, Body, CallId, CallState, ConversationId, ConversationState, Seq};
+use types::{Allow, BlobRef, Body, CallId, CallState, ConversationId, ConversationState, Seq};
 
 use crate::Error;
 use crate::harness::Shared;
@@ -131,6 +131,18 @@ impl Conversation {
     pub fn steer(&self, text: &str) -> Result<(), Error> {
         self.worker()?;
         self.inbox.send(InboxItem::Steer(text.into()));
+        Ok(())
+    }
+
+    /// What the conversation may do from now on without asking you: an
+    /// answer you give in advance to every ask it covers. A deny stays a
+    /// deny. It is logged as `input.allow` at once if no turn runs, else at
+    /// the next step boundary, and at the latest when the handle is
+    /// dropped. It lasts until you change it, across turns and resumes.
+    pub fn allow(&self, allow: Allow) -> Result<(), Error> {
+        let wake = self.worker()?;
+        self.inbox.send(InboxItem::Allow(allow));
+        let _ = wake.send(());
         Ok(())
     }
 
@@ -311,7 +323,9 @@ fn run(
         {
             let mut r = lock(running);
             if r.closing {
-                return None;
+                drop(r);
+                // What you allow is never lost, as a message may be.
+                return agent.log_allowed(id, inbox).err();
             }
             r.busy = true;
         }
@@ -328,7 +342,7 @@ fn run(
             Ok(Some(_)) => {}
             Ok(None) => {
                 if woken.recv().is_err() {
-                    return None;
+                    return agent.log_allowed(id, inbox).err();
                 }
             }
         }

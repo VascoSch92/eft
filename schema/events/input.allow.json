@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "input.allow",
+  "description": "What you allow from now on without asking: an answer you give in advance to every ask it covers. ask covers nothing, edits covers reading and writing files inside the workspace except those that often hold secrets, and all covers every call. A deny stays a deny.",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "input.allow" },
+    "body": {
+      "type": "object",
+      "required": ["allow"],
+      "properties": { "allow": { "enum": ["ask", "edits", "all"] } }
+    }
+  }
+}

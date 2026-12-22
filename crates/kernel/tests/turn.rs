@@ -8,8 +8,8 @@ use kernel::{
 };
 use proptest::prelude::*;
 use types::{
-    BlobRef, Body, CallId, CallState, Claims, ConversationId, Decision, Digest, Retention, Risk,
-    Vote,
+    Allow, BlobRef, Body, CallId, CallState, Claims, ConversationId, Decision, Digest, Retention,
+    Risk, Vote,
 };
 
 fn blob(n: u64) -> BlobRef {
@@ -21,7 +21,7 @@ fn blob(n: u64) -> BlobRef {
 
 fn claims() -> Claims {
     Claims {
-        reads: vec!["file:/a".into()],
+        reads: vec!["file:/w/a".into()],
         writes: vec![],
         risk: Risk::ReadOnly,
     }
@@ -30,8 +30,8 @@ fn claims() -> Claims {
 /// The claims of an edit: not the ones first declared.
 fn edited() -> Claims {
     Claims {
-        reads: vec!["file:/b".into()],
-        writes: vec!["file:/b".into()],
+        reads: vec!["file:/w/b".into()],
+        writes: vec!["file:/w/b".into()],
         risk: Risk::Reversible,
     }
 }
@@ -78,6 +78,8 @@ fn is_state(body: &Body, state: CallState) -> bool {
 /// you and runs calls, and checks L2 and V2 as it goes.
 struct Loop {
     turn: Turn,
+    /// What you allow without asking.
+    allow: Allow,
     calls: usize,
     now: u64,
     ask_ms: u64,
@@ -102,9 +104,24 @@ impl Loop {
 
     /// The turn that the event at `start` began.
     fn starting_at(start: u64, base: Decision, ask_ms: u64, proposals: Vec<Proposal>) -> Loop {
+        Loop::allowing(start, Allow::Ask, base, ask_ms, proposals)
+    }
+
+    /// The turn that the event at `start` began, in workspace `/w`, where
+    /// you allow `allow`.
+    fn allowing(
+        start: u64,
+        allow: Allow,
+        base: Decision,
+        ask_ms: u64,
+        proposals: Vec<Proposal>,
+    ) -> Loop {
         let conversation = ConversationId("conv".into());
+        let mut turn = Turn::new(conversation, start, GateSettings { base, ask_ms }, START);
+        turn.allow(allow, "/w");
         let mut l = Loop {
-            turn: Turn::new(conversation, start, GateSettings { base, ask_ms }, START),
+            turn,
+            allow,
             calls: proposals.len(),
             now: START,
             ask_ms,
@@ -336,6 +353,30 @@ impl Loop {
                 .collect();
             assert_eq!(events.iter().filter(|b| final_event(b)).count(), 1, "{c:?}");
             assert!(final_event(events.last().unwrap()));
+            // A deny is never granted. What you allow answers only an
+            // ask, and only one that it covers; then it says so.
+            for (k, b) in events.iter().enumerate() {
+                let Body::CallState(s) = b else { continue };
+                if s.state != CallState::Granted {
+                    continue;
+                }
+                let asked = k > 0 && is_state(events[k - 1], CallState::Asking);
+                let verdict = events[..=k].iter().rev().find_map(|b| match b {
+                    Body::CallState(s) => s.verdict,
+                    _ => None,
+                });
+                assert_ne!(verdict, Some(Decision::Deny), "{c:?} granted on a deny");
+                if s.verdict == Some(Decision::Ask) {
+                    assert!(!asked);
+                    let claims = events.iter().rev().find_map(|b| match b {
+                        Body::CallDeclared(d) => Some(&d.claims),
+                        _ => None,
+                    });
+                    assert!(kernel::covers(self.allow, claims.unwrap(), "/w"), "{c:?}");
+                    let why = format!("you allow {}", self.allow.name());
+                    assert_eq!(s.reason.as_deref(), Some(why.as_str()));
+                }
+            }
         }
     }
 }
@@ -416,6 +457,7 @@ proptest! {
     /// durable (L2).
     #[test]
     fn the_call_machine_keeps_its_rules(
+        allow in prop_oneof![Just(Allow::Ask), Just(Allow::Edits), Just(Allow::All)],
         base in decision(),
         ask_ms in 0..60u64,
         declared in prop::collection::vec(any::<bool>(), 1..5),
@@ -423,7 +465,7 @@ proptest! {
         stop_at in prop::option::of(0..120usize),
     ) {
         let proposals = declared.iter().enumerate().map(|(i, &d)| proposal(i, d)).collect();
-        let mut l = Loop::new(base, ask_ms, proposals);
+        let mut l = Loop::allowing(0, allow, base, ask_ms, proposals);
         for (k, m) in moves.into_iter().enumerate() {
             if stop_at == Some(k) {
                 l.feed(TurnInput::Stop).unwrap();
@@ -491,6 +533,54 @@ fn an_expired_ask_is_refused() {
     ));
     // The next call starts deciding.
     assert_eq!(l.state(&id(1)), State::Deciding);
+}
+
+/// What you allow answers an ask that it covers at once: one Granted
+/// event, with the verdict ask and why, and no ask. A deny stays a deny.
+#[test]
+fn what_you_allow_answers_the_asks_it_covers_and_no_deny() {
+    let granted = |allow, declared, votes: Vec<Vote>| {
+        let mut l = Loop::allowing(0, allow, Decision::Allow, 10, vec![proposal(0, declared)]);
+        let actions = run(&mut l, TurnInput::Voted(id(0), votes));
+        assert!(!actions.iter().any(|a| matches!(a, Action::AskUser(_))));
+        let state = l.state(&id(0));
+        let last = actions.iter().rev().find_map(|a| match a {
+            Action::Append {
+                body: Body::CallState(s),
+                ..
+            } => Some(s.clone()),
+            _ => None,
+        });
+        (state, last.unwrap())
+    };
+    // `file:/w/a` is inside `/w`: edits covers it, and so does all.
+    for allow in [Allow::Edits, Allow::All] {
+        let (state, s) = granted(allow, true, vec![Vote::Ask]);
+        assert_eq!(state, State::Granted);
+        assert_eq!(s.state, CallState::Granted);
+        assert_eq!(s.verdict, Some(Decision::Ask));
+        assert_eq!(s.reason, Some(format!("you allow {}", allow.name())));
+        assert_eq!(s.deadline, None);
+        // A deny stays a deny.
+        let (state, s) = granted(allow, true, vec![Vote::Ask, Vote::Deny]);
+        assert_eq!((state, s.verdict), (State::Refused, Some(Decision::Deny)));
+    }
+    // A call that declared nothing touches everything: only all covers it.
+    let (state, _) = granted(Allow::All, false, vec![Vote::Ask]);
+    assert_eq!(state, State::Granted);
+    let mut l = Loop::allowing(
+        0,
+        Allow::Edits,
+        Decision::Allow,
+        10,
+        vec![proposal(0, false)],
+    );
+    let actions = run(&mut l, TurnInput::Voted(id(0), vec![Vote::Ask]));
+    assert!(matches!(actions.last(), Some(Action::AskUser(_))));
+    // Ask is what there was before: every ask waits for you.
+    let mut l = Loop::allowing(0, Allow::Ask, Decision::Allow, 10, vec![proposal(0, true)]);
+    let actions = run(&mut l, TurnInput::Voted(id(0), vec![Vote::Ask]));
+    assert!(matches!(actions.last(), Some(Action::AskUser(_))));
 }
 
 /// A missing declaration is logged as touching everything (P1).
@@ -571,10 +661,10 @@ fn a_grant_covers_its_call_its_claims_and_only_while_it_runs() {
     );
     let g = grant(&mut l, 0);
     assert!(l.turn.live(&g));
-    assert!(g.allows_read("file:/a"));
-    assert!(!g.allows_read("file:/b"), "outside the claims");
+    assert!(g.allows_read("file:/w/a"));
+    assert!(!g.allows_read("file:/w/b"), "outside the claims");
     assert!(
-        !g.allows_write("file:/a"),
+        !g.allows_write("file:/w/a"),
         "a read claim doesn't cover a write"
     );
     l.feed(TurnInput::Finished(id(0), Ok(output()))).unwrap();
