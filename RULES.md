@@ -61,13 +61,15 @@ The architecture repo explains them at length.
 - **T3** The search for a better agent learns one bit from the gate's conversations: accepted or not.
 - **T5** Every conversation is in one of four windows, in the order of time: train, dev, gate, and a test window of the newest that is never shown.
 
-## V: the states of a call
+## V: the states of a call, and of a candidate
 
-- **V1** Only a call that is asking takes an answer.
-- **V2** Every ask has a deadline. With no answer by then, the call is refused.
-- **V3** A call you edit is declared and decided again.
-- **V4** Every call reaches exactly one final state, and it is logged.
-- **V5** A stop reaches every call that has not ended.
+A candidate is a change to the agent that goes to the gate.
+
+- **V1** Only a call that is asking takes an answer, and only a candidate that is.
+- **V2** Every ask has a deadline. With no answer by then, the call is refused, and the candidate rejected.
+- **V3** A call you edit is declared and decided again. A candidate that was changed is decided again too, never on the old verdict.
+- **V4** Every call reaches exactly one final state, and it is logged. So does every candidate.
+- **V5** A stop reaches every call that has not ended, and every candidate that has not.
 - **V6** The search is told why a change was rejected, except at the gate, where it learns only that it was (T3).
 
 ## W: waiting

@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use types::{ConversationId, Digest, ENVELOPE_VERSION, Event, Seq};
 
-use crate::{Error, EventDraft, Fence, LogStore, Result, line_digest};
+use crate::{Error, EventDraft, Fence, LEDGER, LogStore, Result, line_digest};
 
 /// Rotate a segment once it would grow past this size (~64 MiB, docs/19).
 const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
@@ -37,6 +37,8 @@ pub fn default_store() -> Option<PathBuf> {
 /// [`Fence`].
 pub struct JsonlStore {
     root: PathBuf,
+    /// Whether this is the ledger of the store, and no conversation.
+    ledger: bool,
     segment_bytes: u64,
     /// The conversations this store holds the lease on. Each has its own
     /// lock, so a slow fsync in one conversation never blocks another. This
@@ -136,11 +138,22 @@ impl JsonlStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         JsonlStore {
             root: root.into(),
+            ledger: false,
             segment_bytes: DEFAULT_SEGMENT_BYTES,
             slots: Mutex::new(HashMap::new()),
             #[cfg(test)]
             fail_next_write: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The ledger of the store at `root`: one stream, named [`LEDGER`], at
+    /// `<root>/ledger`, in the format of a conversation (docs/19). It is
+    /// next to the conversations and none of them: a store of
+    /// conversations does not reach it, whatever a conversation is named.
+    pub fn ledger(root: impl Into<PathBuf>) -> Self {
+        let mut store = Self::new(root);
+        store.ledger = true;
+        store
     }
 
     /// Rotate segments at `bytes` instead of ~64 MiB.
@@ -338,6 +351,12 @@ impl JsonlStore {
 
     fn conversation_dir(&self, conversation: &ConversationId) -> Result<PathBuf> {
         let id = &conversation.0;
+        if self.ledger {
+            return match &id[..] {
+                LEDGER => Ok(self.root.join(LEDGER)),
+                _ => Err(Error::InvalidConversation(id.clone())),
+            };
+        }
         let ok = !id.is_empty()
             && id.len() <= 200
             && !id.starts_with('.')
@@ -424,7 +443,9 @@ impl LogStore for JsonlStore {
         fs::create_dir_all(&log_dir)?;
         sync_dir(&log_dir)?;
         sync_dir(&dir)?;
-        sync_dir(&self.root.join("conversations"))?;
+        if let Some(above) = dir.parent() {
+            sync_dir(above)?;
+        }
 
         let lease = OpenOptions::new()
             .read(true)

@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
-use types::CandId;
+use event_log::Integrity;
+use types::{CandId, CandState};
 use versions::Versions;
 
 use crate::exit_codes;
@@ -20,7 +21,8 @@ use crate::exit_codes;
     "it passes, moves main to it and tags it. A candidate may change eft.toml's\n",
     "[plugins] and the crates of plugins that eft does not ship, and may take no\n",
     "policy out. An `eft run` that is open keeps its version until it is started\n",
-    "again.\n\n",
+    "again. What happens to a candidate is written to the ledger, in the store:\n",
+    "`show` reads it.\n\n",
     exit_codes!()
 ))]
 pub struct CandArgs {
@@ -37,6 +39,11 @@ enum Cand {
     /// Check a candidate and, if it passes, make it the agent.
     Submit {
         /// The candidate's id, as `eft cand list` shows it.
+        id: String,
+    },
+    /// Show what happened to a candidate: each state it came to.
+    Show {
+        /// The candidate's id. One that landed or was removed is still shown.
         id: String,
     },
     /// Remove a candidate: its branch and its directory.
@@ -120,6 +127,7 @@ pub fn run(args: CandArgs) -> ExitCode {
 fn cand(command: Cand) -> Result<(), String> {
     let (source, versions) = open()?;
     let said = |e: versions::Error| e.to_string();
+    let ledger = eft::ledger(&source).map_err(|e| e.to_string())?;
     match command {
         Cand::New => {
             // Next to the source: `~/.eft/candidates/<id>`.
@@ -127,7 +135,7 @@ fn cand(command: Cand) -> Result<(), String> {
                 .parent()
                 .ok_or("the source has no parent directory")?;
             let cand = versions
-                .new_candidate(&dir.join("candidates"))
+                .new_candidate(&dir.join("candidates"), &ledger)
                 .map_err(said)?;
             let (id, dir) = (cand.id.0, cand.dir.unwrap_or_default());
             println!(
@@ -137,11 +145,11 @@ fn cand(command: Cand) -> Result<(), String> {
             println!("Then:\n  eft cand submit {id}");
         }
         Cand::List => {
-            for cand in versions.candidates().map_err(said)? {
-                let state = match (&cand.rejected, cand.superseded) {
-                    (Some(why), _) => format!("rejected: {why}"),
-                    (None, 0) => "draft".to_string(),
-                    (None, n) => format!("superseded {n} times"),
+            for cand in versions.candidates(&ledger).map_err(said)? {
+                let state = match (cand.state, &cand.rejected, cand.superseded) {
+                    (CandState::Rejected, Some(why), _) => format!("rejected: {why}"),
+                    (CandState::Superseded, _, n @ 1..) => format!("superseded {n} times"),
+                    (state, ..) => state.name().to_string(),
                 };
                 let dir = cand.dir.unwrap_or_default();
                 let commit = cand.commit.0.get(..12).unwrap_or(&cand.commit.0);
@@ -154,7 +162,7 @@ fn cand(command: Cand) -> Result<(), String> {
             if std::env::current_dir().is_err() {
                 println!("You are in its directory, which is gone now: `cd` out of it.");
             }
-            let all = versions.candidates().map_err(said)?;
+            let all = versions.candidates(&ledger).map_err(said)?;
             if let Some(dir) = all.into_iter().find(|c| c.id.0 == id).and_then(|c| c.dir) {
                 let dir = dir.display();
                 println!("Its directory holds more than what landed, and stays:\n  {dir}");
@@ -164,9 +172,28 @@ fn cand(command: Cand) -> Result<(), String> {
                 println!("The agent is rolled back: `eft rollback main` runs the latest.");
             }
         }
+        Cand::Show { id } => {
+            // A line that was changed says nothing of what happened.
+            if let Integrity::Broken(at) = ledger.verify().map_err(said)? {
+                let why = format!("the ledger was changed, at its line {}", at.seq);
+                return Err(why);
+            }
+            let history = ledger.history(&CandId(id.clone())).map_err(said)?;
+            if history.is_empty() {
+                return Err(format!("the ledger has no candidate `{id}`"));
+            }
+            for line in history {
+                let commit = line.change.commit.map(|c| c.0).unwrap_or_default();
+                let commit = commit.get(..12).unwrap_or(&commit);
+                let why = line.change.reason.map(|why| format!("  {why}"));
+                let (state, why) = (line.change.state.name(), why.unwrap_or_default());
+                println!("{}  {state:<10}  {commit}{why}", line.at);
+            }
+        }
         Cand::Drop { id } => {
-            versions.drop_candidate(&CandId(id.clone())).map_err(said)?;
-            println!("Removed candidate {id}.");
+            let id = CandId(id);
+            versions.drop_candidate(&id, &ledger).map_err(said)?;
+            println!("Removed candidate {}.", id.0);
         }
     }
     Ok(())

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "candidate.state",
+  "description": "A kernel transition of a candidate, in the ledger.",
+  "$ref": "envelope.json",
+  "required": ["kind", "cand", "body"],
+  "properties": {
+    "kind": { "const": "candidate.state" },
+    "body": {
+      "type": "object",
+      "required": ["state"],
+      "properties": {
+        "state": { "$ref": "envelope.json#/$defs/candState" },
+        "commit": { "$ref": "envelope.json#/$defs/commit" },
+        "main": { "$ref": "envelope.json#/$defs/commit" },
+        "reason": { "type": "string" }
+      }
+    }
+  }
+}

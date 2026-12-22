@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore};
 use kernel::Said;
 use types::{Body, Commit, ConversationId, ConversationState, Event, Snapshot, Timestamp};
-use versions::{Manifest, Version, Versions};
+use versions::{Ledger, Manifest, Version, Versions};
 
 /// Bytes read of one message.
 const MESSAGE_BYTES: usize = 4000;
@@ -94,7 +94,7 @@ impl Overview {
         }
         conversations.sort_by(|a, b| (b.last, &a.id).cmp(&(a.last, &b.id)));
         let agent = match source {
-            Some(source) => agent(source).map_err(|e| e.to_string()),
+            Some(source) => agent(source, store).map_err(|e| e.to_string()),
             None => Err("HOME is not set".into()),
         };
         Ok(Overview {
@@ -112,14 +112,18 @@ impl Overview {
     }
 }
 
-fn agent(source: &Path) -> Result<Agent, versions::Error> {
+fn agent(source: &Path, store: &Path) -> Result<Agent, versions::Error> {
     let versions = Versions::open(source)?;
-    let candidates = versions.candidates()?.into_iter().map(|c| Candidate {
-        id: c.id.0,
-        commit: c.commit,
-        dir: c.dir,
-        rejected: c.rejected,
-    });
+    let ledger = Ledger::open(store);
+    let candidates = versions
+        .candidates(&ledger)?
+        .into_iter()
+        .map(|c| Candidate {
+            id: c.id.0,
+            commit: c.commit,
+            dir: c.dir,
+            rejected: c.rejected,
+        });
     Ok(Agent {
         live: versions.head()?,
         versions: versions.history()?,
