@@ -399,8 +399,9 @@ fn menu(input: &Input, width: usize, room: usize) -> Vec<Row> {
     if items.is_empty() || room == 0 {
         return Vec::new();
     }
-    // As wide as the widest command, so nothing moves while you type.
-    let wide = input.commands.iter().map(|(name, _)| name.width()).max();
+    // As wide as the widest command of its level, so nothing moves while
+    // you type.
+    let wide = input.level().map(|(name, _)| name.width()).max();
     let wide = wide.unwrap_or(0);
     let row = |text: &str, style| -> Row {
         let mut used = 0;
