@@ -28,8 +28,8 @@ use event_log::{BlobStore, Content, LocalBlobStore, Subscription, SubscriptionIt
 use gateway::{Secret, Secrets};
 use serde_json::{Value, json};
 use types::{
-    Body, By, CallId, CallState, Commit, ConversationId, ConversationState, Digest, EndReason,
-    Event, Vote,
+    Allow, Body, By, CallId, CallState, Commit, ConversationId, ConversationState, Decision,
+    Digest, EndReason, Event, Vote,
 };
 
 /// How long an ask waits.
@@ -468,6 +468,91 @@ fn a_read_inside_the_workspace_does_not_ask() {
     // The two model calls and the read of `a.txt`.
     assert_eq!(states.iter().filter(done).count(), 3, "{states:?}");
     assert_eq!(server.join().unwrap(), 2);
+}
+
+/// What you allow answers the asks it covers, with the reason in the log,
+/// and leaves the rest to you. It lasts across turns and resumes, and one
+/// sent as the handle is dropped is not lost.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn what_you_allow_answers_its_asks_and_lasts() {
+    let d = dirs();
+    let (a, env, b) = (
+        d.work.join("a.txt"),
+        d.work.join(".env"),
+        d.work.join("b.txt"),
+    );
+    let (port, server) = serve(vec![
+        reply(
+            "",
+            &[
+                fs_write(&a, "x"),
+                fs_write(&env, "x"),
+                shell(&d.work, "true"),
+            ],
+        ),
+        reply("first", &[]),
+        reply("", &[shell(&d.work, "touch b.txt")]),
+        reply("second", &[]),
+        reply("", &[fs_write(&env, "y")]),
+        reply("third", &[]),
+    ]);
+    let h = harness(&d, port);
+    let granted = |events: &[Event]| -> Vec<(Option<Decision>, Option<String>)> {
+        events
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::CallState(s) if s.state == CallState::Granted => {
+                    Some((s.verdict, s.reason.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Edits: the write of a.txt runs; .env and the command ask, and are denied.
+    let c = h.start(ConversationSpec::new(&d.work)).unwrap();
+    let id = c.id().clone();
+    let mut sub = c.subscribe(1).unwrap();
+    c.allow(Allow::Edits).unwrap();
+    c.send("Write.").unwrap();
+    let mut asked = 0;
+    let events = until_ended(&mut sub, |e| {
+        c.answer(e.call.as_ref().unwrap(), UserAnswer::Deny)
+            .unwrap();
+        asked += 1;
+    });
+    assert_eq!(asked, 2);
+    assert_eq!(fs::read_to_string(&a).unwrap(), "x");
+    assert!(!env.exists());
+    let by_you = (Some(Decision::Ask), Some("you allow edits".to_string()));
+    assert_eq!(granted(&events).iter().filter(|g| **g == by_you).count(), 1);
+
+    // All, sent with no turn running, as the handle is dropped.
+    c.allow(Allow::All).unwrap();
+    drop(c);
+    // It lasts: a command runs, then in another handle a write of .env.
+    let mut events = events;
+    for text in ["Run.", "Write .env."] {
+        let c = h.resume(&id).unwrap();
+        let mut sub = c.subscribe(events.last().unwrap().seq + 1).unwrap();
+        c.send(text).unwrap();
+        events.extend(until_ended(&mut sub, |e| panic!("asked {e:?}")));
+    }
+    assert!(b.exists());
+    assert_eq!(fs::read_to_string(&env).unwrap(), "y");
+    let allowed: Vec<Allow> = events
+        .iter()
+        .filter_map(|e| match &e.body {
+            Body::InputAllow(a) => Some(a.allow),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(allowed, [Allow::Edits, Allow::All]);
+    let by_you = (Some(Decision::Ask), Some("you allow all".to_string()));
+    assert_eq!(granted(&events).iter().filter(|g| **g == by_you).count(), 2);
+    assert_eq!(ended(&events), [EndReason::Completed; 3]);
+    assert_eq!(server.join().unwrap(), 6);
 }
 
 fn fs_list(path: &Path) -> (&'static str, Value) {

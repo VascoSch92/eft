@@ -296,6 +296,7 @@ Options:
       --plain             Read whole lines, as the terminal gives them, without the box
   -p, --prompt <PROMPT>   Send this one message, show its turn as --plain does, and exit
       --json              With -p, print each event of the turn as it is logged, one JSON object per line, in place of the model's text
+      --allow <WHAT>      What the agent may do without asking you: ask (nothing), edits or all
   -h, --help              Print help
 
 Examples:
@@ -303,6 +304,7 @@ Examples:
   eft run --workspace ~/code/app
   eft run --resume conv_01JE7Q
   eft run -p 'What does this repo do?'
+  eft run --allow edits
 
 In a terminal, you type in a box under the conversation; /help lists
 the keys. With --plain, or without a terminal, it reads whole lines:
@@ -313,6 +315,12 @@ With -p, it sends one message and exits when the turn ends: with 0 if
 the turn completed, 1 if it failed or its budget was spent, and 3 if
 you stopped it. Stdin is read only for your answer to an ask, in a
 terminal: without one, an ask expires and the call is refused.
+
+--allow answers yes in advance to the asks it covers, for the rest of
+the conversation: edits covers reading and writing files inside the
+workspace, except those that often hold secrets, as .env; all covers
+every call. A policy's deny stays a deny. A resumed conversation keeps
+what it allowed, unless you say again.
 
 Exit codes:
   0  ok

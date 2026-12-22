@@ -48,8 +48,8 @@ use gateway::{Pipe, Secrets};
 use serde_json::Value;
 use tui::{Colors, Print, Style, Tui};
 use types::{
-    BlobRef, Body, CallId, CallState, Claims, Commit, ConversationId, ConversationState, EndReason,
-    Event, Risk, Seq, Timestamp,
+    Allow, BlobRef, Body, CallId, CallState, Claims, Commit, ConversationId, ConversationState,
+    EndReason, Event, Risk, Seq, Timestamp,
 };
 use versions::Versions;
 
@@ -132,7 +132,8 @@ const HELP: [(&str, &str); 19] = [
     "  eft run\n",
     "  eft run --workspace ~/code/app\n",
     "  eft run --resume conv_01JE7Q\n",
-    "  eft run -p 'What does this repo do?'\n\n",
+    "  eft run -p 'What does this repo do?'\n",
+    "  eft run --allow edits\n\n",
     "In a terminal, you type in a box under the conversation; /help lists\n",
     "the keys. With --plain, or without a terminal, it reads whole lines:\n",
     "the model's text goes to stdout, and the rest goes to stderr.\n",
@@ -141,6 +142,11 @@ const HELP: [(&str, &str); 19] = [
     "the turn completed, 1 if it failed or its budget was spent, and 3 if\n",
     "you stopped it. Stdin is read only for your answer to an ask, in a\n",
     "terminal: without one, an ask expires and the call is refused.\n\n",
+    "--allow answers yes in advance to the asks it covers, for the rest of\n",
+    "the conversation: edits covers reading and writing files inside the\n",
+    "workspace, except those that often hold secrets, as .env; all covers\n",
+    "every call. A policy's deny stays a deny. A resumed conversation keeps\n",
+    "what it allowed, unless you say again.\n\n",
     exit_codes!()
 ))]
 pub struct RunArgs {
@@ -164,6 +170,16 @@ pub struct RunArgs {
     /// object per line, in place of the model's text.
     #[arg(long, requires = "prompt")]
     json: bool,
+    /// What the agent may do without asking you: ask (nothing), edits or all.
+    #[arg(long, value_name = "WHAT", value_parser = allowed)]
+    allow: Option<Allow>,
+}
+
+fn allowed(what: &str) -> Result<Allow, String> {
+    [Allow::Ask, Allow::Edits, Allow::All]
+        .into_iter()
+        .find(|a| a.name() == what)
+        .ok_or_else(|| "it is ask, edits or all".into())
 }
 
 fn not_empty(prompt: &str) -> Result<String, String> {
@@ -219,6 +235,9 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
         }
     };
     let conv = Arc::new(conv.map_err(|e| e.to_string())?);
+    if let Some(allow) = args.allow {
+        conv.allow(allow).map_err(|e| e.to_string())?;
+    }
     let id = conv.id().0.clone();
     let _ = HINT.set(format!("to go on: eft run --resume {id}\n"));
     *stopped() = Some(conv.clone());

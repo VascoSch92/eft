@@ -223,6 +223,38 @@ pub struct ConversationStarted {
     pub workspace: String,
 }
 
+/// What you let a conversation do without asking: an answer you give in
+/// advance to every ask it covers. It never turns a deny into an allow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Allow {
+    /// Nothing: every ask waits for your answer.
+    #[default]
+    Ask,
+    /// Reading and writing files inside the workspace, but no file that
+    /// often holds secrets.
+    Edits,
+    /// Everything.
+    All,
+}
+
+impl Allow {
+    /// Its name, as you type it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Allow::Ask => "ask",
+            Allow::Edits => "edits",
+            Allow::All => "all",
+        }
+    }
+}
+
+/// Body of `input.allow`: what you allow from now on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputAllow {
+    pub allow: Allow,
+}
+
 /// Body of `input.user` and `input.steer`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputBody {
@@ -374,6 +406,7 @@ kinds! {
     "conversation.state" => ConversationState(ConversationState),
     "input.user" => InputUser(InputBody),
     "input.steer" => InputSteer(InputBody),
+    "input.allow" => InputAllow(InputAllow),
     "model.request" => ModelRequest(ModelRequest),
     "model.response" => ModelResponse(ModelResponse),
     "call.proposed" => CallProposed(CallProposed),

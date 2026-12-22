@@ -1258,6 +1258,28 @@ fn a_prompt_without_a_terminal_never_answers_an_ask() {
     assert_eq!(server.join().unwrap().len(), 2);
 }
 
+/// With --allow edits, a write in the workspace needs no answer, so -p
+/// without a terminal can make it.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_prompt_with_allow_runs_what_it_allows_without_an_answer() {
+    let h = home();
+    let b = h.work.join("b.txt");
+    let (port, _, server) = serve(vec![
+        now(reply("", &[write(&b, "x")])),
+        now(reply("Written.", &[])),
+    ]);
+    source(&h, port, 1_000);
+
+    let out = piped(eft(&h, &["-p", "Write b.txt.", "--allow", "edits"]), "");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "Written.\n");
+    assert!(!stderr.contains("ask"), "{stderr}");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "x");
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_prompt_in_a_terminal_waits_for_your_answer_to_an_ask() {

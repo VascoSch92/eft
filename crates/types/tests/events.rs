@@ -197,6 +197,14 @@ fn examples() -> Vec<Event> {
                 workspace: "/home/me/repo".into(),
             }),
         ),
+        event(
+            21,
+            None,
+            By::Kernel,
+            Body::InputAllow(InputAllow {
+                allow: Allow::Edits,
+            }),
+        ),
     ]
 }
 

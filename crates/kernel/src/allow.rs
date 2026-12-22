@@ -1,0 +1,128 @@
+//! What you allow a conversation without asking: an answer you give in
+//! advance to the asks it covers (A6). It only answers asks, so a deny
+//! stays a deny.
+
+use types::{Allow, Claims, Risk};
+
+// One list for the policy, the gateway and this, the policy being another
+// workspace.
+#[path = "../../../plugins/policy-base/src/secret_names.rs"]
+mod secret_names;
+
+use secret_names::may_hold_secret;
+
+/// Whether `allow` answers yes to an ask about a call with `claims`, in
+/// a conversation that works in `workspace`.
+///
+/// `edits` covers a call that touches only files and directories inside
+/// the workspace, none with a name that often holds secrets, and destroys
+/// nothing. The gateway does those reads and writes itself, within the
+/// claims, so the call can't touch more. A command claims the whole
+/// workspace and is destructive, so it is not covered.
+pub fn covers(allow: Allow, claims: &Claims, workspace: &str) -> bool {
+    match allow {
+        Allow::Ask => false,
+        Allow::Edits => {
+            claims.risk != Risk::Destructive
+                && claims
+                    .reads
+                    .iter()
+                    .chain(&claims.writes)
+                    .all(|key| inside(key, workspace))
+        }
+        Allow::All => true,
+    }
+}
+
+/// Whether `key` is a file below `root`, or `root` or a directory below
+/// it, and no name below `root` often holds secrets. A root of `/` has
+/// nothing below it here, and an empty one, of a workspace not known,
+/// has nothing at all.
+fn inside(key: &str, root: &str) -> bool {
+    if root.is_empty() {
+        return false;
+    }
+    let below = |p: &str| {
+        let names = p.strip_prefix(root).and_then(|p| p.strip_prefix('/'));
+        names.is_some_and(|names| {
+            names
+                .split('/')
+                .all(|name| !matches!(name, "" | "." | "..") && !may_hold_secret(name))
+        })
+    };
+    if let Some(p) = key.strip_prefix("file:") {
+        below(p)
+    } else if let Some(p) = key.strip_prefix("dir:") {
+        // `dir:/w` and `dir:/w/` are one key.
+        let p = p.strip_suffix('/').unwrap_or(p);
+        p == root || below(p)
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claims(reads: &[&str], writes: &[&str], risk: Risk) -> Claims {
+        let keys = |k: &[&str]| k.iter().map(|k| k.to_string()).collect();
+        Claims {
+            reads: keys(reads),
+            writes: keys(writes),
+            risk,
+        }
+    }
+
+    #[test]
+    fn edits_covers_files_inside_the_workspace_and_no_more() {
+        let yes = [
+            claims(&[], &["file:/w/a.txt"], Risk::Reversible),
+            claims(
+                &["file:/w/src/a.rs"],
+                &["file:/w/src/a.rs"],
+                Risk::Reversible,
+            ),
+            claims(&["dir:/w/"], &[], Risk::ReadOnly),
+            claims(&["dir:/w/src"], &[], Risk::ReadOnly),
+        ];
+        for c in &yes {
+            assert!(covers(Allow::Edits, c, "/w"), "{c:?}");
+        }
+        let no = [
+            // A command.
+            claims(&[], &["workspace:*"], Risk::Destructive),
+            claims(&[], &["*"], Risk::Destructive),
+            // Destructive, even inside.
+            claims(&[], &["file:/w/a.txt"], Risk::Destructive),
+            // Outside, or out through `..`, or a prefix that is not a parent.
+            claims(&[], &["file:/etc/passwd"], Risk::Reversible),
+            claims(&[], &["file:/w/../etc/passwd"], Risk::Reversible),
+            claims(&[], &["file:/work/a.txt"], Risk::Reversible),
+            claims(&["dir:/"], &[], Risk::ReadOnly),
+            // A name that often holds secrets, as a file or on the way.
+            claims(&["file:/w/.env"], &[], Risk::ReadOnly),
+            claims(&[], &["file:/w/.git/config"], Risk::Reversible),
+            claims(&["file:/w/keys/server.pem"], &[], Risk::ReadOnly),
+            // A secret, or the network.
+            claims(&["secret:openai"], &[], Risk::ReadOnly),
+            claims(&["net:example.com"], &[], Risk::ReadOnly),
+        ];
+        for c in &no {
+            assert!(!covers(Allow::Edits, c, "/w"), "{c:?}");
+        }
+        // With no workspace known, nothing is inside it.
+        for c in &yes {
+            assert!(!covers(Allow::Edits, c, ""), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn ask_covers_nothing_and_all_covers_everything() {
+        let c = claims(&[], &["workspace:*"], Risk::Destructive);
+        assert!(!covers(Allow::Ask, &c, "/w"));
+        assert!(covers(Allow::All, &c, "/w"));
+        let none = claims(&[], &[], Risk::ReadOnly);
+        assert!(!covers(Allow::Ask, &none, "/w"));
+    }
+}

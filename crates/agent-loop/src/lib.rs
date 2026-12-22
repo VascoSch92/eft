@@ -40,7 +40,7 @@ use kernel::{
 };
 use serde_json::{Value, json};
 use types::{
-    Body, By, CallId, CallState, CallStateChange, Claims, Commit, ConversationId,
+    Allow, Body, By, CallId, CallState, CallStateChange, Claims, Commit, ConversationId,
     ConversationState, Digest, EndReason, Event, Retention, Risk, Seq, Timestamp, Tokens,
     TurnEnded, Vote,
 };
@@ -261,6 +261,10 @@ pub struct AgentLoop {
     fences: HashMap<ConversationId, Fence>,
     /// Turns that recovery found open, resumed by the next `turn`.
     open: HashMap<ConversationId, Open>,
+    /// What you allow in each conversation without asking, and the
+    /// workspace it is about: from the log, as recovery found it, then as
+    /// the loop logs it.
+    allowed: Mutex<HashMap<ConversationId, (Allow, String)>>,
     /// The tools as the model sees them, and each tool's index by name.
     tool_list: String,
     tool_index: HashMap<String, usize>,
@@ -310,6 +314,7 @@ impl AgentLoop {
             config,
             fences: HashMap::new(),
             open: HashMap::new(),
+            allowed: Mutex::default(),
             tool_list: Value::from(tools).to_string(),
             tool_index,
         })
@@ -345,9 +350,11 @@ impl AgentLoop {
         let open = match self.open.remove(c) {
             Some(open) => open,
             None => {
-                // Wake: the queued messages open the turn. A message not
-                // logged goes back to the inbox. A stop before them came
-                // after the last turn ended.
+                // Wake: what you allow lands first, then the queued
+                // messages open the turn. A message not logged goes back
+                // to the inbox. A stop before them came after the last
+                // turn ended.
+                self.allow(c, inbox, None)?;
                 let messages = inbox.take_messages();
                 let mut open = None;
                 for (k, text) in messages.iter().enumerate() {
@@ -391,6 +398,42 @@ impl AgentLoop {
         Ok(Some(reason))
     }
 
+    /// Logs what you allow that is still in the inbox, outside a turn: for
+    /// a handle that closes, so that none is lost.
+    pub fn log_allowed(&mut self, c: &ConversationId, inbox: &Inbox) -> Result<(), Error> {
+        if !self.fences.contains_key(c) {
+            self.recover(c)?;
+        }
+        self.allow(c, inbox, None).map(drop)
+    }
+
+    /// Logs what you allow, in the order you sent it, and returns where it
+    /// ends, if you sent any. What is not logged goes back to the inbox.
+    fn allow(
+        &self,
+        c: &ConversationId,
+        inbox: &Inbox,
+        mut open: Option<&mut Open>,
+    ) -> Result<Option<(Allow, String)>, Error> {
+        let sent = inbox.take_map(|i| match i {
+            InboxItem::Allow(a) => Some(*a),
+            _ => None,
+        });
+        for (k, &allow) in sent.iter().enumerate() {
+            let body = Body::InputAllow(types::InputAllow { allow });
+            let logged = match open.as_deref_mut() {
+                Some(open) => self.log(c, open, None, By::Kernel, body),
+                None => self.append(c, None, By::Kernel, body),
+            };
+            if let Err(e) = logged {
+                inbox.put_back(sent[k..].iter().copied().map(InboxItem::Allow).collect());
+                return Err(e);
+            }
+            lock(&self.allowed).entry(c.clone()).or_default().0 = allow;
+        }
+        Ok((!sent.is_empty()).then(|| lock(&self.allowed)[c].clone()))
+    }
+
     fn wake(&self, c: &ConversationId, text: &str) -> Result<Event, Error> {
         let message = self.blobs.put(text.as_bytes())?;
         self.append(
@@ -431,6 +474,7 @@ impl AgentLoop {
         }
         let mut open: Option<Open> = None;
         let mut unfinished: Vec<CallId> = Vec::new();
+        let mut allowed = (Allow::Ask, String::new());
         let mut next = 1;
         loop {
             let events = self.log.read(c, next, 1024)?;
@@ -443,6 +487,11 @@ impl AgentLoop {
                     (_, Some(o)) => o.observe(e),
                     _ => {}
                 }
+                match &e.body {
+                    Body::ConversationStarted(s) => allowed.1 = s.workspace.clone(),
+                    Body::InputAllow(a) => allowed.0 = a.allow,
+                    _ => {}
+                }
                 match (&e.body, &e.call) {
                     (Body::CallProposed(_), Some(call)) => unfinished.push(call.clone()),
                     (Body::CallResult(_), Some(call)) => unfinished.retain(|u| u != call),
@@ -453,6 +502,7 @@ impl AgentLoop {
                 }
             }
         }
+        lock(&self.allowed).insert(c.clone(), allowed);
         if open.is_none() && unfinished.is_empty() {
             return Ok(false);
         }
@@ -482,7 +532,10 @@ impl AgentLoop {
         open: Open,
     ) -> Result<(EndReason, Option<String>), Error> {
         let start = self.log.head(c)?;
-        let turn = Turn::new(c.clone(), start, self.config.gate, now_ms());
+        let mut turn = Turn::new(c.clone(), start, self.config.gate, now_ms());
+        if let Some((allow, workspace)) = lock(&self.allowed).get(c) {
+            turn.allow(*allow, workspace);
+        }
         let mut run = Run {
             c,
             inbox,
@@ -507,6 +560,9 @@ impl AgentLoop {
                     inbox.put_back(steers[k..].iter().cloned().map(InboxItem::Steer).collect());
                     return Err(e);
                 }
+            }
+            if let Some((allow, workspace)) = self.allow(c, inbox, Some(&mut run.open))? {
+                lock(&run.turn).allow(allow, &workspace);
             }
             // Budget: checked before every model call (L4).
             if self.left(&run).is_spent() {
