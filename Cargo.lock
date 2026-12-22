@@ -2577,7 +2577,9 @@ dependencies = [
  "event-log",
  "host",
  "kernel",
+ "serde",
  "tempfile",
+ "toml",
  "types",
 ]
 

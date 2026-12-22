@@ -284,6 +284,73 @@ fn the_manifest_is_the_one_of_the_commit() {
     assert!(versions.manifest(&two).is_ok());
 }
 
+/// Commits everything in `source`, at `at` seconds since 1970.
+fn commit_at(source: &Path, at: u64) {
+    git(source, &["add", "-A"]);
+    let date = format!("@{at} +0000");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(source)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c"])
+        .args(["commit.gpgsign=false", "commit", "-q", "-m", "at"])
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_DATE", &date)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn the_recipe_is_the_one_of_main_with_the_times_it_changed() {
+    let (_tmp, source) = source();
+    git(&source, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let versions = Versions::open(&source).unwrap();
+    let recipe = source.join("train.toml");
+    // No commit yet, and then a commit with no recipe.
+    assert!(versions.recipe_file().is_err());
+    fs::write(source.join("eft.toml"), manifest("one", "")).unwrap();
+    commit_at(&source, 1_000);
+    let none = |versions: &Versions| {
+        let e = versions.recipe_file().err().unwrap();
+        assert!(
+            matches!(&e, Error::Source(why) if why.contains("has no train.toml")),
+            "{e}"
+        );
+    };
+    none(&versions);
+
+    fs::write(&recipe, "one").unwrap();
+    commit_at(&source, 2_000);
+    // A commit that leaves it as it is.
+    fs::write(source.join("eft.toml"), manifest("two", "")).unwrap();
+    commit_at(&source, 3_000);
+    fs::write(&recipe, "two").unwrap();
+    commit_at(&source, 4_000);
+    // Not committed, so it is not read.
+    fs::write(&recipe, "three").unwrap();
+    let read = |versions: &Versions| {
+        let file = versions.recipe_file().unwrap();
+        let changed: Vec<_> = file.changed.iter().map(|t| t.as_ms() / 1000).collect();
+        (file.text, changed)
+    };
+    assert_eq!(read(&versions), ("two".to_string(), vec![2_000, 4_000]));
+
+    // The version that runs is an earlier one. The recipe is still main's.
+    git(&source, &["checkout", "-q", "-f", "--detach", "HEAD~2"]);
+    assert_eq!(fs::read_to_string(&recipe).unwrap(), "one");
+    assert_eq!(read(&versions), ("two".to_string(), vec![2_000, 4_000]));
+
+    // To take it out and to write it again are changes too.
+    git(&source, &["checkout", "-q", "main"]);
+    fs::remove_file(&recipe).unwrap();
+    commit_at(&source, 5_000);
+    none(&versions);
+    fs::write(&recipe, "four").unwrap();
+    commit_at(&source, 6_000);
+    let times = vec![2_000, 4_000, 5_000, 6_000];
+    assert_eq!(read(&versions), ("four".to_string(), times));
+}
+
 /// Whether a git reads files for the source at `source`.
 #[cfg(unix)]
 fn reading(source: &Path) -> bool {

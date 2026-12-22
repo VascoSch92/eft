@@ -69,6 +69,27 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
     Ok(versions.promote(passed)?)
 }
 
+/// The conversations of the agent at `source`, each in its window of
+/// training, oldest first (T5). The recipe, `train.toml`, and the store are
+/// those of `main`.
+///
+/// A commit that changes the recipe closes the gate window: what it held
+/// goes to the dev window. The commit that wrote the recipe closes none.
+pub fn windows(source: &Path) -> Result<Vec<train::Placed>, Error> {
+    let versions = Versions::open(source)?;
+    let main = versions.resolve("refs/heads/main")?;
+    let file = versions.recipe_file()?;
+    let recipe = train::Recipe::parse(&file.text)?;
+    let store = JsonlStore::new(store(source, versions.manifest(&main)?.store)?);
+    let closed = file.changed.get(1..).unwrap_or_default();
+    Ok(train::windows(
+        &store,
+        &store.conversations()?,
+        &recipe,
+        closed,
+    )?)
+}
+
 /// Takes what this eft ships into the agent at `source`, as one commit on
 /// `main`: the compiler pin, `wit/` and the default plugins. A plugin of
 /// yours that no longer works with them is bound no more. `None` if the

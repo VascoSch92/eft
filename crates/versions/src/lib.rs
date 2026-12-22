@@ -7,6 +7,9 @@
 //! from a commit with the `git` command, never from the files in the
 //! source, so what is not committed is not read.
 //!
+//! `train.toml`, your settings for training, is in the source too. It is
+//! no part of a version: it is read from `main`, as it is now.
+//!
 //! Starting git costs more than what it reads, so the files of every
 //! commit come from one `git cat-file --batch`, which is asked only for
 //! whole hashes. A name that you give is another matter: git reads some
@@ -22,7 +25,7 @@ use std::sync::{Mutex, PoisonError};
 use agent_loop::{LoadedPlugin, Plugins};
 use host::Host;
 use serde::Deserialize;
-use types::{CandId, Commit, Digest};
+use types::{CandId, Commit, Digest, Timestamp};
 
 mod build;
 mod bump;
@@ -135,6 +138,18 @@ pub struct BudgetEntry {
     pub wall_ms: Option<u64>,
 }
 
+/// `train.toml` on `main`: your settings for training (docs/11, 11.6). Only
+/// you change it, by a commit. The gate refuses a candidate that does (C4).
+pub struct RecipeFile {
+    pub text: String,
+    /// When each commit of `main` changed the file, oldest first. The
+    /// first of them wrote it.
+    pub changed: Vec<Timestamp>,
+}
+
+/// Where the recipe is in the source.
+const RECIPE: &str = "train.toml";
+
 /// What git says of a name that is no commit, when it says no more.
 const NO_COMMIT: &str = "fatal: Needed a single revision";
 
@@ -218,6 +233,26 @@ impl Versions {
             return Err(Error::Manifest(why));
         }
         Ok(m)
+    }
+
+    /// The recipe, and when it changed. It is read from `main`, which
+    /// keeps every commit: a rollback takes no change of it back.
+    pub fn recipe_file(&self) -> Result<RecipeFile, Error> {
+        let main = self.resolve(gate::MAIN)?;
+        let text = self.read(&main, RECIPE)?;
+        let text = String::from_utf8(text).map_err(|e| Error::Source(format!("{RECIPE}: {e}")))?;
+        // The time of each commit, in seconds.
+        let mut log = git(&self.git_dir);
+        log.args(["log", "--reverse", "--format=%ct", &main.0, "--", RECIPE]);
+        let time = |line: &str| match line.parse::<u64>() {
+            Ok(seconds) => Ok(Timestamp::from_ms(seconds.saturating_mul(1000))),
+            Err(_) => Err(Error::Source(format!("git log: `{line}` is no time"))),
+        };
+        let changed = gate::said(log, "log")?
+            .lines()
+            .map(time)
+            .collect::<Result<_, _>>()?;
+        Ok(RecipeFile { text, changed })
     }
 
     /// The plugins that `commit` binds, loaded on `host`. Each name in its

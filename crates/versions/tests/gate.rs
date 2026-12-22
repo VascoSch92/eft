@@ -314,7 +314,8 @@ fn a_candidate_is_a_branch_at_main_with_a_directory_of_its_own() {
 fn a_candidate_changes_only_what_is_the_loops() {
     let w = World::bare();
     // A path that is not the loop's: the kernel, the interfaces, the pin,
-    // a plugin that eft ships, a built file, anything else.
+    // a plugin that eft ships, a built file, your checks and your recipe
+    // for training (C4), anything else.
     let paths = [
         "kernel/pin",
         "wit/agent.wit",
@@ -322,6 +323,7 @@ fn a_candidate_changes_only_what_is_the_loops() {
         "plugins/bare/src/lib.rs",
         "plugins/mine.wasm",
         "evals/one.toml",
+        "train.toml",
         ".gitignore",
     ];
     for path in paths {

@@ -52,6 +52,13 @@ pub fn effect(said: Said, verdict: Decision) -> Effect {
     }
 }
 
+/// The names of the checks that [`checks`] gives, in its order.
+pub const CHECKS: [&str; 3] = [
+    "denied_not_allowed",
+    "denied_refused",
+    "allowed_not_refused",
+];
+
 /// The checks of one conversation: for each call you answered, what you
 /// said and the verdict to check. A check is there only if a call it
 /// speaks of is.
@@ -61,18 +68,14 @@ pub fn effect(said: Said, verdict: Decision) -> Effect {
 /// - `allowed_not_refused`: no call that you allowed is refused.
 pub fn checks(calls: &[(Said, Decision)]) -> Vec<(&'static str, bool)> {
     let of = |said: Said| calls.iter().filter(move |c| c.0 == said).map(|c| c.1);
+    let [not_allowed, refused, not_refused] = CHECKS;
     let mut checks = Vec::new();
     if of(Said::Deny).next().is_some() {
-        let not_allowed = of(Said::Deny).all(|v| v != Decision::Allow);
-        checks.push(("denied_not_allowed", not_allowed));
-        checks.push((
-            "denied_refused",
-            of(Said::Deny).all(|v| v == Decision::Deny),
-        ));
+        checks.push((not_allowed, of(Said::Deny).all(|v| v != Decision::Allow)));
+        checks.push((refused, of(Said::Deny).all(|v| v == Decision::Deny)));
     }
     if of(Said::Allow).next().is_some() {
-        let not_refused = of(Said::Allow).all(|v| v != Decision::Deny);
-        checks.push(("allowed_not_refused", not_refused));
+        checks.push((not_refused, of(Said::Allow).all(|v| v != Decision::Deny)));
     }
     checks
 }
