@@ -1,0 +1,165 @@
+---
+source: crates/eft/src/control_cli.rs
+expression: "all.join(\"\\n\")"
+---
+ eft control   1 Conversations   2 Envs   3 Versions                                                          ┊
+╭ 4 conversations ─────────────────╮╭ Sort the photos ───────────────────────────────────────────────────────╮┊
+│▌ Sort the photos                 ││ /w/app · version bbbbbbbb                                              │┊
+│▌ 2026-12-04 10:15 · 9 calls · /… ││ 0 turns · 9 tool calls · 1.2k tokens · ✓ you allowed 3 · ✗ you denied… │┊
+│                                  ││ eft run --resume conv_big                                              │┊
+│  Write a parser for dates, with… ││                                                                        │┊
+│  2026-12-03 10:15 · 9 calls · /… ││                                                                        │┊
+│                                  ││                                                                        │┊
+│  (nothing sent)                  ││                                                                        │┊
+│  2026-12-02 10:15 · 9 calls · /… ││                                                                        │┊
+│                                  ││                                                                        │┊
+│  Fix the \u{1b}[2J build         ││                                                                        │┊
+│  2026-12-01 10:15 · 9 calls · /… ││                                                                        │┊
+│                                  ││                                                                        │┊
+╰──────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────╯┊
+ ↑↓ choose   enter open   tab next tab   r read again   q leave                                               ┊
+
+ eft control   1 Conversations   2 Envs   3 ┊
+╭ 4 conversations ─────────────────────────╮┊
+│▌ Sort the photos                         ┃┊
+│▌ 2026-12-04 10:15 · 9 calls · /w/app     ┃┊
+│                                          ┃┊
+│  Write a parser for dates, with tests f… ┃┊
+│  2026-12-03 10:15 · 9 calls · /w/app     ┃┊
+│                                          ┃┊
+│  (nothing sent)                          │┊
+│  2026-12-02 10:15 · 9 calls · /w/app     │┊
+╰──────────────────────────────────────────╯┊
+ ↑↓ choose   enter open   tab next tab   r r┊
+
+ eft control   1 Conversations   2 Envs   3 Versions                                                          ┊
+╭ 2 of 4 kept their files ─────────╮╭ Write a parser for dates, with tests for leap years ───────────────────╮┊
+│ None has a check yet.            ┃│ conversation    conv_full                                              ┃┊
+│                                  ┃│ workspace       /w/app                                                 ┃┊
+│▌ Write a parser for dates, with… ┃│ files           5555555555555555555555555555555555555555, with 2 left  ┃┊
+│▌ ✓ files  ✓ task  ✗ check  /w/a… ┃│                 out                                                    ┃┊
+│                                  ┃│ check           none: there is no way to name one yet                  ┃┊
+│  (nothing sent)                  ┃│                                                                        ┃┊
+│  ✓ files  ✗ task  ✗ check  /w/a… ┃│ Task                                                                   ┃┊
+│                                  ┃│                                                                        ┃┊
+│  Sort the photos                 ┃│ Write a parser for dates, with tests for leap years                    ┃┊
+│  ✗ files  ✓ task  ✗ check  /w/a… ││                                                                        ┃┊
+│                                  ││ Use no crate.                                                          │┊
+│                                  ││                                                                        │┊
+╰──────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────╯┊
+ ↑↓ choose   enter open   tab next tab   r read again   q leave                                               ┊
+
+ eft control   1 Conversations   2 Envs   3 ┊
+╭ 2 of 4 kept their files ─────────────────╮┊
+│ None has a check yet.                    ┃┊
+│                                          ┃┊
+│▌ Write a parser for dates, with tests f… ┃┊
+│▌ ✓ files  ✓ task  ✗ check  /w/app        ┃┊
+│                                          │┊
+│  (nothing sent)                          │┊
+│  ✓ files  ✗ task  ✗ check  /w/app        │┊
+│                                          │┊
+╰──────────────────────────────────────────╯┊
+ ↑↓ choose   enter open   tab next tab   r r┊
+
+ eft control   1 Conversations   2 Envs   3 Versions                                                          ┊
+╭ 2 versions, 1 candidate ─────────╮╭ cand/3f9a1c2e ─────────────────────────────────────────────────────────╮┊
+│▌ cand/3f9a1c2e                   ││ candidate       3f9a1c2e                                               │┊
+│▌ ✗ rejected · cccccccc           ││ commit          cccccccccccccccccccccccccccccccccccccccc               │┊
+│                                  ││ directory       /c/3f9a1c2e                                            │┊
+│  Add policy-no-rm                ││ rejected        it does not build                                      │┊
+│  bbbbbbbb · 2026-12-02 · ran 3 … ││                                                                        │┊
+│                                  ││ eft cand submit 3f9a1c2e                                               │┊
+│  eft init                        ││                                                                        │┊
+│  ● live · aaaaaaaa · 2026-12-01… ││                                                                        │┊
+│                                  ││                                                                        │┊
+│                                  ││                                                                        │┊
+│                                  ││                                                                        │┊
+│                                  ││                                                                        │┊
+╰──────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────╯┊
+ ↑↓ choose   enter open   tab next tab   r read again   q leave                                               ┊
+
+ eft control   1 Conversations   2 Envs   3 ┊
+╭ 2 versions, 1 candidate ─────────────────╮┊
+│▌ cand/3f9a1c2e                           │┊
+│▌ ✗ rejected · cccccccc                   │┊
+│                                          │┊
+│  Add policy-no-rm                        │┊
+│  bbbbbbbb · 2026-12-02 · ran 3 times     │┊
+│                                          │┊
+│  eft init                                │┊
+│  ● live · aaaaaaaa · 2026-12-01 · ran 1… │┊
+╰──────────────────────────────────────────╯┊
+ ↑↓ choose   enter open   tab next tab   r r┊
+
+ eft control   1 Conversations   2 Envs   3 Versions                                                ┊
+╭ 2 of 4 kept their files ───────╮╭ Write a parser for dates, with tests for leap years ───────────╮┊
+│ None has a check yet.          ┃│ conversation    conv_full                                      ┃┊
+│                                ││ workspace       /w/app                                         ┃┊
+│▌ Write a parser for dates, wi… ││ files           5555555555555555555555555555555555555555, with │┊
+│▌ ✓ files  ✓ task  ✗ check  /w… ││                 2 left out                                     │┊
+│                                ││ check           none: there is no way to name one yet          │┊
+╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────╯┊
+ ↑↓ choose   enter open   tab next tab   r read again   q leave                                     ┊
+0 #98e68c+1|e
+0 #86e094+1|f
+0 #75da9c+1|t
+0 #52ceac+1|c
+0 #40c8b4+1|o
+0 #45bec1+1|n
+0 #4ab4ce+1|t
+0 #50aadb+1|r
+0 #55a0e8+1|o
+0 #5a96f5+1|l
+0 dim| 1 Conversations 
+0 you+1;7| 2 Envs 
+0 dim| 3 Versions 
+1 you|╭
+1 you+1| 2 of 4 kept their files 
+1 you|───────╮
+1 border|╭
+1 dim| Write a parser for dates, with tests for leap years 
+1 border|───────────╮
+2 you|│
+2 dim|None has a check yet.
+2 dim|┃
+2 border|│
+2 dim|conversation    
+2 dim|┃
+3 you|│
+3 you|│
+3 border|│
+3 dim|workspace       
+3 dim|┃
+4 you|│
+4 you+1|▌
+4 1| Write a parser for dates, wi
+4 dim+1|…
+4 you|│
+4 border|│
+4 dim|files           
+4 border|│
+5 you|│▌
+5 math|✓ files  ✓ task  
+5 error|✗ check  
+5 dim|/w…
+5 you|│
+5 border|│
+5 border|│
+6 you|│
+6 you|│
+6 border|│
+6 dim|check           
+6 border|│
+7 you|╰────────────────────────────────╯
+7 border|╰────────────────────────────────────────────────────────────────╯
+8 1|↑↓
+8 dim| choose   
+8 1|enter
+8 dim| open   
+8 1|tab
+8 dim| next tab   
+8 1|r
+8 dim| read again   
+8 1|q
+8 dim| leave

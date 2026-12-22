@@ -118,7 +118,7 @@ fn row(store: &JsonlStore, id: &ConversationId) -> event_log::Result<Option<Row>
 }
 
 /// A state in words, as `eft run` words them.
-fn words(state: &ConversationState) -> String {
+pub(crate) fn words(state: &ConversationState) -> String {
     match state {
         ConversationState::Running { step } => format!("running, step {step}"),
         ConversationState::AwaitingAnswer => "waiting for your answer".into(),

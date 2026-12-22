@@ -1,0 +1,204 @@
+---
+source: crates/eft/src/story.rs
+expression: "shown.join(\"\\n\")"
+---
+ /w/app · version aaaaaaaa                                                      ┊
+ 3 turns · 5 tool calls · 360 tokens · ✓ you allowed 1 · ✗ you denied 1         ┊
+ eft run --resume conv_1                                                        ┊
+                                                                                ┊
+ ── Turn 1 · 2026-12-03 10:15 · 4s · 240 tokens ────────────────────────────────┊
+▌▸ User  Why does the build fail? …                                             ┊
+ ▸ Reflection  I should read it first. …                                        ┊
+ ▸ Tool calls · 3  ✗ 1  fs read, shell, fs edit                                 ┊
+ ▸ Answer  Fixed. It was: …                                                     ┊
+                                                                                ┊
+ ── Turn 2 · 2026-12-03 10:15 · 0s · 0 tokens ──────────────────────────────────┊
+ ▸ User  Now push it                                                            ┊
+ ▸ Tool calls · 2  ✗ 2  shell ×2                                                ┊
+ ▸ Ended  You stopped the turn.                                                 ┊
+                                                                                ┊
+ ── Turn 3 · 2026-12-03 10:15 · 0s · 0 tokens ──────────────────────────────────┊
+ ▸ User  Are you there?                                                         ┊
+ ▸ Ended  The turn failed: HTTP 500                                             ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+0 1|/w/app
+0 dim| · version aaaaaaaa
+1 dim|3 turns · 5 tool calls · 360 tokens · 
+1 math|✓ you allowed 1
+1 dim| · 
+1 error|✗ you denied 1
+2 code|eft run --resume conv_1
+4 border| ── 
+4 1|Turn 1 · 2026-12-03 10:15 · 4s · 240 tokens
+4 border| ────────────────────────────────
+5 you+1|▌▸ User  
+5 dim|Why does the build fail? …
+6 ask+1| ▸ Reflection  
+6 dim|I should read it first. …
+7 code+1| ▸ Tool calls · 3  
+7 error|✗ 1  
+7 dim|fs read, shell, fs edit
+8 #61afef+1| ▸ Answer  
+8 dim|Fixed. It was: …
+10 border| ── 
+10 1|Turn 2 · 2026-12-03 10:15 · 0s · 0 tokens
+10 border| ──────────────────────────────────
+11 you+1| ▸ User  
+11 dim|Now push it
+12 code+1| ▸ Tool calls · 2  
+12 error|✗ 2  
+12 dim|shell ×2
+13 ask+1| ▸ Ended  
+13 dim|You stopped the turn.
+15 border| ── 
+15 1|Turn 3 · 2026-12-03 10:15 · 0s · 0 tokens
+15 border| ──────────────────────────────────
+16 you+1| ▸ User  
+16 dim|Are you there?
+17 error+1| ▸ Ended  
+17 dim|The turn failed: HTTP 500
+
+ /w/app · version aaaaaaaa            ┊
+ 3 turns · 5 tool calls · 360 tokens …┊
+ eft run --resume conv_1              ┊
+                                      ┊
+ ── Turn 1 · 2026-12-03 10:15 · 4s · …┊
+▌▸ User  Why does the build fail? …   ┊
+ ▸ Reflection  I should read it firs… ┊
+ ▸ Tool calls · 3  ✗ 1  fs read, she… ┊
+ ▸ Answer  Fixed. It was: …           ┊
+                                      ┊
+ ── Turn 2 · 2026-12-03 10:15 · 0s · …┊
+ ▸ User  Now push it                  ┊
+ ▸ Tool calls · 2  ✗ 2  shell ×2      ┊
+ ▸ Ended  You stopped the turn.       ┊
+                                      ┊
+ ── Turn 3 · 2026-12-03 10:15 · 0s · …┊
+ ▸ User  Are you there?               ┊
+ ▸ Ended  The turn failed: HTTP 500   ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+
+ /w/app · version aaaaaaaa                                                      ┊
+ 3 turns · 5 tool calls · 360 tokens · ✓ you allowed 1 · ✗ you denied 1         ┊
+ eft run --resume conv_1                                                        ┊
+                                                                                ┊
+ ── Turn 1 · 2026-12-03 10:15 · 4s · 240 tokens ────────────────────────────────┊
+┏━ ▾ User ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┊
+┃ Why does the build fail?                                                     ┃┊
+┃ Fix it.                                                                      ┃┊
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛┊
+╭─ ▾ Reflection ───────────────────────────────────────────────────────────────╮┊
+│ I should read it first.                                                      │┊
+│                                                                              │┊
+│ I'll look at Cargo.toml.                                                     │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+╭─ ▾ Tool calls · 3 ───────────────────────────────────────────────────────────╮┊
+│ ▾ ✓ fs read Cargo.toml                                                       │┊
+│     path        /w/app/Cargo.toml                                            │┊
+│     decided by  policy-base: allow: reads inside the workspace               │┊
+│     gave        [package]                                                    │┊
+│                                                                              │┊
+│                 name = "app"                                                 │┊
+│                                                                              │┊
+│ ▾ ✗ shell cargo build                    you allowed it · exit code 101 · 4s │┊
+│     command     cargo build                                                  │┊
+│     in          /w/app                                                       │┊
+│     decided by  policy-base: ask you: runs a command                         │┊
+│                 you allowed it                                               │┊
+│     gave        error: \x1b[31mno                                            │┊
+│                                                                              │┊
+│ ▾ ✓ fs edit Cargo.toml                                                       │┊
+│     path        /w/app/Cargo.toml                                            │┊
+│     old         2023                                                         │┊
+│     new         2024                                                         │┊
+│     decided by  policy-base: allow: in the workspace                         │┊
+│     gave        nothing                                                      │┊
+│                                                                              │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+╭─ ▾ Answer ───────────────────────────────────────────────────────────────────╮┊
+│ Fixed. It was:                                                               │┊
+│                                                                              │┊
+│   • the edition                                                              │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+                                                                                ┊
+ ── Turn 2 · 2026-12-03 10:15 · 0s · 0 tokens ──────────────────────────────────┊
+╭─ ▾ User ─────────────────────────────────────────────────────────────────────╮┊
+│ Now push it                                                                  │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+╭─ ▾ Tool calls · 2 ───────────────────────────────────────────────────────────╮┊
+│ ▾ ✗ shell git push                                             you denied it │┊
+│     command     git push                                                     │┊
+│     in          /w/app                                                       │┊
+│     decided by  policy-base: ask you: runs a command                         │┊
+│                 you denied it                                                │┊
+│                                                                              │┊
+│ ▾ ✗ shell rm -rf /                                 refused: denied by policy │┊
+│     command     rm -rf /                                                     │┊
+│     in          /w/app                                                       │┊
+│     decided by  policy-base: deny: destroys                                  │┊
+│                                                                              │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+╭─ ▾ Ended ────────────────────────────────────────────────────────────────────╮┊
+│ You stopped the turn.                                                        │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+                                                                                ┊
+ ── Turn 3 · 2026-12-03 10:15 · 0s · 0 tokens ──────────────────────────────────┊
+╭─ ▾ User ─────────────────────────────────────────────────────────────────────╮┊
+│ Are you there?                                                               │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+╭─ ▾ Ended ────────────────────────────────────────────────────────────────────╮┊
+│ The turn failed: HTTP 500                                                    │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊

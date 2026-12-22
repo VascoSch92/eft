@@ -74,6 +74,11 @@ use types::{CallId, Claims};
 
 use crate::secret_names::may_hold_secret;
 
+/// Whether a file or directory with this name often holds secrets.
+pub fn often_secret(name: &str) -> bool {
+    may_hold_secret(name)
+}
+
 /// Why the gateway refused or failed an effect, as `gateway-error` in the WIT.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GatewayError {

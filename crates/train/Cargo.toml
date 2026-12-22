@@ -1,6 +1,6 @@
 [package]
 name = "train"
-description = "Training: takes the votes of policies again on the calls in a log, and scores them."
+description = "Training: the recipe, the windows of conversations, and the replay of a policy with its score."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,8 @@ agent-loop = { path = "../agent-loop" }
 event-log = { path = "../event-log" }
 host = { path = "../host" }
 kernel = { path = "../kernel" }
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
 types = { path = "../types" }
 
 [dev-dependencies]

@@ -14,7 +14,7 @@ use kernel::Budget;
 use types::{Body, By, CandId, Commit, ConversationId, ConversationStarted, Decision, Timestamp};
 use versions::{Bumped, Upstream, Versions};
 
-use crate::{Conversation, Error, shipped};
+use crate::{Conversation, Error, shipped, snapshot};
 
 /// What each plugin call may use (W1).
 const PLUGIN_LIMITS: host::Limits = host::Limits {
@@ -69,6 +69,28 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
     Ok(versions.promote(passed)?)
 }
 
+/// The conversations of the agent at `source`, each in its window of
+/// training, oldest first (T5). The recipe, `train.toml`, and the store are
+/// those of `main`.
+///
+/// A commit of `main` that changes the recipe closes the gate window: what
+/// it held is shown, in the dev window and in train. The commit that wrote
+/// the recipe closes none.
+pub fn windows(source: &Path) -> Result<Vec<train::Placed>, Error> {
+    let versions = Versions::open(source)?;
+    let main = versions.resolve("refs/heads/main")?;
+    let file = versions.recipe_file()?;
+    let recipe = train::Recipe::parse(&file.text)?;
+    let store = JsonlStore::new(store(source, versions.manifest(&main)?.store)?);
+    let closed = file.changed.get(1..).unwrap_or_default();
+    Ok(train::windows(
+        &store,
+        &store.conversations()?,
+        &recipe,
+        closed,
+    )?)
+}
+
 /// Takes what this eft ships into the agent at `source`, as one commit on
 /// `main`: the compiler pin, `wit/` and the default plugins. A plugin of
 /// yours that no longer works with them is bound no more. `None` if the
@@ -92,6 +114,8 @@ pub fn bump(source: &Path) -> Result<Option<Bumped>, Error> {
 
 /// What a harness shares with its conversations.
 pub(crate) struct Shared {
+    /// The store, where the snapshots of workspaces are too.
+    root: PathBuf,
     pub(crate) log: Arc<Log>,
     pub(crate) blobs: Arc<LocalBlobStore>,
     pub(crate) plugins: Plugins,
@@ -185,6 +209,7 @@ impl Harness {
         };
         Ok(Harness {
             shared: Arc::new(Shared {
+                root,
                 log,
                 blobs,
                 plugins,
@@ -217,7 +242,8 @@ impl Harness {
     }
 
     /// Starts a new conversation. Its first event, `conversation.started`,
-    /// records its workspace.
+    /// records its workspace and keeps the files it holds, as `snapshot`
+    /// says.
     pub fn start(&self, spec: ConversationSpec) -> Result<Conversation, Error> {
         let bad = |e| Error::Workspace(spec.workspace.clone(), e);
         let workspace = fs::canonicalize(&spec.workspace).map_err(bad)?;
@@ -232,6 +258,7 @@ impl Harness {
         check(&budget)?;
 
         let id = new_id();
+        let snapshot = snapshot::take(&self.shared.root, &id, Path::new(&workspace));
         let log = &self.shared.log;
         let fence = log.acquire(&id)?;
         let started = match log.head(&id) {
@@ -241,7 +268,10 @@ impl Harness {
                     call: None,
                     cand: None,
                     by: By::Kernel,
-                    body: Body::ConversationStarted(ConversationStarted { workspace }),
+                    body: Body::ConversationStarted(ConversationStarted {
+                        workspace,
+                        snapshot: Some(snapshot),
+                    }),
                 };
                 log.append(&id, draft, fence).map(|_| ())
             }

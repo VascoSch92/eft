@@ -201,6 +201,23 @@ fn cells(text: &str, style: Style, breaks: bool) -> Vec<Item> {
         .collect()
 }
 
+/// `spans` on one row, cut with `…` where the screen ends.
+pub fn one_row(spans: &Spans, width: usize) -> Row {
+    let mut row: Row = line(spans).collect();
+    let mut used: usize = row.iter().map(|c| c.width).sum();
+    if used <= width {
+        return row;
+    }
+    while used + 1 > width {
+        let Some(c) = row.pop() else {
+            return row;
+        };
+        used -= c.width;
+    }
+    row.push(cell("…", Style::Dim));
+    row
+}
+
 /// The cells of `text`, a cluster each, escaped: as a row holds text, so
 /// that each column is a cell of its own.
 pub(crate) fn text_cells(text: &str, style: Style) -> Vec<Cell> {

@@ -331,7 +331,7 @@ fn boxable() -> bool {
 }
 
 /// `path` with `~` for the home directory.
-fn home_short(path: &str) -> String {
+pub(crate) fn home_short(path: &str) -> String {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     match home
         .as_deref()
@@ -1616,7 +1616,7 @@ fn call_rows(call: &Call, output: Option<String>) -> Vec<(String, String)> {
 }
 
 /// One line about a call: the tool and what it touches.
-fn summary(tool: &str, args: &str) -> String {
+pub(crate) fn summary(tool: &str, args: &str) -> String {
     let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
     let s = |key: &str| v[key].as_str().map(clean);
     // A path or a search text stays on this line, whatever is in it.
@@ -1775,7 +1775,7 @@ fn shorten(text: &str) -> String {
 }
 
 /// `text` cut after `max` characters, with `...` if it was.
-fn cut(text: &str, max: usize) -> String {
+pub(crate) fn cut(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((k, _)) => format!("{}...", &text[..k]),
         None => text.to_string(),
@@ -1785,7 +1785,7 @@ fn cut(text: &str, max: usize) -> String {
 /// `text` with what could take over the terminal escaped: control
 /// characters other than newline and tab, and the characters that change
 /// the direction of text.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -1849,7 +1849,7 @@ fn uncommitted(source: &Path) -> bool {
 }
 
 /// How long `d` is, as `25s`, `1m 5s` or `1h 2m`.
-fn took(d: Duration) -> String {
+pub(crate) fn took(d: Duration) -> String {
     let s = d.as_secs();
     match s {
         0..60 => format!("{s}s"),

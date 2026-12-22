@@ -1,0 +1,1004 @@
+//! `eft control`: the conversations, the envs and the versions of the agent
+//! on one screen. It only reads.
+
+use std::io::{self, IsTerminal};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::Args;
+use tui::buffer::{look, spans};
+use tui::draw::one_row;
+use tui::keys::{Key, Mouse, MouseDid};
+use tui::ratatui::buffer::Buffer;
+use tui::ratatui::layout::{Constraint, Layout, Position, Rect};
+use tui::ratatui::style::{Modifier, Style as Look};
+use tui::ratatui::text::{Line, Span};
+use tui::ratatui::widgets::{
+    Block, BorderType, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget,
+    Widget,
+};
+use tui::{Colors, Panel, Print, Printed, Spans, Style};
+use types::{Commit, Timestamp};
+
+use crate::exit_codes;
+use crate::list_cli::words;
+use crate::log_cli::clean;
+use crate::overview::{Lacks, Overview, Talk, manifest};
+use crate::run_cli::home_short;
+use crate::story::{Story, thousands};
+
+/// From this width on, what is chosen is shown beside the list.
+const WIDE: u16 = 90;
+
+/// The rows of one in the list: its name, what it says of it, and an empty
+/// one.
+const TALL: usize = 3;
+
+#[derive(Args)]
+#[command(after_help = concat!(
+    "Examples:\n",
+    "  eft control\n\n",
+    "Three tabs: the conversations; the envs, which are conversations whose\n",
+    "task could be done again; and the versions of the agent, with the\n",
+    "candidates. It changes nothing.\n\n",
+    "An env needs the files its conversation started from, a task, and a\n",
+    "check. eft keeps the files of each conversation it starts, in\n",
+    "snapshots.git in the store. There is no way to name a check yet.\n\n",
+    "The list is on the left, and what is chosen in it on the right. Tab,\n",
+    "1, 2 and 3 change the tab. Up and Down choose, Enter goes to the right,\n",
+    "and Escape goes back. r reads all of it again, and q leaves.\n\n",
+    "A conversation is shown in parts: what you sent, what the agent thought\n",
+    "or said before it acted, its tool calls, and its answer. Up and Down go\n",
+    "from part to part, and Enter opens one or closes it; so does a click. a\n",
+    "opens all of them, n and p go to the next turn and the one before. To\n",
+    "select text, hold Option or Shift, as your terminal has it.\n\n",
+    exit_codes!()
+))]
+pub struct ControlArgs {
+    /// The store [default: ~/.eft/store].
+    #[arg(long, value_name = "DIR")]
+    store: Option<PathBuf>,
+}
+
+pub fn run(args: ControlArgs) -> ExitCode {
+    match control(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("eft: {}", clean(&e));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn control(args: ControlArgs) -> Result<(), String> {
+    let store = args.store.or_else(event_log::default_store);
+    let store = store.ok_or("HOME is not set; pass --store DIR")?;
+    if !store.is_dir() {
+        return Err(format!("there is no store at {}", store.display()));
+    }
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err("eft control needs a terminal; `eft list` does not".into());
+    }
+    let source = eft::default_source();
+    let read = || Overview::read(&store, source.as_deref());
+    let mut control = Control::new(read()?, store.clone(), source.clone());
+    let mut panel = Panel::start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
+    loop {
+        panel.draw(|buffer| control.draw(buffer));
+        for key in panel.wait().map_err(|e| format!("the terminal: {e}"))? {
+            match control.key(key) {
+                Then::Stay => {}
+                Then::Read => control.renew(read()?),
+                Then::Leave => return Ok(()),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Conversations,
+    Envs,
+    Versions,
+}
+
+const TABS: [(Tab, &str); 3] = [
+    (Tab::Conversations, "Conversations"),
+    (Tab::Envs, "Envs"),
+    (Tab::Versions, "Versions"),
+];
+
+/// What to do after a key.
+enum Then {
+    Stay,
+    Read,
+    Leave,
+}
+
+struct Control {
+    seen: Overview,
+    store: PathBuf,
+    source: Option<PathBuf>,
+    tab: Tab,
+    /// The one chosen in each tab.
+    chosen: [usize; 3],
+    /// The keys go to what is chosen, not to the list.
+    inside: bool,
+    /// What is chosen, once it was read: of which tab and place in it.
+    open: Option<(Tab, usize, Open)>,
+    /// Where things are, as last drawn.
+    tabs: [Rect; 3],
+    list: Rect,
+    top: usize,
+    pane: Rect,
+}
+
+/// What one of a list opens on.
+enum Open {
+    /// Lines, and how many of their rows are scrolled away.
+    Lines(Vec<Spans>, usize),
+    Story(Story),
+}
+
+/// How far the wheel goes in lines, and a page.
+const WHEEL: usize = 3;
+const PAGE: usize = 10;
+
+/// The list of a tab.
+struct List {
+    title: String,
+    /// What it says above the list.
+    note: Option<(Style, String)>,
+    items: Vec<Item>,
+}
+
+/// One of a list: its name, and what it says of it.
+struct Item {
+    name: String,
+    about: Spans,
+}
+
+impl Control {
+    fn new(seen: Overview, store: PathBuf, source: Option<PathBuf>) -> Control {
+        Control {
+            seen,
+            store,
+            source,
+            tab: Tab::Conversations,
+            chosen: [0; 3],
+            inside: false,
+            open: None,
+            tabs: [Rect::ZERO; 3],
+            list: Rect::ZERO,
+            top: 0,
+            pane: Rect::ZERO,
+        }
+    }
+
+    /// Takes what was read again. The same one stays chosen, by its place.
+    fn renew(&mut self, seen: Overview) {
+        self.seen = seen;
+        self.open = None;
+    }
+
+    fn at(&self) -> usize {
+        self.tab as usize
+    }
+
+    fn key(&mut self, key: Key) -> Then {
+        match key {
+            Key::Char('q') | Key::CtrlD => return Then::Leave,
+            Key::Char('r') => return Then::Read,
+            Key::Char(c @ '1'..='3') => self.go(c as usize - '1' as usize),
+            Key::Tab => self.go((self.at() + 1) % TABS.len()),
+            Key::Mouse(m) => self.mouse(m),
+            Key::Escape | Key::Backspace | Key::Left => self.inside = false,
+            key if self.inside => self.inside(key),
+            Key::Enter | Key::Right => self.enter(),
+            Key::Up => self.choose(|n| n.saturating_sub(1)),
+            Key::Down => self.choose(|n| n + 1),
+            Key::PageUp => self.choose(|n| n.saturating_sub(PAGE)),
+            Key::PageDown => self.choose(|n| n + PAGE),
+            Key::Home => self.choose(|_| 0),
+            Key::End => self.choose(|_| usize::MAX),
+            _ => {}
+        }
+        Then::Stay
+    }
+
+    /// A key to what is chosen.
+    fn inside(&mut self, key: Key) {
+        match &mut self.open {
+            Some((.., Open::Story(story))) => match key {
+                Key::Up => story.step(false),
+                Key::Down => story.step(true),
+                Key::Enter | Key::Right | Key::Char(' ') => story.toggle(),
+                Key::Char('a') => story.toggle_all(),
+                Key::Char('n') => story.turn(true),
+                Key::Char('p') => story.turn(false),
+                Key::PageUp => story.page(false),
+                Key::PageDown => story.page(true),
+                Key::Home => story.ends(false),
+                Key::End => story.ends(true),
+                _ => {}
+            },
+            Some((.., Open::Lines(_, top))) => match key {
+                Key::Up => *top = top.saturating_sub(1),
+                Key::Down => *top = top.saturating_add(1),
+                Key::PageUp => *top = top.saturating_sub(PAGE),
+                Key::PageDown => *top = top.saturating_add(PAGE),
+                Key::Home => *top = 0,
+                Key::End => *top = usize::MAX,
+                _ => {}
+            },
+            None => {}
+        }
+    }
+
+    fn mouse(&mut self, m: Mouse) {
+        let at = Position::new(m.col, m.row);
+        let down = m.what == MouseDid::WheelDown;
+        match m.what {
+            MouseDid::Press => {
+                if let Some(tab) = self.tabs.iter().position(|t| t.contains(at)) {
+                    self.go(tab);
+                } else if self.list.contains(at) {
+                    let k = self.top + usize::from(m.row - self.list.y) / TALL;
+                    if k < self.items().items.len() {
+                        self.chosen[self.tab as usize] = k;
+                        self.enter();
+                    }
+                } else if self.pane.contains(at) {
+                    self.enter();
+                    if let Some((.., Open::Story(story))) = &mut self.open {
+                        story.click(m.row);
+                    }
+                }
+            }
+            MouseDid::WheelUp | MouseDid::WheelDown => {
+                if self.pane.contains(at) {
+                    match &mut self.open {
+                        Some((.., Open::Story(story))) => story.wheel(down),
+                        Some((.., Open::Lines(_, top))) if down => *top = top.saturating_add(WHEEL),
+                        Some((.., Open::Lines(_, top))) => *top = top.saturating_sub(WHEEL),
+                        None => {}
+                    }
+                } else if down {
+                    self.choose(|n| n + 1);
+                } else {
+                    self.choose(|n| n.saturating_sub(1));
+                }
+            }
+            MouseDid::Drag | MouseDid::Release => {}
+        }
+    }
+
+    fn go(&mut self, tab: usize) {
+        self.tab = TABS[tab].0;
+        self.inside = false;
+    }
+
+    /// The keys go to what is chosen, if anything is.
+    fn enter(&mut self) {
+        self.load();
+        self.inside = self.open.is_some();
+    }
+
+    fn choose(&mut self, to: impl Fn(usize) -> usize) {
+        let last = self.items().items.len().saturating_sub(1);
+        let tab = self.at();
+        self.chosen[tab] = to(self.chosen[tab]).min(last);
+    }
+
+    /// Reads what is chosen, unless it was.
+    fn load(&mut self) {
+        let (tab, k) = (self.tab, self.chosen[self.at()]);
+        if !matches!(&self.open, Some((t, n, _)) if (*t, *n) == (tab, k)) {
+            self.open = self.details().map(|open| (tab, k, open));
+        }
+    }
+
+    /// The conversations in the order of the tab of envs: those that lack
+    /// the least first.
+    fn envs(&self) -> Vec<&Talk> {
+        let mut envs: Vec<&Talk> = self.seen.conversations.iter().collect();
+        envs.sort_by_key(|t| match t.lacks() {
+            Lacks::Check => 0,
+            Lacks::Task => 1,
+            Lacks::Files(_) => 2,
+        });
+        envs
+    }
+
+    fn items(&self) -> List {
+        let seen = &self.seen;
+        let unread = seen.unread.first().map(|first| {
+            let n = count(seen.unread.len(), "log");
+            (Style::Error, format!("{n} can't be read: {}", clean(first)))
+        });
+        let dim = |text: String| (Style::Dim, text);
+        match self.tab {
+            Tab::Conversations => List {
+                title: count(seen.conversations.len(), "conversation"),
+                note: unread,
+                items: seen
+                    .conversations
+                    .iter()
+                    .map(|t| {
+                        let mut about = vec![dim(format!(
+                            "{} · {} · {}",
+                            day(t.last),
+                            count(t.calls, "call"),
+                            place(t)
+                        ))];
+                        let state = words(&t.state);
+                        if state != "idle" {
+                            about.insert(0, (Style::Ask, format!("{state} · ")));
+                        }
+                        Item {
+                            name: task(t),
+                            about,
+                        }
+                    })
+                    .collect(),
+            },
+            Tab::Envs => {
+                let envs = self.envs();
+                let kept = envs
+                    .iter()
+                    .filter(|t| !matches!(t.lacks(), Lacks::Files(_)));
+                let has = |yes, what| match yes {
+                    true => (Style::Math, format!("✓ {what}  ")),
+                    false => (Style::Error, format!("✗ {what}  ")),
+                };
+                List {
+                    title: format!("{} of {} kept their files", kept.count(), envs.len()),
+                    note: unread.or(Some(dim("None has a check yet.".into()))),
+                    items: envs
+                        .into_iter()
+                        .map(|t| Item {
+                            name: task(t),
+                            about: vec![
+                                has(!matches!(t.lacks(), Lacks::Files(_)), "files"),
+                                has(!t.said.is_empty(), "task"),
+                                has(false, "check"),
+                                dim(place(t)),
+                            ],
+                        })
+                        .collect(),
+                }
+            }
+            Tab::Versions => {
+                let agent = match &seen.agent {
+                    Ok(agent) => agent,
+                    Err(e) => {
+                        let why = format!("The agent's source can't be read: {}", clean(e));
+                        return List {
+                            title: "versions".into(),
+                            note: Some((Style::Error, why)),
+                            items: Vec::new(),
+                        };
+                    }
+                };
+                let candidates = agent.candidates.iter().map(|c| Item {
+                    name: format!("cand/{}", c.id),
+                    about: vec![
+                        match c.rejected {
+                            Some(_) => (Style::Error, "✗ rejected".into()),
+                            None => (Style::Ask, "candidate".into()),
+                        },
+                        dim(format!(" · {}", short(&c.commit))),
+                    ],
+                });
+                let versions = agent.versions.iter().map(|v| {
+                    let ran = seen.ran_on(&v.commit).count();
+                    let mut about = vec![dim(format!(
+                        "{} · {} · ran {}",
+                        short(&v.commit),
+                        day(v.at).split(' ').next().unwrap_or_default(),
+                        count(ran, "time")
+                    ))];
+                    if v.commit == agent.live {
+                        about.insert(0, (Style::Math, "● live · ".into()));
+                    }
+                    Item {
+                        name: clean(&v.subject),
+                        about,
+                    }
+                });
+                List {
+                    title: format!(
+                        "{}, {}",
+                        count(agent.versions.len(), "version"),
+                        count(agent.candidates.len(), "candidate")
+                    ),
+                    note: unread,
+                    items: candidates.chain(versions).collect(),
+                }
+            }
+        }
+    }
+
+    /// What the chosen one opens on.
+    fn details(&self) -> Option<Open> {
+        let k = self.chosen[self.at()];
+        match self.tab {
+            Tab::Conversations => {
+                let t = self.seen.conversations.get(k)?;
+                Some(match Story::read(&self.store, t) {
+                    Ok(story) => Open::Story(story),
+                    Err(e) => Open::Lines(vec![field("conversation", &t.id), field("log", &e)], 0),
+                })
+            }
+            Tab::Envs => {
+                let envs = self.envs();
+                Some(Open::Lines(env(envs.get(k)?, &self.store), 0))
+            }
+            Tab::Versions => {
+                let agent = self.seen.agent.as_ref().ok()?;
+                match agent.candidates.get(k) {
+                    Some(c) => {
+                        let mut out = vec![field("candidate", &c.id), field("commit", &c.commit.0)];
+                        if let Some(dir) = &c.dir {
+                            out.push(field("directory", &dir.display().to_string()));
+                        }
+                        if let Some(why) = &c.rejected {
+                            out.push(field("rejected", why));
+                        }
+                        out.push(Vec::new());
+                        out.push(command(&format!("eft cand submit {}", c.id)));
+                        Some(Open::Lines(out, 0))
+                    }
+                    None => {
+                        let v = agent.versions.get(k - agent.candidates.len())?;
+                        let mut out = vec![
+                            field("version", &v.commit.0),
+                            field("tags", &some(v.tags.join(", "))),
+                            field("date", &day(v.at)),
+                            field("change", &v.subject),
+                            Vec::new(),
+                        ];
+                        match manifest(self.source.as_deref(), &v.commit) {
+                            Ok(m) => out.extend([
+                                field("model", &m.model.name),
+                                field("policies", &some(m.plugins.policies.join(", "))),
+                                field("tools", &some(m.plugins.tools.join(", "))),
+                                field("context", &some(m.plugins.context.join(", "))),
+                            ]),
+                            Err(e) => out.push(field("eft.toml", &e)),
+                        }
+                        out.push(Vec::new());
+                        // Yes and no to a conversation of two versions count in both.
+                        let on: Vec<&Talk> = self.seen.ran_on(&v.commit).collect();
+                        let sum = |of: fn(&Talk) -> u64| thousands(on.iter().map(|t| of(t)).sum());
+                        out.push(title("Conversations that ran on it"));
+                        out.push(vec![(
+                            Style::Dim,
+                            format!(
+                                "you allowed {} calls and denied {}, for {} tokens",
+                                sum(|t| t.allowed as u64),
+                                sum(|t| t.denied as u64),
+                                sum(|t| t.tokens)
+                            ),
+                        )]);
+                        for t in on {
+                            out.push(field(&day(t.last), &format!("{}  {}", t.id, task(t))));
+                        }
+                        out.push(Vec::new());
+                        out.push(command(&format!("eft run --version {}", short(&v.commit))));
+                        out.push(command(&format!("eft rollback {}", short(&v.commit))));
+                        Some(Open::Lines(out, 0))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draws the whole screen.
+    fn draw(&mut self, buffer: &mut Buffer) {
+        self.choose(|n| n);
+        self.load();
+        self.inside &= self.open.is_some();
+        let [bar, body, keys] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas(buffer.area);
+        self.bar(bar, buffer);
+        let [list, pane] = if body.width >= WIDE {
+            let list = (body.width / 3).clamp(34, 56);
+            Layout::horizontal([Constraint::Length(list), Constraint::Min(0)]).areas(body)
+        } else if self.inside {
+            [Rect::ZERO, body]
+        } else {
+            [body, Rect::ZERO]
+        };
+        self.draw_list(list, buffer);
+        self.draw_pane(pane, buffer);
+        self.keys(keys, buffer);
+    }
+
+    /// The name of the program, and the tabs.
+    fn bar(&mut self, area: Rect, buffer: &mut Buffer) {
+        let mut x = area.x;
+        let mut put = |span: Span| {
+            let room = area.right().saturating_sub(x);
+            let start = x;
+            x = buffer.set_span(x, area.y, &span, room).0;
+            Rect::new(start, area.y, x - start, area.height)
+        };
+        put(Span::raw(" "));
+        for (style, c) in tui::draw::gradient("eft control") {
+            put(Span::styled(c, look(style).add_modifier(Modifier::BOLD)));
+        }
+        put(Span::raw("  "));
+        for (k, (tab, name)) in TABS.iter().enumerate() {
+            let look = match *tab == self.tab {
+                true => look(Style::You).add_modifier(Modifier::BOLD | Modifier::REVERSED),
+                false => look(Style::Dim),
+            };
+            self.tabs[k] = put(Span::styled(format!(" {} {name} ", k + 1), look));
+            put(Span::raw(" "));
+        }
+    }
+
+    /// The keys that do something now.
+    fn keys(&self, area: Rect, buffer: &mut Buffer) {
+        let story = matches!(self.open, Some((.., Open::Story(_))));
+        let keys: &[(&str, &str)] = match (self.inside, story) {
+            (true, true) => &[
+                ("↑↓", "part"),
+                ("enter", "open or close"),
+                ("a", "all"),
+                ("n p", "turn"),
+                ("esc", "list"),
+                ("q", "leave"),
+            ],
+            (true, false) => &[("↑↓", "scroll"), ("esc", "list"), ("q", "leave")],
+            _ => &[
+                ("↑↓", "choose"),
+                ("enter", "open"),
+                ("tab", "next tab"),
+                ("r", "read again"),
+                ("q", "leave"),
+            ],
+        };
+        let mut line = vec![Span::raw(" ")];
+        for (key, does) in keys {
+            line.push(Span::styled(*key, look(Style::Bold)));
+            line.push(Span::styled(format!(" {does}   "), look(Style::Dim)));
+        }
+        Line::from(line).render(area, buffer);
+    }
+
+    /// The list, with the chosen one in sight.
+    fn draw_list(&mut self, area: Rect, buffer: &mut Buffer) {
+        let List { title, note, items } = self.items();
+        let mut inner = framed(&title, !self.inside, area, buffer);
+        if let Some((style, note)) = note {
+            let rows = wrapped(&vec![(style, note)], inner.width);
+            let [above, rest] = Layout::vertical([
+                Constraint::Length(rows.len() as u16 + 1),
+                Constraint::Min(0),
+            ])
+            .areas(inner);
+            Paragraph::new(rows).render(above, buffer);
+            inner = rest;
+        }
+        self.list = inner;
+        let chosen = self.chosen[self.at()];
+        let fit = (usize::from(inner.height) + 1) / TALL;
+        let fit = fit.max(1);
+        self.top = self.top.min(chosen).max((chosen + 1).saturating_sub(fit));
+        // No empty room under the last while there are more above.
+        self.top = self.top.min(items.len().saturating_sub(fit));
+        let width = usize::from(inner.width).saturating_sub(3);
+        for (k, item) in items.iter().enumerate().skip(self.top).take(fit) {
+            let y = inner.y + ((k - self.top) * TALL) as u16;
+            let on = k == chosen;
+            let name = one_row(&vec![(Style::Plain, item.name.clone())], width);
+            let name = Line::from(spans(&name));
+            let about = Line::from(spans(&one_row(&item.about, width)));
+            let bar = if self.inside {
+                Style::Border
+            } else {
+                Style::You
+            };
+            for (line, y) in [(name, y), (about, y + 1)] {
+                if y >= inner.bottom() {
+                    break;
+                }
+                if on {
+                    buffer.set_string(inner.x, y, "▌", look(bar));
+                }
+                buffer.set_line(inner.x + 2, y, &line, width as u16);
+            }
+            if on {
+                let row = Rect::new(inner.x, y, inner.width, 1).intersection(inner);
+                buffer.set_style(row, Look::new().add_modifier(Modifier::BOLD));
+            }
+        }
+        scrollbar(area, items.len(), self.top, fit, buffer);
+    }
+
+    /// What is chosen.
+    fn draw_pane(&mut self, area: Rect, buffer: &mut Buffer) {
+        self.pane = area;
+        let name = {
+            let k = self.chosen[self.at()];
+            self.items().items.into_iter().nth(k).map(|i| i.name)
+        };
+        let inside = self.inside;
+        let mut inner = framed(&name.unwrap_or_default(), inside, area, buffer);
+        // A column between it and the scrollbar.
+        inner.width = inner.width.saturating_sub(1);
+        let height = usize::from(inner.height);
+        let (all, top) = match &mut self.open {
+            Some((.., Open::Story(story))) => {
+                story.draw(inner, buffer, inside);
+                story.place()
+            }
+            Some((.., Open::Lines(lines, top))) => {
+                let rows: Vec<Line> = lines.iter().flat_map(|l| wrapped(l, inner.width)).collect();
+                let all = rows.len();
+                *top = (*top).min(all.saturating_sub(height));
+                let shown: Vec<Line> = rows.into_iter().skip(*top).take(height).collect();
+                Paragraph::new(shown).render(inner, buffer);
+                (all, *top)
+            }
+            None => (0, 0),
+        };
+        scrollbar(area, all, top, height, buffer);
+    }
+}
+
+/// Draws a frame in `area`, lit if the keys go to what is in it, and
+/// returns the room in it.
+fn framed(title: &str, lit: bool, area: Rect, buffer: &mut Buffer) -> Rect {
+    let (edge, name) = match lit {
+        true => (Style::You, look(Style::Bold)),
+        false => (Style::Border, look(Style::Dim)),
+    };
+    let room = usize::from(area.width).saturating_sub(6);
+    let title = one_row(&vec![(Style::Plain, title.to_string())], room);
+    let title = format!(" {} ", tui::draw::plain(&title));
+    let mut block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(look(edge));
+    if !title.trim().is_empty() {
+        block = block.title(Span::styled(title, name));
+    }
+    let inner = block.inner(area);
+    block.render(area, buffer);
+    inner
+}
+
+/// A scrollbar on the right edge of the frame in `area`, if not all of it
+/// is shown.
+fn scrollbar(area: Rect, all: usize, top: usize, shown: usize, buffer: &mut Buffer) {
+    if all <= shown || area.height < 3 {
+        return;
+    }
+    let mut state = ScrollbarState::new(all - shown + 1)
+        .position(top)
+        .viewport_content_length(shown);
+    let edge = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
+    Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(None)
+        .thumb_symbol("┃")
+        .thumb_style(look(Style::Dim))
+        .render(edge, buffer, &mut state);
+}
+
+/// What an env opens on: the three things it needs, and how to get its
+/// files.
+fn env(t: &Talk, store: &Path) -> Vec<Spans> {
+    let mut out = vec![field("conversation", &t.id), field("workspace", &place(t))];
+    let commit = t.snapshot.as_ref().and_then(|s| s.commit.as_ref());
+    match (commit, t.lacks()) {
+        (Some(commit), _) => {
+            let left = t.snapshot.as_ref().map_or(0, |s| s.left_out);
+            let left = match left {
+                0 => String::new(),
+                n => format!(", with {n} left out"),
+            };
+            out.push(field("files", &format!("{}{left}", commit.0)));
+        }
+        (None, Lacks::Files(why)) => out.push(field("files", &format!("none: {why}"))),
+        (None, _) => {}
+    }
+    out.push(field("check", "none: there is no way to name one yet"));
+    out.push(Vec::new());
+    out.push(title("Task"));
+    match t.said.first() {
+        Some(said) => out.extend(said.lines().map(|l| vec![(Style::You, clean(l))])),
+        None => out.push(vec![(Style::Dim, "none: nothing was sent".into())]),
+    }
+    if let Some(commit) = commit {
+        let repo = home_short(&store.join("snapshots.git").display().to_string());
+        out.push(Vec::new());
+        out.push(title("To put its files in a new directory"));
+        out.push(command(&format!(
+            "mkdir env && git --git-dir {repo} archive {} | tar -x -C env",
+            short(commit)
+        )));
+    }
+    out
+}
+
+pub(crate) fn field(name: &str, value: &str) -> Spans {
+    vec![
+        (Style::Dim, format!("{name:<15} ")),
+        (Style::Plain, clean(value)),
+    ]
+}
+
+pub(crate) fn title(text: &str) -> Spans {
+    vec![(Style::Bold, text.into())]
+}
+
+pub(crate) fn command(text: &str) -> Spans {
+    vec![(Style::Code, clean(text))]
+}
+
+/// `text` in rows as wide as there is room.
+fn wrapped(text: &Spans, width: u16) -> Vec<Line<'static>> {
+    let last = text.len().saturating_sub(1);
+    let mut out = Printed::default();
+    for (k, (style, text)) in text.iter().enumerate() {
+        // The other rows of a field are under its value.
+        match k < last {
+            true => out.lead(*style, text),
+            false => out.print(*style, text),
+        }
+    }
+    out.print(Style::Plain, "\n");
+    let rows = out.rows(usize::from(width));
+    rows.iter().map(|row| Line::from(spans(row))).collect()
+}
+
+pub(crate) fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+fn some(text: String) -> String {
+    if text.is_empty() { "-".into() } else { text }
+}
+
+pub(crate) fn short(commit: &Commit) -> String {
+    commit.0.get(..8).unwrap_or(&commit.0).into()
+}
+
+/// As `2026-12-21 17:11`, in UTC, as `eft list` has it.
+pub(crate) fn day(at: Timestamp) -> String {
+    let at = at.to_string();
+    at.get(..16).unwrap_or(&at).replace('T', " ")
+}
+
+fn place(t: &Talk) -> String {
+    clean(&home_short(t.workspace.as_deref().unwrap_or("-")))
+}
+
+/// The first line of what you sent first.
+fn task(t: &Talk) -> String {
+    let first = t
+        .said
+        .first()
+        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()));
+    clean(first.unwrap_or("(nothing sent)"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overview::{Agent, Candidate};
+    use tui::buffer::snapshot;
+    use types::{ConversationState, Snapshot};
+    use versions::Version;
+
+    fn at(day: u32) -> Timestamp {
+        format!("2026-12-{day:02}T10:15:02.123Z").parse().unwrap()
+    }
+
+    fn commit(c: char) -> Commit {
+        Commit(c.to_string().repeat(40))
+    }
+
+    fn talk(id: &str, day: u32, version: char, said: &[&str]) -> Talk {
+        Talk {
+            id: id.into(),
+            state: ConversationState::Idle,
+            last: at(day),
+            workspace: Some("/w/app".into()),
+            snapshot: Some(Snapshot {
+                commit: Some(commit('5')),
+                left_out: 2,
+                error: None,
+            }),
+            versions: vec![commit(version)],
+            said: said.iter().map(|s| s.to_string()).collect(),
+            allowed: 3,
+            denied: 1,
+            calls: 9,
+            tokens: 1234,
+        }
+    }
+
+    /// Four conversations, one for each thing an env can lack, and two
+    /// versions with a candidate.
+    fn control() -> Control {
+        let old = Talk {
+            snapshot: None,
+            ..talk("conv_old", 1, 'a', &["Fix the \x1b[2J build"])
+        };
+        let big = Talk {
+            snapshot: Some(Snapshot {
+                error: Some("the workspace has more than 200 MB of files".into()),
+                ..Snapshot::default()
+            }),
+            ..talk("conv_big", 4, 'b', &["Sort the photos"])
+        };
+        let task = "\nWrite a parser for dates, with tests for leap years\n\nUse no crate.";
+        let version = |c, day, tags: &[&str], subject: &str| Version {
+            commit: commit(c),
+            at: at(day),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            subject: subject.into(),
+        };
+        let seen = Overview {
+            conversations: vec![
+                big,
+                talk("conv_full", 3, 'b', &[task, "Now run them"]),
+                talk("conv_empty", 2, 'b', &[]),
+                old,
+            ],
+            agent: Ok(Agent {
+                live: commit('a'),
+                versions: vec![
+                    version('b', 2, &["h/2026-12-02.1"], "Add policy-no-rm"),
+                    version('a', 1, &[], "eft init"),
+                ],
+                candidates: vec![Candidate {
+                    id: "3f9a1c2e".into(),
+                    commit: commit('c'),
+                    dir: Some("/c/3f9a1c2e".into()),
+                    rejected: Some("it does not build".into()),
+                }],
+            }),
+            unread: Vec::new(),
+        };
+        Control::new(seen, "/s".into(), Some("/no/source".into()))
+    }
+
+    /// The screen after `keys`, on `width` by `height`.
+    fn drawn(control: &mut Control, keys: &[Key], width: u16, height: u16) -> Buffer {
+        for key in keys {
+            control.key(key.clone());
+        }
+        let mut buffer = Buffer::empty(Rect::new(0, 0, width, height));
+        control.draw(&mut buffer);
+        buffer
+    }
+
+    fn after(control: &mut Control, keys: &[Key], width: u16, height: u16) -> String {
+        snapshot(&drawn(control, keys, width, height), false)
+    }
+
+    fn press(col: u16, row: u16) -> Key {
+        mouse(MouseDid::Press, col, row)
+    }
+
+    fn mouse(what: MouseDid, col: u16, row: u16) -> Key {
+        Key::Mouse(Mouse { what, col, row })
+    }
+
+    #[test]
+    fn each_tab_wide_and_narrow() {
+        let mut all: Vec<String> = ['1', '2', '3']
+            .iter()
+            .flat_map(|&tab| [(110, 16), (44, 12)].map(|(w, h)| (tab, w, h)))
+            .map(|(tab, w, h)| after(&mut control(), &[Key::Char(tab)], w, h))
+            .collect();
+        // Once with how it looks.
+        let looks = drawn(&mut control(), &[Key::Char('2')], 100, 9);
+        all.push(snapshot(&looks, true));
+        insta::assert_snapshot!(all.join("\n"));
+    }
+
+    #[test]
+    fn what_one_of_each_tab_opens_on() {
+        let rows = [
+            // An env with its files, on a screen with no room for the list.
+            vec![Key::Char('2'), Key::Enter],
+            // An env without them, a candidate, and a version.
+            vec![Key::Char('2'), Key::End, Key::Enter],
+            vec![Key::Char('3'), Key::Enter],
+            vec![Key::Char('3'), Key::Down, Key::Enter],
+        ];
+        let all = rows.map(|keys| after(&mut control(), &keys, 80, 20));
+        insta::assert_snapshot!(all.join("\n"));
+    }
+
+    #[test]
+    fn a_source_or_a_log_that_cannot_be_read_is_said() {
+        let mut c = control();
+        c.seen.agent = Err("/no/source is not a git repo".into());
+        c.seen.unread = vec!["conv_x: corrupt".into()];
+        let all = ['1', '3'].map(|tab| after(&mut c, &[Key::Char(tab)], 60, 9));
+        insta::assert_snapshot!(all.join("\n"));
+        // There is nothing to open.
+        c.key(Key::Enter);
+        assert!(!c.inside && c.open.is_none());
+    }
+
+    #[test]
+    fn the_choice_stays_in_the_list_and_in_sight() {
+        let mut c = control();
+        // Room for one of the list.
+        let last = after(&mut c, &[Key::End, Key::Down, Key::PageDown], 60, 6);
+        assert!(last.contains("Fix the"), "{last}");
+        let first = after(&mut c, &[Key::PageUp, Key::Home, Key::Up], 60, 6);
+        assert!(first.contains("Sort the photos"), "{first}");
+        // Each tab keeps its own, and Escape goes back to it.
+        c.key(Key::Down);
+        for key in [Key::Char('2'), Key::Char('1'), Key::Enter] {
+            c.key(key);
+        }
+        assert!(c.inside);
+        c.key(Key::Escape);
+        assert_eq!((c.chosen, c.inside), ([1, 0, 0], false));
+        // A list that got shorter, and one that is empty.
+        c.seen.conversations.truncate(1);
+        assert!(after(&mut c, &[], 60, 6).contains("Sort the photos"));
+        c.seen.conversations.clear();
+        c.open = None;
+        after(&mut c, &[Key::Down, Key::Enter], 60, 6);
+        assert!(!c.inside && c.open.is_none());
+    }
+
+    #[test]
+    fn a_click_goes_to_a_tab_and_opens_one_and_the_wheel_moves() {
+        let mut c = control();
+        let bar = after(&mut c, &[], 110, 16);
+        for (k, (_, name)) in TABS.iter().enumerate().rev() {
+            c.key(press(bar.find(name).unwrap() as u16, 0));
+            assert_eq!(c.at(), k, "{name}");
+        }
+        // The frame, the room under the list and the keys choose nothing.
+        after(&mut c, &[Key::Char('3')], 110, 16);
+        for row in [1, 12, 15] {
+            c.key(press(3, row));
+            assert_eq!((c.chosen[2], c.inside), (0, false), "{row}");
+        }
+        // The first row of the second, then its second.
+        for row in [5, 6] {
+            let shown = after(&mut c, &[press(3, row)], 110, 16);
+            assert!(shown.contains(&"b".repeat(40)), "{shown}");
+            assert!(c.inside);
+            c.key(Key::Escape);
+        }
+        c.key(mouse(MouseDid::WheelUp, 3, 6));
+        assert_eq!(c.chosen[2], 0);
+        // On the right it scrolls what is there, and chooses nothing.
+        after(&mut c, &[Key::Down], 110, 8);
+        let shown = after(&mut c, &[mouse(MouseDid::WheelDown, 60, 4)], 110, 8);
+        assert!(!shown.contains(&"b".repeat(40)), "{shown}");
+        assert_eq!((c.chosen[2], c.inside), (1, false));
+    }
+
+    #[test]
+    fn no_screen_is_too_small() {
+        for (width, height) in [(0, 0), (1, 1), (3, 2), (10, 4), (200, 3), (90, 5)] {
+            let mut c = control();
+            for tab in ['1', '2', '3'] {
+                let open = [Key::Char(tab), Key::Enter, Key::End, Key::Down];
+                for keys in [&open[..1], &open] {
+                    after(&mut c, keys, width, height);
+                }
+            }
+        }
+    }
+}

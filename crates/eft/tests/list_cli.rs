@@ -33,6 +33,7 @@ fn log(store: &JsonlStore, id: &str, hour: u32, bodies: Vec<Body>) {
 fn started(workspace: &str) -> Body {
     Body::ConversationStarted(ConversationStarted {
         workspace: workspace.into(),
+        snapshot: None,
     })
 }
 

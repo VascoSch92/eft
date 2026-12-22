@@ -61,6 +61,7 @@ fn start_in_w(store: &JsonlStore) {
         by: By::Kernel,
         body: Body::ConversationStarted(ConversationStarted {
             workspace: "/w".into(),
+            snapshot: None,
         }),
     };
     store.append(&conv(), started, fence).unwrap();
@@ -231,6 +232,7 @@ fn context_basic_builds_the_chat_from_a_log_made_before_this_change() {
             None,
             Body::ConversationStarted(ConversationStarted {
                 workspace: "/w".into(),
+                snapshot: None,
             }),
         ),
         (

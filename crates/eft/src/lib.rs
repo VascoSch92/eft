@@ -60,6 +60,7 @@ mod harness;
 #[cfg(unix)]
 mod secrets;
 pub mod shipped;
+mod snapshot;
 
 use std::fmt;
 use std::io;
@@ -70,7 +71,7 @@ use types::{CallId, ConversationId};
 pub use agent_loop::{Model, UserAnswer};
 pub use conversation::{Chunk, Conversation, Watch};
 pub use gateway::Pipe;
-pub use harness::{ConversationSpec, Harness, bump, default_source, submit};
+pub use harness::{ConversationSpec, Harness, bump, default_source, submit, windows};
 #[cfg(unix)]
 pub use secrets::{FileSecrets, default_secrets};
 
@@ -81,6 +82,8 @@ pub enum Error {
     Source(String),
     /// `eft.toml` is not valid.
     Manifest(String),
+    /// `train.toml` is not valid.
+    Recipe(String),
     /// The engine plugins run on could not start.
     Host(String),
     /// The plugin with this name failed to load.
@@ -112,6 +115,7 @@ impl fmt::Display for Error {
         match self {
             Error::Source(why) => write!(f, "the source: {why}"),
             Error::Manifest(why) => write!(f, "eft.toml: {why}"),
+            Error::Recipe(why) => write!(f, "train.toml: {why}"),
             Error::Host(why) => write!(f, "the plugin host: {why}"),
             Error::Plugin(name, e) => {
                 write!(f, "plugin `{name}`: {e}")?;
@@ -205,6 +209,7 @@ impl From<train::Error> for Error {
     fn from(e: train::Error) -> Self {
         match e {
             train::Error::Store(e) => e.into(),
+            train::Error::Recipe(why) => Error::Recipe(why),
             train::Error::Args(call) => Error::ArgsGone(call),
         }
     }

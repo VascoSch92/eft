@@ -57,7 +57,7 @@ fn source() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let source = tmp.path().join("source");
     fs::create_dir_all(&source).unwrap();
-    git(&source, &["init", "-q"]);
+    git(&source, &["init", "-q", "-b", "main"]);
     (tmp, source)
 }
 
@@ -282,6 +282,96 @@ fn the_manifest_is_the_one_of_the_commit() {
         );
     }
     assert!(versions.manifest(&two).is_ok());
+}
+
+/// Runs a git command that makes a commit in `source`, at `at` seconds
+/// since 1970. Its author wrote it at another time, which is not read.
+fn git_at(source: &Path, at: u64, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(source)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c"])
+        .arg("commit.gpgsign=false")
+        .args(args)
+        .env("GIT_AUTHOR_DATE", "@1 +0000")
+        .env("GIT_COMMITTER_DATE", format!("@{at} +0000"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// Commits everything in `source`, at `at` seconds since 1970.
+fn commit_at(source: &Path, at: u64) {
+    git(source, &["add", "-A"]);
+    git_at(source, at, &["commit", "-q", "-m", "at"]);
+}
+
+#[test]
+fn the_recipe_is_the_one_of_main_with_the_times_it_changed() {
+    let (_tmp, source) = source();
+    git(&source, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let versions = Versions::open(&source).unwrap();
+    let recipe = source.join("train.toml");
+    // No commit yet, and then a commit with no recipe.
+    assert!(versions.recipe_file().is_err());
+    fs::write(source.join("eft.toml"), manifest("one", "")).unwrap();
+    commit_at(&source, 1_000);
+    let none = |versions: &Versions| {
+        let e = versions.recipe_file().err().unwrap();
+        assert!(
+            matches!(&e, Error::Source(why) if why.contains("has no train.toml")),
+            "{e}"
+        );
+    };
+    none(&versions);
+
+    fs::write(&recipe, "one").unwrap();
+    commit_at(&source, 2_000);
+    // A commit that leaves it as it is.
+    fs::write(source.join("eft.toml"), manifest("two", "")).unwrap();
+    commit_at(&source, 3_000);
+    fs::write(&recipe, "two").unwrap();
+    commit_at(&source, 4_000);
+    // Not committed, so it is not read.
+    fs::write(&recipe, "three").unwrap();
+    // A time is the end of the second that git has for the commit.
+    let read = |versions: &Versions| {
+        let file = versions.recipe_file().unwrap();
+        let changed: Vec<_> = file.changed.iter().map(|t| t.as_ms()).collect();
+        (file.text, changed)
+    };
+    let mut times = vec![2_000_999, 4_000_999];
+    assert_eq!(read(&versions), ("two".to_string(), times.clone()));
+
+    // The version that runs is an earlier one. The recipe is still main's.
+    git(&source, &["checkout", "-q", "-f", "--detach", "HEAD~2"]);
+    assert_eq!(fs::read_to_string(&recipe).unwrap(), "one");
+    assert_eq!(read(&versions), ("two".to_string(), times.clone()));
+
+    // To take it out and to write it again are changes too.
+    git(&source, &["checkout", "-q", "main"]);
+    fs::remove_file(&recipe).unwrap();
+    commit_at(&source, 5_000);
+    none(&versions);
+    fs::write(&recipe, "four").unwrap();
+    commit_at(&source, 6_000);
+    times.extend([5_000_999, 6_000_999]);
+    assert_eq!(read(&versions), ("four".to_string(), times.clone()));
+
+    // What a merge brings in changes the recipe when it is merged, once.
+    git(&source, &["checkout", "-q", "-b", "side"]);
+    fs::write(&recipe, "five").unwrap();
+    commit_at(&source, 7_000);
+    git(&source, &["checkout", "-q", "main"]);
+    fs::write(source.join("eft.toml"), manifest("three", "")).unwrap();
+    commit_at(&source, 8_000);
+    git_at(
+        &source,
+        9_000,
+        &["merge", "-q", "--no-ff", "-m", "merged", "side"],
+    );
+    times.push(9_000_999);
+    assert_eq!(read(&versions), ("five".to_string(), times));
 }
 
 /// Whether a git reads files for the source at `source`.
@@ -1082,4 +1172,23 @@ fn only_the_plain_files_of_a_crate_are_built() {
         "{e}"
     );
     assert_eq!(files(&kept), []);
+}
+
+#[test]
+fn the_history_is_every_version_of_main_with_its_tags() {
+    let (_tmp, source) = source();
+    let first = commit(&source, &manifest("one", ""));
+    let second = commit(&source, &manifest("two", ""));
+    for (tag, at) in [("h/2026-12-21.1", &first), ("mine", &first)] {
+        git(&source, &["-c", "tag.gpgSign=false", "tag", tag, &at.0]);
+    }
+    let versions = Versions::open(&source).unwrap();
+    // A rollback takes nothing out of it.
+    versions.rollback(&first.0).unwrap();
+    let all = versions.history().unwrap();
+    let seen: Vec<_> = all.iter().map(|v| (&v.commit, v.tags.len())).collect();
+    assert_eq!(seen, [(&second, 0), (&first, 1)]);
+    assert_eq!(all[1].tags, ["h/2026-12-21.1"]);
+    let subject = git(&source, &["log", "-1", "--format=%s", &first.0]);
+    assert_eq!(all[1].subject, subject.trim());
 }
