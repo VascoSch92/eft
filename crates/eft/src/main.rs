@@ -7,6 +7,8 @@ use clap::{Parser, Subcommand};
 mod cand_cli;
 #[cfg(unix)]
 mod control_cli;
+#[cfg(unix)]
+mod copy;
 mod init;
 #[cfg(unix)]
 mod latex;

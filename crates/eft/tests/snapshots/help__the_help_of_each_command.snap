@@ -155,8 +155,9 @@ and Escape goes back. r reads all of it again, and q leaves.
 A conversation is shown in parts: what you sent, what the agent thought
 or said before it acted, its tool calls, and its answer. Up and Down go
 from part to part, and Enter opens one or closes it; so does a click. a
-opens all of them, n and p go to the next turn and the one before. To
-select text, hold Option or Shift, as your terminal has it.
+opens all of them, n and p go to the next turn and the one before.
+
+A drag on the right selects text, and copies it when you let go.
 
 Exit codes:
   0  ok

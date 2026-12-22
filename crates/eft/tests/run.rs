@@ -4079,15 +4079,23 @@ fn control() -> (Home, Session) {
         log.append(&id, draft, fence).unwrap();
     }
     log.release(&id, fence).unwrap();
+    // A `pbcopy` of its own: a test leaves the clipboard of the Mac alone.
+    let pbcopy = h.home.join("pbcopy");
+    fs::write(&pbcopy, "#!/bin/sh\ncat > \"$HOME/copied\"\n").unwrap();
+    fs::set_permissions(&pbcopy, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
-    cmd.arg("control").env("HOME", &h.home);
+    cmd.arg("control")
+        .env("HOME", &h.home)
+        .env("PATH", format!("{}:{path}", h.home.display()))
+        .env_remove("SSH_CONNECTION");
     let s = Session::spawn(cmd, Some((20, 90)), false);
     (h, s)
 }
 
 #[test]
 fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
-    let (_h, mut s) = control();
+    let (h, mut s) = control();
     // The list, and beside it the conversation.
     s.shows("1 conversation");
     s.shows("eft run --resume conv_1");
@@ -4115,8 +4123,18 @@ fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
     s.shows("1 conversation");
     s.send("\x1b[<0;5;3M");
     s.shows("▸ User");
-    s.send("\x1b[<0;5;8M");
+    s.send("\x1b[<0;5;8M\x1b[<0;5;8m");
     s.shows("▾ User");
+    // A drag over what it opened on: the text in the box is copied.
+    s.send("\x1b[<0;4;9M\x1b[<32;50;9M\x1b[<0;50;9m");
+    s.shows("Copied");
+    // "What does a.txt say?", in base64.
+    let copied = "\x1b]52;c;V2hhdCBkb2VzIGEudHh0IHNheT8=\x07";
+    assert!(s.shown().contains(copied), "{}", s.shown());
+    if cfg!(target_os = "macos") {
+        let copied = fs::read_to_string(h.home.join("copied")).unwrap();
+        assert_eq!(copied, "What does a.txt say?");
+    }
     s.send("q");
     let (code, _) = s.end();
     assert_eq!(code, 0);

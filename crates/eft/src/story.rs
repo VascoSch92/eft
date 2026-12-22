@@ -186,6 +186,12 @@ impl Story {
         }
     }
 
+    /// All its rows, as last drawn.
+    pub fn text(&self) -> Vec<Line<'static>> {
+        let lines = self.lines(usize::from(self.area.width), false);
+        lines.into_iter().map(|(line, _)| line).collect()
+    }
+
     /// Everything that can be chosen now, from the first.
     fn all(&self) -> Vec<At> {
         let mut all = Vec::new();
