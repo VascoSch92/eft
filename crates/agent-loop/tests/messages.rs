@@ -395,7 +395,10 @@ fn start(d: &Dirs, port: u16, s: Setup) -> (AgentLoop, Arc<JsonlStore>) {
             call: None,
             cand: None,
             by: By::Kernel,
-            body: Body::ConversationStarted(ConversationStarted { workspace }),
+            body: Body::ConversationStarted(ConversationStarted {
+                workspace,
+                snapshot: None,
+            }),
         };
         store.append(&conv(), draft, fence).unwrap();
         store.release(&conv(), fence).unwrap();

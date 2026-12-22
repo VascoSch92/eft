@@ -14,7 +14,7 @@ use kernel::Budget;
 use types::{Body, By, CandId, Commit, ConversationId, ConversationStarted, Decision, Timestamp};
 use versions::{Bumped, Upstream, Versions};
 
-use crate::{Conversation, Error, shipped};
+use crate::{Conversation, Error, shipped, snapshot};
 
 /// What each plugin call may use (W1).
 const PLUGIN_LIMITS: host::Limits = host::Limits {
@@ -92,6 +92,8 @@ pub fn bump(source: &Path) -> Result<Option<Bumped>, Error> {
 
 /// What a harness shares with its conversations.
 pub(crate) struct Shared {
+    /// The store, where the snapshots of workspaces are too.
+    root: PathBuf,
     pub(crate) log: Arc<Log>,
     pub(crate) blobs: Arc<LocalBlobStore>,
     pub(crate) plugins: Plugins,
@@ -185,6 +187,7 @@ impl Harness {
         };
         Ok(Harness {
             shared: Arc::new(Shared {
+                root,
                 log,
                 blobs,
                 plugins,
@@ -217,7 +220,8 @@ impl Harness {
     }
 
     /// Starts a new conversation. Its first event, `conversation.started`,
-    /// records its workspace.
+    /// records its workspace and keeps the files it holds, as `snapshot`
+    /// says.
     pub fn start(&self, spec: ConversationSpec) -> Result<Conversation, Error> {
         let bad = |e| Error::Workspace(spec.workspace.clone(), e);
         let workspace = fs::canonicalize(&spec.workspace).map_err(bad)?;
@@ -232,6 +236,7 @@ impl Harness {
         check(&budget)?;
 
         let id = new_id();
+        let snapshot = snapshot::take(&self.shared.root, &id, Path::new(&workspace));
         let log = &self.shared.log;
         let fence = log.acquire(&id)?;
         let started = match log.head(&id) {
@@ -241,7 +246,10 @@ impl Harness {
                     call: None,
                     cand: None,
                     by: By::Kernel,
-                    body: Body::ConversationStarted(ConversationStarted { workspace }),
+                    body: Body::ConversationStarted(ConversationStarted {
+                        workspace,
+                        snapshot: Some(snapshot),
+                    }),
                 };
                 log.append(&id, draft, fence).map(|_| ())
             }

@@ -1,0 +1,490 @@
+//! The files a conversation starts from, kept so that its task can be done
+//! again from the same place.
+//!
+//! They are a commit in a git repo of eft's own, `snapshots.git` in the
+//! store, under `refs/snapshots/<conversation>`. A file that was kept
+//! before is not stored again. Nothing is written in the workspace, nor in
+//! its repo.
+//!
+//! In a git repo, the files are the tracked ones, as they are on disk, and
+//! those that git does not ignore. Elsewhere they are all but what a
+//! `.gitignore` names. A file that git does not track, and whose name often
+//! holds secrets, is left out. So is a repo inside the workspace.
+
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, BufWriter, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use types::{Commit, ConversationId, Snapshot};
+
+/// What a snapshot may hold and take. A workspace past this has none.
+const MAX_FILES: usize = 20_000;
+const MAX_BYTES: u64 = 200 << 20;
+const MAX_TIME: Duration = Duration::from_secs(10);
+
+/// Goes before every `.gitattributes`: git gives the files back as they were
+/// kept, and `git archive` leaves none out.
+const AS_THEY_ARE: &str =
+    "* -text -ident -filter -working-tree-encoding -export-ignore -export-subst\n";
+
+/// Keeps the files of `workspace` for the conversation `id`, in the store
+/// at `root`. A conversation starts without them if that fails: the
+/// snapshot then says why.
+pub(crate) fn take(root: &Path, id: &ConversationId, workspace: &Path) -> Snapshot {
+    match keep(root, id, workspace) {
+        Ok((commit, left_out)) => Snapshot {
+            commit: Some(commit),
+            left_out,
+            error: None,
+        },
+        Err(why) => Snapshot {
+            error: Some(why),
+            ..Snapshot::default()
+        },
+    }
+}
+
+fn keep(root: &Path, id: &ConversationId, workspace: &Path) -> Result<(Commit, u64), String> {
+    let deadline = Instant::now() + MAX_TIME;
+    // A home directory, for one: it would hold the snapshots themselves.
+    if fs::canonicalize(root).is_ok_and(|root| root.starts_with(workspace)) {
+        return Err("the workspace holds eft's own store".into());
+    }
+    let repo = root.join("snapshots.git");
+    if !repo.join("HEAD").exists() {
+        let info = repo.join("info");
+        let made = fs::create_dir_all(&info);
+        made.and_then(|()| fs::write(info.join("attributes"), AS_THEY_ARE))
+            .map_err(|e| format!("{}: {e}", info.display()))?;
+        let mut init = git();
+        init.args(["init", "-q", "--bare", "--template="])
+            .arg(&repo);
+        output(init, deadline)?;
+    }
+    let (paths, mut left_out) = files(&repo, workspace, deadline)?;
+    if paths.len() > MAX_FILES {
+        return Err(format!("the workspace has more than {MAX_FILES} files"));
+    }
+
+    let mut import = git();
+    import
+        .arg("--git-dir")
+        .arg(&repo)
+        .args(["fast-import", "--quiet", "--done"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = import.spawn().map_err(|e| format!("git: {e}"))?;
+    let sent = match child.stdin.take() {
+        Some(stdin) => send(stdin, id, workspace, &paths, deadline, &mut left_out),
+        None => Err("git has no input".into()),
+    };
+    if let Err(Failed::Limit(why)) = &sent {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(why.clone());
+    }
+    let out = child.wait_with_output().map_err(|e| format!("git: {e}"))?;
+    if !out.status.success() {
+        return Err(said(&out.stderr));
+    }
+    if let Err(Failed::Git(why)) = sent {
+        return Err(why);
+    }
+    let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok((Commit(hash), left_out))
+}
+
+/// Why the files were not all sent: a limit, or git, which then says why.
+enum Failed {
+    Limit(String),
+    Git(String),
+}
+
+impl From<&str> for Failed {
+    fn from(why: &str) -> Failed {
+        Failed::Git(why.into())
+    }
+}
+
+impl From<io::Error> for Failed {
+    fn from(e: io::Error) -> Failed {
+        Failed::Git(format!("git: {e}"))
+    }
+}
+
+/// Writes the commit of `paths` to a `git fast-import`. It takes the bytes
+/// as they are on disk, with none of the filters git has for a file that is
+/// added.
+fn send(
+    stdin: impl Write,
+    id: &ConversationId,
+    workspace: &Path,
+    paths: &BTreeSet<Vec<u8>>,
+    deadline: Instant,
+    left_out: &mut u64,
+) -> Result<(), Failed> {
+    let mut to = BufWriter::new(stdin);
+    // No time in it: the same files are the same commit.
+    write!(
+        to,
+        "commit refs/snapshots/{}\nmark :1\ncommitter eft <eft@localhost> 0 +0000\ndata 0\n",
+        id.0
+    )?;
+    let mut total = 0;
+    for path in paths {
+        if Instant::now() > deadline {
+            return Err(Failed::Limit(late()));
+        }
+        let at = workspace.join(OsStr::from_bytes(path));
+        // A tracked file that was deleted is not among the files.
+        let Ok(meta) = fs::symlink_metadata(&at) else {
+            continue;
+        };
+        if total + meta.len() > MAX_BYTES && !meta.is_dir() {
+            let most = MAX_BYTES >> 20;
+            return Err(Failed::Limit(format!(
+                "the workspace has more than {most} MB of files"
+            )));
+        }
+        let (mode, bytes) = if meta.is_symlink() {
+            let to = fs::read_link(&at).map(|to| to.as_os_str().as_bytes().to_vec());
+            ("120000", to)
+        } else if meta.is_file() {
+            let runs = meta.permissions().mode() & 0o111 != 0;
+            let mode = if runs { "100755" } else { "100644" };
+            (mode, fs::read(&at))
+        } else {
+            // A submodule, or something that is no file.
+            *left_out += 1;
+            continue;
+        };
+        let Ok(bytes) = bytes else {
+            *left_out += 1;
+            continue;
+        };
+        total += bytes.len() as u64;
+        write!(to, "M {mode} inline \"")?;
+        for &b in path {
+            match b {
+                b'\n' => to.write_all(b"\\n")?,
+                b'"' | b'\\' => to.write_all(&[b'\\', b])?,
+                b => to.write_all(&[b])?,
+            }
+        }
+        write!(to, "\"\ndata {}\n", bytes.len())?;
+        to.write_all(&bytes)?;
+        to.write_all(b"\n")?;
+    }
+    to.write_all(b"\nget-mark :1\ndone\n")?;
+    to.flush()?;
+    Ok(())
+}
+
+/// The paths of the files to keep, from the workspace, and how many are
+/// left out.
+fn files(
+    repo: &Path,
+    workspace: &Path,
+    deadline: Instant,
+) -> Result<(BTreeSet<Vec<u8>>, u64), String> {
+    let list = |args: &[&str], repo: Option<&Path>| {
+        let mut ls = git();
+        if let Some(repo) = repo {
+            ls.arg("--git-dir").arg(repo);
+            ls.arg("--work-tree").arg(workspace);
+        }
+        ls.current_dir(workspace)
+            // Else git runs the program that the repo names here.
+            .args(["-c", "core.fsmonitor=false", "ls-files", "-z"])
+            .args(args);
+        output(ls, deadline)
+    };
+    const OTHERS: [&str; 2] = ["--others", "--exclude-standard"];
+    let (tracked, mut others) = match list(&["--cached"], None) {
+        Ok(tracked) => (tracked, list(&OTHERS, None)?),
+        Err(why) if why == late() => return Err(why),
+        // Not in a repo, or in one that git does not trust.
+        Err(_) => Default::default(),
+    };
+    // Nor is it in a repo that ignores the whole of it.
+    if tracked.is_empty() && others.is_empty() {
+        others = list(&OTHERS, Some(repo))?;
+    }
+    let paths = |list: Vec<u8>| -> Vec<Vec<u8>> {
+        list.split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect()
+    };
+    let mut all: BTreeSet<_> = paths(tracked).into_iter().collect();
+    let mut left_out = 0;
+    for path in paths(others) {
+        let secret = path
+            .split(|&b| b == b'/')
+            .any(|name| gateway::often_secret(&String::from_utf8_lossy(name)));
+        // Git names a repo inside this one, and does not go into it.
+        if secret || path.ends_with(b"/") {
+            left_out += 1;
+        } else {
+            all.insert(path);
+        }
+    }
+    Ok((all, left_out))
+}
+
+/// A git that takes nothing from the environment about which repo to use.
+fn git() -> Command {
+    let mut git = Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            git.env_remove(name);
+        }
+    }
+    git.env("LC_ALL", "C").stdin(Stdio::null());
+    git
+}
+
+/// What `git` puts out. It is killed at the deadline.
+fn output(mut git: Command, deadline: Instant) -> Result<Vec<u8>, String> {
+    let mut child = git
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git: {e}"))?;
+    let (out, err) = (reader(child.stdout.take()), reader(child.stderr.take()));
+    let left = deadline.saturating_duration_since(Instant::now());
+    let Ok(out) = out.recv_timeout(left) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(late());
+    };
+    let status = child.wait().map_err(|e| format!("git: {e}"))?;
+    if status.success() {
+        Ok(out)
+    } else {
+        Err(said(&err.recv().unwrap_or_default()))
+    }
+}
+
+/// Reads `from` to its end on a thread, and sends what it held.
+fn reader(from: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (send, all) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut from) = from {
+            let _ = from.read_to_end(&mut bytes);
+        }
+        let _ = send.send(bytes);
+    });
+    all
+}
+
+fn late() -> String {
+    format!(
+        "the workspace took more than {} s to read",
+        MAX_TIME.as_secs()
+    )
+}
+
+/// The first line git said of what went wrong.
+fn said(stderr: &[u8]) -> String {
+    let said = String::from_utf8_lossy(stderr);
+    format!("git: {}", said.lines().next().unwrap_or("failed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    /// A store, and a workspace next to it.
+    fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let (root, work) = (base.join("store"), base.join("work"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        (tmp, root, work)
+    }
+
+    fn write(work: &Path, files: &[(&str, &str)]) {
+        for (name, text) in files {
+            let at = work.join(name);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(at, text).unwrap();
+        }
+    }
+
+    fn run(dir: &Path, args: &[&str]) -> String {
+        let out = git()
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn snap(root: &Path, id: &str, work: &Path) -> Snapshot {
+        take(root, &ConversationId(id.into()), work)
+    }
+
+    /// What the snapshot holds: mode and path.
+    fn held(root: &Path, s: &Snapshot) -> Vec<String> {
+        let commit = &s.commit.as_ref().unwrap_or_else(|| panic!("{s:?}")).0;
+        let format = "--format=%(objectmode) %(path)";
+        run(
+            &root.join("snapshots.git"),
+            &["ls-tree", "-r", format, commit],
+        )
+        .lines()
+        .map(String::from)
+        .collect()
+    }
+
+    #[test]
+    fn a_repo_is_kept_as_it_is_on_disk_and_is_not_touched() {
+        let (_tmp, root, work) = dirs();
+        run(&work, &["init", "-q"]);
+        // Added with a filter, git would turn the line ends of a.txt.
+        write(
+            &work,
+            &[
+                (
+                    ".gitattributes",
+                    "* text=auto\nrun.sh export-ignore\nsrc/* eol=crlf\n",
+                ),
+                (".gitignore", "target/\n"),
+                ("a.txt", "one\r\n"),
+                ("gone.txt", "gone"),
+                ("src/secrets.rs", "// tracked, so it is kept\n"),
+            ],
+        );
+        run(&work, &["add", "."]);
+        run(&work, &["commit", "-q", "-m", "first"]);
+        fs::remove_file(work.join("gone.txt")).unwrap();
+        write(
+            &work,
+            &[
+                ("a.txt", "two\r\n"),
+                ("new \"file\"\n.txt", "new"),
+                ("run.sh", "#!/bin/sh"),
+                (".env", "KEY=1"),
+                ("target/built", "x"),
+                ("inner/b.txt", "in another repo"),
+            ],
+        );
+        fs::set_permissions(work.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("/etc/hosts", work.join("link")).unwrap();
+        run(&work.join("inner"), &["init", "-q"]);
+        let (index, objects) = (
+            fs::read(work.join(".git/index")).unwrap(),
+            run(&work, &["count-objects"]),
+        );
+
+        let s = snap(&root, "conv_1", &work);
+        assert_eq!(
+            held(&root, &s),
+            [
+                "100644 .gitattributes",
+                "100644 .gitignore",
+                "100644 a.txt",
+                "120000 link",
+                "100644 \"new \\\"file\\\"\\n.txt\"",
+                "100755 run.sh",
+                "100644 src/secrets.rs",
+            ]
+        );
+        // `.env` and `inner/`.
+        assert_eq!((s.left_out, &s.error), (2, &None));
+        // They come back byte for byte, whatever `.gitattributes` says.
+        let (repo, back) = (root.join("snapshots.git"), root.with_file_name("back"));
+        fs::create_dir(&back).unwrap();
+        let archive = format!("--output={}", back.join("all.tar").display());
+        run(&repo, &["archive", &archive, &s.commit.unwrap().0]);
+        let tar = Command::new("tar")
+            .args(["-xf", "all.tar"])
+            .current_dir(&back)
+            .status();
+        assert!(tar.unwrap().success());
+        for name in ["a.txt", "run.sh", "src/secrets.rs", "new \"file\"\n.txt"] {
+            let read = |dir: &Path| fs::read(dir.join(name)).unwrap();
+            assert_eq!(read(&back), read(&work), "{name}");
+        }
+        assert_eq!(fs::read(work.join(".git/index")).unwrap(), index);
+        assert_eq!(run(&work, &["count-objects"]), objects);
+    }
+
+    #[test]
+    fn a_directory_that_is_no_repo_is_kept_without_what_it_ignores() {
+        let (_tmp, root, work) = dirs();
+        write(
+            &work,
+            &[
+                (".gitignore", "*.log\n"),
+                ("a.txt", "a"),
+                ("b.log", "b"),
+                ("id_rsa", "k"),
+            ],
+        );
+        let s = snap(&root, "conv_1", &work);
+        assert_eq!(held(&root, &s), ["100644 .gitignore", "100644 a.txt"]);
+        assert_eq!(s.left_out, 1);
+    }
+
+    #[test]
+    fn a_workspace_that_its_repo_ignores_is_still_kept() {
+        let (_tmp, root, work) = dirs();
+        write(
+            &work,
+            &[(".gitignore", "scratch/\n"), ("scratch/a.txt", "a")],
+        );
+        run(&work, &["init", "-q"]);
+        let s = snap(&root, "conv_1", &work.join("scratch"));
+        assert_eq!(held(&root, &s), ["100644 a.txt"]);
+    }
+
+    #[test]
+    fn the_same_files_are_the_same_commit_and_each_conversation_has_a_ref() {
+        let (_tmp, root, work) = dirs();
+        write(&work, &[("a.txt", "a")]);
+        let (one, two) = (snap(&root, "conv_1", &work), snap(&root, "conv_2", &work));
+        assert_eq!(one, two);
+        let format = "--format=%(refname)";
+        let refs = run(&root.join("snapshots.git"), &["for-each-ref", format]);
+        assert_eq!(refs, "refs/snapshots/conv_1\nrefs/snapshots/conv_2\n");
+        // An empty workspace has a snapshot too: of no file.
+        let empty = root.with_file_name("empty");
+        fs::create_dir(&empty).unwrap();
+        assert!(held(&root, &snap(&root, "conv_3", &empty)).is_empty());
+    }
+
+    #[test]
+    fn a_workspace_that_holds_the_store_or_too_much_has_no_snapshot() {
+        let (_tmp, root, work) = dirs();
+        let s = snap(&root, "conv_1", root.parent().unwrap());
+        assert_eq!(s.commit, None);
+        assert_eq!(s.error.unwrap(), "the workspace holds eft's own store");
+        // A file with a hole: it takes no room on the disk.
+        let big = fs::File::create(work.join("big")).unwrap();
+        big.set_len(MAX_BYTES + 1).unwrap();
+        let s = snap(&root, "conv_2", &work);
+        assert_eq!(
+            s.error.unwrap(),
+            "the workspace has more than 200 MB of files"
+        );
+        assert_eq!(run(&root.join("snapshots.git"), &["for-each-ref"]), "");
+    }
+}
