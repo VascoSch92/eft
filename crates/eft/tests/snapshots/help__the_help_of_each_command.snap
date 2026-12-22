@@ -10,6 +10,7 @@ Usage: eft <COMMAND>
 Commands:
   bump      Take what this eft ships into the agent's source
   cand      Make, check and remove candidates: changes to the agent
+  control   See the conversations, the envs and the versions of the agent
   init      Make the agent's source, ~/.eft/source, and the store
   list      List the conversations
   log       Show, verify and tail conversation logs
@@ -126,6 +127,36 @@ Arguments:
 
 Options:
   -h, --help  Print help
+
+── eft control --help ──
+See the conversations, the envs and the versions of the agent
+
+Usage: eft control [OPTIONS]
+
+Options:
+      --store <DIR>  The store [default: ~/.eft/store]
+  -h, --help         Print help
+
+Examples:
+  eft control
+
+Three tabs: the conversations; the envs, which are conversations whose
+task could be done again; and the versions of the agent, with the
+candidates. It changes nothing.
+
+An env needs the files its conversation started from, a task, and a
+check. eft keeps the files of each conversation it starts, in
+snapshots.git in the store. There is no way to name a check yet.
+
+Tab, 1, 2 and 3 change the tab. Up and Down choose, Enter opens, and
+Escape goes back. r reads all of it again. q leaves.
+
+Exit codes:
+  0  ok
+  1  error
+  2  usage error
+  3  stopped by you: Ctrl-C left eft run
+  4  eft log verify found the log broken
 
 ── eft init --help ──
 Make the agent's source, ~/.eft/source, and the store

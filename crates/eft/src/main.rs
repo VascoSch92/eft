@@ -5,6 +5,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 mod cand_cli;
+#[cfg(unix)]
+mod control_cli;
 mod init;
 #[cfg(unix)]
 mod latex;
@@ -12,6 +14,8 @@ mod list_cli;
 mod log_cli;
 #[cfg(unix)]
 mod markdown;
+#[cfg(unix)]
+mod overview;
 #[cfg(unix)]
 mod run_cli;
 #[cfg(unix)]
@@ -51,6 +55,9 @@ enum Command {
     Bump(cand_cli::BumpArgs),
     /// Make, check and remove candidates: changes to the agent.
     Cand(cand_cli::CandArgs),
+    /// See the conversations, the envs and the versions of the agent.
+    #[cfg(unix)]
+    Control(control_cli::ControlArgs),
     /// Make the agent's source, ~/.eft/source, and the store.
     Init(init::InitArgs),
     /// List the conversations.
@@ -72,6 +79,8 @@ fn main() -> ExitCode {
     match cli.command {
         Command::Bump(args) => cand_cli::bump(args),
         Command::Cand(args) => cand_cli::run(args),
+        #[cfg(unix)]
+        Command::Control(args) => control_cli::run(args),
         Command::Init(args) => init::run(args),
         Command::List(args) => list_cli::run(args),
         Command::Log(args) => log_cli::run(args),

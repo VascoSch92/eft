@@ -1,0 +1,108 @@
+---
+source: crates/eft/src/control_cli.rs
+expression: "all.join(\"\\n\")"
+---
+[b| eft control  ][you|  1 Conversations][d|  2 Envs  3 Versions]                                       ┊
+[border|──────────────────────────────────────────────────────────────────────────────────────────]     ┊
+ [d|conversation    ]conv_full                                                                          ┊
+ [d|workspace       ]/w/app                                                                             ┊
+ [d|state           ]idle                                                                               ┊
+ [d|last activity   ]2026-12-03 10:15                                                                   ┊
+ [d|versions        ]bbbbbbbb                                                                           ┊
+ [d|tool calls      ]9, of which you allowed 3 and denied 1                                             ┊
+ [d|tokens          ]1234                                                                               ┊
+                                                                                                        ┊
+ [b|What you sent]                                                                                      ┊
+                                                                                                        ┊
+ [you|Write a parser for dates, with tests for leap years]                                              ┊
+                                                                                                        ┊
+ [you|Use no crate.]                                                                                    ┊
+                                                                                                        ┊
+ [you|Now run them]                                                                                     ┊
+                                                                                                        ┊
+                                                                                                        ┊
+[d| ↑↓ scroll · esc back · q leave]                                                                     ┊
+
+[b| eft control  ][d|  1 Conversations][you|  2 Envs][d|  3 Versions]                                       ┊
+[border|──────────────────────────────────────────────────────────────────────────────────────────]         ┊
+ [d|conversation    ]conv_full                                                                              ┊
+ [d|workspace       ]/w/app                                                                                 ┊
+ [d|files           ]5555555555555555555555555555555555555555, with 2 left out                              ┊
+ [d|check           ]none: there is no way to name one yet                                                  ┊
+                                                                                                            ┊
+ [b|Task]                                                                                                   ┊
+                                                                                                            ┊
+ [you|Write a parser for dates, with tests for leap years]                                                  ┊
+                                                                                                            ┊
+ [you|Use no crate.]                                                                                        ┊
+                                                                                                            ┊
+ [b|To put its files in a new directory]                                                                    ┊
+ [c|mkdir env && git --git-dir /s/snapshots.git archive 55555555 | tar -x -C env]                           ┊
+                                                                                                            ┊
+                                                                                                            ┊
+                                                                                                            ┊
+                                                                                                            ┊
+[d| ↑↓ scroll · esc back · q leave]                                                                         ┊
+
+[b| eft control  ][d|  1 Conversations][you|  2 Envs][d|  3 Versions]                                       ┊
+[border|──────────────────────────────────────────────────────────────────────────────────────────]         ┊
+ [d|conversation    ]conv_old                                                                               ┊
+ [d|workspace       ]/w/app                                                                                 ┊
+ [d|files           ]none: it started before eft kept them                                                  ┊
+ [d|check           ]none: there is no way to name one yet                                                  ┊
+                                                                                                            ┊
+ [b|Task]                                                                                                   ┊
+ [you|Fix the \u{1b}[2J build]                                                                              ┊
+                                                                                                            ┊
+                                                                                                            ┊
+                                                                                                            ┊
+                                                                                                            ┊
+                                                                                                            ┊
+                                                                                                            ┊
+                                                                                                            ┊
+                                                                                                            ┊
+                                                                                                            ┊
+                                                                                                            ┊
+[d| ↑↓ scroll · esc back · q leave]                                                                         ┊
+
+[b| eft control  ][d|  1 Conversations  2 Envs][you|  3 Versions]                                       ┊
+[border|──────────────────────────────────────────────────────────────────────────────────────────]     ┊
+ [d|candidate       ]3f9a1c2e                                                                           ┊
+ [d|commit          ]cccccccccccccccccccccccccccccccccccccccc                                           ┊
+ [d|directory       ]/c/3f9a1c2e                                                                        ┊
+ [d|rejected        ]it does not build                                                                  ┊
+                                                                                                        ┊
+ [c|eft cand submit 3f9a1c2e]                                                                           ┊
+                                                                                                        ┊
+                                                                                                        ┊
+                                                                                                        ┊
+                                                                                                        ┊
+                                                                                                        ┊
+                                                                                                        ┊
+                                                                                                        ┊
+                                                                                                        ┊
+                                                                                                        ┊
+                                                                                                        ┊
+                                                                                                        ┊
+[d| ↑↓ scroll · esc back · q leave]                                                                     ┊
+
+[b| eft control  ][d|  1 Conversations  2 Envs][you|  3 Versions]                                       ┊
+[border|──────────────────────────────────────────────────────────────────────────────────────────]     ┊
+ [d|version         ]bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb                                           ┊
+ [d|tags            ]h/2026-12-02.1                                                                     ┊
+ [d|date            ]2026-12-02 10:15                                                                   ┊
+ [d|change          ]Add policy-no-rm                                                                   ┊
+                                                                                                        ┊
+ [d|eft.toml        ]the source: /no/source is not a git repo                                           ┊
+                                                                                                        ┊
+ [b|Conversations that ran on it]                                                                       ┊
+ [d|2026-12-04 10:15 ]conv_big  Sort the photos                                                         ┊
+ [d|2026-12-03 10:15 ]conv_full  Write a parser for dates, with tests for leap years                    ┊
+ [d|2026-12-02 10:15 ]conv_empty  -                                                                     ┊
+                                                                                                        ┊
+ [c|eft run --version bbbbbbbb]                                                                         ┊
+ [c|eft rollback bbbbbbbb]                                                                              ┊
+                                                                                                        ┊
+                                                                                                        ┊
+                                                                                                        ┊
+[d| ↑↓ scroll · esc back · q leave]                                                                     ┊

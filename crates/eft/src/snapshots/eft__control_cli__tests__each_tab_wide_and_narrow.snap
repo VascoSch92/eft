@@ -1,0 +1,69 @@
+---
+source: crates/eft/src/control_cli.rs
+expression: "all.join(\"\\n\")"
+---
+[b| eft control  ][you|  1 Conversations][d|  2 Envs  3 Versions]                                                 ┊
+[border|────────────────────────────────────────────────────────────────────────────────────────────────────]     ┊
+ 4 conversations                                                                                                  ┊
+                                                                                                                  ┊
+[d| LAST ACTIVITY (UTC)  STATE  VERSION   WORKSPACE  TASK]                                                        ┊
+[sel| 2026-12-04 10:15     idle   bbbbbbbb  /w/app     Sort the photos                                   ]        ┊
+ 2026-12-03 10:15     idle   bbbbbbbb  /w/app     Write a parser for dates, with tests for leap yea[d|…]          ┊
+ 2026-12-02 10:15     idle   bbbbbbbb  /w/app     -                                                               ┊
+ 2026-12-01 10:15     idle   aaaaaaaa  /w/app     Fix the \u{1b}[2J build                                         ┊
+                                                                                                                  ┊
+[d| ↑↓ choose · enter open · tab next · r read again · q leave]                                                   ┊
+
+[b| eft control  ][you|  1 Conversations][d|  2 Envs  3 …]┊
+[border|────────────────────────────────────────────]     ┊
+ 4 conversations                                          ┊
+                                                          ┊
+[d| LAST ACTIVITY (UTC)  STATE  VERSION   WORK…]          ┊
+[sel| 2026-12-04 10:15     idle   bbbbbbbb  /w/a][d,sel|…]┊
+ 2026-12-03 10:15     idle   bbbbbbbb  /w/a[d|…]          ┊
+ 2026-12-02 10:15     idle   bbbbbbbb  /w/a[d|…]          ┊
+[d| ↑↓ choose · enter open · tab next · r read…]          ┊
+
+[b| eft control  ][d|  1 Conversations][you|  2 Envs][d|  3 Versions]                                                 ┊
+[border|────────────────────────────────────────────────────────────────────────────────────────────────────]         ┊
+ 2 of 4 conversations kept the files they started from. None has a check yet.                                         ┊
+                                                                                                                      ┊
+[d| FILES  TASK  CHECK  WORKSPACE  WHAT]                                                                              ┊
+[sel| yes    yes   no     /w/app     Write a parser for dates, with tests for leap years                 ]            ┊
+ yes    no    no     /w/app     -                                                                                     ┊
+[d| no     yes   no     /w/app     Sort the photos]                                                                   ┊
+[d| no     yes   no     /w/app     Fix the \u{1b}[2J build]                                                           ┊
+                                                                                                                      ┊
+[d| ↑↓ choose · enter open · tab next · r read again · q leave]                                                       ┊
+
+[b| eft control  ][d|  1 Conversations][you|  2 Envs][d|  3 …]┊
+[border|────────────────────────────────────────────]         ┊
+ 2 of 4 conversations kept the files they s[d|…]              ┊
+                                                              ┊
+[d| FILES  TASK  CHECK  WORKSPACE  WHAT]                      ┊
+[sel| yes    yes   no     /w/app     Write a par][d,sel|…]    ┊
+ yes    no    no     /w/app     -                             ┊
+[d| no     yes   no     /w/app     Sort the ph…]              ┊
+[d| ↑↓ choose · enter open · tab next · r read…]              ┊
+
+[b| eft control  ][d|  1 Conversations  2 Envs][you|  3 Versions]                                                 ┊
+[border|────────────────────────────────────────────────────────────────────────────────────────────────────]     ┊
+ 2 versions, 1 candidate                                                                                          ┊
+                                                                                                                  ┊
+[d| VERSION   DATE                        CONVERSATIONS  ALLOWED/DENIED  CHANGE]                                  ┊
+[d,sel| cccccccc  -                 rejected  -              -               cand/3f9a1c2e][sel|                 ]┊
+ bbbbbbbb  2026-12-02 10:15            3              9/3             Add policy-no-rm                            ┊
+ aaaaaaaa  2026-12-01 10:15  live      1              3/1             eft init                                    ┊
+                                                                                                                  ┊
+                                                                                                                  ┊
+[d| ↑↓ choose · enter open · tab next · r read again · q leave]                                                   ┊
+
+[b| eft control  ][d|  1 Conversations  2 Envs][you|  3 ][d|…]┊
+[border|────────────────────────────────────────────]         ┊
+ 2 versions, 1 candidate                                      ┊
+                                                              ┊
+[d| VERSION   DATE                        CONV…]              ┊
+[d,sel| cccccccc  -                 rejected  -   …]          ┊
+ bbbbbbbb  2026-12-02 10:15            3   [d|…]              ┊
+ aaaaaaaa  2026-12-01 10:15  live      1   [d|…]              ┊
+[d| ↑↓ choose · enter open · tab next · r read…]              ┊

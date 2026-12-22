@@ -3976,3 +3976,95 @@ fn without_a_terminal_on_stdout_it_is_lines() {
     assert_eq!(s.mode(), s.before);
     assert_eq!(server.join().unwrap().len(), 1);
 }
+
+/// `eft control` in a terminal, on one conversation with its files and an
+/// agent's source of one version.
+fn control() -> (Home, Session) {
+    use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
+    use types::{Body, By, ConversationId, ConversationStarted, InputBody};
+    let h = home();
+    let (root, source) = (h.home.join(".eft/store"), h.home.join(".eft/source"));
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("eft.toml"), "").unwrap();
+    git(&source, &["init", "-q", "-b", "main"]);
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-q", "-m", "The first version"]);
+    let (log, blobs) = (JsonlStore::new(&root), LocalBlobStore::new(&root));
+    let id = ConversationId("conv_1".into());
+    let fence = log.acquire(&id).unwrap();
+    let started = ConversationStarted {
+        workspace: h.work.to_str().unwrap().into(),
+        snapshot: None,
+    };
+    let message = blobs.put(b"What does a.txt say?").unwrap();
+    for body in [
+        Body::ConversationStarted(started),
+        Body::InputUser(InputBody { message }),
+    ] {
+        let draft = EventDraft {
+            ts: "2026-12-03T10:15:02.123Z".parse().unwrap(),
+            call: None,
+            cand: None,
+            by: By::Kernel,
+            body,
+        };
+        log.append(&id, draft, fence).unwrap();
+    }
+    log.release(&id, fence).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
+    cmd.arg("control").env("HOME", &h.home);
+    let s = Session::spawn(cmd, Some((20, 90)), false);
+    (h, s)
+}
+
+#[test]
+fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
+    let (_h, mut s) = control();
+    s.shows("What does a.txt say?");
+    s.send("\r");
+    s.shows("eft run --resume conv_1");
+    s.send("\x1b");
+    s.shows("1 conversation");
+    s.send("\t");
+    s.shows("0 of 1 conversation");
+    s.send("3");
+    s.shows("The first version");
+    // It draws again at another size.
+    s.resize(8, 60);
+    s.until("the keys on the last row", |screen| {
+        rows(screen)[7].contains("choose")
+    });
+    // The mouse is the terminal's, to select with.
+    assert_eq!(mouse(&s), vt100::MouseProtocolMode::None);
+    s.send("q");
+    let (code, _) = s.end();
+    assert_eq!(code, 0);
+    assert_eq!(s.mode(), s.before);
+    // Nothing is left on the screen it had.
+    assert!(s.history().is_empty(), "{:?}", s.history());
+}
+
+#[test]
+fn ctrl_c_leaves_control_and_gives_the_terminal_back() {
+    let (_h, mut s) = control();
+    s.shows("What does a.txt say?");
+    s.send("\x03");
+    let (_, shown) = s.end();
+    assert!(shown.contains("\x1b[?1049l\x1b[?25h"), "{shown:?}");
+    assert_eq!(s.mode(), s.before);
+}
+
+#[test]
+fn control_without_a_terminal_says_so() {
+    let h = home();
+    fs::create_dir_all(h.home.join(".eft/store")).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
+    cmd.arg("control").env("HOME", &h.home);
+    let out = piped(cmd, "");
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        err,
+        "eft: eft control needs a terminal; `eft list` does not\n"
+    );
+}

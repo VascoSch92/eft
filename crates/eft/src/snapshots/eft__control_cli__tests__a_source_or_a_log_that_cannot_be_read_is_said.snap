@@ -1,0 +1,10 @@
+---
+source: crates/eft/src/control_cli.rs
+expression: "after(&mut c, &[Key::Char('3')], 90, 6)"
+---
+[b| eft control  ][d|  1 Conversations  2 Envs][you|  3 Versions]                                       ┊
+[border|──────────────────────────────────────────────────────────────────────────────────────────]     ┊
+ The agent's source can't be read: /no/source is not a git repo[error|  1 log can't be read: con][d|…]  ┊
+                                                                                                        ┊
+[d| VERSION  DATE    CONVERSATIONS  ALLOWED/DENIED  CHANGE]                                             ┊
+[d| ↑↓ choose · enter open · tab next · r read again · q leave]                                         ┊

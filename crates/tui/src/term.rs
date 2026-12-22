@@ -113,6 +113,45 @@ pub fn restore_and_print() -> bool {
     true
 }
 
+/// Takes the terminal: keys come one by one, not echoed, pastes are marked,
+/// and the whole screen is ours. Whatever ends the program gives it back.
+/// Returns what is readable when a signal came. Once in a process.
+fn own() -> io::Result<RawFd> {
+    let saved = mode()?;
+    let mut raw = saved;
+    raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::IEXTEN);
+    // Ctrl-C must not drop a half-written frame.
+    raw.c_lflag |= libc::NOFLSH;
+    raw.c_iflag &= !(libc::ICRNL | libc::INLCR | libc::IGNCR);
+    raw.c_cc[libc::VMIN] = 1;
+    raw.c_cc[libc::VTIME] = 0;
+    if MODES.set((saved, raw)).is_err() {
+        return Err(io::Error::other("the terminal was taken before"));
+    }
+    let (signals, poke) = pipe()?;
+    POKE.store(poke, SeqCst);
+    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+        install(signal, on_exit)?;
+    }
+    install(libc::SIGWINCH, on_resize)?;
+    install(libc::SIGTSTP, on_stop)?;
+    install(libc::SIGCONT, on_continue)?;
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore();
+        previous(info);
+    }));
+    STATE.store(ON, SeqCst);
+    // SAFETY: tcsetattr reads a valid termios.
+    if unsafe { libc::tcsetattr(IN, libc::TCSANOW, &raw) } != 0 {
+        let e = io::Error::last_os_error();
+        restore();
+        return Err(e);
+    }
+    write_all(TAKE);
+    Ok(signals)
+}
+
 /// The box, on stdin and stdout, which are a terminal: the whole screen,
 /// with the conversation above the box, from the top down.
 pub struct Tui {
@@ -147,38 +186,7 @@ impl Tui {
     /// marked, and the box is drawn. Ctrl-C, Ctrl-Z and Ctrl-\ still send
     /// their signals. Once in a process.
     pub fn start(colors: Colors) -> io::Result<Tui> {
-        let saved = mode()?;
-        let mut raw = saved;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::IEXTEN);
-        // Ctrl-C must not drop a half-written frame.
-        raw.c_lflag |= libc::NOFLSH;
-        raw.c_iflag &= !(libc::ICRNL | libc::INLCR | libc::IGNCR);
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
-        if MODES.set((saved, raw)).is_err() {
-            return Err(io::Error::other("the terminal was taken before"));
-        }
-        let (signals, poke) = pipe()?;
-        POKE.store(poke, SeqCst);
-        for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
-            install(signal, on_exit)?;
-        }
-        install(libc::SIGWINCH, on_resize)?;
-        install(libc::SIGTSTP, on_stop)?;
-        install(libc::SIGCONT, on_continue)?;
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            restore();
-            previous(info);
-        }));
-        STATE.store(ON, SeqCst);
-        // SAFETY: tcsetattr reads a valid termios.
-        if unsafe { libc::tcsetattr(IN, libc::TCSANOW, &raw) } != 0 {
-            let e = io::Error::last_os_error();
-            restore();
-            return Err(e);
-        }
-        write_all(TAKE);
+        let signals = own()?;
         *conversation() = Transcript::with(colors);
         let (width, height) = size();
         let mut tui = Tui {
@@ -482,21 +490,7 @@ impl Tui {
             self.height,
         );
         (self.top, self.shown) = (shown.top, shown.shown);
-        let screen: Vec<String> = shown
-            .rows
-            .iter()
-            .map(|row| draw::render(row, self.colors))
-            .collect();
-        // Drawn at once where the terminal can, so it never shows half.
-        let mut out = String::from("\x1b[?2026h");
-        for (y, row) in screen.iter().enumerate() {
-            if self.drawn.get(y) != Some(row) {
-                let _ = write!(out, "\x1b[{};1H{row}\x1b[K", y + 1);
-            }
-        }
-        out.push_str("\x1b[?2026l");
-        self.drawn = screen;
-        guarded(out.as_bytes());
+        paint(&mut self.drawn, &shown.rows, self.colors);
     }
 }
 
@@ -533,6 +527,109 @@ impl Print for Tui {
 
     fn at_line_start(&self) -> bool {
         Print::at_line_start(&*conversation())
+    }
+}
+
+/// Draws `rows`, the whole screen from its top. Only those that are not as
+/// `drawn` has them are written.
+fn paint(drawn: &mut Vec<String>, rows: &[draw::Row], colors: Colors) {
+    let screen: Vec<String> = rows.iter().map(|row| draw::render(row, colors)).collect();
+    // Drawn at once where the terminal can, so it never shows half.
+    let mut out = String::from("\x1b[?2026h");
+    for (y, row) in screen.iter().enumerate() {
+        if drawn.get(y) != Some(row) {
+            let _ = write!(out, "\x1b[{};1H{row}\x1b[K", y + 1);
+        }
+    }
+    out.push_str("\x1b[?2026l");
+    *drawn = screen;
+    guarded(out.as_bytes());
+}
+
+/// The whole screen, for a program that draws all of it and has no box.
+/// When it ends, the terminal is as it was, with nothing printed on it.
+pub struct Panel {
+    colors: Colors,
+    keys: Decoder,
+    drawn: Vec<String>,
+    signals: RawFd,
+}
+
+/// Gives the mouse back to the terminal, so that a drag selects text.
+const NO_MOUSE: &[u8] = b"\x1b[?1006l\x1b[?1002l";
+
+impl Panel {
+    /// Takes the terminal, as [`Tui::start`] does. Ctrl-C ends the
+    /// program. Once in a process.
+    pub fn start(colors: Colors) -> io::Result<Panel> {
+        let signals = own()?;
+        let panel = Panel {
+            colors,
+            keys: Decoder::default(),
+            drawn: Vec::new(),
+            signals,
+        };
+        install(libc::SIGINT, on_exit)?;
+        guarded(NO_MOUSE);
+        Ok(panel)
+    }
+
+    /// The screen's width and height.
+    pub fn size(&self) -> (usize, usize) {
+        size()
+    }
+
+    /// Draws `rows` from the top of the screen, and nothing under them.
+    pub fn draw(&mut self, mut rows: Vec<draw::Row>) {
+        rows.resize(size().1, draw::Row::new());
+        paint(&mut self.drawn, &rows, self.colors);
+    }
+
+    /// Waits for you, and returns the keys you pressed: none when the
+    /// screen has to be drawn again, at its new size. The end of input is
+    /// Ctrl-D.
+    pub fn wait(&mut self) -> io::Result<Vec<Key>> {
+        let poll = |fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut fds = [poll(IN), poll(self.signals)];
+        // SAFETY: valid pollfds, as many as it is told.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            let e = io::Error::last_os_error();
+            return match e.kind() {
+                io::ErrorKind::Interrupted => Ok(Vec::new()),
+                _ => Err(e),
+            };
+        }
+        let mut buf = [0u8; 4096];
+        if fds[1].revents != 0 {
+            // SAFETY: reads into a valid buffer; the pipe doesn't block.
+            while unsafe { libc::read(self.signals, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+            guarded(NO_MOUSE);
+            self.drawn.clear();
+            return Ok(Vec::new());
+        }
+        // SAFETY: reads into a valid buffer.
+        let n = unsafe { libc::read(IN, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n == 0 {
+            return Ok(vec![Key::CtrlD]);
+        }
+        let mut keys = self.keys.feed(&buf[..n as usize]);
+        if self.keys.escape() {
+            keys.push(Key::Escape);
+        }
+        Ok(keys)
+    }
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        restore();
     }
 }
 

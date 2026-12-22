@@ -13,6 +13,9 @@
 //! and a line too long for the screen is broken between words. The cursor
 //! you see is drawn in the box; the terminal's own is hidden.
 //!
+//! A program that draws the whole screen itself, with no box, takes a
+//! [`Panel`] instead.
+//!
 //! The crate knows nothing of what is said: it is given text, and returns
 //! what you did ([`Event`]). Control characters in the text it is given are
 //! shown escaped; only its own escape sequences reach the terminal.
@@ -34,7 +37,7 @@ mod transcript;
 pub use draw::{Align, Colors, Grid, Spans, Style};
 pub use input::Command;
 #[cfg(unix)]
-pub use term::{Tui, restore_and_print};
+pub use term::{Panel, Tui, restore_and_print};
 pub use transcript::{Fold, Print, Printed};
 
 /// What you did.

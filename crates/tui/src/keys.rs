@@ -34,6 +34,8 @@ pub enum Key {
     CtrlO,
     PageUp,
     PageDown,
+    /// Escape alone. Only [`Decoder::escape`] makes it.
+    Escape,
     /// A mouse button or the wheel, where the terminal reports them.
     Mouse(Mouse),
 }
@@ -129,6 +131,16 @@ impl Decoder {
         }
         self.pending.drain(..at);
         keys
+    }
+
+    /// Whether what waits is an escape alone, which then waits no more. It
+    /// is one if a read ends with it: a terminal sends a key at once.
+    pub fn escape(&mut self) -> bool {
+        let alone = self.paste.is_none() && self.pending == b"\x1b";
+        if alone {
+            self.pending.clear();
+        }
+        alone
     }
 
     /// Forgets what was not made into keys yet. A key cut in two makes
@@ -389,6 +401,15 @@ mod tests {
         let mut d = Decoder::default();
         assert_eq!(d.feed(b"\x1b[<0;1"), []);
         assert_eq!(d.feed(b";2M"), [at(MouseDid::Press, 0, 1)]);
+    }
+
+    #[test]
+    fn an_escape_alone_is_told_from_the_start_of_a_key() {
+        let mut d = Decoder::default();
+        assert_eq!((d.feed(b"\x1b"), d.escape()), (vec![], true));
+        assert_eq!((d.feed(b"[a"), d.escape()).0.len(), 2);
+        assert_eq!((d.feed(b"\x1b["), d.escape()), (vec![], false));
+        assert_eq!(d.feed(b"A"), [Key::Up]);
     }
 
     #[test]

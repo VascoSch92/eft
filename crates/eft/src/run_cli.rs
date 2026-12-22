@@ -309,7 +309,7 @@ fn boxable() -> bool {
 }
 
 /// `path` with `~` for the home directory.
-fn home_short(path: &str) -> String {
+pub(crate) fn home_short(path: &str) -> String {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     match home
         .as_deref()
