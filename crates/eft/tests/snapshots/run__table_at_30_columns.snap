@@ -1,0 +1,11 @@
+---
+source: crates/eft/tests/run.rs
+expression: screen
+---
+ [b|File: ][c|hello.py]               ┊
+ [b|Type: ]Python script              ┊
+ [b|Lines: ]10                        ┊
+                                      ┊
+ [b|File: ][c|poem.md]                ┊
+ [b|Type: Markdown]                   ┊
+ [b|Lines: ]246                       ┊

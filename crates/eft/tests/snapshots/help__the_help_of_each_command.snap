@@ -1,0 +1,379 @@
+---
+source: crates/eft/tests/help.rs
+expression: "all.join(\"\\n\\n\")"
+---
+── eft --help ──
+A plugin-based agent harness
+
+Usage: eft <COMMAND>
+
+Commands:
+  bump      Take what this eft ships into the agent's source
+  cand      Make, check and remove candidates: changes to the agent
+  init      Make the agent's source, ~/.eft/source, and the store
+  list      List the conversations
+  log       Show, verify and tail conversation logs
+  rollback  Run an earlier version of the agent, or the latest again
+  run       Chat with the agent in the terminal
+  secret    Set, list and delete secrets
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Example:
+  eft log show conv_01JE7Q --inline-blobs
+
+Exit codes:
+  0  ok
+  1  error
+  2  usage error
+  3  stopped by you: Ctrl-C left eft run
+  4  eft log verify found the log broken
+
+── eft bump --help ──
+Take what this eft ships into the agent's source
+
+Usage: eft bump
+
+Options:
+  -h, --help  Print help
+
+Example:
+  eft bump
+
+After you install a new eft, the agent's source still has what the old
+one shipped. This takes the new compiler pin, wit/ and default plugins
+into it, as one commit on main. A plugin of yours that no longer builds
+or loads with them is bound no more, and eft says which: `eft rollback`
+runs the version before.
+
+Exit codes:
+  0  ok
+  1  error
+  2  usage error
+  3  stopped by you: Ctrl-C left eft run
+  4  eft log verify found the log broken
+
+── eft cand --help ──
+Make, check and remove candidates: changes to the agent
+
+Usage: eft cand <COMMAND>
+
+Commands:
+  new     Make a candidate, and say where to change it
+  list    List the candidates: id, commit, state and directory
+  submit  Check a candidate and, if it passes, make it the agent
+  drop    Remove a candidate: its branch and its directory
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+Examples:
+  eft cand new
+  eft cand submit 3f9a1c2e
+
+A candidate is a branch of the agent's source, cand/<id>, with a directory
+of its own. Change and commit there. `submit` checks the candidate and, if
+it passes, moves main to it and tags it. A candidate may change eft.toml's
+[plugins] and the crates of plugins that eft does not ship, and may take no
+policy out. An `eft run` that is open keeps its version until it is started
+again.
+
+Exit codes:
+  0  ok
+  1  error
+  2  usage error
+  3  stopped by you: Ctrl-C left eft run
+  4  eft log verify found the log broken
+
+── eft cand new --help ──
+Make a candidate, and say where to change it
+
+Usage: eft cand new
+
+Options:
+  -h, --help  Print help
+
+── eft cand list --help ──
+List the candidates: id, commit, state and directory
+
+Usage: eft cand list
+
+Options:
+  -h, --help  Print help
+
+── eft cand submit --help ──
+Check a candidate and, if it passes, make it the agent
+
+Usage: eft cand submit <ID>
+
+Arguments:
+  <ID>  The candidate's id, as `eft cand list` shows it
+
+Options:
+  -h, --help  Print help
+
+── eft cand drop --help ──
+Remove a candidate: its branch and its directory
+
+Usage: eft cand drop <ID>
+
+Arguments:
+  <ID>  The candidate's id, as `eft cand list` shows it
+
+Options:
+  -h, --help  Print help
+
+── eft init --help ──
+Make the agent's source, ~/.eft/source, and the store
+
+Usage: eft init [OPTIONS]
+
+Options:
+      --model <NAME>  The model's name at the provider [default: gpt-6.2-sol]
+      --url <URL>     The full chat-completions URL of an OpenAI-compatible server, which needs --model too. Without it, eft uses OpenAI's Responses API. `http` only to this machine, which needs no key
+      --store <DIR>   Where conversations are logged [default: ~/.eft/store]. Secrets stay in ~/.eft/secrets.toml
+  -h, --help          Print help
+
+Examples:
+  eft init
+  eft init --model llama3.2 --url http://localhost:11434/v1/chat/completions
+
+Exit codes:
+  0  ok
+  1  error
+  2  usage error
+  3  stopped by you: Ctrl-C left eft run
+  4  eft log verify found the log broken
+
+── eft list --help ──
+List the conversations
+
+Usage: eft list [OPTIONS]
+
+Options:
+      --store <DIR>  The store [default: ~/.eft/store]
+      --json         One JSON object per line: id, state, last_activity, workspace
+  -h, --help         Print help
+
+Examples:
+  eft list
+  eft list --json | jq -r .id
+
+The latest comes first. The state is the last one in the log, so a
+conversation whose eft was killed still says that it runs.
+
+Exit codes:
+  0  ok
+  1  error
+  2  usage error
+  3  stopped by you: Ctrl-C left eft run
+  4  eft log verify found the log broken
+
+── eft log --help ──
+Show, verify and tail conversation logs
+
+Usage: eft log [OPTIONS] <COMMAND>
+
+Commands:
+  show    Print a conversation's events, one per line: seq, time, kind, call, body
+  verify  Re-hash the chain and check the head file. Exits 4 if the log is broken
+  tail    Print the events, then each new one as it is appended. Ctrl-C stops it (exit status 130)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --store <DIR>  The store [default: ~/.eft/store]
+  -h, --help         Print help
+
+Examples:
+  eft log show conv_01JE7Q --kind call.proposed,call.result
+  eft log verify conv_01JE7Q
+  eft log tail conv_01JE7Q
+
+Exit codes:
+  0  ok
+  1  error
+  2  usage error
+  3  stopped by you: Ctrl-C left eft run
+  4  eft log verify found the log broken
+
+── eft log show --help ──
+Print a conversation's events, one per line: seq, time, kind, call, body
+
+Usage: eft log show [OPTIONS] <CONVERSATION>
+
+Arguments:
+  <CONVERSATION>  The conversation id, such as conv_01JE7Q
+
+Options:
+      --kind <KIND>   Only events of these kinds. Repeat it, or separate kinds with commas
+      --store <DIR>   The store [default: ~/.eft/store]
+      --inline-blobs  Show each blob a body references as its text, cut after 200 bytes. A redacted, missing or binary blob is shown as such
+      --json          One JSON object per line: each line exactly as stored. With --inline-blobs, the event is written out again and each blob ref gains `text`, `redacted`, `missing`, `binary` or `corrupt`
+  -h, --help          Print help
+
+Examples:
+  eft log show conv_01JE7Q --kind input.user --kind call.result
+  eft log show conv_01JE7Q --inline-blobs
+  eft log show conv_01JE7Q --json | jq .body
+
+── eft log verify --help ──
+Re-hash the chain and check the head file. Exits 4 if the log is broken
+
+Usage: eft log verify [OPTIONS] <CONVERSATION>
+
+Arguments:
+  <CONVERSATION>  The conversation id, such as conv_01JE7Q
+
+Options:
+      --json         Print the result as one JSON object
+      --store <DIR>  The store [default: ~/.eft/store]
+  -h, --help         Print help
+
+Example:
+  eft log verify conv_01JE7Q --json
+
+Exit codes:
+  0  ok
+  1  error
+  2  usage error
+  3  stopped by you: Ctrl-C left eft run
+  4  eft log verify found the log broken
+
+── eft log tail --help ──
+Print the events, then each new one as it is appended. Ctrl-C stops it (exit status 130)
+
+Usage: eft log tail [OPTIONS] <CONVERSATION>
+
+Arguments:
+  <CONVERSATION>  The conversation id, such as conv_01JE7Q
+
+Options:
+      --store <DIR>  The store [default: ~/.eft/store]
+  -h, --help         Print help
+
+Example:
+  eft log tail conv_01JE7Q
+
+── eft rollback --help ──
+Run an earlier version of the agent, or the latest again
+
+Usage: eft rollback <VERSION>
+
+Arguments:
+  <VERSION>  A tag such as h/2026-12-21.1, any commit that main has, or `main`
+
+Options:
+  -h, --help  Print help
+
+Examples:
+  eft rollback h/2026-12-21.1
+  eft rollback main
+
+main keeps every commit, so nothing is lost: `eft rollback main` runs the
+latest again. What lands while the agent is rolled back lands on main and
+does not run before that.
+
+Exit codes:
+  0  ok
+  1  error
+  2  usage error
+  3  stopped by you: Ctrl-C left eft run
+  4  eft log verify found the log broken
+
+── eft run --help ──
+Chat with the agent in the terminal
+
+Usage: eft run [OPTIONS]
+
+Options:
+      --workspace <DIR>   The directory the conversation works in [default: the current directory]
+      --resume <ID>       Go on with a conversation, in the workspace it started in
+      --version <COMMIT>  Run this version of the agent: a commit of its source, by any name git has for it [default: the latest, taken anew before each turn]
+      --plain             Read whole lines, as the terminal gives them, without the box
+  -p, --prompt <PROMPT>   Send this one message, show its turn as --plain does, and exit
+      --json              With -p, print each event of the turn as it is logged, one JSON object per line, in place of the model's text
+  -h, --help              Print help
+
+Examples:
+  eft run
+  eft run --workspace ~/code/app
+  eft run --resume conv_01JE7Q
+  eft run -p 'What does this repo do?'
+
+In a terminal, you type in a box under the conversation; /help lists
+the keys. With --plain, or without a terminal, it reads whole lines:
+the model's text goes to stdout, and the rest goes to stderr.
+Ctrl-D leaves. Ctrl-C stops a turn, and a second one exits at once.
+
+With -p, it sends one message and exits when the turn ends: with 0 if
+the turn completed, 1 if it failed or its budget was spent, and 3 if
+you stopped it. Stdin is read only for your answer to an ask, in a
+terminal: without one, an ask expires and the call is refused.
+
+Exit codes:
+  0  ok
+  1  error
+  2  usage error
+  3  stopped by you: Ctrl-C left eft run
+  4  eft log verify found the log broken
+
+── eft secret --help ──
+Set, list and delete secrets
+
+Usage: eft secret <COMMAND>
+
+Commands:
+  set   Set a secret. Its value is read at a hidden prompt on a terminal, or from stdin otherwise, without one trailing newline. Never from a flag, so it stays out of shell history and process lists
+  list  Print the secrets' names, one per line. Never their values
+  rm    Delete a secret
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+Examples:
+  eft secret set openai
+  eft secret set openai < key.txt
+  eft secret list
+  eft secret rm openai
+
+Exit codes:
+  0  ok
+  1  error
+  2  usage error
+  3  stopped by you: Ctrl-C left eft run
+  4  eft log verify found the log broken
+
+── eft secret set --help ──
+Set a secret. Its value is read at a hidden prompt on a terminal, or from stdin otherwise, without one trailing newline. Never from a flag, so it stays out of shell history and process lists
+
+Usage: eft secret set <NAME>
+
+Arguments:
+  <NAME>  The secret's name: letters, digits, `-`, `_` and `.`
+
+Options:
+  -h, --help  Print help
+
+── eft secret list --help ──
+Print the secrets' names, one per line. Never their values
+
+Usage: eft secret list
+
+Options:
+  -h, --help  Print help
+
+── eft secret rm --help ──
+Delete a secret
+
+Usage: eft secret rm <NAME>
+
+Arguments:
+  <NAME>  The secret's name
+
+Options:
+  -h, --help  Print help

@@ -1,0 +1,8 @@
+---
+source: crates/eft/tests/list_cli.rs
+expression: "stdout(&out).join(\"\\n\")"
+---
+conv_running  running, step 2          2026-12-03T11:02:00.000Z  /w/two
+conv_asking   waiting for your answer  2026-12-03T10:02:00.000Z  /w/three
+conv_ended    idle                     2026-12-03T09:02:00.000Z  /w/one
+conv_new      idle                     2026-12-03T08:00:00.000Z  /w/four

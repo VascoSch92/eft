@@ -145,28 +145,8 @@ fn show_prints_one_line_per_event() {
     let (dir, _store, _) = build();
     let out = run(dir.path(), &["log", "show", CONV]);
     assert_eq!(out.status.code(), Some(0));
-    let lines = stdout(&out);
-    assert_eq!(lines.len(), 7);
-    let kinds = [
-        "conversation.state",
-        "input.user",
-        "call.proposed",
-        "call.result",
-        "model.response",
-        "redacted",
-        "input.user",
-    ];
-    for (i, (line, kind)) in lines.iter().zip(kinds).enumerate() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        assert_eq!(fields[0], (i + 1).to_string(), "{line}");
-        assert_eq!(fields[1], "2026-12-03T10:15:02.123Z", "{line}");
-        assert_eq!(fields[2], kind, "{line}");
-    }
-    assert!(lines[2].contains("call=call_1"), "{}", lines[2]);
-    assert!(!lines[1].contains("call="), "{}", lines[1]);
-    // Without --inline-blobs, bodies hold refs, not text.
-    assert!(lines[1].contains(r#""blob":"sha256:"#), "{}", lines[1]);
-    assert!(!lines[1].contains("hello world"));
+    // seq, time, kind, call and body; bodies hold refs, not text.
+    insta::assert_snapshot!(stdout(&out).join("\n"));
 }
 
 #[test]
@@ -235,22 +215,9 @@ fn show_inline_blobs_puts_the_text_in() {
     let (dir, _store, _) = build();
     let out = run(dir.path(), &["log", "show", CONV, "--inline-blobs"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let lines = stdout(&out);
-    assert_eq!(lines.len(), 7);
-    assert!(
-        lines[1].contains(r#"{"message":"hello world"}"#),
-        "{}",
-        lines[1]
-    );
-    let cut = format!("\"{}…[300 more bytes]\"", "a".repeat(200));
-    assert!(lines[2].contains(&cut), "{}", lines[2]);
-    assert!(lines[3].contains("[3 bytes, not UTF-8]"), "{}", lines[3]);
-    assert!(
-        lines[4].contains("[redacted: leaked a key]"),
-        "{}",
-        lines[4]
-    );
-    assert!(lines[6].contains("[missing]"), "{}", lines[6]);
+    // The text in, cut when long, and what stands in for a blob that is
+    // not text, redacted or missing.
+    insta::assert_snapshot!(stdout(&out).join("\n"));
     assert!(!out.stdout.windows(7).any(|w| w == b"hunter2"));
 
     let out = run(

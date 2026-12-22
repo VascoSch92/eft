@@ -722,6 +722,13 @@ fn rows(screen: &vt100::Screen) -> Vec<String> {
 /// Each row ends with `┊`, as far after the screen's last column as the
 /// longest tags push it.
 fn looks(screen: &vt100::Screen, from: usize, to: usize) -> String {
+    looks_with(screen, from, to, &[])
+}
+
+/// [`looks`], with each `(text, by)` of `replace` replaced in the rows
+/// before they are lined up: for text that is not the same each run, as a
+/// temporary directory.
+fn looks_with(screen: &vt100::Screen, from: usize, to: usize, replace: &[(&str, &str)]) -> String {
     const NAMES: [((u8, u8, u8), &str); 7] = [
         ((138, 138, 138), "d"),
         ((86, 182, 194), "c"),
@@ -791,7 +798,12 @@ fn looks(screen: &vt100::Screen, from: usize, to: usize) -> String {
             }
             k = end;
         }
-        lines.push((out, cols + tags, tags));
+        let before = out.chars().count();
+        for (text, by) in replace {
+            out = out.replace(text, by);
+        }
+        let wide = (cols + out.chars().count()).saturating_sub(before);
+        lines.push((out, wide + tags, tags));
     }
     let edge = usize::from(width.get()) + lines.iter().map(|l| l.2).max().unwrap_or(0);
     lines
@@ -2056,29 +2068,9 @@ fn a_table_is_drawn_to_fit_the_screen_and_again_after_a_resize() {
         .iter()
         .position(|r| r == " Here is what is in it:")
         .unwrap();
-    assert_eq!(
-        shown[at..at + 10],
-        [
-            " Here is what is in it:",
-            "",
-            " ╭──────────┬───────────────┬───────╮",
-            " │ File     │ Type          │ Lines │",
-            " ├──────────┼───────────────┼───────┤",
-            " │ hello.py │ Python script │    10 │",
-            " │ poem.md  │ Markdown      │   246 │",
-            " ╰──────────┴───────────────┴───────╯",
-            "",
-            " That is all.",
-        ],
-        "{shown:?}"
-    );
-    {
-        let s_ = s.screen.0.lock().unwrap();
-        let cell = |row: usize, col| s_.term.screen().cell(row as u16, col).unwrap().clone();
-        // The header is bold, and code is code.
-        assert!(cell(at + 3, 3).bold() && !cell(at + 5, 3).bold());
-        assert_eq!(cell(at + 5, 3).fgcolor(), vt100::Color::Rgb(86, 182, 194));
-    }
+    // In a frame, the header bold, and code is code.
+    let screen = looks(s.screen.0.lock().unwrap().term.screen(), at, at + 10);
+    insta::assert_snapshot!("table_at_80_columns", screen);
 
     // Too narrow for its columns, each row is a list of its cells.
     s.resize(30, 30);
@@ -2086,19 +2078,8 @@ fn a_table_is_drawn_to_fit_the_screen_and_again_after_a_resize() {
         rows(screen).iter().any(|r| r == " Lines: 246")
     });
     let at = shown.iter().position(|r| r == " File: hello.py").unwrap();
-    assert_eq!(
-        shown[at..at + 7],
-        [
-            " File: hello.py",
-            " Type: Python script",
-            " Lines: 10",
-            "",
-            " File: poem.md",
-            " Type: Markdown",
-            " Lines: 246",
-        ],
-        "{shown:?}"
-    );
+    let screen = looks(s.screen.0.lock().unwrap().term.screen(), at, at + 7);
+    insta::assert_snapshot!("table_at_30_columns", screen);
     s.send("\x04");
     assert_eq!(s.end().0, 0);
     assert_eq!(server.join().unwrap().len(), 1);
@@ -2123,25 +2104,9 @@ fn math_is_shown_as_unicode_in_its_colour() {
         .iter()
         .position(|r| r.starts_with(" The roots are"))
         .unwrap();
-    assert_eq!(
-        shown[at..at + 5],
-        [
-            " The roots are x = (-b ± √(b² - 4ac))/2a, and:",
-            "",
-            "     f(x) = (x+1)²",
-            "          = x² + 2x + 1",
-            "",
-        ],
-        "{shown:?}"
-    );
-    {
-        let s_ = s.screen.0.lock().unwrap();
-        let cell = |row: usize, col| s_.term.screen().cell(row as u16, col).unwrap().clone();
-        // Math has a colour of its own; the text around it has none.
-        assert_eq!(cell(at, 16).fgcolor(), vt100::Color::Rgb(152, 195, 121));
-        assert_eq!(cell(at + 2, 5).fgcolor(), vt100::Color::Rgb(152, 195, 121));
-        assert_eq!(cell(at, 2).fgcolor(), vt100::Color::Default);
-    }
+    // Math has a colour of its own; the text around it has none.
+    let screen = looks(s.screen.0.lock().unwrap().term.screen(), at, at + 6);
+    insta::assert_snapshot!(screen);
     s.send("\x04");
     assert_eq!(s.end().0, 0);
     assert_eq!(server.join().unwrap().len(), 1);
@@ -2904,23 +2869,17 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
     });
     println!("{}", shown.join("\n"));
     let at = shown.iter().position(|r| r.starts_with('╭')).unwrap();
-    let ask = shown.iter().position(|r| r.starts_with(" ask: ")).unwrap();
     // A column in, and an empty line between what is of another kind.
-    assert_eq!(
-        shown[..at - 2],
-        [
-            " eft".to_string(),
-            " model: scripted · /help for help".into(),
-            String::new(),
-            " ❯ Copy a.txt to b.txt, in capitals.".into(),
-            String::new(),
-            " ▸ 2 tool calls".into(),
-            String::new(),
-            format!(" ask: fs would write {}, a new file, 6 bytes:", b.display()),
-            "     HELLO".into(),
-            format!("   claims: writes file:{}; reversible", b.display()),
-        ]
+    // What the agent does is grey, the ask has its own colour, and so has
+    // what you sent.
+    let work = h.work.display().to_string();
+    let screen = looks_with(
+        s.screen.0.lock().unwrap().term.screen(),
+        0,
+        at - 2,
+        &[(&work, "[work]")],
     );
+    insta::assert_snapshot!("an_ask_in_the_box", screen);
     assert!(
         shown[at - 2].starts_with("   expires in "),
         "{}",
@@ -2930,15 +2889,6 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
     assert_eq!(shown[at + 1], inside(cols, &format!("{CHOOSE} ")));
     assert_eq!(shown[at + 2], bottom(cols));
     assert!(shown[at + 3].ends_with(" · waiting for your answer"));
-    {
-        let s_ = s.screen.0.lock().unwrap();
-        let fg = |row: usize| s_.term.screen().cell(row as u16, 1).unwrap().fgcolor();
-        // What the agent does is grey; the ask has its own colour.
-        assert_eq!(fg(5), vt100::Color::Rgb(138, 138, 138));
-        assert_eq!(fg(ask), vt100::Color::Rgb(229, 192, 123));
-        // So has what you sent.
-        assert_eq!(fg(3), vt100::Color::Rgb(198, 120, 221));
-    }
 
     s.send("allow\r");
     let shown = s.until("the reply, and the box under it", |screen| {
@@ -2947,15 +2897,9 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
     });
     println!("{}", shown.join("\n"));
     let k = shown.iter().position(|r| r == " I wrote b.txt.").unwrap();
-    {
-        let s_ = s.screen.0.lock().unwrap();
-        let fg = |row: usize, col| s_.term.screen().cell(row as u16, col).unwrap().fgcolor();
-        // Your answer has the colour of what you sent; the reply has none.
-        let answer = 1 + CHOOSE.chars().count() as u16;
-        assert_eq!(fg(k - 2, answer), vt100::Color::Rgb(198, 120, 221));
-        assert_eq!(fg(k, 1), vt100::Color::Default);
-    }
-    assert_eq!(shown[k - 2..k], [format!(" {CHOOSE}allow"), String::new()]);
+    // Your answer has the colour of what you sent; the reply has none.
+    let screen = looks(s.screen.0.lock().unwrap().term.screen(), k - 2, k + 1);
+    insta::assert_snapshot!("an_answer_and_the_reply", screen);
     // How long the turn took, then the box.
     assert_eq!(worked(&shown[k + 1..k + 4]), ["", " Worked for …", ""]);
     assert_eq!(shown[k + 4], top(cols));

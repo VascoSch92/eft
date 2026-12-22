@@ -1,0 +1,11 @@
+---
+source: crates/eft/tests/log_cli.rs
+expression: "stdout(&out).join(\"\\n\")"
+---
+     1  2026-12-03T10:15:02.123Z  conversation.state  {"state":"Running","step":0}
+     2  2026-12-03T10:15:02.123Z  input.user          {"message":{"blob":"sha256:b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9","size":11}}
+     3  2026-12-03T10:15:02.123Z  call.proposed       call=call_1  {"args":{"blob":"sha256:69206a472a1f384259f2c387211f123d3cb308ec3c29c9892333814c3ebeba22","size":500},"tool":"fs.read"}
+     4  2026-12-03T10:15:02.123Z  call.result         call=call_1  {"output":{"blob":"sha256:ba778c0261008c8f71ae4061ad0162ffcbe63b52c91f89f236738131d1217ec7","size":3},"retention":"pinned","state":"Done"}
+     5  2026-12-03T10:15:02.123Z  model.response      {"model":"m","response":{"blob":"sha256:4ea221b84041c7de8a88ffc6ddbcf2a9600d937591ff6c83ccdbb5b7ea8d9091","size":22},"tokens":{"in":1,"out":2,"reasoning":0}}
+     6  2026-12-03T10:15:02.123Z  redacted            {"blob":"sha256:4ea221b84041c7de8a88ffc6ddbcf2a9600d937591ff6c83ccdbb5b7ea8d9091","reason":"leaked a key"}
+     7  2026-12-03T10:15:02.123Z  input.user          {"message":{"blob":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":3}}
