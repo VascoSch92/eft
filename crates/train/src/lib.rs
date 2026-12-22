@@ -1,4 +1,9 @@
-//! Training (docs/11). For now, its forward pass for a policy: a replay.
+//! Training (docs/11). For now: the recipe, the windows that it puts your
+//! conversations in, and the forward pass for a policy, a replay.
+//!
+//! - [`Recipe`] is `train.toml`, your settings for training.
+//! - [`windows`] says which conversations the search may learn from, and
+//!   which are held back from it (T5).
 //!
 //! A policy is a pure function of a call and the log before it. So its
 //! vote on a call that is in a log can be taken again, with no model and no
@@ -13,6 +18,9 @@
 //! A vote is taken on the log as it was when the call began to be decided:
 //! the policy reads no event after that.
 
+mod recipe;
+mod windows;
+
 use std::collections::HashMap;
 use std::fmt;
 
@@ -25,10 +33,15 @@ use types::{
     ConversationState, Decision, Event, Seq,
 };
 
+pub use recipe::{GateLimits, Objective, Recipe, WindowSizes};
+pub use windows::{Placed, windows};
+
 #[derive(Debug)]
 pub enum Error {
     /// The log or the blobs can't be read.
     Store(event_log::Error),
+    /// `train.toml` is not valid.
+    Recipe(String),
     /// The arguments of this call are no longer kept: they were redacted, or
     /// are missing. Without them no vote on it can be taken again.
     Args(CallId),
@@ -38,6 +51,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Store(e) => write!(f, "the store: {e}"),
+            Error::Recipe(why) => write!(f, "train.toml: {why}"),
             Error::Args(call) => write!(f, "the arguments of call `{}` are gone", call.0),
         }
     }
