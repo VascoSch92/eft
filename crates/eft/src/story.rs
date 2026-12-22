@@ -1,15 +1,21 @@
-//! A conversation told turn by turn, from its log: what you sent, what the
-//! model said, and each tool call, on a line that opens on the rest of it.
+//! A conversation in parts, from its log: each turn has what you sent, what
+//! the agent thought, its tool calls and its answer. A part opens on what it
+//! holds, and so does each of the tool calls in one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
 use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore};
 use serde_json::Value;
-use tui::draw::Row;
-use tui::{Fold, Print, Printed, Style};
+use tui::buffer::{look, spans};
+use tui::ratatui::buffer::Buffer;
+use tui::ratatui::layout::Rect;
+use tui::ratatui::style::{Modifier, Style as Look};
+use tui::ratatui::text::{Line, Span};
+use tui::{Print, Printed, Style};
 use types::{BlobRef, Body, CallId, CallState, ConversationId, EndReason, Event, Timestamp, Vote};
+use unicode_width::UnicodeWidthStr;
 
 use crate::control_cli::{count, day, short};
 use crate::markdown::{Markdown, Piece};
@@ -23,17 +29,82 @@ const LINE_CHARS: usize = 400;
 /// Calls that took less than this don't say how long.
 const QUICK_MS: u64 = 1000;
 
+/// How far the wheel goes, and a key in a part longer than the screen.
+const FAR: usize = 3;
+
+/// The colour of the answer.
+const ANSWER: Style = Style::Rgb(97, 175, 239);
+
+/// Where a part is, by turn and place in it, and which of its calls, if it
+/// is one of them.
+type At = (usize, usize, Option<usize>);
+
 pub struct Story {
-    /// What it says of the whole, then each turn, then how to go on.
-    parts: Vec<Printed>,
-    /// Whether the last `toggle_all` opened them.
-    opened: bool,
-    /// As last laid out: the width, the first row of each part, and what
-    /// each row opens, as a part and a fold of it.
-    width: usize,
-    starts: Vec<usize>,
-    folds: Vec<Option<(usize, usize)>>,
+    /// What it says of the whole.
+    head: Vec<Vec<(Style, String)>>,
+    turns: Vec<Turn>,
+    open: HashSet<At>,
+    /// What the keys act on.
+    chosen: At,
+    /// The first row shown.
+    top: usize,
+    /// The chosen part must be in sight at the next drawing.
+    follow: bool,
+    /// As last drawn: where, and what each row is of, with whether a click
+    /// on it opens that.
+    area: Rect,
+    rows: Vec<Option<(At, bool)>>,
 }
+
+struct Turn {
+    title: String,
+    parts: Vec<Part>,
+}
+
+struct Part {
+    kind: Kind,
+    /// Text, as Markdown if the model wrote it.
+    text: String,
+    calls: Vec<Shown>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    You,
+    /// What the model reasoned, and what it said before it called tools.
+    Reflection,
+    Calls,
+    Answer,
+    /// Why a turn ended early.
+    Ended(Style),
+}
+
+impl Kind {
+    fn name(self) -> (Style, &'static str) {
+        match self {
+            Kind::You => (Style::You, "❯ You"),
+            Kind::Reflection => (Style::Ask, "✻ Reflection"),
+            Kind::Calls => (Style::Code, "⚙ Tool calls"),
+            Kind::Answer => (ANSWER, "● Answer"),
+            Kind::Ended(style) => (style, "■ Ended"),
+        }
+    }
+}
+
+/// A tool call, as it is shown.
+struct Shown {
+    /// The tool, and for a file its operation; then all of the line.
+    tool: String,
+    line: String,
+    /// How it went, in a mark and in words.
+    mark: (Style, &'static str),
+    note: Option<(Style, String)>,
+    /// What it opens on: a name and a text, a row each.
+    rows: Vec<(String, String, Style)>,
+}
+
+/// A row, and what it is of.
+type Drawn = (Line<'static>, Option<(At, bool)>);
 
 /// One tool call, as its events have it.
 #[derive(Default)]
@@ -73,87 +144,445 @@ impl Story {
         let workspace = t.workspace.as_deref().unwrap_or("");
         let calls = calls(events, text);
         // A turn goes on to its end, and what comes after is of the next.
-        let turns: Vec<Printed> = events
+        let turns: Vec<Turn> = events
             .split_inclusive(|e| matches!(e.body, Body::TurnEnded(_)))
             .filter(|turn| turn.iter().any(|e| tells(&e.body)))
             .enumerate()
             .map(|(k, events)| turn(k + 1, events, &calls, workspace, text))
             .collect();
-
-        let mut head = Printed::default();
         let ran: Vec<String> = t.versions.iter().map(short).collect();
-        let place = clean(&home_short(workspace));
-        head.print(Style::Bold, &format!("{place}\n"));
-        let mut facts = vec![
-            day(t.last),
-            count(turns.len(), "turn"),
-            count(t.calls, "tool call"),
-            format!("{} tokens", t.tokens),
-        ];
-        if t.allowed + t.denied > 0 {
-            facts.push(format!("you allowed {}, denied {}", t.allowed, t.denied));
-        }
+        let mut place = vec![(Style::Bold, clean(&home_short(workspace)))];
         if !ran.is_empty() {
-            facts.push(format!("version {}", ran.join(", ")));
+            place.push((Style::Dim, format!(" · version {}", ran.join(", "))));
         }
-        head.print(Style::Dim, &format!("{}\n\n", facts.join(" · ")));
-        let mut parts = vec![head];
-        parts.extend(turns);
-        let mut foot = Printed::default();
-        foot.rule(Style::Border);
-        foot.print(Style::Dim, "\nTo go on with it: ");
-        foot.print(Style::Code, &format!("eft run --resume {}\n", clean(&t.id)));
-        parts.push(foot);
+        let mut facts = vec![(
+            Style::Dim,
+            [
+                count(turns.len(), "turn"),
+                count(t.calls, "tool call"),
+                format!("{} tokens", thousands(t.tokens)),
+            ]
+            .join(" · "),
+        )];
+        for (n, style, what) in [
+            (t.allowed, Style::Math, "✓ you allowed"),
+            (t.denied, Style::Error, "✗ you denied"),
+        ] {
+            if n > 0 {
+                facts.push((Style::Dim, " · ".into()));
+                facts.push((style, format!("{what} {n}")));
+            }
+        }
+        let resume = format!("eft run --resume {}", clean(&t.id));
+        // What was said is open, and what was done says it in a line.
+        let mut open = HashSet::new();
+        for (n, turn) in turns.iter().enumerate() {
+            for (k, part) in turn.parts.iter().enumerate() {
+                if !matches!(part.kind, Kind::Reflection | Kind::Calls) {
+                    open.insert((n, k, None));
+                }
+            }
+        }
         Story {
-            parts,
-            opened: false,
-            width: 0,
-            starts: Vec::new(),
-            folds: Vec::new(),
+            head: vec![place, facts, vec![(Style::Code, resume)]],
+            turns,
+            open,
+            chosen: (0, 0, None),
+            top: 0,
+            follow: false,
+            area: Rect::ZERO,
+            rows: Vec::new(),
+        }
+    }
+
+    /// Everything that can be chosen now, from the first.
+    fn all(&self) -> Vec<At> {
+        let mut all = Vec::new();
+        for (n, turn) in self.turns.iter().enumerate() {
+            for (k, part) in turn.parts.iter().enumerate() {
+                all.push((n, k, None));
+                if self.open.contains(&(n, k, None)) {
+                    all.extend((0..part.calls.len()).map(|c| (n, k, Some(c))));
+                }
+            }
+        }
+        all
+    }
+
+    /// Opens what is chosen, or closes it.
+    pub fn toggle(&mut self) {
+        if !self.open.remove(&self.chosen) && self.all().contains(&self.chosen) {
+            self.open.insert(self.chosen);
+        }
+        self.follow = true;
+    }
+
+    /// Opens everything, or closes it if everything is open.
+    pub fn toggle_all(&mut self) {
+        let mut all = HashSet::new();
+        for (n, turn) in self.turns.iter().enumerate() {
+            for (k, part) in turn.parts.iter().enumerate() {
+                all.insert((n, k, None));
+                all.extend((0..part.calls.len()).map(|c| (n, k, Some(c))));
+            }
+        }
+        if self.open == all {
+            self.open.clear();
+            self.chosen.2 = None;
+        } else {
+            self.open = all;
+        }
+        self.follow = true;
+    }
+
+    /// Chooses the part after the chosen one, or the one before. In one
+    /// that goes on past the screen, scrolls there first.
+    pub fn step(&mut self, down: bool) {
+        let of = |r: &Option<(At, bool)>| r.is_some_and(|(at, _)| at == self.chosen);
+        let first = self.rows.iter().position(of).unwrap_or(0);
+        let last = self.rows.iter().rposition(of).unwrap_or(0);
+        let end = self.top.saturating_add(self.area.height.into());
+        if down && last >= end && first < end {
+            return self.scroll(|top| top.saturating_add(FAR.min(last + 1 - end)));
+        }
+        if !down && first < self.top && last >= self.top {
+            return self.scroll(|top| top - FAR.min(top - first));
+        }
+        let all = self.all();
+        let k = all.iter().position(|&at| at == self.chosen).unwrap_or(0);
+        let to = if down { k + 1 } else { k.saturating_sub(1) };
+        match all.get(to) {
+            Some(&at) if to != k => {
+                self.chosen = at;
+                self.follow = true;
+            }
+            // Past the first and the last there may be more to see.
+            _ => self.scroll(|top| if down { top.saturating_add(FAR) } else { 0 }),
+        }
+    }
+
+    /// Goes to the next turn, or the start of this one or the one before.
+    pub fn turn(&mut self, next: bool) {
+        let (n, k, call) = self.chosen;
+        let to = match next {
+            true => n + 1,
+            false if k > 0 || call.is_some() => n,
+            false => n.saturating_sub(1),
+        };
+        if to < self.turns.len() {
+            self.chosen = (to, 0, None);
+            let at = |r: &Option<(At, bool)>| r.is_some_and(|(at, _)| at.0 == to);
+            // Its title is just above, with an empty row.
+            if let Some(row) = self.rows.iter().position(at) {
+                self.top = row.saturating_sub(1);
+            }
+        }
+    }
+
+    pub fn ends(&mut self, last: bool) {
+        let all = self.all();
+        if let Some(&at) = if last { all.last() } else { all.first() } {
+            self.chosen = at;
+        }
+        self.top = if last { usize::MAX } else { 0 };
+    }
+
+    /// Moves what is shown. `draw` holds it to the end.
+    pub fn scroll(&mut self, to: impl Fn(usize) -> usize) {
+        self.top = to(self.top);
+        self.follow = false;
+    }
+
+    pub fn wheel(&mut self, down: bool) {
+        self.scroll(|top| match down {
+            true => top.saturating_add(FAR),
+            false => top.saturating_sub(FAR),
+        });
+    }
+
+    pub fn page(&mut self, down: bool) {
+        let page = usize::from(self.area.height).saturating_sub(2).max(1);
+        self.scroll(|top| match down {
+            true => top.saturating_add(page),
+            false => top.saturating_sub(page),
+        });
+    }
+
+    /// A click on the screen's row `y`: chooses the part there, and on its
+    /// line opens or closes it.
+    pub fn click(&mut self, y: u16) {
+        let Some(row) = y.checked_sub(self.area.y) else {
+            return;
+        };
+        if row >= self.area.height {
+            return;
+        }
+        if let Some(&Some((at, opens))) = self.rows.get(self.top.saturating_add(row.into())) {
+            self.chosen = at;
+            if opens {
+                self.toggle();
+            }
+        }
+    }
+
+    /// How many rows it has, and the first that is shown: for a scrollbar.
+    pub fn place(&self) -> (usize, usize) {
+        (self.rows.len(), self.top)
+    }
+
+    /// Draws it in `area`, with what is chosen marked if the keys go to it.
+    pub fn draw(&mut self, area: Rect, buffer: &mut Buffer, active: bool) {
+        let drawn = self.lines(usize::from(area.width), active);
+        self.area = area;
+        self.rows = drawn.iter().map(|(_, of)| *of).collect();
+        let height = usize::from(area.height);
+        if std::mem::take(&mut self.follow) {
+            let of = |r: &Option<(At, bool)>| r.is_some_and(|(at, _)| at == self.chosen);
+            let first = self.rows.iter().position(of).unwrap_or(0);
+            let last = self.rows.iter().rposition(of).unwrap_or(0);
+            // As much of it as fits, and always its line.
+            self.top = self.top.max((last + 1).saturating_sub(height)).min(first);
+        }
+        self.top = self.top.min(drawn.len().saturating_sub(height));
+        let shown = drawn.iter().skip(self.top).take(height);
+        for ((line, _), y) in shown.zip(area.y..) {
+            buffer.set_line(area.x, y, line, area.width);
         }
     }
 
     /// All of it on `width` columns.
-    pub fn rows(&mut self, width: usize) -> Vec<Row> {
-        self.width = width;
-        self.starts.clear();
-        self.folds.clear();
-        let mut rows = Vec::new();
-        for (p, part) in self.parts.iter().enumerate() {
-            self.starts.push(rows.len());
-            for (fold, row) in part.rows_and_folds(width) {
-                self.folds.push(fold.map(|k| (p, k)));
-                rows.push(row);
+    fn lines(&self, width: usize, active: bool) -> Vec<Drawn> {
+        let mut out: Vec<Drawn> = Vec::new();
+        for spans in &self.head {
+            let spans = [vec![(Style::Plain, " ".into())], spans.clone()].concat();
+            out.push((fit(&spans, width), None));
+        }
+        for (n, turn) in self.turns.iter().enumerate() {
+            let rule = "─".repeat(width.saturating_sub(turn.title.width() + 5));
+            let title = vec![
+                (Style::Border, " ── ".to_string()),
+                (Style::Bold, turn.title.clone()),
+                (Style::Border, format!(" {rule}")),
+            ];
+            out.push((Line::default(), None));
+            out.push((fit(&title, width), None));
+            for (k, part) in turn.parts.iter().enumerate() {
+                self.part((n, k, None), part, width, active, &mut out);
             }
         }
+        out
+    }
+
+    /// A part: a line if it is closed, and a box if it is open.
+    fn part(&self, at: At, part: &Part, width: usize, active: bool, out: &mut Vec<Drawn>) {
+        let (style, name) = part.kind.name();
+        let chosen = active && self.chosen == at;
+        let bold = look(style).add_modifier(Modifier::BOLD);
+        let n = part.calls.len();
+        let name = match n {
+            0 => name.to_string(),
+            _ => format!("{name} · {n}"),
+        };
+        if !self.open.contains(&at) {
+            let mut line = vec![
+                Span::styled(if chosen { "▌" } else { " " }, bold),
+                Span::styled(format!("▸ {name}  "), bold),
+            ];
+            let used: usize = line.iter().map(Span::width).sum();
+            let room = width.saturating_sub(used + 1);
+            line.extend(fit(&part.preview(), room).spans);
+            out.push((Line::from(line), Some((at, true))));
+            return;
+        }
+        // The chosen box is drawn with thick lines.
+        let [tl, tr, bl, br, h, v] = match chosen {
+            true => ["┏", "┓", "┗", "┛", "━", "┃"],
+            false => ["╭", "╮", "╰", "╯", "─", "│"],
+        };
+        let edge = look(style);
+        let inner = width.saturating_sub(2);
+        let title = format!(" ▾ {name} ");
+        let rest = inner.saturating_sub(title.width() + 1);
+        out.push((
+            Line::from(vec![
+                Span::styled(format!("{tl}{h}"), edge),
+                Span::styled(title, bold),
+                Span::styled(format!("{}{tr}", h.repeat(rest)), edge),
+            ]),
+            Some((at, true)),
+        ));
+        let mut boxed = |mut spans: Vec<Span<'static>>, of| {
+            let used: usize = spans.iter().map(Span::width).sum();
+            spans.insert(0, Span::styled(v, edge));
+            spans.push(Span::raw(" ".repeat(inner.saturating_sub(used))));
+            spans.push(Span::styled(v, edge));
+            out.push((Line::from(spans), of));
+        };
+        for spans in text_rows(part, inner) {
+            boxed(spans, Some((at, false)));
+        }
+        for (c, call) in part.calls.iter().enumerate() {
+            let at = (at.0, at.1, Some(c));
+            let open = self.open.contains(&at);
+            let chosen = active && self.chosen == at;
+            for (k, spans) in call.head(open, chosen, inner).into_iter().enumerate() {
+                boxed(spans, Some((at, k == 0)));
+            }
+            if open {
+                for spans in call.details(inner) {
+                    boxed(spans, Some((at, false)));
+                }
+            }
+        }
+        let line = format!("{bl}{}{br}", h.repeat(inner));
+        // The bottom of the tool calls is of none of them.
+        let of = part.calls.is_empty().then_some((at, false));
+        out.push((Line::styled(line, edge), of));
+    }
+}
+
+impl Part {
+    fn new(kind: Kind, text: String) -> Part {
+        Part {
+            kind,
+            text,
+            calls: Vec::new(),
+        }
+    }
+
+    /// What its line says of it when it is closed.
+    fn preview(&self) -> Vec<(Style, String)> {
+        if self.calls.is_empty() {
+            let mut lines = self.text.lines().filter(|l| !l.trim().is_empty());
+            let first = lines.next().unwrap_or("").trim().to_string();
+            let more = if lines.next().is_some() { " …" } else { "" };
+            return vec![(Style::Dim, first + more)];
+        }
+        // Each tool once, in the order they first came.
+        let mut tools: Vec<(&str, usize)> = Vec::new();
+        for call in &self.calls {
+            match tools.iter_mut().find(|(tool, _)| *tool == call.tool) {
+                Some((_, n)) => *n += 1,
+                None => tools.push((&call.tool, 1)),
+            }
+        }
+        let tool = |(tool, n): &(&str, usize)| match n {
+            1 => tool.to_string(),
+            n => format!("{tool} ×{n}"),
+        };
+        let tools: Vec<String> = tools.iter().map(tool).collect();
+        let mut out = vec![(Style::Dim, tools.join(", "))];
+        let bad = self.calls.iter().filter(|c| c.mark.0 == Style::Error);
+        match bad.count() {
+            0 => {}
+            n => out.insert(0, (Style::Error, format!("✗ {n}  "))),
+        }
+        out
+    }
+}
+
+impl Shown {
+    fn new(call: &Call, workspace: &str) -> Shown {
+        let line = head(call, workspace);
+        let words = if call.tool == "fs" { 2 } else { 1 };
+        let tool = line.split(' ').take(words).collect::<Vec<_>>().join(" ");
+        let (mark, mut note) = went(call);
+        if let (Some(began), Some(ended)) = (call.began, call.ended) {
+            let time = between(began, ended);
+            if time >= Duration::from_millis(QUICK_MS) {
+                let took = took(time);
+                note = Some(match note {
+                    Some((style, note)) => (style, format!("{note} · {took}")),
+                    None => (Style::Dim, took),
+                });
+            }
+        }
+        Shown {
+            tool,
+            line,
+            mark,
+            note,
+            rows: details(call),
+        }
+    }
+
+    /// Its line, with how it went at the right, or under it when that is
+    /// too long.
+    fn head(&self, open: bool, chosen: bool, width: usize) -> Vec<Vec<Span<'static>>> {
+        let strong = |look: Look| match chosen {
+            true => look.add_modifier(Modifier::BOLD),
+            false => look,
+        };
+        let mut spans = vec![
+            Span::styled(if chosen { "▌" } else { " " }, look(Style::Code)),
+            Span::styled(if open { "▾ " } else { "▸ " }, look(Style::Dim)),
+            Span::styled(format!("{} ", self.mark.1), look(self.mark.0)),
+        ];
+        let used: usize = spans.iter().map(Span::width).sum();
+        let (style, note) = self.note.clone().unwrap_or((Style::Dim, String::new()));
+        let beside = note.width() * 2 < width;
+        let taken = if beside { note.width() + 2 } else { 0 };
+        let room = width.saturating_sub(used + taken + 1);
+        let rest = self.line.strip_prefix(&self.tool).unwrap_or("");
+        let text = [
+            (Style::Code, self.tool.clone()),
+            (Style::Plain, rest.to_string()),
+        ];
+        let line = fit(&text, room);
+        let gap = width.saturating_sub(used + line.width() + note.width() + 1);
+        spans.extend(
+            line.spans
+                .into_iter()
+                .map(|s| Span::styled(s.content, strong(s.style))),
+        );
+        let note = Span::styled(note, look(style));
+        if beside {
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(note);
+            return vec![spans];
+        }
+        let mut out = vec![spans];
+        out.extend(set_in(5, (style, &note.content), width));
+        out
+    }
+
+    /// What it opens on, on `width` columns.
+    fn details(&self, width: usize) -> Vec<Vec<Span<'static>>> {
+        let names = self.rows.iter().map(|r| r.0.width()).max().unwrap_or(0);
+        let mut out = Printed::default();
+        for (name, text, style) in &self.rows {
+            out.lead(Style::Dim, &format!("    {name:<names$}  "));
+            out.print(*style, &format!("{text}\n"));
+        }
+        let mut rows: Vec<Vec<Span>> = out.rows(width).iter().map(spans).collect();
+        rows.push(Vec::new());
         rows
     }
+}
 
-    /// A click on row `at`: opens or closes the call whose line it is.
-    pub fn click(&mut self, at: usize) {
-        if let Some(&Some((part, fold))) = self.folds.get(at) {
-            self.parts[part].toggle(fold);
-        }
-    }
+/// `text` in rows on `width` columns, `far` columns in.
+fn set_in(far: usize, (style, text): (Style, &str), width: usize) -> Vec<Vec<Span<'static>>> {
+    let mut out = Printed::default();
+    out.lead(Style::Plain, &" ".repeat(far.saturating_sub(1)));
+    out.print(style, &format!("{text}\n"));
+    out.rows(width).iter().map(spans).collect()
+}
 
-    /// Opens every call, or closes them again.
-    pub fn toggle_all(&mut self) {
-        self.opened = !self.opened;
-        for part in &mut self.parts {
-            part.open_all(self.opened);
-        }
-    }
+/// `spans` on one line, cut where `width` ends.
+fn fit(text: &[(Style, String)], width: usize) -> Line<'static> {
+    Line::from(spans(&tui::draw::one_row(&text.to_vec(), width)))
+}
 
-    /// The first row of the turn after row `top`, and of the one before.
-    pub fn next(&self, top: usize) -> usize {
-        let next = self.starts.iter().find(|&&row| row > top);
-        next.copied().unwrap_or(top)
+/// The text of a part, on `width` columns.
+fn text_rows(part: &Part, width: usize) -> Vec<Vec<Span<'static>>> {
+    let mut out = Printed::default();
+    match part.kind {
+        Kind::Calls => return Vec::new(),
+        Kind::Reflection | Kind::Answer => say(&mut out, &part.text),
+        Kind::You => out.print(Style::Plain, &format!("{}\n", part.text)),
+        Kind::Ended(style) => out.print(style, &format!("{}\n", part.text)),
     }
-
-    pub fn previous(&self, top: usize) -> usize {
-        let last = self.starts.iter().rfind(|&&row| row < top);
-        last.copied().unwrap_or(0)
-    }
+    out.rows(width).iter().map(spans).collect()
 }
 
 /// Whether something of it is shown.
@@ -232,15 +661,6 @@ fn calls<'a>(events: &'a [Event], text: &dyn Fn(&BlobRef) -> String) -> HashMap<
     calls
 }
 
-/// What a line is. An empty line sets apart those of another kind.
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    You,
-    Said,
-    Did,
-    Eft,
-}
-
 /// Turn `n`, as its events tell it.
 fn turn(
     n: usize,
@@ -248,77 +668,56 @@ fn turn(
     calls: &HashMap<&CallId, Call>,
     workspace: &str,
     text: &dyn Fn(&BlobRef) -> String,
-) -> Printed {
-    let mut out = Printed::default();
+) -> Turn {
     // From what you sent: what came before is of the turn before.
     let start = events.iter().find(|e| tells(&e.body)).or(events.first());
-    let start = start.map(|e| e.ts);
     let mut facts = vec![format!("Turn {n}")];
     if let (Some(start), Some(end)) = (start, events.last()) {
-        facts.push(day(start));
-        facts.push(took(between(start, end.ts)));
+        facts.push(day(start.ts));
+        facts.push(took(between(start.ts, end.ts)));
     }
-    let tokens: u64 = events
-        .iter()
-        .map(|e| match &e.body {
-            Body::ModelResponse(r) => r.tokens.input + r.tokens.output,
-            _ => 0,
-        })
-        .sum();
-    facts.push(format!("{tokens} tokens"));
-    out.print(Style::Bold, &facts[0]);
-    out.print(Style::Dim, &format!(" · {} ", facts[1..].join(" · ")));
-    out.rule(Style::Border);
-    out.print(Style::Plain, "\n");
+    let tokens = events.iter().map(|e| match &e.body {
+        Body::ModelResponse(r) => r.tokens.input + r.tokens.output,
+        _ => 0,
+    });
+    facts.push(format!("{} tokens", thousands(tokens.sum())));
 
-    let mut last = None;
-    let mut apart = |out: &mut Printed, kind: Kind| {
-        if last != Some(kind) || matches!(kind, Kind::You | Kind::Said) {
-            out.print(Style::Plain, "\n");
-        }
-        last = Some(kind);
-    };
-    let mut folds = 0;
-    let mut fold = |out: &mut Printed, fold: Fold| {
-        out.fold_line(folds, fold);
-        out.print(Style::Plain, "\n");
-        folds += 1;
-    };
+    let mut parts: Vec<Part> = Vec::new();
     // Why the last model call failed, for a turn that does not say it.
     let mut failure = None;
     for e in events {
         match &e.body {
             Body::InputUser(m) | Body::InputSteer(m) => {
-                apart(&mut out, Kind::You);
-                let message = clean(text(&m.message).trim());
-                for (k, line) in message.split('\n').enumerate() {
-                    out.lead(Style::You, if k == 0 { "❯ " } else { "  " });
-                    out.print(Style::You, &format!("{line}\n"));
-                }
+                let mut said = clean(text(&m.message).trim());
                 if matches!(e.body, Body::InputSteer(_)) {
-                    out.print(Style::Dim, "  sent while it worked\n");
+                    said.push_str("\n(sent while it worked)");
                 }
+                parts.push(Part::new(Kind::You, said));
             }
             Body::ModelResponse(r) => {
-                if let Some(thought) = &r.reasoning {
-                    let thought = clean(text(thought).trim());
-                    if !thought.is_empty() {
-                        apart(&mut out, Kind::Did);
-                        let head = match r.tokens.reasoning {
-                            0 => "thought".into(),
-                            n => format!("thought for {n} tokens"),
-                        };
-                        let mut rows = Vec::new();
-                        lines(&mut rows, "", &thought);
-                        fold(&mut out, Fold { head, rows });
-                    }
+                let reply: Value = serde_json::from_str(&text(&r.response)).unwrap_or(Value::Null);
+                let said = clean(reply["content"].as_str().unwrap_or("").trim());
+                let acts = reply["tool_calls"]
+                    .as_array()
+                    .is_some_and(|c| !c.is_empty());
+                let thought = r.reasoning.as_ref().map(|b| clean(text(b).trim()));
+                let mut thought = thought.unwrap_or_default();
+                if thought.is_empty() && r.tokens.reasoning > 0 {
+                    let n = thousands(r.tokens.reasoning);
+                    thought =
+                        format!("*It thought for {n} tokens, which the provider does not show.*");
                 }
-                let reply: Option<Value> = serde_json::from_str(&text(&r.response)).ok();
-                let said = reply.as_ref().and_then(|v| v["content"].as_str());
-                let said = clean(said.unwrap_or("").trim());
-                if !said.is_empty() {
-                    apart(&mut out, Kind::Said);
-                    say(&mut out, &said);
+                if acts && !said.is_empty() {
+                    if !thought.is_empty() {
+                        thought.push_str("\n\n");
+                    }
+                    thought.push_str(&said);
+                }
+                if !thought.is_empty() {
+                    parts.push(Part::new(Kind::Reflection, thought));
+                }
+                if !acts && !said.is_empty() {
+                    parts.push(Part::new(Kind::Answer, said));
                 }
             }
             Body::CallProposed(_) => {
@@ -326,12 +725,12 @@ fn turn(
                 let Some(call) = call.filter(|c| c.tool != agent_loop::MODEL_TOOL) else {
                     continue;
                 };
-                apart(&mut out, Kind::Did);
-                let rows = details(call);
-                let head = head(call, workspace);
-                fold(&mut out, Fold { head, rows });
-                if let Some((style, note)) = note(call) {
-                    out.print(style, &format!("    {note}\n"));
+                // The calls that come together are one part.
+                if parts.last().is_none_or(|p| p.kind != Kind::Calls) {
+                    parts.push(Part::new(Kind::Calls, String::new()));
+                }
+                if let Some(part) = parts.last_mut() {
+                    part.calls.push(Shown::new(call, workspace));
                 }
             }
             Body::CallState(s) if matches!(s.state, CallState::Failed | CallState::Refused) => {
@@ -343,24 +742,23 @@ fn turn(
             Body::TurnEnded(t) => {
                 let (style, text) = match t.reason {
                     EndReason::Completed => continue,
-                    EndReason::StoppedByYou => (Style::Ask, "you stopped the turn".to_string()),
-                    EndReason::BudgetExhausted => {
-                        (Style::Error, "the turn ended: its budget is spent".into())
-                    }
+                    EndReason::StoppedByYou => (Style::Ask, "You stopped the turn.".to_string()),
+                    EndReason::BudgetExhausted => (Style::Error, "Its budget is spent.".into()),
                     EndReason::Failed => {
                         let why = t.error.as_ref().or(failure.as_ref());
                         let why = why.map_or("no reason given", String::as_str);
-                        (Style::Error, format!("the turn failed: {}", clean(why)))
+                        (Style::Error, format!("The turn failed: {}", clean(why)))
                     }
                 };
-                apart(&mut out, Kind::Eft);
-                out.print(style, &format!("{text}\n"));
+                parts.push(Part::new(Kind::Ended(style), text));
             }
             _ => {}
         }
     }
-    out.print(Style::Plain, "\n");
-    out
+    Turn {
+        title: facts.join(" · "),
+        parts,
+    }
 }
 
 /// The model's text, as the Markdown it is, and a line's end.
@@ -381,8 +779,7 @@ fn say(out: &mut Printed, text: &str) {
     }
 }
 
-/// The line of a call: what it did, with the paths of the workspace short,
-/// and how long it took if that was long.
+/// The line of a call: what it did, with the paths of the workspace short.
 fn head(call: &Call, workspace: &str) -> String {
     let mut head = summary(&call.tool, &call.args);
     if !workspace.is_empty() {
@@ -393,21 +790,15 @@ fn head(call: &Call, workspace: &str) -> String {
             head = format!("{start}.");
         }
     }
-    if let (Some(began), Some(ended)) = (call.began, call.ended) {
-        let time = between(began, ended);
-        if time >= Duration::from_millis(QUICK_MS) {
-            head.push_str(&format!(" · {}", took(time)));
-        }
-    }
     head
 }
 
-/// What is said under the line of a call without opening it: what you
+/// How a call went, as a mark, and what is worth saying of it: what you
 /// answered, and that it did not go well.
-fn note(call: &Call) -> Option<(Style, String)> {
+fn went(call: &Call) -> ((Style, &'static str), Option<(Style, String)>) {
     let why = call.reason.as_deref().map(clean).unwrap_or_default();
     let bad = match call.state {
-        _ if call.answer == Some("you denied it") => None,
+        Some(CallState::Refused) if call.answer == Some("you denied it") => Some(String::new()),
         Some(CallState::Refused) => Some(format!("refused: {why}")),
         Some(CallState::Failed) => Some(format!("failed: {why}")),
         Some(CallState::Cancelled) => Some("cancelled".into()),
@@ -416,12 +807,21 @@ fn note(call: &Call) -> Option<(Style, String)> {
             .filter(|&code| code != 0)
             .map(|code| format!("exit code {code}")),
     };
-    match (call.answer, bad) {
-        (None, None) => None,
-        (Some(answer), None) => Some((Style::Ask, answer.into())),
-        (None, Some(bad)) => Some((Style::Error, bad)),
-        (Some(answer), Some(bad)) => Some((Style::Error, format!("{answer} · {bad}"))),
-    }
+    let mark = match bad {
+        Some(_) => (Style::Error, "✗"),
+        None => (Style::Math, "✓"),
+    };
+    let style = if bad.is_some() {
+        Style::Error
+    } else {
+        Style::Dim
+    };
+    let said: Vec<String> = [call.answer.map(String::from), bad]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect();
+    (mark, (!said.is_empty()).then(|| (style, said.join(" · "))))
 }
 
 fn exit_code(call: &Call) -> Option<i64> {
@@ -431,38 +831,38 @@ fn exit_code(call: &Call) -> Option<i64> {
 
 /// What a call opens on: what it was given, who decided on it, and what it
 /// gave.
-fn details(call: &Call) -> Vec<(String, String)> {
+fn details(call: &Call) -> Vec<(String, String, Style)> {
     let mut rows = Vec::new();
+    let mut add = |name: &str, text: &str, style| lines(&mut rows, name, text, style);
     let args: Value = serde_json::from_str(&call.args).unwrap_or(Value::Null);
-    let arg = |key: &str| args[key].as_str().map(clean);
+    let arg = |key: &str| args[key].as_str().map(clean).unwrap_or_default();
     match (call.tool.as_str(), args["op"].as_str()) {
         ("shell", _) => {
-            lines(&mut rows, "command", &arg("command").unwrap_or_default());
-            lines(&mut rows, "in", &arg("cwd").unwrap_or_default());
+            add("command", &arg("command"), Style::Bold);
+            add("in", &arg("cwd"), Style::Plain);
         }
         ("fs", Some(op)) => {
-            lines(&mut rows, "path", &arg("path").unwrap_or_default());
-            for (op_is, key, name) in [
-                ("edit_file", "old_text", "old"),
-                ("edit_file", "new_text", "new"),
-                ("write_file", "content", "content"),
-                ("search_text", "text", "text"),
-            ] {
-                if op == op_is {
-                    lines(&mut rows, name, &arg(key).unwrap_or_default());
+            add("path", &arg("path"), Style::Bold);
+            match op {
+                "edit_file" => {
+                    add("old", &arg("old_text"), Style::Error);
+                    add("new", &arg("new_text"), Style::Math);
                 }
+                "write_file" => add("content", &arg("content"), Style::Math),
+                "search_text" => add("text", &arg("text"), Style::Plain),
+                _ => {}
             }
         }
         _ => {
             let args = serde_json::to_string_pretty(&args).unwrap_or_default();
-            lines(&mut rows, "arguments", &clean(&args));
+            add("arguments", &clean(&args), Style::Plain);
         }
     }
     for (by, vote) in &call.votes {
-        lines(&mut rows, "decided by", &clean(&format!("{by}: {vote}")));
+        add("decided by", &clean(&format!("{by}: {vote}")), Style::Dim);
     }
     if let Some(answer) = call.answer {
-        lines(&mut rows, "", answer);
+        add("", answer, Style::Ask);
     }
     if let Some(output) = &call.output {
         let shell: Option<Value> = (call.tool == "shell")
@@ -475,32 +875,34 @@ fn details(call: &Call) -> Vec<(String, String)> {
             }
             None => output.clone(),
         };
-        let output = clean(output.trim_end());
-        lines(
-            &mut rows,
-            "gave",
-            if output.is_empty() {
-                "nothing"
-            } else {
-                &output
-            },
-        );
+        match clean(output.trim_end()) {
+            output if output.is_empty() => add("gave", "nothing", Style::Dim),
+            output => add("gave", &output, Style::Plain),
+        }
     }
     rows
 }
 
 /// Adds `text` to `rows`, a row for each of its lines, the first with
 /// `name`.
-fn lines(rows: &mut Vec<(String, String)>, name: &str, text: &str) {
+fn lines(rows: &mut Vec<(String, String, Style)>, name: &str, text: &str, style: Style) {
     let all: Vec<&str> = text.lines().collect();
     for (k, line) in all.iter().take(LINES).enumerate() {
         let name = if k == 0 { name } else { "" };
-        // An empty row would be no row of this text.
-        let line = if line.is_empty() { " " } else { line };
-        rows.push((name.into(), cut(line, LINE_CHARS)));
+        rows.push((name.into(), cut(line, LINE_CHARS), style));
     }
     if all.len() > LINES {
-        rows.push((String::new(), format!("… {} more lines", all.len() - LINES)));
+        let more = format!("… {} more lines", all.len() - LINES);
+        rows.push((String::new(), more, Style::Dim));
+    }
+}
+
+/// `n`, short: `950`, `12.3k`, `4.6M`.
+pub(crate) fn thousands(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_949 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6),
     }
 }
 
@@ -512,7 +914,7 @@ fn between(from: Timestamp, to: Timestamp) -> Duration {
 mod tests {
     use super::*;
     use serde_json::json;
-    use tui::draw::{plain, snapshot};
+    use tui::buffer::snapshot;
     use types::*;
 
     /// A log written by hand. A blob's "digest" is its text.
@@ -539,10 +941,10 @@ mod tests {
             self.push(None, By::Kernel, Body::InputUser(InputBody { message }));
         }
 
-        fn model(&mut self, thought: Option<&str>, said: &str) {
+        fn model(&mut self, thought: Option<&str>, said: &str, acts: &[&str]) {
             let response = ModelResponse {
                 model: "m".into(),
-                response: blob(&json!({"content": said}).to_string()),
+                response: blob(&json!({"content": said, "tool_calls": acts}).to_string()),
                 tokens: Tokens {
                     input: 100,
                     output: 20,
@@ -638,6 +1040,7 @@ mod tests {
         log.model(
             Some("I should read it first."),
             "I'll look at `Cargo.toml`.",
+            &["fs"],
         );
         let shell = |command: &str| json!({"command": command, "cwd": "/w/app"});
         let read = json!({"op": "read_file", "path": "/w/app/Cargo.toml"});
@@ -658,7 +1061,7 @@ mod tests {
         let edit = json!({"op": "edit_file", "path": "/w/app/Cargo.toml", "old_text": "2023", "new_text": "2024"});
         log.call("3", "fs", edit, Vote::Allow, "in the workspace");
         log.runs("3", 5, "");
-        log.model(None, "**Fixed.** It was:\n\n- the edition");
+        log.model(None, "**Fixed.** It was:\n\n- the edition", &[]);
         log.end(EndReason::Completed, None);
         log.you("Now push it");
         log.call("4", "shell", shell("git push"), Vote::Ask, "runs a command");
@@ -680,63 +1083,143 @@ mod tests {
         log
     }
 
+    /// The screen, with the keys going to it.
+    fn screen(story: &mut Story, width: u16, height: u16) -> Buffer {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, width, height));
+        story.draw(buffer.area, &mut buffer, true);
+        buffer
+    }
+
+    fn texts(story: &mut Story, height: u16) -> Vec<String> {
+        let shown = snapshot(&screen(story, 80, height), false);
+        shown.lines().map(String::from).collect()
+    }
+
+    fn row(rows: &[String], text: &str) -> u16 {
+        let k = rows.iter().position(|r| r.contains(text));
+        k.unwrap_or_else(|| panic!("no {text:?} in {rows:#?}")) as u16
+    }
+
     #[test]
-    fn a_conversation_turn_by_turn_closed_and_open() {
+    fn a_conversation_in_parts_closed_and_open() {
         let mut story = log().story();
-        let mut shown = vec![snapshot(&story.rows(80), 80), snapshot(&story.rows(36), 36)];
+        let mut shown = vec![
+            snapshot(&screen(&mut story, 80, 36), true),
+            snapshot(&screen(&mut story, 38, 46), false),
+        ];
         story.toggle_all();
-        shown.push(snapshot(&story.rows(80), 80));
+        shown.push(snapshot(&screen(&mut story, 80, 80), false));
         insta::assert_snapshot!(shown.join("\n"));
+        // Everything closed is a line each.
+        story.toggle_all();
+        let rows = texts(&mut story, 80);
+        assert!(!rows.iter().any(|r| r.contains('▾')), "{rows:#?}");
     }
 
     #[test]
-    fn a_click_opens_the_call_on_its_line_and_no_other() {
+    fn a_click_opens_the_tool_calls_then_one_of_them() {
         let mut story = log().story();
-        let texts = |s: &mut Story| s.rows(80).iter().map(plain).collect::<Vec<_>>();
-        let closed = texts(&mut story);
-        let push = closed
-            .iter()
-            .position(|r| r.contains("shell git push"))
-            .unwrap();
-        story.click(push);
-        let open = texts(&mut story);
-        assert_eq!(open[push], " ▾ shell git push");
-        assert_eq!(open.iter().filter(|r| r.starts_with(" ▾")).count(), 1);
-        // On what it opened on, or past the end, a click does nothing.
-        story.click(push + 1);
-        story.click(9_999);
-        assert_eq!(texts(&mut story), open);
-        story.click(push);
-        assert_eq!(texts(&mut story), closed);
+        let closed = texts(&mut story, 60);
+        let click = |story: &mut Story, text: &str| {
+            let rows = texts(story, 60);
+            story.click(row(&rows, text));
+            texts(story, 60)
+        };
+        click(&mut story, "Tool calls · 3");
+        let edit = click(&mut story, "fs edit Cargo.toml");
+        row(&edit, "new         2024");
+        // On what it opened on, or past the end, a click opens nothing.
+        assert_eq!(click(&mut story, "new         2024"), edit);
+        story.click(59);
+        story.click(999);
+        assert_eq!(texts(&mut story, 60), edit);
+        let shut = click(&mut story, "fs edit Cargo.toml");
+        assert!(!shut.iter().any(|r| r.contains("2024")), "{shut:#?}");
+        click(&mut story, "Tool calls · 3");
+        story.ends(false);
+        assert_eq!(texts(&mut story, 60), closed);
     }
 
     #[test]
-    fn next_and_previous_go_from_turn_to_turn() {
+    fn the_keys_go_from_part_to_part_and_from_turn_to_turn() {
         let mut story = log().story();
-        let rows: Vec<String> = story.rows(80).iter().map(plain).collect();
-        let mut at = 0;
-        for n in 1..=3 {
-            at = story.next(at);
-            assert!(rows[at].starts_with(&format!(" Turn {n} ")), "{}", rows[at]);
+        texts(&mut story, 60);
+        let mut seen = vec![story.chosen];
+        for _ in 0..3 {
+            story.step(true);
+            seen.push(story.chosen);
         }
-        at = story.previous(at);
-        assert!(rows[at].starts_with(" Turn 2 "), "{}", rows[at]);
-        assert_eq!(story.previous(0), 0);
-        let end = story.next(usize::MAX - 1);
-        assert_eq!(end, usize::MAX - 1);
+        assert_eq!(seen, [0, 1, 2, 3].map(|part| (0, part, None)));
+        // Open, the tool calls have more to go to.
+        story.step(false);
+        story.toggle();
+        texts(&mut story, 60);
+        story.step(true);
+        assert_eq!(story.chosen, (0, 2, Some(0)));
+        story.turn(false);
+        assert_eq!(story.chosen, (0, 0, None));
+        for turn in [1, 2, 2] {
+            story.turn(true);
+            assert_eq!(story.chosen, (turn, 0, None));
+        }
+        story.turn(false);
+        assert_eq!(story.chosen, (1, 0, None));
+        // Past the last there is nothing.
+        story.ends(true);
+        story.step(true);
+        assert_eq!(story.chosen, (2, 1, None));
+    }
+
+    #[test]
+    fn a_part_longer_than_the_screen_scrolls_before_the_next_is_chosen() {
+        let mut log = Log::default();
+        let lines: Vec<String> = (0..30).map(|k| format!("line {k}.")).collect();
+        log.you(&lines.join("\n"));
+        log.model(None, "Done.", &[]);
+        log.end(EndReason::Completed, None);
+        let mut story = log.story();
+        // Every line is seen on the way down, and its first line on the way up.
+        let mut seen = texts(&mut story, 12);
+        while story.chosen == (0, 0, None) {
+            story.step(true);
+            seen.extend(texts(&mut story, 12));
+        }
+        for line in &lines {
+            row(&seen, line);
+        }
+        row(&texts(&mut story, 12), "Answer");
+        let mut steps = 0;
+        while !texts(&mut story, 12).iter().any(|r| r.contains("❯ You")) {
+            story.step(false);
+            steps += 1;
+            assert!(steps < 20);
+        }
+        assert_eq!(story.chosen, (0, 0, None));
     }
 
     #[test]
     fn a_conversation_with_nothing_sent_has_no_turn() {
         let mut log = Log::default();
-        log.push(
-            None,
-            By::Kernel,
-            Body::ConversationState(ConversationState::Idle),
-        );
+        let idle = Body::ConversationState(ConversationState::Idle);
+        log.push(None, By::Kernel, idle);
         let mut story = log.story();
-        let rows: Vec<String> = story.rows(80).iter().map(plain).collect();
+        let rows = texts(&mut story, 10);
         assert!(!rows.iter().any(|r| r.contains("Turn")), "{rows:?}");
-        assert!(rows.iter().any(|r| r.contains("0 turns")), "{rows:?}");
+        row(&rows, "0 turns");
+        story.toggle();
+        story.toggle_all();
+        story.turn(true);
+        story.step(true);
+        story.ends(true);
+        assert_eq!(texts(&mut story, 10), rows);
+    }
+
+    #[test]
+    fn a_big_number_is_short() {
+        let shown = [0, 999, 1_000, 262_929, 999_949, 999_950, 4_600_000].map(thousands);
+        assert_eq!(
+            shown,
+            ["0", "999", "1.0k", "262.9k", "999.9k", "1.0M", "4.6M"]
+        );
     }
 }

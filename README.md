@@ -22,9 +22,9 @@ The design lives in the architecture repo:
 agent on one screen. An env is a conversation whose task could be done
 again: `eft run` keeps the files each one starts from, in `snapshots.git`
 in the store. A check, which would say whether the task was done, can't be
-named yet. A conversation opens turn by turn: what you sent, what the
-agent said, and a line for each tool call, which a click opens on what it
-did, who allowed it and what it gave.
+named yet. A conversation is shown in parts that open and close: what you
+sent, what the agent thought or said before it acted, its tool calls, each
+with what it did, who allowed it and what it gave, and its answer.
 
 ## Build
 

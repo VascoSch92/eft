@@ -428,22 +428,6 @@ impl Printed {
     pub fn rows(&self, width: usize) -> Vec<draw::Row> {
         self.0.rows(width).into_iter().map(|r| r.cells).collect()
     }
-
-    /// Its rows, each with the fold whose line it is, if it is one.
-    pub fn rows_and_folds(&self, width: usize) -> Vec<(Option<usize>, draw::Row)> {
-        let rows = self.0.rows(width).into_iter();
-        rows.map(|r| (r.fold.filter(|_| r.head), r.cells)).collect()
-    }
-
-    /// Opens fold `k`, or closes it.
-    pub fn toggle(&mut self, k: usize) {
-        self.0.toggle(k);
-    }
-
-    /// Opens every fold, or closes it.
-    pub fn open_all(&mut self, open: bool) {
-        self.0.open.fill(open);
-    }
 }
 
 impl Print for Printed {

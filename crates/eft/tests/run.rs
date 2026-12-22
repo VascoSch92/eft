@@ -4020,27 +4020,30 @@ fn control() -> (Home, Session) {
 #[test]
 fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
     let (_h, mut s) = control();
-    s.shows("What does a.txt say?");
-    s.send("\r");
-    s.shows("eft run --resume conv_1");
-    s.send("\x1b");
+    // The list, and beside it the conversation.
     s.shows("1 conversation");
+    s.shows("eft run --resume conv_1");
+    s.send("\r");
+    s.shows("open or close");
+    s.send("\x1b");
+    s.shows("next tab");
     s.send("\t");
-    s.shows("0 of 1 conversation");
+    s.shows("0 of 1 kept their files");
     s.send("3");
     s.shows("The first version");
-    // It draws again at another size.
-    s.resize(8, 60);
+    // It draws again at another size, with no room for both.
+    s.resize(12, 60);
     s.until("the keys on the last row", |screen| {
-        rows(screen)[7].contains("choose")
+        rows(screen)[11].contains("choose")
     });
-    // A click on the first tab, then on the conversation.
-    s.resize(20, 90);
+    // A click on the first tab, on the conversation, and on its first part.
     assert_eq!(mouse(&s), vt100::MouseProtocolMode::ButtonMotion);
     s.send("\x1b[<0;20;1M");
-    s.shows("What does a.txt say?");
-    s.send("\x1b[<0;5;6M");
-    s.shows("Turn 1");
+    s.shows("1 conversation");
+    s.send("\x1b[<0;5;3M");
+    s.shows("▾ ❯ You");
+    s.send("\x1b[<0;5;8M");
+    s.shows("▸ ❯ You");
     s.send("q");
     let (code, _) = s.end();
     assert_eq!(code, 0);

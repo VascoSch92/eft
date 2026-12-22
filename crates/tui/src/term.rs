@@ -7,7 +7,11 @@ use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicI32, AtomicU8, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+
 use crate::Event;
+use crate::buffer;
 use crate::draw::{self, Colors, Grid, Style, View};
 use crate::input::{Command, Done, Input};
 use crate::keys::{Decoder, Key, Mouse, MouseDid};
@@ -490,7 +494,9 @@ impl Tui {
             self.height,
         );
         (self.top, self.shown) = (shown.top, shown.shown);
-        paint(&mut self.drawn, &shown.rows, self.colors);
+        let rows = shown.rows.iter();
+        let rows = rows.map(|row| draw::render(row, self.colors)).collect();
+        paint(&mut self.drawn, rows);
     }
 }
 
@@ -530,10 +536,9 @@ impl Print for Tui {
     }
 }
 
-/// Draws `rows`, the whole screen from its top. Only those that are not as
+/// Draws `screen`, each row as the bytes that draw it. Only those that are not as
 /// `drawn` has them are written.
-fn paint(drawn: &mut Vec<String>, rows: &[draw::Row], colors: Colors) {
-    let screen: Vec<String> = rows.iter().map(|row| draw::render(row, colors)).collect();
+fn paint(drawn: &mut Vec<String>, screen: Vec<String>) {
     // Drawn at once where the terminal can, so it never shows half.
     let mut out = String::from("\x1b[?2026h");
     for (y, row) in screen.iter().enumerate() {
@@ -570,15 +575,13 @@ impl Panel {
         Ok(panel)
     }
 
-    /// The screen's width and height.
-    pub fn size(&self) -> (usize, usize) {
-        size()
-    }
-
-    /// Draws `rows` from the top of the screen, and nothing under them.
-    pub fn draw(&mut self, mut rows: Vec<draw::Row>) {
-        rows.resize(size().1, draw::Row::new());
-        paint(&mut self.drawn, &rows, self.colors);
+    /// Draws the whole screen: what `render` puts in the buffer.
+    pub fn draw(&mut self, render: impl FnOnce(&mut Buffer)) {
+        let (width, height) = size();
+        let side = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, side(width), side(height)));
+        render(&mut buffer);
+        paint(&mut self.drawn, buffer::render(&buffer, self.colors));
     }
 
     /// Waits for you, and returns the keys you pressed: none when the

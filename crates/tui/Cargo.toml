@@ -8,6 +8,9 @@ publish = false
 
 [dependencies]
 unicode-width = "0.2.3"
+# Lays out and draws a `Panel`, in memory. None of its backends: the keys
+# and the writes are our own.
+ratatui = { version = "0.30.2", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

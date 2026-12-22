@@ -6,21 +6,33 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Args;
-use tui::draw::{Line, Row, one_row};
-use tui::keys::{Key, MouseDid};
-use tui::{Colors, Panel, Spans, Style};
+use tui::buffer::{look, spans};
+use tui::draw::one_row;
+use tui::keys::{Key, Mouse, MouseDid};
+use tui::ratatui::buffer::Buffer;
+use tui::ratatui::layout::{Constraint, Layout, Position, Rect};
+use tui::ratatui::style::{Modifier, Style as Look};
+use tui::ratatui::text::{Line, Span};
+use tui::ratatui::widgets::{
+    Block, BorderType, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget,
+    Widget,
+};
+use tui::{Colors, Panel, Print, Printed, Spans, Style};
 use types::{Commit, Timestamp};
-use unicode_width::UnicodeWidthStr;
 
 use crate::exit_codes;
 use crate::list_cli::words;
 use crate::log_cli::clean;
 use crate::overview::{Lacks, Overview, Talk, manifest};
 use crate::run_cli::home_short;
-use crate::story::Story;
+use crate::story::{Story, thousands};
 
-/// The widest a column is, but for the last, which has the rest.
-const COLUMN: usize = 28;
+/// From this width on, what is chosen is shown beside the list.
+const WIDE: u16 = 90;
+
+/// The rows of one in the list: its name, what it says of it, and an empty
+/// one.
+const TALL: usize = 3;
 
 #[derive(Args)]
 #[command(after_help = concat!(
@@ -32,13 +44,14 @@ const COLUMN: usize = 28;
     "An env needs the files its conversation started from, a task, and a\n",
     "check. eft keeps the files of each conversation it starts, in\n",
     "snapshots.git in the store. There is no way to name a check yet.\n\n",
-    "Tab, 1, 2 and 3 change the tab. Up and Down choose, Enter opens, and\n",
-    "Escape goes back. A click does the same. r reads all of it again, and\n",
-    "q leaves.\n\n",
-    "A conversation opens turn by turn: what you sent, what the agent said,\n",
-    "and a line for each tool call, which a click opens on what it did, who\n",
-    "allowed it and what it gave. To select text, hold Option or Shift, as\n",
-    "your terminal has it.\n\n",
+    "The list is on the left, and what is chosen in it on the right. Tab,\n",
+    "1, 2 and 3 change the tab. Up and Down choose, Enter goes to the right,\n",
+    "and Escape goes back. r reads all of it again, and q leaves.\n\n",
+    "A conversation is shown in parts: what you sent, what the agent thought\n",
+    "or said before it acted, its tool calls, and its answer. Up and Down go\n",
+    "from part to part, and Enter opens one or closes it; so does a click. a\n",
+    "opens all of them, n and p go to the next turn and the one before. To\n",
+    "select text, hold Option or Shift, as your terminal has it.\n\n",
     exit_codes!()
 ))]
 pub struct ControlArgs {
@@ -71,10 +84,9 @@ fn control(args: ControlArgs) -> Result<(), String> {
     let mut control = Control::new(read()?, store.clone(), source.clone());
     let mut panel = Panel::start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
     loop {
-        let (width, height) = panel.size();
-        panel.draw(control.screen(width, height));
+        panel.draw(|buffer| control.draw(buffer));
         for key in panel.wait().map_err(|e| format!("the terminal: {e}"))? {
-            match control.key(key, height) {
+            match control.key(key) {
                 Then::Stay => {}
                 Then::Read => control.renew(read()?),
                 Then::Leave => return Ok(()),
@@ -96,9 +108,6 @@ const TABS: [(Tab, &str); 3] = [
     (Tab::Versions, "Versions"),
 ];
 
-/// What the first row starts with, before the tabs.
-const TITLE: &str = " eft control  ";
-
 /// What to do after a key.
 enum Then {
     Stay,
@@ -106,43 +115,47 @@ enum Then {
     Leave,
 }
 
-/// The rows above and under the list: the tabs, a rule, what the tab says,
-/// the names of the columns, and the keys.
-const AROUND: usize = 6;
-
 struct Control {
     seen: Overview,
     store: PathBuf,
     source: Option<PathBuf>,
     tab: Tab,
-    /// The row chosen in each tab.
+    /// The one chosen in each tab.
     chosen: [usize; 3],
-    /// What is open, and how many of its rows are scrolled away.
-    open: Option<(Open, usize)>,
-    /// The first row of the list that was shown last.
+    /// The keys go to what is chosen, not to the list.
+    inside: bool,
+    /// What is chosen, once it was read: of which tab and place in it.
+    open: Option<(Tab, usize, Open)>,
+    /// Where things are, as last drawn.
+    tabs: [Rect; 3],
+    list: Rect,
     top: usize,
+    pane: Rect,
 }
 
-/// What a row opens on.
+/// What one of a list opens on.
 enum Open {
-    Lines(Vec<Spans>),
+    /// Lines, and how many of their rows are scrolled away.
+    Lines(Vec<Spans>, usize),
     Story(Story),
 }
 
-/// The rows above what is open, and those above the list.
-const ABOVE: usize = 2;
-const ABOVE_LIST: usize = 5;
-
-/// How far the wheel goes.
+/// How far the wheel goes in lines, and a page.
 const WHEEL: usize = 3;
+const PAGE: usize = 10;
 
 /// The list of a tab.
 struct List {
+    title: String,
     /// What it says above the list.
-    about: String,
-    header: Vec<&'static str>,
-    /// Each with whether it is dim.
-    rows: Vec<(Vec<String>, bool)>,
+    note: Option<(Style, String)>,
+    items: Vec<Item>,
+}
+
+/// One of a list: its name, and what it says of it.
+struct Item {
+    name: String,
+    about: Spans,
 }
 
 impl Control {
@@ -153,12 +166,16 @@ impl Control {
             source,
             tab: Tab::Conversations,
             chosen: [0; 3],
+            inside: false,
             open: None,
+            tabs: [Rect::ZERO; 3],
+            list: Rect::ZERO,
             top: 0,
+            pane: Rect::ZERO,
         }
     }
 
-    /// Takes what was read again. The same row stays chosen, by its place.
+    /// Takes what was read again. The same one stays chosen, by its place.
     fn renew(&mut self, seen: Overview) {
         self.seen = seen;
         self.open = None;
@@ -168,83 +185,116 @@ impl Control {
         self.tab as usize
     }
 
-    fn key(&mut self, key: Key, height: usize) -> Then {
-        let page = height.saturating_sub(AROUND).max(1);
+    fn key(&mut self, key: Key) -> Then {
         match key {
             Key::Char('q') | Key::CtrlD => return Then::Leave,
             Key::Char('r') => return Then::Read,
             Key::Char(c @ '1'..='3') => self.go(c as usize - '1' as usize),
             Key::Tab => self.go((self.at() + 1) % TABS.len()),
-            Key::Escape | Key::Backspace | Key::Left => self.open = None,
-            Key::Enter | Key::Right if self.open.is_none() => {
-                self.open = self.details().map(|open| (open, 0));
-            }
-            Key::Mouse(m) => match m.what {
-                MouseDid::Press => self.click(usize::from(m.col), usize::from(m.row), height),
-                MouseDid::WheelUp => self.step(|n| n.saturating_sub(WHEEL)),
-                MouseDid::WheelDown => self.step(|n| n + WHEEL),
-                MouseDid::Drag | MouseDid::Release => {}
-            },
-            Key::Char(c @ ('a' | 'n' | 'p')) => {
-                if let Some((Open::Story(story), top)) = &mut self.open {
-                    match c {
-                        'a' => story.toggle_all(),
-                        'n' => *top = story.next(*top),
-                        _ => *top = story.previous(*top),
-                    }
-                }
-            }
-            Key::Up => self.step(|n| n.saturating_sub(1)),
-            Key::Down => self.step(|n| n + 1),
-            Key::PageUp => self.step(|n| n.saturating_sub(page)),
-            Key::PageDown => self.step(|n| n + page),
-            Key::Home => self.step(|_| 0),
-            Key::End => self.step(|_| usize::MAX),
+            Key::Mouse(m) => self.mouse(m),
+            Key::Escape | Key::Backspace | Key::Left => self.inside = false,
+            key if self.inside => self.inside(key),
+            Key::Enter | Key::Right => self.enter(),
+            Key::Up => self.choose(|n| n.saturating_sub(1)),
+            Key::Down => self.choose(|n| n + 1),
+            Key::PageUp => self.choose(|n| n.saturating_sub(PAGE)),
+            Key::PageDown => self.choose(|n| n + PAGE),
+            Key::Home => self.choose(|_| 0),
+            Key::End => self.choose(|_| usize::MAX),
             _ => {}
         }
         Then::Stay
     }
 
-    fn go(&mut self, tab: usize) {
-        self.tab = TABS[tab].0;
-        self.open = None;
-    }
-
-    /// A click: on a tab, on a row of the list, which opens, or on a line
-    /// of what is open that opens on more.
-    fn click(&mut self, col: usize, row: usize, height: usize) {
-        if row == 0 {
-            let mut end = TITLE.width();
-            for (k, (_, name)) in TABS.iter().enumerate() {
-                let start = end;
-                end += tab(k, name).width();
-                if (start..end).contains(&col) {
-                    return self.go(k);
-                }
-            }
-        } else if row + 1 == height {
-            // The keys.
-        } else if let Some((open, top)) = &mut self.open {
-            if let (Open::Story(story), Some(row)) = (open, row.checked_sub(ABOVE)) {
-                story.click(*top + row);
-            }
-        } else if let Some(row) = row.checked_sub(ABOVE_LIST) {
-            let at = self.top + row;
-            if at < self.list().rows.len() {
-                let tab = self.at();
-                self.chosen[tab] = at;
-                self.open = self.details().map(|open| (open, 0));
-            }
+    /// A key to what is chosen.
+    fn inside(&mut self, key: Key) {
+        match &mut self.open {
+            Some((.., Open::Story(story))) => match key {
+                Key::Up => story.step(false),
+                Key::Down => story.step(true),
+                Key::Enter | Key::Right | Key::Char(' ') => story.toggle(),
+                Key::Char('a') => story.toggle_all(),
+                Key::Char('n') => story.turn(true),
+                Key::Char('p') => story.turn(false),
+                Key::PageUp => story.page(false),
+                Key::PageDown => story.page(true),
+                Key::Home => story.ends(false),
+                Key::End => story.ends(true),
+                _ => {}
+            },
+            Some((.., Open::Lines(_, top))) => match key {
+                Key::Up => *top = top.saturating_sub(1),
+                Key::Down => *top = top.saturating_add(1),
+                Key::PageUp => *top = top.saturating_sub(PAGE),
+                Key::PageDown => *top = top.saturating_add(PAGE),
+                Key::Home => *top = 0,
+                Key::End => *top = usize::MAX,
+                _ => {}
+            },
+            None => {}
         }
     }
 
-    /// Moves what is open, or the choice. `screen` holds it to the end.
-    fn step(&mut self, to: impl Fn(usize) -> usize) {
-        let last = self.list().rows.len().saturating_sub(1);
+    fn mouse(&mut self, m: Mouse) {
+        let at = Position::new(m.col, m.row);
+        let down = m.what == MouseDid::WheelDown;
+        match m.what {
+            MouseDid::Press => {
+                if let Some(tab) = self.tabs.iter().position(|t| t.contains(at)) {
+                    self.go(tab);
+                } else if self.list.contains(at) {
+                    let k = self.top + usize::from(m.row - self.list.y) / TALL;
+                    if k < self.items().items.len() {
+                        self.chosen[self.tab as usize] = k;
+                        self.enter();
+                    }
+                } else if self.pane.contains(at) {
+                    self.enter();
+                    if let Some((.., Open::Story(story))) = &mut self.open {
+                        story.click(m.row);
+                    }
+                }
+            }
+            MouseDid::WheelUp | MouseDid::WheelDown => {
+                if self.pane.contains(at) {
+                    match &mut self.open {
+                        Some((.., Open::Story(story))) => story.wheel(down),
+                        Some((.., Open::Lines(_, top))) if down => *top = top.saturating_add(WHEEL),
+                        Some((.., Open::Lines(_, top))) => *top = top.saturating_sub(WHEEL),
+                        None => {}
+                    }
+                } else if down {
+                    self.choose(|n| n + 1);
+                } else {
+                    self.choose(|n| n.saturating_sub(1));
+                }
+            }
+            MouseDid::Drag | MouseDid::Release => {}
+        }
+    }
+
+    fn go(&mut self, tab: usize) {
+        self.tab = TABS[tab].0;
+        self.inside = false;
+    }
+
+    /// The keys go to what is chosen, if anything is.
+    fn enter(&mut self) {
+        self.load();
+        self.inside = self.open.is_some();
+    }
+
+    fn choose(&mut self, to: impl Fn(usize) -> usize) {
+        let last = self.items().items.len().saturating_sub(1);
         let tab = self.at();
-        match &mut self.open {
-            Some((_, top)) => *top = to(*top),
-            None => self.chosen[tab] = to(self.chosen[tab]).min(last),
+        self.chosen[tab] = to(self.chosen[tab]).min(last);
+    }
+
+    /// Reads what is chosen, unless it was.
+    fn load(&mut self) {
+        let (tab, k) = (self.tab, self.chosen[self.at()]);
+        if !matches!(&self.open, Some((t, n, _)) if (*t, *n) == (tab, k)) {
+            self.open = self.details().map(|open| (tab, k, open));
         }
     }
 
@@ -260,27 +310,35 @@ impl Control {
         envs
     }
 
-    fn list(&self) -> List {
+    fn items(&self) -> List {
         let seen = &self.seen;
+        let unread = seen.unread.first().map(|first| {
+            let n = count(seen.unread.len(), "log");
+            (Style::Error, format!("{n} can't be read: {}", clean(first)))
+        });
+        let dim = |text: String| (Style::Dim, text);
         match self.tab {
             Tab::Conversations => List {
-                about: count(seen.conversations.len(), "conversation"),
-                header: vec![
-                    "LAST ACTIVITY (UTC)",
-                    "STATE",
-                    "VERSION",
-                    "WORKSPACE",
-                    "TASK",
-                ],
-                rows: seen
+                title: count(seen.conversations.len(), "conversation"),
+                note: unread,
+                items: seen
                     .conversations
                     .iter()
                     .map(|t| {
-                        let ran = t.versions.last().map_or("-".into(), short);
-                        (
-                            vec![day(t.last), words(&t.state), ran, place(t), task(t)],
-                            false,
-                        )
+                        let mut about = vec![dim(format!(
+                            "{} · {} · {}",
+                            day(t.last),
+                            count(t.calls, "call"),
+                            place(t)
+                        ))];
+                        let state = words(&t.state);
+                        if state != "idle" {
+                            about.insert(0, (Style::Ask, format!("{state} · ")));
+                        }
+                        Item {
+                            name: task(t),
+                            about,
+                        }
                     })
                     .collect(),
             },
@@ -289,97 +347,79 @@ impl Control {
                 let kept = envs
                     .iter()
                     .filter(|t| !matches!(t.lacks(), Lacks::Files(_)));
+                let has = |yes, what| match yes {
+                    true => (Style::Math, format!("✓ {what}  ")),
+                    false => (Style::Error, format!("✗ {what}  ")),
+                };
                 List {
-                    about: format!(
-                        "{} of {} kept the files they started from. None has a check yet.",
-                        kept.count(),
-                        count(envs.len(), "conversation")
-                    ),
-                    header: vec!["FILES", "TASK", "CHECK", "WORKSPACE", "WHAT"],
-                    rows: envs
+                    title: format!("{} of {} kept their files", kept.count(), envs.len()),
+                    note: unread.or(Some(dim("None has a check yet.".into()))),
+                    items: envs
                         .into_iter()
-                        .map(|t| {
-                            let has = |yes| if yes { "yes" } else { "no" }.to_string();
-                            let files = !matches!(t.lacks(), Lacks::Files(_));
-                            let row = vec![
-                                has(files),
-                                has(!t.said.is_empty()),
-                                has(false),
-                                place(t),
-                                task(t),
-                            ];
-                            (row, !files)
+                        .map(|t| Item {
+                            name: task(t),
+                            about: vec![
+                                has(!matches!(t.lacks(), Lacks::Files(_)), "files"),
+                                has(!t.said.is_empty(), "task"),
+                                has(false, "check"),
+                                dim(place(t)),
+                            ],
                         })
                         .collect(),
                 }
             }
             Tab::Versions => {
-                let header = vec![
-                    "VERSION",
-                    "DATE",
-                    "",
-                    "CONVERSATIONS",
-                    "ALLOWED/DENIED",
-                    "CHANGE",
-                ];
                 let agent = match &seen.agent {
                     Ok(agent) => agent,
                     Err(e) => {
-                        let about = format!("The agent's source can't be read: {}", clean(e));
+                        let why = format!("The agent's source can't be read: {}", clean(e));
                         return List {
-                            about,
-                            header,
-                            rows: Vec::new(),
+                            title: "versions".into(),
+                            note: Some((Style::Error, why)),
+                            items: Vec::new(),
                         };
                     }
                 };
-                let candidates = agent.candidates.iter().map(|c| {
-                    let state = if c.rejected.is_some() {
-                        "rejected"
-                    } else {
-                        "candidate"
-                    };
-                    let row = vec![
-                        short(&c.commit),
-                        "-".into(),
-                        state.into(),
-                        "-".into(),
-                        "-".into(),
-                        format!("cand/{}", c.id),
-                    ];
-                    (row, true)
+                let candidates = agent.candidates.iter().map(|c| Item {
+                    name: format!("cand/{}", c.id),
+                    about: vec![
+                        match c.rejected {
+                            Some(_) => (Style::Error, "✗ rejected".into()),
+                            None => (Style::Ask, "candidate".into()),
+                        },
+                        dim(format!(" · {}", short(&c.commit))),
+                    ],
                 });
                 let versions = agent.versions.iter().map(|v| {
-                    let on: Vec<&Talk> = seen.ran_on(&v.commit).collect();
-                    // Yes and no to a conversation of two versions count in both.
-                    let (yes, no) = on
-                        .iter()
-                        .fold((0, 0), |(yes, no), t| (yes + t.allowed, no + t.denied));
-                    let live = if v.commit == agent.live { "live" } else { "" };
-                    let row = vec![
+                    let ran = seen.ran_on(&v.commit).count();
+                    let mut about = vec![dim(format!(
+                        "{} · {} · ran {}",
                         short(&v.commit),
-                        day(v.at),
-                        live.into(),
-                        on.len().to_string(),
-                        format!("{yes}/{no}"),
-                        clean(&v.subject),
-                    ];
-                    (row, false)
+                        day(v.at).split(' ').next().unwrap_or_default(),
+                        count(ran, "time")
+                    ))];
+                    if v.commit == agent.live {
+                        about.insert(0, (Style::Math, "● live · ".into()));
+                    }
+                    Item {
+                        name: clean(&v.subject),
+                        about,
+                    }
                 });
                 List {
-                    about: format!(
+                    title: format!(
                         "{}, {}",
                         count(agent.versions.len(), "version"),
                         count(agent.candidates.len(), "candidate")
                     ),
-                    header,
-                    rows: candidates.chain(versions).collect(),
+                    note: unread,
+                    items: candidates.chain(versions).collect(),
                 }
             }
         }
     }
 
-    /// The lines that the chosen row opens on.
+    /// What the chosen one opens on.
     fn details(&self) -> Option<Open> {
         let k = self.chosen[self.at()];
         match self.tab {
@@ -387,12 +427,12 @@ impl Control {
                 let t = self.seen.conversations.get(k)?;
                 Some(match Story::read(&self.store, t) {
                     Ok(story) => Open::Story(story),
-                    Err(e) => Open::Lines(vec![field("conversation", &t.id), field("log", &e)]),
+                    Err(e) => Open::Lines(vec![field("conversation", &t.id), field("log", &e)], 0),
                 })
             }
             Tab::Envs => {
                 let envs = self.envs();
-                Some(Open::Lines(env(envs.get(k)?, &self.store)))
+                Some(Open::Lines(env(envs.get(k)?, &self.store), 0))
             }
             Tab::Versions => {
                 let agent = self.seen.agent.as_ref().ok()?;
@@ -407,7 +447,7 @@ impl Control {
                         }
                         out.push(Vec::new());
                         out.push(command(&format!("eft cand submit {}", c.id)));
-                        Some(Open::Lines(out))
+                        Some(Open::Lines(out, 0))
                     }
                     None => {
                         let v = agent.versions.get(k - agent.candidates.len())?;
@@ -428,112 +468,229 @@ impl Control {
                             Err(e) => out.push(field("eft.toml", &e)),
                         }
                         out.push(Vec::new());
+                        // Yes and no to a conversation of two versions count in both.
+                        let on: Vec<&Talk> = self.seen.ran_on(&v.commit).collect();
+                        let sum = |of: fn(&Talk) -> u64| thousands(on.iter().map(|t| of(t)).sum());
                         out.push(title("Conversations that ran on it"));
-                        for t in self.seen.ran_on(&v.commit) {
+                        out.push(vec![(
+                            Style::Dim,
+                            format!(
+                                "you allowed {} calls and denied {}, for {} tokens",
+                                sum(|t| t.allowed as u64),
+                                sum(|t| t.denied as u64),
+                                sum(|t| t.tokens)
+                            ),
+                        )]);
+                        for t in on {
                             out.push(field(&day(t.last), &format!("{}  {}", t.id, task(t))));
                         }
                         out.push(Vec::new());
                         out.push(command(&format!("eft run --version {}", short(&v.commit))));
                         out.push(command(&format!("eft rollback {}", short(&v.commit))));
-                        Some(Open::Lines(out))
+                        Some(Open::Lines(out, 0))
                     }
                 }
             }
         }
     }
 
-    /// The whole screen.
-    fn screen(&mut self, width: usize, height: usize) -> Vec<Row> {
-        let mut tabs: Spans = vec![(Style::Bold, TITLE.into())];
-        for (k, (tab, name)) in TABS.iter().enumerate() {
-            let style = if *tab == self.tab {
-                Style::You
-            } else {
-                Style::Dim
-            };
-            tabs.push((style, self::tab(k, name)));
-        }
-        let mut rows = vec![
-            one_row(&tabs, width),
-            one_row(&vec![(Style::Border, "─".repeat(width))], width),
-        ];
-        let room = height.saturating_sub(ABOVE + 1);
-        let keys = if let Some((open, top)) = &mut self.open {
-            let (all, keys): (Vec<Row>, _) = match open {
-                Open::Lines(lines) => (
-                    lines.iter().flat_map(|l| wrapped(l, width)).collect(),
-                    " ↑↓ scroll · esc back · q leave",
-                ),
-                Open::Story(story) => (
-                    story.rows(width),
-                    " click a ▸ to open it · a all · n/p next, previous turn · ↑↓ scroll · esc back",
-                ),
-            };
-            *top = (*top).min(all.len().saturating_sub(room));
-            rows.extend(all.into_iter().skip(*top).take(room));
-            keys
+    /// Draws the whole screen.
+    fn draw(&mut self, buffer: &mut Buffer) {
+        self.choose(|n| n);
+        self.load();
+        self.inside &= self.open.is_some();
+        let [bar, body, keys] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas(buffer.area);
+        self.bar(bar, buffer);
+        let [list, pane] = if body.width >= WIDE {
+            let list = (body.width / 3).clamp(34, 56);
+            Layout::horizontal([Constraint::Length(list), Constraint::Min(0)]).areas(body)
+        } else if self.inside {
+            [Rect::ZERO, body]
         } else {
-            rows.extend(self.listed(width, height));
-            " ↑↓ choose · enter open · tab next · r read again · q leave"
+            [body, Rect::ZERO]
         };
-        rows.resize(height.saturating_sub(1), Row::new());
-        rows.push(one_row(&vec![(Style::Dim, keys.into())], width));
-        // On a screen with no room for them all, the first.
-        rows.truncate(height);
-        rows
+        self.draw_list(list, buffer);
+        self.draw_pane(pane, buffer);
+        self.keys(keys, buffer);
     }
 
-    /// The list, with the chosen row in sight.
-    fn listed(&mut self, width: usize, height: usize) -> Vec<Row> {
-        let list = self.list();
-        let tab = self.at();
-        let chosen = self.chosen[tab].min(list.rows.len().saturating_sub(1));
-        self.chosen[tab] = chosen;
-        let mut about: Spans = vec![(Style::Plain, format!(" {}", list.about))];
-        if let Some(first) = self.seen.unread.first() {
-            let n = count(self.seen.unread.len(), "log");
-            about.push((
-                Style::Error,
-                format!("  {n} can't be read: {}", clean(first)),
-            ));
-        }
-        let header: Vec<String> = list.header.iter().map(|h| h.to_string()).collect();
-        let widths: Vec<usize> = (0..header.len())
-            .map(|k| {
-                let cells = list.rows.iter().map(|r| &r.0[k]).chain([&header[k]]);
-                cells.map(|c| c.width()).max().unwrap_or(0).min(COLUMN)
-            })
-            .collect();
-        let row = |cells: &[String], style| {
-            let mut text = String::from(" ");
-            for (k, cell) in cells.iter().enumerate() {
-                if k + 1 == cells.len() {
-                    text.push_str(cell);
-                } else {
-                    let cell = tui::draw::plain(&one_row(&vec![(style, cell.clone())], widths[k]));
-                    let gap = widths[k].saturating_sub(cell.width()) + 2;
-                    text.push_str(&cell);
-                    text.push_str(&" ".repeat(gap));
-                }
-            }
-            one_row(&vec![(style, text)], width)
+    /// The name of the program, and the tabs.
+    fn bar(&mut self, area: Rect, buffer: &mut Buffer) {
+        let mut x = area.x;
+        let mut put = |span: Span| {
+            let room = area.right().saturating_sub(x);
+            let start = x;
+            x = buffer.set_span(x, area.y, &span, room).0;
+            Rect::new(start, area.y, x - start, area.height)
         };
-        let mut out = vec![one_row(&about, width), Row::new(), row(&header, Style::Dim)];
-        let room = height.saturating_sub(AROUND).max(1);
-        let top = (chosen + 1).saturating_sub(room);
-        self.top = top;
-        for (k, (cells, dim)) in list.rows.iter().enumerate().skip(top).take(room) {
-            let mut row = row(cells, if *dim { Style::Dim } else { Style::Plain });
-            if k == chosen {
-                let used: usize = row.iter().map(|c| c.width).sum();
-                let rest = " ".repeat(width.saturating_sub(used));
-                row.extend(one_row(&vec![(Style::Plain, rest)], width));
-                row.iter_mut().for_each(|c| c.selected = true);
-            }
-            out.push(row);
+        put(Span::raw(" "));
+        for (style, c) in tui::draw::gradient("eft control") {
+            put(Span::styled(c, look(style).add_modifier(Modifier::BOLD)));
         }
-        out
+        put(Span::raw("  "));
+        for (k, (tab, name)) in TABS.iter().enumerate() {
+            let look = match *tab == self.tab {
+                true => look(Style::You).add_modifier(Modifier::BOLD | Modifier::REVERSED),
+                false => look(Style::Dim),
+            };
+            self.tabs[k] = put(Span::styled(format!(" {} {name} ", k + 1), look));
+            put(Span::raw(" "));
+        }
     }
+
+    /// The keys that do something now.
+    fn keys(&self, area: Rect, buffer: &mut Buffer) {
+        let story = matches!(self.open, Some((.., Open::Story(_))));
+        let keys: &[(&str, &str)] = match (self.inside, story) {
+            (true, true) => &[
+                ("↑↓", "part"),
+                ("enter", "open or close"),
+                ("a", "all"),
+                ("n p", "turn"),
+                ("esc", "list"),
+                ("q", "leave"),
+            ],
+            (true, false) => &[("↑↓", "scroll"), ("esc", "list"), ("q", "leave")],
+            _ => &[
+                ("↑↓", "choose"),
+                ("enter", "open"),
+                ("tab", "next tab"),
+                ("r", "read again"),
+                ("q", "leave"),
+            ],
+        };
+        let mut line = vec![Span::raw(" ")];
+        for (key, does) in keys {
+            line.push(Span::styled(*key, look(Style::Bold)));
+            line.push(Span::styled(format!(" {does}   "), look(Style::Dim)));
+        }
+        Line::from(line).render(area, buffer);
+    }
+
+    /// The list, with the chosen one in sight.
+    fn draw_list(&mut self, area: Rect, buffer: &mut Buffer) {
+        let List { title, note, items } = self.items();
+        let mut inner = framed(&title, !self.inside, area, buffer);
+        if let Some((style, note)) = note {
+            let rows = wrapped(&vec![(style, note)], inner.width);
+            let [above, rest] = Layout::vertical([
+                Constraint::Length(rows.len() as u16 + 1),
+                Constraint::Min(0),
+            ])
+            .areas(inner);
+            Paragraph::new(rows).render(above, buffer);
+            inner = rest;
+        }
+        self.list = inner;
+        let chosen = self.chosen[self.at()];
+        let fit = (usize::from(inner.height) + 1) / TALL;
+        let fit = fit.max(1);
+        self.top = self.top.min(chosen).max((chosen + 1).saturating_sub(fit));
+        // No empty room under the last while there are more above.
+        self.top = self.top.min(items.len().saturating_sub(fit));
+        let width = usize::from(inner.width).saturating_sub(3);
+        for (k, item) in items.iter().enumerate().skip(self.top).take(fit) {
+            let y = inner.y + ((k - self.top) * TALL) as u16;
+            let on = k == chosen;
+            let name = one_row(&vec![(Style::Plain, item.name.clone())], width);
+            let name = Line::from(spans(&name));
+            let about = Line::from(spans(&one_row(&item.about, width)));
+            let bar = if self.inside {
+                Style::Border
+            } else {
+                Style::You
+            };
+            for (line, y) in [(name, y), (about, y + 1)] {
+                if y >= inner.bottom() {
+                    break;
+                }
+                if on {
+                    buffer.set_string(inner.x, y, "▌", look(bar));
+                }
+                buffer.set_line(inner.x + 2, y, &line, width as u16);
+            }
+            if on {
+                let row = Rect::new(inner.x, y, inner.width, 1).intersection(inner);
+                buffer.set_style(row, Look::new().add_modifier(Modifier::BOLD));
+            }
+        }
+        scrollbar(area, items.len(), self.top, fit, buffer);
+    }
+
+    /// What is chosen.
+    fn draw_pane(&mut self, area: Rect, buffer: &mut Buffer) {
+        self.pane = area;
+        let name = {
+            let k = self.chosen[self.at()];
+            self.items().items.into_iter().nth(k).map(|i| i.name)
+        };
+        let inside = self.inside;
+        let mut inner = framed(&name.unwrap_or_default(), inside, area, buffer);
+        // A column between it and the scrollbar.
+        inner.width = inner.width.saturating_sub(1);
+        let height = usize::from(inner.height);
+        let (all, top) = match &mut self.open {
+            Some((.., Open::Story(story))) => {
+                story.draw(inner, buffer, inside);
+                story.place()
+            }
+            Some((.., Open::Lines(lines, top))) => {
+                let rows: Vec<Line> = lines.iter().flat_map(|l| wrapped(l, inner.width)).collect();
+                let all = rows.len();
+                *top = (*top).min(all.saturating_sub(height));
+                let shown: Vec<Line> = rows.into_iter().skip(*top).take(height).collect();
+                Paragraph::new(shown).render(inner, buffer);
+                (all, *top)
+            }
+            None => (0, 0),
+        };
+        scrollbar(area, all, top, height, buffer);
+    }
+}
+
+/// Draws a frame in `area`, lit if the keys go to what is in it, and
+/// returns the room in it.
+fn framed(title: &str, lit: bool, area: Rect, buffer: &mut Buffer) -> Rect {
+    let (edge, name) = match lit {
+        true => (Style::You, look(Style::Bold)),
+        false => (Style::Border, look(Style::Dim)),
+    };
+    let room = usize::from(area.width).saturating_sub(6);
+    let title = one_row(&vec![(Style::Plain, title.to_string())], room);
+    let title = format!(" {} ", tui::draw::plain(&title));
+    let mut block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(look(edge));
+    if !title.trim().is_empty() {
+        block = block.title(Span::styled(title, name));
+    }
+    let inner = block.inner(area);
+    block.render(area, buffer);
+    inner
+}
+
+/// A scrollbar on the right edge of the frame in `area`, if not all of it
+/// is shown.
+fn scrollbar(area: Rect, all: usize, top: usize, shown: usize, buffer: &mut Buffer) {
+    if all <= shown || area.height < 3 {
+        return;
+    }
+    let mut state = ScrollbarState::new(all - shown + 1)
+        .position(top)
+        .viewport_content_length(shown);
+    let edge = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
+    Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(None)
+        .thumb_symbol("┃")
+        .thumb_style(look(Style::Dim))
+        .render(edge, buffer, &mut state);
 }
 
 /// What an env opens on: the three things it needs, and how to get its
@@ -587,19 +744,20 @@ pub(crate) fn command(text: &str) -> Spans {
     vec![(Style::Code, clean(text))]
 }
 
-/// `spans` in rows as wide as the screen.
-fn wrapped(spans: &Spans, width: usize) -> Vec<Row> {
-    let mut line = Line::default();
-    let mut rows = Vec::new();
-    for (style, text) in spans {
-        rows.extend(line.push(*style, text, width));
+/// `text` in rows as wide as there is room.
+fn wrapped(text: &Spans, width: u16) -> Vec<Line<'static>> {
+    let last = text.len().saturating_sub(1);
+    let mut out = Printed::default();
+    for (k, (style, text)) in text.iter().enumerate() {
+        // The other rows of a field are under its value.
+        match k < last {
+            true => out.lead(*style, text),
+            false => out.print(*style, text),
+        }
     }
-    rows.extend(line.end(width));
-    rows
-}
-
-fn tab(k: usize, name: &str) -> String {
-    format!("  {} {name}", k + 1)
+    out.print(Style::Plain, "\n");
+    let rows = out.rows(usize::from(width));
+    rows.iter().map(|row| Line::from(spans(row))).collect()
 }
 
 pub(crate) fn count(n: usize, what: &str) -> String {
@@ -630,15 +788,14 @@ fn task(t: &Talk) -> String {
         .said
         .first()
         .and_then(|s| s.lines().find(|l| !l.trim().is_empty()));
-    clean(first.unwrap_or("-"))
+    clean(first.unwrap_or("(nothing sent)"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::overview::{Agent, Candidate};
-    use tui::draw::{plain, snapshot};
-    use tui::keys::Mouse;
+    use tui::buffer::snapshot;
     use types::{ConversationState, Snapshot};
     use versions::Version;
 
@@ -716,38 +873,52 @@ mod tests {
         Control::new(seen, "/s".into(), Some("/no/source".into()))
     }
 
-    /// The screen after `keys`.
-    fn after(control: &mut Control, keys: &[Key], width: usize, height: usize) -> String {
+    /// The screen after `keys`, on `width` by `height`.
+    fn drawn(control: &mut Control, keys: &[Key], width: u16, height: u16) -> Buffer {
         for key in keys {
-            control.key(key.clone(), height);
+            control.key(key.clone());
         }
-        let rows = control.screen(width, height);
-        assert_eq!(rows.len(), height);
-        snapshot(&rows, width)
+        let mut buffer = Buffer::empty(Rect::new(0, 0, width, height));
+        control.draw(&mut buffer);
+        buffer
+    }
+
+    fn after(control: &mut Control, keys: &[Key], width: u16, height: u16) -> String {
+        snapshot(&drawn(control, keys, width, height), false)
+    }
+
+    fn press(col: u16, row: u16) -> Key {
+        mouse(MouseDid::Press, col, row)
+    }
+
+    fn mouse(what: MouseDid, col: u16, row: u16) -> Key {
+        Key::Mouse(Mouse { what, col, row })
     }
 
     #[test]
     fn each_tab_wide_and_narrow() {
-        let all: Vec<String> = ['1', '2', '3']
+        let mut all: Vec<String> = ['1', '2', '3']
             .iter()
-            .flat_map(|&tab| [(100, 11), (44, 9)].map(|(w, h)| (tab, w, h)))
+            .flat_map(|&tab| [(110, 16), (44, 12)].map(|(w, h)| (tab, w, h)))
             .map(|(tab, w, h)| after(&mut control(), &[Key::Char(tab)], w, h))
             .collect();
+        // Once with how it looks.
+        let looks = drawn(&mut control(), &[Key::Char('2')], 100, 9);
+        all.push(snapshot(&looks, true));
         insta::assert_snapshot!(all.join("\n"));
     }
 
     #[test]
-    fn what_a_row_of_each_tab_opens_on() {
-        let open = [Key::Down, Key::Enter];
+    fn what_one_of_each_tab_opens_on() {
         let rows = [
-            // An env with its files.
+            // An env with its files, on a screen with no room for the list.
             vec![Key::Char('2'), Key::Enter],
             // An env without them, a candidate, and a version.
             vec![Key::Char('2'), Key::End, Key::Enter],
             vec![Key::Char('3'), Key::Enter],
-            [&[Key::Char('3')], &open[..]].concat(),
+            vec![Key::Char('3'), Key::Down, Key::Enter],
         ];
-        let all = rows.map(|keys| after(&mut control(), &keys, 90, 20));
+        let all = rows.map(|keys| after(&mut control(), &keys, 80, 20));
         insta::assert_snapshot!(all.join("\n"));
     }
 
@@ -756,71 +927,77 @@ mod tests {
         let mut c = control();
         c.seen.agent = Err("/no/source is not a git repo".into());
         c.seen.unread = vec!["conv_x: corrupt".into()];
-        insta::assert_snapshot!(after(&mut c, &[Key::Char('3')], 90, 6));
+        let all = ['1', '3'].map(|tab| after(&mut c, &[Key::Char(tab)], 60, 9));
+        insta::assert_snapshot!(all.join("\n"));
         // There is nothing to open.
-        c.key(Key::Enter, 6);
-        assert!(c.open.is_none());
+        c.key(Key::Enter);
+        assert!(!c.inside && c.open.is_none());
     }
 
     #[test]
     fn the_choice_stays_in_the_list_and_in_sight() {
         let mut c = control();
-        // Room for one row of the list.
-        let last = after(&mut c, &[Key::End, Key::Down, Key::PageDown], 90, 7);
+        // Room for one of the list.
+        let last = after(&mut c, &[Key::End, Key::Down, Key::PageDown], 60, 6);
         assert!(last.contains("Fix the"), "{last}");
-        let first = after(&mut c, &[Key::PageUp, Key::Home, Key::Up], 90, 7);
+        let first = after(&mut c, &[Key::PageUp, Key::Home, Key::Up], 60, 6);
         assert!(first.contains("Sort the photos"), "{first}");
         // Each tab keeps its own, and Escape goes back to it.
-        c.key(Key::Down, 7);
-        for key in [Key::Char('2'), Key::Char('1'), Key::Enter, Key::Escape] {
-            c.key(key, 7);
+        c.key(Key::Down);
+        for key in [Key::Char('2'), Key::Char('1'), Key::Enter] {
+            c.key(key);
         }
-        assert_eq!(c.chosen, [1, 0, 0]);
+        assert!(c.inside);
+        c.key(Key::Escape);
+        assert_eq!((c.chosen, c.inside), ([1, 0, 0], false));
         // A list that got shorter, and one that is empty.
         c.seen.conversations.truncate(1);
-        assert!(after(&mut c, &[], 90, 7).contains("Sort the photos"));
+        assert!(after(&mut c, &[], 60, 6).contains("Sort the photos"));
         c.seen.conversations.clear();
-        after(&mut c, &[Key::Down, Key::Enter], 90, 7);
-        assert!(c.open.is_none());
+        c.open = None;
+        after(&mut c, &[Key::Down, Key::Enter], 60, 6);
+        assert!(!c.inside && c.open.is_none());
     }
 
     #[test]
-    fn a_click_goes_to_a_tab_opens_a_row_and_the_wheel_moves() {
-        let mouse = |what, col, row| Key::Mouse(Mouse { what, col, row });
-        let press = |col, row| mouse(MouseDid::Press, col, row);
+    fn a_click_goes_to_a_tab_and_opens_one_and_the_wheel_moves() {
         let mut c = control();
-        let first = plain(&c.screen(90, 12)[0]);
+        let bar = after(&mut c, &[], 110, 16);
         for (k, (_, name)) in TABS.iter().enumerate().rev() {
-            let col = first.find(name).unwrap() as u16;
-            c.key(press(col, 0), 12);
+            c.key(press(bar.find(name).unwrap() as u16, 0));
             assert_eq!(c.at(), k, "{name}");
         }
-        // The rows above the list and the keys under it open nothing.
-        c.key(Key::Char('3'), 12);
-        c.screen(90, 12);
-        for row in [1, 2, 4, 8, 11] {
-            c.key(press(3, row), 12);
-            assert!(c.open.is_none(), "{row}");
+        // The frame, the room under the list and the keys choose nothing.
+        after(&mut c, &[Key::Char('3')], 110, 16);
+        for row in [1, 12, 15] {
+            c.key(press(3, row));
+            assert_eq!((c.chosen[2], c.inside), (0, false), "{row}");
         }
-        c.key(press(3, 6), 12);
-        assert!(plain(&c.screen(90, 12)[2]).contains(&"b".repeat(40)));
-        c.key(Key::Escape, 12);
-        c.key(mouse(MouseDid::WheelUp, 3, 6), 12);
+        // The first row of the second, then its second.
+        for row in [5, 6] {
+            let shown = after(&mut c, &[press(3, row)], 110, 16);
+            assert!(shown.contains(&"b".repeat(40)), "{shown}");
+            assert!(c.inside);
+            c.key(Key::Escape);
+        }
+        c.key(mouse(MouseDid::WheelUp, 3, 6));
         assert_eq!(c.chosen[2], 0);
-        // In a list that is scrolled, the row that is seen there.
-        c.key(Key::Char('2'), 7);
-        c.key(Key::End, 7);
-        c.screen(90, 7);
-        c.key(press(3, 5), 7);
-        assert_eq!((c.chosen[1], c.open.is_some()), (3, true));
+        // On the right it scrolls what is there, and chooses nothing.
+        after(&mut c, &[Key::Down], 110, 8);
+        let shown = after(&mut c, &[mouse(MouseDid::WheelDown, 60, 4)], 110, 8);
+        assert!(!shown.contains(&"b".repeat(40)), "{shown}");
+        assert_eq!((c.chosen[2], c.inside), (1, false));
     }
 
     #[test]
     fn no_screen_is_too_small() {
-        for (width, height) in [(0, 0), (1, 1), (3, 2), (10, 4), (200, 3)] {
+        for (width, height) in [(0, 0), (1, 1), (3, 2), (10, 4), (200, 3), (90, 5)] {
             let mut c = control();
-            for keys in [&[][..], &[Key::Enter, Key::End]] {
-                after(&mut c, keys, width, height);
+            for tab in ['1', '2', '3'] {
+                let open = [Key::Char(tab), Key::Enter, Key::End, Key::Down];
+                for keys in [&open[..1], &open] {
+                    after(&mut c, keys, width, height);
+                }
             }
         }
     }

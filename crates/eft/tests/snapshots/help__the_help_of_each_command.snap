@@ -148,14 +148,15 @@ An env needs the files its conversation started from, a task, and a
 check. eft keeps the files of each conversation it starts, in
 snapshots.git in the store. There is no way to name a check yet.
 
-Tab, 1, 2 and 3 change the tab. Up and Down choose, Enter opens, and
-Escape goes back. A click does the same. r reads all of it again, and
-q leaves.
+The list is on the left, and what is chosen in it on the right. Tab,
+1, 2 and 3 change the tab. Up and Down choose, Enter goes to the right,
+and Escape goes back. r reads all of it again, and q leaves.
 
-A conversation opens turn by turn: what you sent, what the agent said,
-and a line for each tool call, which a click opens on what it did, who
-allowed it and what it gave. To select text, hold Option or Shift, as
-your terminal has it.
+A conversation is shown in parts: what you sent, what the agent thought
+or said before it acted, its tool calls, and its answer. Up and Down go
+from part to part, and Enter opens one or closes it; so does a click. a
+opens all of them, n and p go to the next turn and the one before. To
+select text, hold Option or Shift, as your terminal has it.
 
 Exit codes:
   0  ok
