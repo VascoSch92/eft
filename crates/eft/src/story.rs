@@ -54,6 +54,7 @@ pub struct Story {
     /// on it opens that.
     area: Rect,
     rows: Vec<Option<(At, bool)>>,
+    text: Vec<Line<'static>>,
 }
 
 struct Turn {
@@ -183,7 +184,13 @@ impl Story {
             follow: false,
             area: Rect::ZERO,
             rows: Vec::new(),
+            text: Vec::new(),
         }
+    }
+
+    /// All its rows, as last drawn.
+    pub fn text(&self) -> &[Line<'static>] {
+        &self.text
     }
 
     /// Everything that can be chosen now, from the first.
@@ -325,7 +332,7 @@ impl Story {
     pub fn draw(&mut self, area: Rect, buffer: &mut Buffer, active: bool) {
         let drawn = self.lines(usize::from(area.width), active);
         self.area = area;
-        self.rows = drawn.iter().map(|(_, of)| *of).collect();
+        (self.text, self.rows) = drawn.into_iter().unzip();
         let height = usize::from(area.height);
         if std::mem::take(&mut self.follow) {
             let of = |r: &Option<(At, bool)>| r.is_some_and(|(at, _)| at == self.chosen);
@@ -334,9 +341,9 @@ impl Story {
             // As much of it as fits, and always its line.
             self.top = self.top.max((last + 1).saturating_sub(height)).min(first);
         }
-        self.top = self.top.min(drawn.len().saturating_sub(height));
-        let shown = drawn.iter().skip(self.top).take(height);
-        for ((line, _), y) in shown.zip(area.y..) {
+        self.top = self.top.min(self.text.len().saturating_sub(height));
+        let shown = self.text.iter().skip(self.top).take(height);
+        for (line, y) in shown.zip(area.y..) {
             buffer.set_line(area.x, y, line, area.width);
         }
     }
