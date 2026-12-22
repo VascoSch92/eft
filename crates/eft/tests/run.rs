@@ -4091,6 +4091,11 @@ fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
     // The list, and beside it the conversation.
     s.shows("1 conversation");
     s.shows("eft run --resume conv_1");
+    // A row is erased before it is drawn, never after: that would take the
+    // frame off the last column, where a terminal's cursor stays.
+    for (k, _) in s.shown().match_indices("\x1b[K") {
+        assert!(s.shown()[..k].ends_with(";1H"));
+    }
     s.send("\r");
     s.shows("open or close");
     s.send("\x1b");

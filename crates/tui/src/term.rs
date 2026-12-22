@@ -543,7 +543,9 @@ fn paint(drawn: &mut Vec<String>, screen: Vec<String>) {
     let mut out = String::from("\x1b[?2026h");
     for (y, row) in screen.iter().enumerate() {
         if drawn.get(y) != Some(row) {
-            let _ = write!(out, "\x1b[{};1H{row}\x1b[K", y + 1);
+            // Erased first: after a row as wide as the screen the cursor
+            // is still on its last column, which would be erased.
+            let _ = write!(out, "\x1b[{};1H\x1b[K{row}", y + 1);
         }
     }
     out.push_str("\x1b[?2026l");
