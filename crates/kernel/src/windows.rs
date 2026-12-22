@@ -45,8 +45,14 @@ fn newest(counts: &[bool], n: usize) -> usize {
 ///
 /// Each of `closed` is how many conversations there were when a gate
 /// window closed: its cap or its queries were spent, or the recipe
-/// changed. What it held then goes to the dev window, and the gate window
-/// starts again with what leaves the test window after that.
+/// changed. What it held then is shown: it goes to the dev window, and
+/// what does not fit there to train. The gate window starts again with
+/// what leaves the test window after that.
+///
+/// Where a closed window ended is worked out with `sizes` and `counts` as
+/// they are now, and nothing records what was shown. So a larger test
+/// window, or fewer conversations that count, can hold back again what was
+/// shown before.
 pub fn windows(counts: &[bool], sizes: Sizes, closed: &[usize]) -> Vec<Window> {
     // A closed gate window ended where the test window began then.
     let then = |n: &usize| newest(&counts[..(*n).min(counts.len())], sizes.test);

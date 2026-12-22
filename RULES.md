@@ -15,6 +15,7 @@ The architecture repo explains them at length.
 ## C: checks and control
 
 - **C2** A check may live outside eft, but eft calls it and records the answer. No answer is a failed check.
+- **C4** The agent can't change the checks, nor your settings for training. You change them, and every change is a commit.
 - **C5** You can always stop the agent.
 
 ## F: the log's format
@@ -58,6 +59,7 @@ The architecture repo explains them at length.
 ## T: training
 
 - **T3** The search for a better agent learns one bit from the gate's conversations: accepted or not.
+- **T5** Every conversation is in one of four windows, in the order of time: train, dev, gate, and a test window of the newest that is never shown.
 
 ## V: the states of a call
 

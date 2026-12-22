@@ -1,5 +1,6 @@
 //! The recipe: `train.toml`, your settings for training (docs/11, 11.6).
-//! It is yours alone. The agent can't change it (C4).
+//! It is yours alone: the gate refuses a candidate with a commit that
+//! changes it (C4).
 //!
 //! It holds only what eft reads so far. A key that eft does not know is an
 //! error, as in `eft.toml`: a limit that is spelt wrong must not be passed

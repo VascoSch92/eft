@@ -284,20 +284,26 @@ fn the_manifest_is_the_one_of_the_commit() {
     assert!(versions.manifest(&two).is_ok());
 }
 
-/// Commits everything in `source`, at `at` seconds since 1970.
-fn commit_at(source: &Path, at: u64) {
-    git(source, &["add", "-A"]);
-    let date = format!("@{at} +0000");
+/// Runs a git command that makes a commit in `source`, at `at` seconds
+/// since 1970. Its author wrote it at another time, which is not read.
+fn git_at(source: &Path, at: u64, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
         .arg(source)
         .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c"])
-        .args(["commit.gpgsign=false", "commit", "-q", "-m", "at"])
-        .env("GIT_AUTHOR_DATE", &date)
-        .env("GIT_COMMITTER_DATE", &date)
+        .arg("commit.gpgsign=false")
+        .args(args)
+        .env("GIT_AUTHOR_DATE", "@1 +0000")
+        .env("GIT_COMMITTER_DATE", format!("@{at} +0000"))
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
+}
+
+/// Commits everything in `source`, at `at` seconds since 1970.
+fn commit_at(source: &Path, at: u64) {
+    git(source, &["add", "-A"]);
+    git_at(source, at, &["commit", "-q", "-m", "at"]);
 }
 
 #[test]
@@ -328,17 +334,19 @@ fn the_recipe_is_the_one_of_main_with_the_times_it_changed() {
     commit_at(&source, 4_000);
     // Not committed, so it is not read.
     fs::write(&recipe, "three").unwrap();
+    // A time is the end of the second that git has for the commit.
     let read = |versions: &Versions| {
         let file = versions.recipe_file().unwrap();
-        let changed: Vec<_> = file.changed.iter().map(|t| t.as_ms() / 1000).collect();
+        let changed: Vec<_> = file.changed.iter().map(|t| t.as_ms()).collect();
         (file.text, changed)
     };
-    assert_eq!(read(&versions), ("two".to_string(), vec![2_000, 4_000]));
+    let mut times = vec![2_000_999, 4_000_999];
+    assert_eq!(read(&versions), ("two".to_string(), times.clone()));
 
     // The version that runs is an earlier one. The recipe is still main's.
     git(&source, &["checkout", "-q", "-f", "--detach", "HEAD~2"]);
     assert_eq!(fs::read_to_string(&recipe).unwrap(), "one");
-    assert_eq!(read(&versions), ("two".to_string(), vec![2_000, 4_000]));
+    assert_eq!(read(&versions), ("two".to_string(), times.clone()));
 
     // To take it out and to write it again are changes too.
     git(&source, &["checkout", "-q", "main"]);
@@ -347,8 +355,23 @@ fn the_recipe_is_the_one_of_main_with_the_times_it_changed() {
     none(&versions);
     fs::write(&recipe, "four").unwrap();
     commit_at(&source, 6_000);
-    let times = vec![2_000, 4_000, 5_000, 6_000];
-    assert_eq!(read(&versions), ("four".to_string(), times));
+    times.extend([5_000_999, 6_000_999]);
+    assert_eq!(read(&versions), ("four".to_string(), times.clone()));
+
+    // What a merge brings in changes the recipe when it is merged, once.
+    git(&source, &["checkout", "-q", "-b", "side"]);
+    fs::write(&recipe, "five").unwrap();
+    commit_at(&source, 7_000);
+    git(&source, &["checkout", "-q", "main"]);
+    fs::write(source.join("eft.toml"), manifest("three", "")).unwrap();
+    commit_at(&source, 8_000);
+    git_at(
+        &source,
+        9_000,
+        &["merge", "-q", "--no-ff", "-m", "merged", "side"],
+    );
+    times.push(9_000_999);
+    assert_eq!(read(&versions), ("five".to_string(), times));
 }
 
 /// Whether a git reads files for the source at `source`.

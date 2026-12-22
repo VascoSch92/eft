@@ -67,7 +67,9 @@ fn all(len: usize) -> impl Iterator<Item = Vec<bool>> {
 fn the_windows_are_in_the_order_of_time_and_no_larger_than_their_sizes() {
     for counts in all(8) {
         let total = counts.iter().filter(|c| **c).count();
-        for (dev, gate, test) in [(1, 1, 1), (2, 1, 1), (1, 2, 1), (1, 1, 2), (2, 3, 2)] {
+        // A window of no size holds none that counts.
+        let sizes = [(1, 1, 1), (2, 1, 1), (1, 2, 1), (1, 1, 2), (2, 3, 2)];
+        for (dev, gate, test) in sizes.into_iter().chain([(0, 1, 1), (1, 0, 1), (1, 1, 0)]) {
             let sizes = Sizes { dev, gate, test };
             for closed in (0..=counts.len()).map(|n| vec![n]).chain([vec![]]) {
                 let w = windows(&counts, sizes, &closed);

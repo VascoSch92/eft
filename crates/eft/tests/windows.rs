@@ -47,8 +47,8 @@ fn commit(source: &Path, at: u64) {
     git(source, at, &["commit", "-q", "-m", "at"]);
 }
 
-/// A conversation that begins at `at` seconds, in which a call asks you
-/// and you allow it.
+/// A conversation that begins half a second after `at` seconds, in which a
+/// call asks you and you allow it.
 fn conversation(store: &JsonlStore, at: u64) {
     let c = ConversationId(format!("c{at}"));
     let call = CallId("1.1.1".into());
@@ -85,7 +85,7 @@ fn conversation(store: &JsonlStore, at: u64) {
     ];
     for (call, body) in events {
         let draft = EventDraft {
-            ts: Timestamp::from_ms(at * 1000),
+            ts: Timestamp::from_ms(at * 1000 + 500),
             call: call.cloned(),
             cand: None,
             by: By::Kernel,
@@ -112,12 +112,16 @@ fn a_commit_that_changes_the_recipe_opens_a_new_gate_window() {
         placed.into_iter().map(|p| (p.id.0, p.window)).collect()
     };
     let named = |windows: &[Window]| -> Vec<(String, Window)> {
-        let ids = (1..).map(|n| format!("c{}00", if n == 7 { 30 } else { n }));
+        let ids = [
+            "c100", "c200", "c300", "c400", "c500", "c600", "c2000", "c3000",
+        ];
+        let ids = ids.iter().map(|id| id.to_string());
         ids.zip(windows.iter().copied()).collect()
     };
 
-    // A source with no recipe has no windows.
-    fs::write(source.join("eft.toml"), MANIFEST).unwrap();
+    // A source with no recipe has no windows. Its store is another one yet.
+    let other = MANIFEST.replace("../store", "../other");
+    fs::write(source.join("eft.toml"), other).unwrap();
     commit(&source, 700);
     let e = windows(&source).err().unwrap();
     assert!(
@@ -127,6 +131,7 @@ fn a_commit_that_changes_the_recipe_opens_a_new_gate_window() {
 
     // You write the recipe after six conversations. The commit that
     // writes it closes no gate window: nothing was held back before it.
+    fs::write(source.join("eft.toml"), MANIFEST).unwrap();
     fs::write(source.join("train.toml"), recipe(30)).unwrap();
     commit(&source, 1_000);
     let open = named(&[Train, Train, Dev, Gate, Gate, Test]);
@@ -141,16 +146,27 @@ fn a_commit_that_changes_the_recipe_opens_a_new_gate_window() {
     fs::write(source.join("train.toml"), recipe(20)).unwrap();
     assert_eq!(placed(), open);
 
+    // A conversation begins, and you commit the change in the same second.
+    conversation(&store, 2_000);
+    let seven = [Train, Train, Train, Dev, Gate, Gate, Test];
+    assert_eq!(placed(), named(&seven));
     // The commit closes the gate window: what it held is shown to the
-    // search, and the test window is as it was.
+    // search. The conversation of that second was there, in the test
+    // window, which is as it was.
     commit(&source, 2_000);
-    let closed = [Train, Train, Train, Train, Dev, Test];
+    let closed = [Train, Train, Train, Train, Train, Dev, Test];
     assert_eq!(placed(), named(&closed));
 
     // The new gate window holds what leaves the test window from then on.
     conversation(&store, 3_000);
-    let next = [Train, Train, Train, Train, Dev, Gate, Test];
+    let next = [Train, Train, Train, Train, Train, Dev, Gate, Test];
     assert_eq!(placed(), named(&next));
+
+    // An earlier version runs, which had no recipe and another store. The
+    // windows are still those of main.
+    git(&source, 0, &["checkout", "-q", "--detach", "HEAD~3"]);
+    assert_eq!(placed(), named(&next));
+    git(&source, 0, &["checkout", "-q", "main"]);
 
     // A recipe that is not valid gives no windows.
     let unknown = recipe(20).replace("cap = 1", "cap = 1\nrule = \"net_gain >= 3\"");

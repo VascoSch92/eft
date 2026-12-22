@@ -311,6 +311,37 @@ fn a_candidate_is_a_branch_at_main_with_a_directory_of_its_own() {
 }
 
 #[test]
+fn no_commit_of_a_candidate_changes_the_recipe() {
+    let w = World::bare();
+    let recipe = "train.toml";
+    fs::write(w.source.join(recipe), "yours\n").unwrap();
+    commit(&w.source);
+    let yours = w.versions.recipe_file().unwrap().changed;
+    // It writes another, or takes yours away, and then puts yours back.
+    // Its files are main's with a crate more: only its commits tell.
+    for theirs in [Some("theirs\n"), None] {
+        let (id, dir) = w.candidate();
+        krate(&dir, "mine", "");
+        match theirs {
+            Some(text) => fs::write(dir.join(recipe), text).unwrap(),
+            None => fs::remove_file(dir.join(recipe)).unwrap(),
+        }
+        commit(&dir);
+        assert_eq!(w.refused(&id), Rejected::Path(recipe.into()));
+        fs::write(dir.join(recipe), "yours\n").unwrap();
+        commit(&dir);
+        assert_eq!(w.refused(&id), Rejected::Path(recipe.into()));
+        w.versions.drop_candidate(&id).unwrap();
+    }
+    // One that leaves the recipe alone gets as far as its crate.
+    let (id, dir) = w.candidate();
+    krate(&dir, "mine", "");
+    commit(&dir);
+    assert_eq!(w.refused(&id), Rejected::Unbound("mine".into()));
+    assert_eq!(w.versions.recipe_file().unwrap().changed, yours);
+}
+
+#[test]
 fn a_candidate_changes_only_what_is_the_loops() {
     let w = World::bare();
     // A path that is not the loop's: the kernel, the interfaces, the pin,

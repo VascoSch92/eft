@@ -139,7 +139,8 @@ pub struct BudgetEntry {
 }
 
 /// `train.toml` on `main`: your settings for training (docs/11, 11.6). Only
-/// you change it, by a commit. The gate refuses a candidate that does (C4).
+/// you change it, by a commit. The gate refuses a candidate with a commit
+/// that does (C4).
 pub struct RecipeFile {
     pub text: String,
     /// When each commit of `main` changed the file, oldest first. The
@@ -241,18 +242,28 @@ impl Versions {
         let main = self.resolve(gate::MAIN)?;
         let text = self.read(&main, RECIPE)?;
         let text = String::from_utf8(text).map_err(|e| Error::Source(format!("{RECIPE}: {e}")))?;
-        // The time of each commit, in seconds.
-        let mut log = git(&self.git_dir);
-        log.args(["log", "--reverse", "--format=%ct", &main.0, "--", RECIPE]);
-        let time = |line: &str| match line.parse::<u64>() {
-            Ok(seconds) => Ok(Timestamp::from_ms(seconds.saturating_mul(1000))),
-            Err(_) => Err(Error::Source(format!("git log: `{line}` is no time"))),
+        // Git has the time in whole seconds. What began in that second
+        // was there when the file changed: the time is the second's end.
+        let time = |line: &str| match line.split(' ').next().map(str::parse::<u64>) {
+            Some(Ok(seconds)) => Ok(Timestamp::from_ms(
+                seconds.saturating_mul(1000).saturating_add(999),
+            )),
+            _ => Err(Error::Source(format!("git rev-list: `{line}` has no time"))),
         };
-        let changed = gate::said(log, "log")?
-            .lines()
-            .map(time)
-            .collect::<Result<_, _>>()?;
+        let changed = self.recipe_changes(&main)?;
+        let changed = changed.lines().map(time).collect::<Result<_, _>>()?;
         Ok(RecipeFile { text, changed })
+    }
+
+    /// The commits that changed the recipe on the way to `tip`, oldest
+    /// first: on each line the time of one, in seconds, and the commit.
+    /// The way is by first parents, so what a merge brings in changes the
+    /// recipe when it is merged.
+    fn recipe_changes(&self, tip: &Commit) -> Result<String, Error> {
+        let mut list = git(&self.git_dir);
+        list.args(["rev-list", "--reverse", "--first-parent", "--timestamp"]);
+        list.args([&tip.0, "--", RECIPE]);
+        gate::said(list, "rev-list")
     }
 
     /// The plugins that `commit` binds, loaded on `host`. Each name in its

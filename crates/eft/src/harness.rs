@@ -73,8 +73,9 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
 /// training, oldest first (T5). The recipe, `train.toml`, and the store are
 /// those of `main`.
 ///
-/// A commit that changes the recipe closes the gate window: what it held
-/// goes to the dev window. The commit that wrote the recipe closes none.
+/// A commit of `main` that changes the recipe closes the gate window: what
+/// it held is shown, in the dev window and in train. The commit that wrote
+/// the recipe closes none.
 pub fn windows(source: &Path) -> Result<Vec<train::Placed>, Error> {
     let versions = Versions::open(source)?;
     let main = versions.resolve("refs/heads/main")?;

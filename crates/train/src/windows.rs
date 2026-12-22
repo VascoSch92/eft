@@ -12,10 +12,6 @@ use crate::{Decided, Error, Recipe, decided};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placed {
     pub id: ConversationId,
-    /// The time of its first event, which orders the conversations. It
-    /// never changes: a conversation that you take up again stays where it
-    /// is, and can't get into a window that is held back.
-    pub started: Timestamp,
     /// Whether it has one of the recipe's outcomes. Only then does it
     /// count for the size of a window.
     pub counts: bool,
@@ -24,6 +20,10 @@ pub struct Placed {
 
 /// The conversations `ids` of `log`, each in its window by `recipe`,
 /// oldest first. Each of `closed` is a time when a gate window closed.
+///
+/// The time of its first event orders a conversation, and then its id. It
+/// never changes: a conversation that you take up again stays where it is,
+/// and can't get into a window that is held back.
 ///
 /// It is a function of the store, the recipe and those times alone: the
 /// same give the same windows.
@@ -61,11 +61,6 @@ pub fn windows(
         test: size(recipe.windows.test),
     };
     let windows = kernel::windows(&counts, sizes, &closed);
-    let placed = |((started, id, counts), window)| Placed {
-        id,
-        started,
-        counts,
-        window,
-    };
+    let placed = |((_, id, counts), window)| Placed { id, counts, window };
     Ok(all.into_iter().zip(windows).map(placed).collect())
 }

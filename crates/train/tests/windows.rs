@@ -214,8 +214,6 @@ fn every_conversation_is_in_one_window_by_the_time_it_began() {
         ("z", false, Test),
     ];
     assert_eq!(brief(&placed), want);
-    let began: Vec<_> = placed.iter().map(|p| p.started.as_ms()).collect();
-    assert_eq!(began, [100, 200, 300, 400, 500, 600, 700]);
 
     // The same store gives the same windows, in whatever order it is read.
     ids.reverse();
@@ -235,6 +233,15 @@ fn every_conversation_is_in_one_window_by_the_time_it_began() {
         ("z", false, Test),
     ];
     assert_eq!(brief(&placed), want);
+
+    // Two that began in the same millisecond are in the order of their ids.
+    let s = Store::new();
+    let twins = [
+        s.conversation("b", 100, &[yes]),
+        s.conversation("a", 100, &[yes]),
+    ];
+    let placed = windows(&s.store, &twins, &denied, &[]).unwrap();
+    assert_eq!(brief(&placed), [("a", false, Test), ("b", false, Test)]);
 }
 
 #[test]
@@ -284,15 +291,15 @@ fn a_conversation_that_you_take_up_again_stays_where_it_began() {
     let r = recipe(1, 1, 1, &kernel::CHECKS);
     let brief = |ids: &[ConversationId]| {
         let placed = windows(&s.store, ids, &r, &[]).unwrap();
-        let brief = |p: &Placed| (p.id.0.clone(), p.started.as_ms(), p.counts, p.window);
+        let brief = |p: &Placed| (p.id.0.clone(), p.counts, p.window);
         placed.iter().map(brief).collect::<Vec<_>>()
     };
     let before = brief(&ids);
-    assert_eq!(before[0], ("old".to_string(), 100, false, Train));
+    assert_eq!(before[0], ("old".to_string(), false, Train));
     // You answer in it after every other began. It is still the oldest,
     // and not in the test window. It has an outcome now.
     s.answer(&old, 900, Said::Deny);
     let after = brief(&ids);
-    assert_eq!(after[0], ("old".to_string(), 100, true, Train));
+    assert_eq!(after[0], ("old".to_string(), true, Train));
     assert_eq!(after[1..], before[1..]);
 }
