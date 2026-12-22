@@ -287,14 +287,22 @@ impl Control {
 
     /// The text of what is chosen, all its rows, and the first shown.
     fn text(&self) -> (Vec<Line<'static>>, usize) {
-        match &self.open {
+        let (rows, top) = match &self.open {
             Some((.., Open::Story(story))) => (story.text(), story.place().1),
             Some((.., Open::Lines(lines, top))) => {
                 let rows = lines.iter().flat_map(|l| wrapped(l, self.inner.width));
                 (rows.collect(), *top)
             }
             None => (Vec::new(), 0),
-        }
+        };
+        // It may be scrolled past the end since it was drawn.
+        let most = rows.len().saturating_sub(self.inner.height.into());
+        (rows, top.min(most))
+    }
+
+    /// Whether that text has frames of our own in it.
+    fn framed(&self) -> bool {
+        matches!(self.open, Some((.., Open::Story(_))))
     }
 
     /// Scrolls what is chosen.
@@ -367,7 +375,7 @@ impl Control {
                 }
                 match self.selection.filter(Selection::moved) {
                     Some(selection) => {
-                        let text = copy::text(&selection, &self.text().0);
+                        let text = copy::text(&selection, &self.text().0, self.framed());
                         if !text.trim().is_empty() {
                             self.copied = true;
                             return Then::Copy(text);
@@ -770,7 +778,8 @@ impl Control {
             None => (0, 0),
         };
         if let Some(selection) = self.selection.filter(Selection::moved) {
-            copy::mark(&selection, &self.text().0, top, inner, buffer);
+            let shown = (&self.text().0[..], self.framed());
+            copy::mark(&selection, shown, top, inner, buffer);
         }
         scrollbar(area, all, top, height, buffer);
     }
@@ -1147,6 +1156,22 @@ mod tests {
         c.key(press(1, 12));
         c.key(mouse(MouseDid::Drag, 60, 5));
         assert_eq!(c.key(mouse(MouseDid::Release, 60, 5)), Then::Stay);
+    }
+
+    #[test]
+    fn a_drag_faster_than_the_screen_selects_what_is_under_the_mouse() {
+        let mut c = control();
+        after(&mut c, &[Key::Char('3'), Key::Down], 110, 8);
+        c.key(press(40, 2));
+        // Past the end many times, with nothing drawn, then back in.
+        for _ in 0..50 {
+            c.key(mouse(MouseDid::Drag, 109, 7));
+        }
+        c.key(mouse(MouseDid::Drag, 109, 3));
+        let to = c.selection.unwrap().to.0;
+        let (rows, _) = c.text();
+        // The frame is 1 row down, with room for 4.
+        assert_eq!(to, rows.len() - 4 + 1);
     }
 
     #[test]
