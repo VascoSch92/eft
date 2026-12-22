@@ -413,7 +413,7 @@ impl Print for Transcript {
 }
 
 /// What is printed above the box, kept as the box keeps it, with no
-/// terminal: for tests of what prints there.
+/// terminal: for a [`crate::Panel`] to show, and for tests.
 #[derive(Default)]
 pub struct Printed(Transcript);
 

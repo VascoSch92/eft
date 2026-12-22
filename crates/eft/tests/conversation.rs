@@ -332,6 +332,8 @@ fn a_conversation_runs_through_the_api_with_an_answered_and_an_expired_ask() {
         panic!("{:?}", events[0]);
     };
     assert_eq!(started.workspace, d.work.to_str().unwrap());
+    let snapshot = started.snapshot.as_ref().unwrap();
+    assert!(snapshot.commit.is_some(), "{snapshot:?}");
     let calls: Vec<_> = final_states(&events)
         .into_iter()
         .filter(|(call, _)| asked.contains(call))

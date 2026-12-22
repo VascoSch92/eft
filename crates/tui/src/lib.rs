@@ -13,6 +13,9 @@
 //! and a line too long for the screen is broken between words. The cursor
 //! you see is drawn in the box; the terminal's own is hidden.
 //!
+//! A program that draws the whole screen itself, with no box, takes a
+//! [`Panel`] instead, and draws with ratatui's widgets ([`buffer`]).
+//!
 //! The crate knows nothing of what is said: it is given text, and returns
 //! what you did ([`Event`]). Control characters in the text it is given are
 //! shown escaped; only its own escape sequences reach the terminal.
@@ -22,6 +25,7 @@
 //! width to rows ([`draw`]). [`Tui`] is the thin part that owns the
 //! terminal: it sets its mode, and gives it back however the program ends.
 
+pub mod buffer;
 pub mod draw;
 pub mod input;
 pub mod keys;
@@ -33,8 +37,9 @@ mod transcript;
 
 pub use draw::{Align, Colors, Grid, Spans, Style};
 pub use input::Command;
+pub use ratatui;
 #[cfg(unix)]
-pub use term::{Tui, restore_and_print};
+pub use term::{Panel, Tui, restore_and_print};
 pub use transcript::{Fold, Print, Printed};
 
 /// What you did.

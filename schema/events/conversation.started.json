@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "conversation.started",
-  "description": "The first event of a conversation. workspace is the directory it works in, an absolute, canonical path.",
+  "description": "The first event of a conversation. workspace is the directory it works in, an absolute, canonical path. snapshot is the files it held: a commit in the store's snapshots.git, with how many files were left out of it, or why there is none.",
   "$ref": "envelope.json",
   "required": ["kind", "body"],
   "properties": {
@@ -9,7 +9,17 @@
     "body": {
       "type": "object",
       "required": ["workspace"],
-      "properties": { "workspace": { "type": "string" } }
+      "properties": {
+        "workspace": { "type": "string" },
+        "snapshot": {
+          "type": "object",
+          "properties": {
+            "commit": { "$ref": "envelope.json#/$defs/commit" },
+            "left_out": { "type": "integer", "minimum": 0 },
+            "error": { "type": "string" }
+          }
+        }
+      }
     }
   }
 }

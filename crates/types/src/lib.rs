@@ -221,6 +221,24 @@ pub enum ConversationState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationStarted {
     pub workspace: String,
+    /// The files the workspace held. `None` in a log from before they were
+    /// kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Snapshot>,
+}
+
+/// The files a conversation started from: a commit in the store's
+/// `snapshots.git`, or why there is none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<Commit>,
+    /// How many files and directories are not in it: those not in git whose
+    /// names often hold secrets, other repos, and what can't be read.
+    #[serde(default)]
+    pub left_out: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// What you let a conversation do without asking: an answer you give in
