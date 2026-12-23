@@ -1295,6 +1295,7 @@ impl Chat {
         };
         let call = ask.call.clone();
         self.end_ask();
+        // Your answer is seen before it is sent, which may take a while.
         self.view.draw();
         match self.conv.answer(&call, reply) {
             Ok(()) => {}
