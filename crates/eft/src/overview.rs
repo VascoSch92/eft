@@ -146,7 +146,7 @@ fn agent(source: &Path, shown: &Path) -> Result<Agent, versions::Error> {
     let versions = Versions::open(source)?;
     // Of the agent's store, whichever store is shown. With an `eft.toml`
     // that does not say which that is, of the one that is shown.
-    let ledger = eft::ledger(source).unwrap_or_else(|_| Ledger::open(shown));
+    let ledger = harness::ledger(source).unwrap_or_else(|_| Ledger::open(shown));
     let candidates: Vec<Candidate> = versions
         .candidates(&ledger)?
         .into_iter()
@@ -354,7 +354,7 @@ mod tests {
         // A candidate that changes what is yours: the gate says so, in
         // the ledger of the store that `eft.toml` names.
         let versions = Versions::open(&source).unwrap();
-        let ledger = eft::ledger(&source).unwrap();
+        let ledger = harness::ledger(&source).unwrap();
         let cands = tmp.path().join("candidates");
         let cand = versions.new_candidate(&cands, &ledger).unwrap();
         let dir = cand.dir.unwrap();

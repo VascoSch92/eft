@@ -40,9 +40,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Args;
-use eft::{Conversation, ConversationSpec, FileSecrets, Harness, UserAnswer};
 use event_log::{Subscription, SubscriptionItem};
 use gateway::Secrets;
+use harness::{Conversation, ConversationSpec, FileSecrets, Harness, UserAnswer};
 use serde_json::Value;
 use tui::signal::{drain, pipe, ring};
 use tui::{Colors, Tui};
@@ -173,14 +173,14 @@ pub fn run(args: RunArgs) -> ExitCode {
 }
 
 fn chat(args: RunArgs) -> Result<ExitCode, String> {
-    let source = eft::default_source().ok_or("HOME is not set")?;
+    let source = harness::default_source().ok_or("HOME is not set")?;
     if !source.exists() {
         return Err(format!(
             "there is no agent at {}; run `eft init` to make one",
             source.display()
         ));
     }
-    let path = eft::default_secrets().ok_or("HOME is not set")?;
+    let path = harness::default_secrets().ok_or("HOME is not set")?;
     let secrets = Arc::new(FileSecrets::open(&path).map_err(|e| e.to_string())?);
     let version = args.version.map(Commit);
     let harness =
@@ -555,7 +555,7 @@ impl Chat {
             return Ok(());
         }
         let id = self.conv.id().clone();
-        let said = |e: eft::Error| e.to_string();
+        let said = |e: harness::Error| e.to_string();
         let load = || -> Result<(Harness, Conversation, Subscription), String> {
             let harness = Harness::load(source, Some(&now), secrets.clone()).map_err(said)?;
             keyed(&harness, secrets)?;
@@ -883,7 +883,7 @@ impl Chat {
             return Err("a turn runs; Ctrl-C stops it, and /clear works after".into());
         }
         self.view.draw();
-        let said = |e: eft::Error| e.to_string();
+        let said = |e: harness::Error| e.to_string();
         let conv = self
             .harness
             .start(ConversationSpec::new(&self.workspace))
@@ -1254,7 +1254,7 @@ impl Chat {
         self.view.draw();
         match self.conv.answer(&call, reply) {
             Ok(()) => {}
-            Err(eft::Error::NotAsking(_)) => self.view.say(Kind::Ask, "the ask is over\n"),
+            Err(harness::Error::NotAsking(_)) => self.view.say(Kind::Ask, "the ask is over\n"),
             Err(e) => self.view.say(Kind::Error, &format!("eft: {e}\n")),
         }
     }

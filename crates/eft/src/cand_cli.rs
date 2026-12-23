@@ -85,7 +85,7 @@ pub fn bump(_: BumpArgs) -> ExitCode {
     let bump = || -> Result<(), String> {
         let (source, versions) = open()?;
         let said = |e: versions::Error| e.to_string();
-        let Some(bumped) = eft::bump(&source).map_err(|e| e.to_string())? else {
+        let Some(bumped) = harness::bump(&source).map_err(|e| e.to_string())? else {
             println!("The agent's source has what this eft ships.");
             return Ok(());
         };
@@ -105,7 +105,7 @@ pub fn bump(_: BumpArgs) -> ExitCode {
 
 /// The agent's source, opened.
 fn open() -> Result<(PathBuf, Versions), String> {
-    let source = eft::default_source().ok_or("HOME is not set")?;
+    let source = harness::default_source().ok_or("HOME is not set")?;
     let versions = Versions::open(&source).map_err(|e| e.to_string())?;
     Ok((source, versions))
 }
@@ -127,7 +127,7 @@ pub fn run(args: CandArgs) -> ExitCode {
 fn cand(command: Cand) -> Result<(), String> {
     let (source, versions) = open()?;
     let said = |e: versions::Error| e.to_string();
-    let ledger = eft::ledger(&source).map_err(|e| e.to_string())?;
+    let ledger = harness::ledger(&source).map_err(|e| e.to_string())?;
     match command {
         Cand::New => {
             // Next to the source: `~/.eft/candidates/<id>`.
@@ -154,10 +154,10 @@ fn cand(command: Cand) -> Result<(), String> {
         }
         Cand::Submit { id } => {
             // What makes this fail makes the submit fail, which says why.
-            for name in eft::unmatched_params(&source).unwrap_or_default() {
+            for name in harness::unmatched_params(&source).unwrap_or_default() {
                 eprintln!("eft: train.toml: [params] names `{name}`, and main has no such plugin");
             }
-            let tag = eft::submit(&source, &CandId(id.clone())).map_err(|e| e.to_string())?;
+            let tag = harness::submit(&source, &CandId(id.clone())).map_err(|e| e.to_string())?;
             println!("Candidate {id} passed. It is on main, as {tag}.");
             if std::env::current_dir().is_err() {
                 println!("You are in its directory, which is gone now: `cd` out of it.");

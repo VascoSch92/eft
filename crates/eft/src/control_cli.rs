@@ -68,7 +68,7 @@ pub fn run(store: Option<PathBuf>) -> ExitCode {
 }
 
 fn control(store: Option<PathBuf>) -> Result<(), String> {
-    if let Some(source) = eft::default_source()
+    if let Some(source) = harness::default_source()
         && !source.exists()
         && store.is_none()
     {
@@ -85,7 +85,7 @@ fn control(store: Option<PathBuf>) -> Result<(), String> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("this needs a terminal; `eft list` does not".into());
     }
-    let source = eft::default_source();
+    let source = harness::default_source();
     let read = || Overview::read(&store, source.as_deref());
     let here = std::env::current_dir().map_err(|e| format!("the current directory: {e}"))?;
     let mut control = Control::new(read()?, store.clone(), source.clone(), here, now_ms());
@@ -147,7 +147,7 @@ enum Chat {
 /// one shown: a chat would not be in it.
 fn other_store(shown: &Path, source: Option<&Path>) -> Result<(), String> {
     // If it can't be told, the chat says why it can't start.
-    let agents = source.and_then(|source| eft::agent_store(source).ok());
+    let agents = source.and_then(|source| harness::agent_store(source).ok());
     let same = |a: &Path| a.canonicalize().ok() == shown.canonicalize().ok();
     match agents {
         Some(agents) if agents.exists() && !same(&agents) => Err(format!(

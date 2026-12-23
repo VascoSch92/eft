@@ -23,9 +23,9 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant, SystemTime};
 
-use eft::{Chunk, ConversationSpec, Error, Harness, Pipe, UserAnswer};
 use event_log::{BlobStore, Content, LocalBlobStore, Subscription, SubscriptionItem};
 use gateway::{Secret, Secrets};
+use harness::{Chunk, ConversationSpec, Error, Harness, Pipe, UserAnswer};
 use serde_json::{Value, json};
 use types::{
     Allow, Body, By, CallId, CallState, Commit, ConversationId, ConversationState, Decision,
@@ -297,7 +297,7 @@ fn ended_with(reason: EndReason) -> ConversationState {
 
 /// Reads `watch` until it shows `state`. The state is logged just after the
 /// turn's end, so a test that saw the end waits for it.
-fn watch_until(watch: &mut eft::Watch, state: &ConversationState) {
+fn watch_until(watch: &mut harness::Watch, state: &ConversationState) {
     while block_on(watch.next()).unwrap().unwrap() != *state {}
 }
 
@@ -852,7 +852,7 @@ fn a_secret_set_with_the_cli_is_used_and_never_shown() {
         eft(&["secret", "list"], ""),
     ];
     assert_eq!(shown[2], "api\nmodel\n");
-    let secrets = eft::FileSecrets::open(&home.join(".eft/secrets.toml")).unwrap();
+    let secrets = harness::FileSecrets::open(&home.join(".eft/secrets.toml")).unwrap();
 
     let cwd = d.work.to_str().unwrap();
     let with_secret =
@@ -1459,5 +1459,5 @@ fn a_source_from_before_eft_built_messages_says_what_to_do() {
 fn handles_can_be_shared_between_threads() {
     fn shared<T: Send + Sync>() {}
     shared::<Harness>();
-    shared::<eft::Conversation>();
+    shared::<harness::Conversation>();
 }
