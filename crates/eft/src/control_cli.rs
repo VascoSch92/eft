@@ -27,9 +27,10 @@ use crate::copy;
 use crate::list_cli::words;
 use crate::log_cli::clean;
 use crate::overview::{Lacks, Overview, Plugin, Talk, manifest};
-use crate::run_cli::{LEAVE_ALL, home_short};
+use crate::run_cli::LEAVE_ALL;
 use crate::start::{Asked, Start, folders};
 use crate::story::{Story, thousands};
+use crate::text::home_short;
 
 /// From this width on, what is chosen is shown beside the list.
 const WIDE: u16 = 90;
