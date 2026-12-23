@@ -2,15 +2,9 @@
 source: crates/eft/src/story.rs
 expression: "shown.join(\"\\n\")"
 ---
- Failed: HTTP 500 · 2026-12-03 10:15 · 3 turns · 4s                             ┊
-                                                                                ┊
- Folder     /w/app                                                              ┊
- Agent      m · version aaaaaaaa                                                ┊
- Tools      5 calls · 1 failed · 1 refused · fs read, shell ×3, fs edit         ┊
- Approvals  1 allowed, 1 denied                                                 ┊
- Edited     1 file · Cargo.toml                                                 ┊
+ Workspace  /w/app                                                              ┊
+ Model      m                                                                   ┊
  Tokens     200 in, 40 out                                                      ┊
- Resume     eft run --resume conv_1                                             ┊
                                                                                 ┊
  ── Turn 1 · 2026-12-03 10:15 · 4s · 240 tokens ────────────────────────────────┊
 ▌▸ User  Why does the build fail? …                                             ┊
@@ -38,58 +32,48 @@ expression: "shown.join(\"\\n\")"
                                                                                 ┊
                                                                                 ┊
                                                                                 ┊
-0 error|Failed: HTTP 500
-0 dim| · 2026-12-03 10:15 · 3 turns · 4s
-2 dim|Folder     
-3 dim|Agent      
-4 dim|Tools      
-4 error| · 1 failed · 1 refused
-4 dim| · fs read, shell ×3, fs edit
-5 dim|Approvals  
-6 dim|Edited     
-6 dim| · Cargo.toml
-7 dim|Tokens     
-8 dim|Resume     
-8 code|eft run --resume conv_1
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+0 dim|Workspace  
+1 dim|Model      
+2 dim|Tokens     
+4 border| ── 
+4 1|Turn 1 · 2026-12-03 10:15 · 4s · 240 tokens
+4 border| ────────────────────────────────
+5 you+1|▌▸ User  
+5 dim|Why does the build fail? …
+6 ask+1| ▸ Reflection  
+6 dim|I should read it first. …
+7 code+1| ▸ Tool calls · 3  
+7 error|✗ 1  
+7 dim|fs read, shell, fs edit
+8 #61afef+1| ▸ Answer  
+8 dim|Fixed. It was: …
 10 border| ── 
-10 1|Turn 1 · 2026-12-03 10:15 · 4s · 240 tokens
-10 border| ────────────────────────────────
-11 you+1|▌▸ User  
-11 dim|Why does the build fail? …
-12 ask+1| ▸ Reflection  
-12 dim|I should read it first. …
-13 code+1| ▸ Tool calls · 3  
-13 error|✗ 1  
-13 dim|fs read, shell, fs edit
-14 #61afef+1| ▸ Answer  
-14 dim|Fixed. It was: …
-16 border| ── 
-16 1|Turn 2 · 2026-12-03 10:15 · 0s · 0 tokens
-16 border| ──────────────────────────────────
-17 you+1| ▸ User  
-17 dim|Now push it
-18 code+1| ▸ Tool calls · 2  
-18 error|✗ 2  
-18 dim|shell ×2
-19 ask+1| ▸ Ended  
-19 dim|You stopped the turn.
-21 border| ── 
-21 1|Turn 3 · 2026-12-03 10:15 · 0s · 0 tokens
-21 border| ──────────────────────────────────
-22 you+1| ▸ User  
-22 dim|Are you there?
-23 error+1| ▸ Ended  
-23 dim|The turn failed: HTTP 500
+10 1|Turn 2 · 2026-12-03 10:15 · 0s · 0 tokens
+10 border| ──────────────────────────────────
+11 you+1| ▸ User  
+11 dim|Now push it
+12 code+1| ▸ Tool calls · 2  
+12 error|✗ 2  
+12 dim|shell ×2
+13 ask+1| ▸ Ended  
+13 dim|You stopped the turn.
+15 border| ── 
+15 1|Turn 3 · 2026-12-03 10:15 · 0s · 0 tokens
+15 border| ──────────────────────────────────
+16 you+1| ▸ User  
+16 dim|Are you there?
+17 error+1| ▸ Ended  
+17 dim|The turn failed: HTTP 500
 
- Failed: HTTP 500 · 2026-12-03 10:15 …┊
-                                      ┊
- Folder     /w/app                    ┊
- Agent      m · version aaaaaaaa      ┊
- Tools      5 calls · 1 failed · 1 re…┊
- Approvals  1 allowed, 1 denied       ┊
- Edited     1 file · Cargo.toml       ┊
+ Workspace  /w/app                    ┊
+ Model      m                         ┊
  Tokens     200 in, 40 out            ┊
- Resume     eft run --resume conv_1   ┊
                                       ┊
  ── Turn 1 · 2026-12-03 10:15 · 4s · …┊
 ▌▸ User  Why does the build fail? …   ┊
@@ -127,16 +111,16 @@ expression: "shown.join(\"\\n\")"
                                       ┊
                                       ┊
                                       ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
+                                      ┊
 
- Failed: HTTP 500 · 2026-12-03 10:15 · 3 turns · 4s                             ┊
-                                                                                ┊
- Folder     /w/app                                                              ┊
- Agent      m · version aaaaaaaa                                                ┊
- Tools      5 calls · 1 failed · 1 refused · fs read, shell ×3, fs edit         ┊
- Approvals  1 allowed, 1 denied                                                 ┊
- Edited     1 file · Cargo.toml                                                 ┊
+ Workspace  /w/app                                                              ┊
+ Model      m                                                                   ┊
  Tokens     200 in, 40 out                                                      ┊
- Resume     eft run --resume conv_1                                             ┊
                                                                                 ┊
  ── Turn 1 · 2026-12-03 10:15 · 4s · 240 tokens ────────────────────────────────┊
 ┏━ ▾ User ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┊
@@ -205,6 +189,12 @@ expression: "shown.join(\"\\n\")"
 ╭─ ▾ Ended ────────────────────────────────────────────────────────────────────╮┊
 │ The turn failed: HTTP 500                                                    │┊
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
                                                                                 ┊
                                                                                 ┊
                                                                                 ┊

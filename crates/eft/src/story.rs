@@ -14,14 +14,10 @@ use tui::ratatui::layout::Rect;
 use tui::ratatui::style::{Modifier, Style as Look};
 use tui::ratatui::text::{Line, Span};
 use tui::{Print, Printed, Style};
-use types::{
-    BlobRef, Body, CallId, CallState, ConversationId, ConversationState, EndReason, Event,
-    Timestamp, Vote,
-};
+use types::{BlobRef, Body, CallId, CallState, ConversationId, EndReason, Event, Timestamp, Vote};
 use unicode_width::UnicodeWidthStr;
 
-use crate::control_cli::{count, day, short};
-use crate::list_cli::words;
+use crate::control_cli::day;
 use crate::markdown::{Markdown, Piece};
 use crate::overview::Talk;
 use crate::run_cli::{clean, cut, home_short, summary, took};
@@ -35,12 +31,6 @@ const QUICK_MS: u64 = 1000;
 
 /// How far the wheel goes, and a key in a part longer than the screen.
 const FAR: usize = 3;
-
-/// What is said of a call you denied.
-const DENIED: &str = "you denied it";
-
-/// What is said of a turn that failed, before why.
-const FAILED: &str = "The turn failed: ";
 
 /// The colour of the answer.
 const ANSWER: Style = Style::Rgb(97, 175, 239);
@@ -69,7 +59,6 @@ pub struct Story {
 
 struct Turn {
     title: String,
-    took: Duration,
     parts: Vec<Part>,
 }
 
@@ -162,8 +151,30 @@ impl Story {
             .enumerate()
             .map(|(k, events)| turn(k + 1, events, &calls, workspace, text))
             .collect();
+        let mut models: Vec<String> = Vec::new();
+        let (mut read, mut wrote) = (0, 0);
+        for e in events {
+            if let Body::ModelResponse(r) = &e.body {
+                let model = clean(&r.model);
+                if !models.contains(&model) {
+                    models.push(model);
+                }
+                read += r.tokens.input;
+                wrote += r.tokens.output;
+            }
+        }
+        let mut head = vec![("Workspace", clean(&home_short(workspace)))];
+        if !models.is_empty() {
+            head.push(("Model", models.join(", ")));
+            let tokens = format!("{} in, {} out", thousands(read), thousands(wrote));
+            head.push(("Tokens", tokens));
+        }
+        let row = |(name, what)| {
+            let name = (Style::Dim, format!("{name:<11}"));
+            vec![name, (Style::Plain, what)]
+        };
         Story {
-            head: summed(t, events, &calls, &turns),
+            head: head.into_iter().map(row).collect(),
             turns,
             open: HashSet::new(),
             chosen: (0, 0, None),
@@ -447,8 +458,20 @@ impl Part {
             let more = if lines.next().is_some() { " …" } else { "" };
             return vec![(Style::Dim, first + more)];
         }
-        let names: Vec<String> = self.calls.iter().map(|c| c.tool.clone()).collect();
-        let mut out = vec![(Style::Dim, tools(&names))];
+        // Each tool once, in the order they first came.
+        let mut tools: Vec<(&str, usize)> = Vec::new();
+        for call in &self.calls {
+            match tools.iter_mut().find(|(tool, _)| *tool == call.tool) {
+                Some((_, n)) => *n += 1,
+                None => tools.push((&call.tool, 1)),
+            }
+        }
+        let tool = |(tool, n): &(&str, usize)| match n {
+            1 => tool.to_string(),
+            n => format!("{tool} ×{n}"),
+        };
+        let tools: Vec<String> = tools.iter().map(tool).collect();
+        let mut out = vec![(Style::Dim, tools.join(", "))];
         let bad = self.calls.iter().filter(|c| c.mark.0 == Style::Error);
         match bad.count() {
             0 => {}
@@ -458,19 +481,11 @@ impl Part {
     }
 }
 
-impl Call {
-    /// The tool, and for a file its operation.
-    fn name(&self, workspace: &str) -> String {
-        let words = if self.tool == "fs" { 2 } else { 1 };
-        let line = head(self, workspace);
-        line.split(' ').take(words).collect::<Vec<_>>().join(" ")
-    }
-}
-
 impl Shown {
     fn new(call: &Call, workspace: &str) -> Shown {
         let line = head(call, workspace);
-        let tool = call.name(workspace);
+        let words = if call.tool == "fs" { 2 } else { 1 };
+        let tool = line.split(' ').take(words).collect::<Vec<_>>().join(" ");
         let (mark, mut note) = went(call);
         if let (Some(began), Some(ended)) = (call.began, call.ended) {
             let time = between(began, ended);
@@ -570,155 +585,6 @@ fn text_rows(part: &Part, width: usize) -> Vec<Vec<Span<'static>>> {
     out.rows(width).iter().map(spans).collect()
 }
 
-/// What there is to know of the whole at a glance: how it ended, when, and
-/// a row for each thing there is something to say of.
-fn summed(
-    t: &Talk,
-    events: &[Event],
-    calls: &HashMap<&CallId, Call>,
-    turns: &[Turn],
-) -> Vec<Vec<(Style, String)>> {
-    let workspace = t.workspace.as_deref().unwrap_or("");
-    let last = events.iter().rev().find_map(|e| match &e.body {
-        Body::TurnEnded(t) => Some(t.reason),
-        _ => None,
-    });
-    let state = match (&t.state, last) {
-        (ConversationState::Running { .. }, _)
-        | (ConversationState::AwaitingAnswer | ConversationState::Recovering, _) => {
-            (Style::Ask, capital(&words(&t.state)))
-        }
-        (_, None) if turns.is_empty() => (Style::Dim, "Nothing sent".into()),
-        (_, None) => (Style::Dim, "Not ended".into()),
-        (_, Some(EndReason::Completed)) => (Style::Math, "Completed".into()),
-        (_, Some(EndReason::StoppedByYou)) => (Style::Ask, "Stopped by you".into()),
-        (_, Some(EndReason::BudgetExhausted)) => (Style::Error, "Out of budget".into()),
-        (_, Some(EndReason::Failed)) => {
-            let why = turns.last().and_then(|t| t.parts.last());
-            let why = why.and_then(|p| p.text.strip_prefix(FAILED)?.lines().next());
-            (Style::Error, format!("Failed: {}", why.unwrap_or("-")))
-        }
-    };
-    let when = events.first().map_or(t.last, |e| e.ts);
-    let mut about = vec![String::new(), day(when)];
-    if !turns.is_empty() {
-        about.push(count(turns.len(), "turn"));
-        about.push(took(turns.iter().map(|t| t.took).sum()));
-    }
-    let about = (Style::Dim, about.join(" · "));
-    let mut out = vec![vec![state, about], Vec::new()];
-    let mut row = |name: &str, what: Vec<(Style, String)>| {
-        let mut row = vec![(Style::Dim, format!("{name:<11}"))];
-        row.extend(what);
-        out.push(row);
-    };
-    let plain = |text: String| vec![(Style::Plain, text)];
-    if !workspace.is_empty() {
-        row("Folder", plain(clean(&home_short(workspace))));
-    }
-
-    let mut agent: Vec<String> = Vec::new();
-    let (mut read, mut wrote) = (0, 0);
-    for e in events {
-        if let Body::ModelResponse(r) = &e.body {
-            let model = clean(&r.model);
-            if !agent.contains(&model) {
-                agent.push(model);
-            }
-            read += r.tokens.input;
-            wrote += r.tokens.output;
-        }
-    }
-    if !t.versions.is_empty() {
-        let ran: Vec<String> = t.versions.iter().map(short).collect();
-        agent.push(format!("version {}", ran.join(", ")));
-    }
-    if !agent.is_empty() {
-        row("Agent", plain(agent.join(" · ")));
-    }
-
-    // The tool calls, in the order they came.
-    let ran: Vec<&Call> = events
-        .iter()
-        .filter(|e| matches!(e.body, Body::CallProposed(_)))
-        .filter_map(|e| calls.get(e.call.as_ref()?))
-        .filter(|c| c.tool != agent_loop::MODEL_TOOL)
-        .collect();
-    if !ran.is_empty() {
-        let names: Vec<String> = ran.iter().map(|c| c.name(workspace)).collect();
-        let mut what = plain(count(ran.len(), "call"));
-        // What you denied is in the row of what you were asked.
-        let bad = ran.iter().filter(|c| went(c).0.0 == Style::Error);
-        let bad: Vec<_> = bad.filter(|c| c.answer != Some(DENIED)).collect();
-        let refused = bad.iter().filter(|c| c.state == Some(CallState::Refused));
-        let refused = refused.count();
-        for (n, how) in [(bad.len() - refused, "failed"), (refused, "refused")] {
-            if n > 0 {
-                what.push((Style::Error, format!(" · {n} {how}")));
-            }
-        }
-        what.push((Style::Dim, format!(" · {}", tools(&names))));
-        row("Tools", what);
-    }
-    let answers: Vec<String> = [(t.allowed, "allowed"), (t.denied, "denied")]
-        .iter()
-        .filter(|(n, _)| *n > 0)
-        .map(|(n, how)| format!("{n} {how}"))
-        .collect();
-    if !answers.is_empty() {
-        row("Approvals", plain(answers.join(", ")));
-    }
-    let mut edited: Vec<String> = Vec::new();
-    for call in ran.iter().filter(|c| c.state == Some(CallState::Done)) {
-        let args: Value = serde_json::from_str(&call.args).unwrap_or(Value::Null);
-        if let ("fs", Some("edit_file" | "write_file"), Some(path)) = (
-            call.tool.as_str(),
-            args["op"].as_str(),
-            args["path"].as_str(),
-        ) {
-            let path = clean(path.strip_prefix(&format!("{workspace}/")).unwrap_or(path));
-            if !edited.contains(&path) {
-                edited.push(path);
-            }
-        }
-    }
-    if !edited.is_empty() {
-        let mut what = plain(count(edited.len(), "file"));
-        what.push((Style::Dim, format!(" · {}", edited.join(", "))));
-        row("Edited", what);
-    }
-    if read + wrote > 0 {
-        let what = format!("{} in, {} out", thousands(read), thousands(wrote));
-        row("Tokens", plain(what));
-    }
-    let resume = format!("eft run --resume {}", clean(&t.id));
-    row("Resume", vec![(Style::Code, resume)]);
-    out
-}
-
-/// `text` with a capital first.
-fn capital(text: &str) -> String {
-    let mut chars = text.chars();
-    let first = chars.next().map(|c| c.to_uppercase().to_string());
-    first.unwrap_or_default() + chars.as_str()
-}
-
-/// Each of `names` once, in the order they first came, with how often.
-fn tools(names: &[String]) -> String {
-    let mut seen: Vec<(&str, usize)> = Vec::new();
-    for name in names {
-        match seen.iter_mut().find(|(tool, _)| tool == name) {
-            Some((_, n)) => *n += 1,
-            None => seen.push((name, 1)),
-        }
-    }
-    let tool = |(tool, n): &(&str, usize)| match n {
-        1 => tool.to_string(),
-        n => format!("{tool} ×{n}"),
-    };
-    seen.iter().map(tool).collect::<Vec<_>>().join(", ")
-}
-
 /// Whether something of it is shown.
 fn tells(body: &Body) -> bool {
     matches!(
@@ -776,7 +642,7 @@ fn calls<'a>(events: &'a [Event], text: &dyn Fn(&BlobRef) -> String) -> HashMap<
                 if call.asked && call.answer.is_none() {
                     call.answer = match kernel::said(s) {
                         Some(kernel::Said::Allow) => Some("you allowed it"),
-                        Some(kernel::Said::Deny) => Some(DENIED),
+                        Some(kernel::Said::Deny) => Some("you denied it"),
                         None => None,
                     };
                 }
@@ -806,11 +672,9 @@ fn turn(
     // From what you sent: what came before is of the turn before.
     let start = events.iter().find(|e| tells(&e.body)).or(events.first());
     let mut facts = vec![format!("Turn {n}")];
-    let mut time = Duration::ZERO;
     if let (Some(start), Some(end)) = (start, events.last()) {
         facts.push(day(start.ts));
-        time = between(start.ts, end.ts);
-        facts.push(took(time));
+        facts.push(took(between(start.ts, end.ts)));
     }
     let tokens = events.iter().map(|e| match &e.body {
         Body::ModelResponse(r) => r.tokens.input + r.tokens.output,
@@ -883,7 +747,7 @@ fn turn(
                     EndReason::Failed => {
                         let why = t.error.as_ref().or(failure.as_ref());
                         let why = why.map_or("no reason given", String::as_str);
-                        (Style::Error, format!("{FAILED}{}", clean(why)))
+                        (Style::Error, format!("The turn failed: {}", clean(why)))
                     }
                 };
                 parts.push(Part::new(Kind::Ended(style), text));
@@ -893,7 +757,6 @@ fn turn(
     }
     Turn {
         title: facts.join(" · "),
-        took: time,
         parts,
     }
 }
@@ -935,7 +798,7 @@ fn head(call: &Call, workspace: &str) -> String {
 fn went(call: &Call) -> ((Style, &'static str), Option<(Style, String)>) {
     let why = call.reason.as_deref().map(clean).unwrap_or_default();
     let bad = match call.state {
-        Some(CallState::Refused) if call.answer == Some(DENIED) => Some(String::new()),
+        Some(CallState::Refused) if call.answer == Some("you denied it") => Some(String::new()),
         Some(CallState::Refused) => Some(format!("refused: {why}")),
         Some(CallState::Failed) => Some(format!("failed: {why}")),
         Some(CallState::Cancelled) => Some("cancelled".into()),
@@ -1145,8 +1008,8 @@ mod tests {
             self.push(None, By::Kernel, Body::ConversationState(state));
         }
 
-        fn talk(&self) -> Talk {
-            Talk {
+        fn story(&self) -> Story {
+            let t = Talk {
                 id: "conv_1".into(),
                 state: ConversationState::Idle,
                 last: self.0.last().unwrap().ts,
@@ -1158,11 +1021,8 @@ mod tests {
                 denied: 1,
                 calls: 5,
                 tokens: 360,
-            }
-        }
-
-        fn story(&self) -> Story {
-            Story::tell(&self.talk(), &self.0, &|b| b.blob.0.clone())
+            };
+            Story::tell(&t, &self.0, &|b| b.blob.0.clone())
         }
     }
 
@@ -1346,41 +1206,13 @@ mod tests {
         let mut story = log.story();
         let rows = texts(&mut story, 10);
         assert!(!rows.iter().any(|r| r.contains("Turn")), "{rows:?}");
-        row(&rows, "Nothing sent · 2026-12-03 10:15 ");
+        row(&rows, "Workspace  /w/app");
         story.toggle();
         story.toggle_all();
         story.turn(true);
         story.step(true);
         story.ends(true);
         assert_eq!(texts(&mut story, 10), rows);
-    }
-
-    #[test]
-    fn the_first_row_says_how_it_is_going() {
-        let mut log = log();
-        let first = |log: &Log, state: Option<ConversationState>| {
-            let mut talk = log.talk();
-            talk.state = state.unwrap_or(talk.state);
-            let mut story = Story::tell(&talk, &log.0, &|b| b.blob.0.clone());
-            let row = texts(&mut story, 9)[0].clone();
-            row.split(" · ").next().unwrap().trim().to_string()
-        };
-        assert_eq!(first(&log, None), "Failed: HTTP 500");
-        let waits = Some(ConversationState::AwaitingAnswer);
-        assert_eq!(first(&log, waits), "Waiting for your answer");
-        let runs = Some(ConversationState::Running { step: 2 });
-        assert_eq!(first(&log, runs), "Running, step 2");
-        for (reason, says) in [
-            (EndReason::Completed, "Completed"),
-            (EndReason::StoppedByYou, "Stopped by you"),
-            (EndReason::BudgetExhausted, "Out of budget"),
-        ] {
-            log.end(reason, None);
-            assert_eq!(first(&log, None), says);
-        }
-        let mut sent = Log::default();
-        sent.you("Hey");
-        assert_eq!(first(&sent, None), "Not ended");
     }
 
     #[test]
