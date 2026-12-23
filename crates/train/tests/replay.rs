@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use event_log::{BlobStore, EventDraft, Fence, JsonlStore, LocalBlobStore, LogStore};
 use kernel::{DENIED_BY_YOU, Effect, Said};
-use train::{Decided, Error, Outcome, decided, replay, votes};
+use train::{Decided, Error, Outcome, decided, measure, replay, votes};
 use types::{
     Body, By, CallDeclared, CallId, CallState, CallStateChange, CallVote, Claims, Commit,
     ConversationId, ConversationState, Decision, Digest, EndReason, ModelResponse, Risk, Timestamp,
@@ -280,7 +280,7 @@ fn a_replay_is_scored_against_what_you_answered() {
     log.end(commit(1));
 
     // With no policy the verdict is the base, but where the kernel voted.
-    let with = |base| replay(&*log.store, &*log.blobs, &log.c, base, &[]).unwrap();
+    let with = |base| replay(&*log.store, &*log.blobs, &log.c, u64::MAX, base, &[]).unwrap();
     let r = with(Decision::Allow);
     let verdicts: Vec<_> = r.calls.iter().map(|c| c.verdict).collect();
     assert_eq!(verdicts, [Decision::Allow, Decision::Allow, Decision::Deny]);
@@ -336,9 +336,53 @@ fn a_call_whose_arguments_are_gone_gets_no_vote() {
     let redacted = (log.blobs).redact(&*log.store, &log.c, log.fence, ts, &d.args.blob, "secret");
     redacted.unwrap();
     gone(votes(&[], &*log.blobs, &log.c, &d).unwrap_err());
-    gone(replay(&*log.store, &*log.blobs, &log.c, Decision::Allow, &[]).unwrap_err());
+    gone(
+        replay(
+            &*log.store,
+            &*log.blobs,
+            &log.c,
+            u64::MAX,
+            Decision::Allow,
+            &[],
+        )
+        .unwrap_err(),
+    );
 
     // Never there.
     d.args.blob = Digest(format!("sha256:{:064x}", 1));
     gone(votes(&[], &*log.blobs, &log.c, &d).unwrap_err());
+}
+
+#[test]
+fn a_measurement_reads_a_conversation_up_to_its_head_and_scores_the_named_outcomes() {
+    let log = Log::new();
+    let first = log.declare("1.1.1", "shell", "one");
+    log.ask("1.1.1");
+    let head = log.state("1.1.1", CallState::Refused, None, Some(DENIED_BY_YOU));
+    log.declare("1.1.2", "shell", "two");
+    log.ask("1.1.2");
+    let last = log.state("1.1.2", CallState::Granted, None, None);
+    let measure = |head, base, outcome: &str| {
+        let outcomes = [outcome.to_string()];
+        let (store, blobs) = (&*log.store, &*log.blobs);
+        measure(store, blobs, (&log.c, head), base, [&[], &[]], &outcomes).unwrap()
+    };
+    let both = |passes| {
+        Some(kernel::Measured {
+            before: passes,
+            after: passes,
+        })
+    };
+    assert_eq!(measure(head, Decision::Deny, "denied_refused"), both(true));
+    assert_eq!(measure(head, Decision::Ask, "denied_refused"), both(false));
+    // The call that you allowed came after the head.
+    let allowed = "allowed_not_refused";
+    assert_eq!(measure(head, Decision::Deny, allowed), None);
+    assert_eq!(measure(last, Decision::Deny, allowed), both(false));
+
+    // It can't be replayed: it is not scored, and holds up no gate.
+    let ts = Timestamp::from_ms(2);
+    let gone = (log.blobs).redact(&*log.store, &log.c, log.fence, ts, &first.args.blob, "x");
+    gone.unwrap();
+    assert_eq!(measure(last, Decision::Deny, "denied_refused"), None);
 }
