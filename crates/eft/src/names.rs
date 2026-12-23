@@ -21,16 +21,11 @@ pub fn read(store: &Path) -> io::Result<Names> {
 }
 
 /// Names the conversation `id`, and returns the name as it is kept: on one
-/// line. An empty one takes the name away. The file is read again first:
-/// another eft may have changed it.
-pub fn set(store: &Path, id: &str, name: &str) -> io::Result<Option<String>> {
+/// line. The file is read again first: another eft may have changed it.
+pub fn set(store: &Path, id: &str, name: &str) -> io::Result<String> {
     let mut all = read(store)?;
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    let name = (!name.is_empty()).then_some(name);
-    match &name {
-        Some(name) => all.insert(id.into(), name.clone()),
-        None => all.remove(id),
-    };
+    all.insert(id.into(), name.clone());
     write_json(&store.join(FILE), &serde_json::to_string(&all)?)?;
     Ok(name)
 }
@@ -40,15 +35,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_name_is_kept_on_one_line_and_an_empty_one_takes_it_away() {
+    fn a_name_is_kept_on_one_line_and_beside_the_others() {
         let tmp = tempfile::tempdir().unwrap();
         let store = tmp.path();
         let kept = set(store, "a", "  The date\n parser ").unwrap();
-        assert_eq!(kept.as_deref(), Some("The date parser"));
+        assert_eq!(kept, "The date parser");
         set(store, "b", "Photos").unwrap();
-        assert_eq!(read(store).unwrap().len(), 2);
-        assert_eq!(set(store, "a", " ").unwrap(), None);
-        assert_eq!(read(store).unwrap().into_keys().collect::<Vec<_>>(), ["b"]);
+        set(store, "a", "Dates").unwrap();
+        let all: Vec<String> = read(store).unwrap().into_values().collect();
+        assert_eq!(all, ["Dates", "Photos"]);
         // A file that holds no names is not written over.
         std::fs::write(store.join(FILE), "no names").unwrap();
         assert!(set(store, "a", "x").is_err());

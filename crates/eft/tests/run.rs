@@ -4698,10 +4698,10 @@ fn a_conversation_is_renamed_in_its_chat_and_in_eft_alone() {
     drop(release);
     s.shows("Done.");
     s.shows("· Date parser · idle");
-    // Without a name, the one it has is there to change.
+    // Without a name, the box waits for one.
     s.send("/rename\r");
-    s.shows("❯ /rename Date parser");
-    s.send(" 2\r");
+    s.shows("❯ /rename ");
+    s.send("Date parser 2\r");
     s.shows("· Date parser 2 · idle");
     s.send("\x1b[D");
     s.shows("enter start");
@@ -4711,8 +4711,8 @@ fn a_conversation_is_renamed_in_its_chat_and_in_eft_alone() {
     s.send("\x1b[B");
     s.shows("R rename");
     s.send("R");
-    s.shows("╭ Rename ");
-    s.send("\x15Photos\r");
+    s.shows("enter save");
+    s.send("Photos\r");
     s.until("the new name in the list", |x| {
         let shown = rows(x).join("\n");
         shown.contains("▌ Photos ") && !shown.contains("Date parser")

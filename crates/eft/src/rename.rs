@@ -1,45 +1,34 @@
-//! The box of `eft` alone that names a conversation.
+//! A conversation's new name, typed in its place in a list of `eft` alone.
 
 use tui::Style;
-use tui::buffer::{look, spans};
+use tui::buffer::spans;
 use tui::draw::{View, text_rows};
 use tui::input::{Done, Input};
 use tui::keys::Key;
-use tui::ratatui::buffer::Buffer;
-use tui::ratatui::layout::Rect;
-use tui::ratatui::text::{Line, Span};
-use tui::ratatui::widgets::{Block, BorderType, Clear, Widget};
-
-/// The widest it is.
-const WIDE: u16 = 60;
+use tui::ratatui::text::Line;
 
 pub struct Rename {
     /// The conversation it names.
     pub id: String,
+    /// Empty at first: what it was called is gone from the list meanwhile.
     name: Input,
-    /// What it is called without a name.
-    first: String,
 }
 
 /// What a key in it did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Named {
     NotYet,
-    /// It closes, and the name stays.
+    /// It is over, and the name stays as it was.
     Never,
-    /// This is the name now: none, if it is empty.
+    /// This is the name now.
     As(String),
 }
 
 impl Rename {
-    /// For the conversation `id`, called `name`, or `first` without one.
-    pub fn new(id: &str, name: Option<&str>, first: &str) -> Rename {
-        let mut input = Input::default();
-        input.set(name.unwrap_or_default());
+    pub fn new(id: String) -> Rename {
         Rename {
-            id: id.into(),
-            name: input,
-            first: first.into(),
+            id,
+            name: Input::default(),
         }
     }
 
@@ -53,6 +42,7 @@ impl Rename {
                 self.name.key(Key::Paste(text));
             }
             key => match self.name.key(key) {
+                Some(Done::Line(name)) if name.trim().is_empty() => return Named::Never,
                 Some(Done::Line(name)) => return Named::As(name),
                 Some(Done::Leave) => return Named::Never,
                 _ => {}
@@ -61,24 +51,9 @@ impl Rename {
         Named::NotYet
     }
 
-    /// In the middle of the screen, over what is there.
-    pub fn draw(&self, buffer: &mut Buffer) {
-        let all = buffer.area;
-        let (width, height) = (all.width.min(WIDE), all.height.min(3));
-        let place = Rect::new(
-            all.x + (all.width - width) / 2,
-            all.y + (all.height - height) / 2,
-            width,
-            height,
-        );
-        Clear.render(place, buffer);
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(look(Style::You))
-            .title(Span::styled(" Rename ", look(Style::Bold)));
-        let inner = block.inner(place);
-        block.render(place, buffer);
-        let width = usize::from(inner.width).saturating_sub(2);
+    /// What is typed, on one row `width` wide: of a long name, the part
+    /// with the cursor.
+    pub fn row(&self, width: usize) -> Line<'static> {
         let view = View {
             prompt: "",
             prompt_style: Style::Plain,
@@ -86,17 +61,7 @@ impl Rename {
             status: "",
         };
         let rows = text_rows(&view, width);
-        // Of a long one, the row with the cursor.
-        let at = rows.iter().position(|r| r.iter().any(|c| c.cursor));
-        if let Some(row) = rows.get(at.unwrap_or(0))
-            && inner.height > 0
-        {
-            let mut row = Line::from(spans(row));
-            if self.name.text().is_empty() {
-                row.spans
-                    .push(Span::styled(self.first.clone(), look(Style::Dim)));
-            }
-            buffer.set_line(inner.x + 1, inner.y, &row, width as u16);
-        }
+        let at = rows.iter().find(|r| r.iter().any(|c| c.cursor));
+        at.map_or_else(Line::default, |row| Line::from(spans(row)))
     }
 }

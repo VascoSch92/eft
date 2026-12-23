@@ -896,19 +896,16 @@ impl Chat {
     }
 
     /// `/rename name`: names the conversation, at once, also while a turn
-    /// runs. With no name, the one it has is in the box, to change.
+    /// runs. With no name, the box waits for one.
     fn rename(&mut self, name: &str) {
-        let id = self.conv.id().0.clone();
-        let store = self.harness.store();
         if name.is_empty() {
-            let names = names::read(store).unwrap_or_default();
-            let now = names.get(&id).map_or("", String::as_str);
-            self.view.offer(&format!("/rename {now}"));
+            self.view.offer("/rename ");
             return;
         }
+        let id = self.conv.id().0.clone();
+        let store = self.harness.store();
         match names::set(store, &id, name) {
             Ok(name) => {
-                let name = name.unwrap_or_default();
                 self.set_place(Some(&name));
                 let text = format!("renamed to {}", clean(&name));
                 self.view.say_line(Kind::Header, &text);

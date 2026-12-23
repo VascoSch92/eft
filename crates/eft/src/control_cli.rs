@@ -289,7 +289,7 @@ struct Control {
     /// The box that starts a conversation.
     start: Start,
     pins: Pins,
-    /// The box that names a conversation, while it is open.
+    /// The new name of a conversation, while you type it in its place.
     rename: Option<Rename>,
     /// The conversation chosen in the lists under the box, if the keys go
     /// there; and where the lists are, as last drawn, each with the first
@@ -458,7 +458,7 @@ impl Control {
                 return Some(Then::Stay);
             }
             Key::Char('R') => {
-                self.start_rename(self.listed.clone());
+                self.rename = self.listed.clone().map(Rename::new);
                 return Some(Then::Stay);
             }
             _ => return None,
@@ -497,14 +497,7 @@ impl Control {
         }
     }
 
-    /// Opens the box that names the conversation `id`.
-    fn start_rename(&mut self, id: Option<String>) {
-        let talk = self.seen.conversations.iter();
-        let talk = talk.into_iter().find(|t| Some(&t.id) == id.as_ref());
-        self.rename = talk.map(|t| Rename::new(&t.id, t.name.as_deref(), &first_said(t)));
-    }
-
-    /// A key to the box that names a conversation.
+    /// A key to the new name of a conversation.
     fn rename_key(&mut self, key: Key) {
         let Some(rename) = &mut self.rename else {
             return;
@@ -516,7 +509,7 @@ impl Control {
                 Ok(name) => {
                     let mut talks = self.seen.conversations.iter_mut();
                     if let Some(talk) = talks.find(|t| t.id == rename.id) {
-                        talk.name = name;
+                        talk.name = Some(name);
                     }
                 }
                 Err(e) => self.failed = Some(format!("the names can't be written: {e}")),
@@ -563,7 +556,7 @@ impl Control {
         self.failed = None;
         if self.rename.is_some() {
             match key {
-                // A click beside it closes it; the wheel does nothing.
+                // A click leaves the name as it was; the wheel does nothing.
                 Key::Mouse(m) if m.what == MouseDid::Press => self.rename = None,
                 Key::Mouse(_) => {}
                 key => self.rename_key(key),
@@ -606,7 +599,9 @@ impl Control {
             }
             Key::Char('R') if !self.home && self.page == Page::Archive => {
                 let talk = self.seen.conversations.get(self.chosen[self.at()]);
-                self.start_rename(talk.map(|t| t.id.clone()));
+                self.rename = talk.map(|t| Rename::new(t.id.clone()));
+                // Where its name is.
+                self.inside = false;
             }
             Key::Char('c') if !self.home && self.page == Page::Archive => {
                 let talk = self.seen.conversations.get(self.chosen[self.at()]);
@@ -1155,13 +1150,6 @@ impl Control {
 
     /// Draws the whole screen.
     fn draw(&mut self, buffer: &mut Buffer) {
-        self.draw_page(buffer);
-        if let Some(rename) = &self.rename {
-            rename.draw(buffer);
-        }
-    }
-
-    fn draw_page(&mut self, buffer: &mut Buffer) {
         let [bar, body, keys] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
@@ -1320,6 +1308,9 @@ impl Control {
                 if chosen == Some(top + row) {
                     buffer.set_string(rows.x, y, "▌", look(Style::You));
                     name = name.style(Look::new().add_modifier(Modifier::BOLD));
+                }
+                if let Some(rename) = self.rename.as_ref().filter(|r| r.id == t.id) {
+                    name = rename.row(room);
                 }
                 buffer.set_line(rows.x + 2, y, &name, room as u16);
                 let x = rows.right().saturating_sub(when.len() as u16);
@@ -1532,7 +1523,14 @@ impl Control {
             }
             let width = width - far;
             let name = one_row(&vec![(Style::Plain, item.name.clone())], width);
-            let name = Line::from(spans(&name));
+            let mut name = Line::from(spans(&name));
+            let talk = self.seen.conversations.get(k);
+            if self.page == Page::Archive
+                && let Some(rename) = &self.rename
+                && talk.is_some_and(|t| t.id == rename.id)
+            {
+                name = rename.row(width);
+            }
             let about = Line::from(spans(&one_row(&item.about, width)));
             let bar = if self.inside {
                 Style::Border
@@ -1858,12 +1856,11 @@ fn place(t: &Talk) -> String {
     clean(&home_short(t.workspace.as_deref().unwrap_or("-")))
 }
 
-/// The first line of what you sent first.
+/// What a conversation is called: its name, or the first line you sent.
 fn task(t: &Talk) -> String {
-    t.name.as_deref().map_or_else(|| first_said(t), clean)
-}
-
-fn first_said(t: &Talk) -> String {
+    if let Some(name) = &t.name {
+        return clean(name);
+    }
     let first = t
         .said
         .first()
@@ -2491,9 +2488,10 @@ mod tests {
                 c.key(Key::Char(x));
             })
         };
-        // What it is called now is dim, until you type.
+        // Its name is gone from its place, and what you type is there.
         let mut all = vec![after(&mut c, &[Key::Char('R')], 90, 26)];
         typed(&mut c, "Date parser q");
+        all.push(after(&mut c, &[], 90, 26));
         assert_eq!(c.key(Key::Enter), Then::Stay);
         assert!(c.rename.is_none());
         all.push(after(&mut c, &[], 90, 26));
@@ -2502,7 +2500,15 @@ mod tests {
             talks.find(|t| t.id == "conv_full").unwrap().name.clone()
         };
         assert_eq!(name(&c).as_deref(), Some("Date parser q"));
-        // In the archive its name is there to change, and Escape leaves it.
+        // Escape, and Enter with nothing typed, leave it as it was.
+        for keys in [
+            &[Key::Char('R'), Key::Char('x'), Key::Escape][..],
+            &[Key::Char('R'), Key::Char(' '), Key::Enter],
+        ] {
+            let shown = after(&mut c, keys, 90, 26);
+            assert!(shown.contains("▌ Date parser q"), "{shown}");
+        }
+        // The same in the archive, also from inside of one.
         c.go(0);
         let k = c
             .seen
@@ -2510,19 +2516,16 @@ mod tests {
             .iter()
             .position(|t| t.id == "conv_full");
         c.chosen[0] = k.unwrap();
-        let shown = after(&mut c, &[Key::Char('R'), Key::Backspace], 90, 26);
-        assert!(shown.contains("╭ Rename ") && shown.contains("│ Date parser "));
-        c.key(Key::Escape);
-        assert_eq!(name(&c).as_deref(), Some("Date parser q"));
-        // An empty name takes it away.
-        for key in [Key::Char('R'), Key::DeleteToStart, Key::Enter] {
-            c.key(key);
-        }
-        assert_eq!(name(&c), None);
-        assert!(after(&mut c, &[], 90, 26).contains("Write a parser for dates"));
-        // It fits on any screen.
+        c.enter();
         c.key(Key::Char('R'));
-        for (width, height) in [(1, 1), (3, 2), (9, 4), (200, 60)] {
+        typed(&mut c, "Dates");
+        all.push(after(&mut c, &[], 90, 16));
+        c.key(Key::Enter);
+        assert_eq!(name(&c).as_deref(), Some("Dates"));
+        // A name longer than its place shows its end.
+        c.key(Key::Char('R'));
+        typed(&mut c, &"a long name ".repeat(20));
+        for (width, height) in [(1, 1), (3, 2), (9, 4), (90, 16), (200, 60)] {
             after(&mut c, &[], width, height);
         }
         insta::assert_snapshot!(all.join("\n"));
