@@ -473,7 +473,12 @@ fn with_a_recipe_a_candidate_lands_only_if_it_catches_what_you_denied() {
         [windows]\ndev = 1\ngate = 2\ntest = 1\n\n[gate]\nrule = \"net_gain >= 1\"\n\
         regressions = 0\nreproduce = 2\ncap = 1\nqueries = 5\n";
     fs::write(source.join("train.toml"), recipe).unwrap();
-    git(&source, &["add", "train.toml"]);
+    // The store by its path, and not by this process's home: the windows
+    // are read here too.
+    let manifest = fs::read_to_string(source.join("eft.toml")).unwrap();
+    let manifest = format!("store = \"../store\"\n{manifest}");
+    fs::write(source.join("eft.toml"), manifest).unwrap();
+    git(&source, &["add", "train.toml", "eft.toml"]);
     git(&source, &["commit", "-q", "-m", "recipe"]);
     for (n, id) in ["held-1", "held-2", "held-3"].into_iter().enumerate() {
         denied(&store, id, 1_000 + n as u64);
