@@ -4278,7 +4278,7 @@ fn control() -> (Home, Session) {
 fn control_goes_through_its_pages_and_gives_the_terminal_back() {
     let (h, mut s) = control();
     // The cards, then the list, and beside it the conversation.
-    s.shows("None has a check yet.");
+    s.shows("0 envs");
     s.shows("enter start");
     s.send("\x1b[A");
     s.shows("enter open");
@@ -4294,7 +4294,7 @@ fn control_goes_through_its_pages_and_gives_the_terminal_back() {
     s.send("\x1b");
     s.shows("home");
     s.send("\t");
-    s.shows("0 envs");
+    s.shows("0 of 1 kept their files");
     s.send("3");
     s.shows("The first version");
     // It draws again at another size, with no room for both.

@@ -6,10 +6,12 @@ expression: "all.join(\"\\n\")"
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 2 envs                                   │ ┊
+ │ 4 this week                              ││ from 1 folder                            │ ┊
  │                                          ││                                          │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
- │ 2 versions                               ││ 2 on                                     │ ┊
+ │ 2 versions                               ││ 3 plugins                                │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
  │ 1 fork · not all committed               ││ 1 missing                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
                                                                                           ┊
@@ -17,18 +19,18 @@ expression: "all.join(\"\\n\")"
  │ ❯  What should eft do?                                                               │ ┊
  ╰ /w/app ────────────────────────────────────────────────────────────────── tab folder ╯ ┊
                                                                                           ┊
-   Pinned                        Needs you                     Recent                     ┊
-   none                          none                          Sort the photos         3h ┊
             enter start   tab folder   ↑ cards   ↓ conversations   /exit leave            ┊
 
   eft                                                                                     ┊
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 2 envs                                   │ ┊
+ │ 4 this week                              ││ from 1 folder                            │ ┊
  │                                          ││                                          │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
- │ 2 versions                               ││ 2 on                                     │ ┊
+ │ 2 versions                               ││ 3 plugins                                │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
  │ 1 fork · not all committed               ││ 1 missing                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
                                                                                           ┊
@@ -36,8 +38,6 @@ expression: "all.join(\"\\n\")"
  │ ❯ q1 rn                                                                              │ ┊
  ╰ /w/app ────────────────────────────────────────────────────────────────── tab folder ╯ ┊
                                                                                           ┊
-   Pinned                        Needs you                     Recent                     ┊
-   none                          none                          Sort the photos         3h ┊
             enter start   tab folder   ↑ cards   ↓ conversations   /exit leave            ┊
 0 #98e68c+1|e
 0 #40c8b4+1|f
@@ -53,41 +53,45 @@ expression: "all.join(\"\\n\")"
 3 1|2 envs
 3 border|│
 4 border|│
+4 dim|4 this week
 4 border|││
+4 dim|from 1 folder
 4 border|│
-5 border|╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯
-6 border|╭
-6 dim| Versions 
-6 border|────────────────────────────────╮╭
-6 dim| Plugins 
-6 border|─────────────────────────────────╮
-7 border|│
-7 1|2 versions
-7 border|││
-7 1|2 on
-7 border|│
+5 border|│
+5 border|││
+5 border|│
+6 border|╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯
+7 border|╭
+7 dim| Versions 
+7 border|────────────────────────────────╮╭
+7 dim| Plugins 
+7 border|─────────────────────────────────╮
 8 border|│
-8 ask|1 fork · not all committed
+8 1|2 versions
 8 border|││
-8 error|1 missing
+8 1|3 plugins
 8 border|│
-9 border|╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯
-11 you|╭
-11 you+1| New conversation 
-11 you|────────────────────────────────────────────────────────────────────╮
-12 you|│
-12 you|❯ 
-12 you|│
-13 you|╰ /w/app ──────────────────────────────────────────────────────────────────
-13 you+1| tab
-13 dim| folder 
-13 you|╯
-15 dim+1|Pinned
-15 dim+1|Needs you
-15 dim+1|Recent
-16 border|none
-16 border|none
-16 dim|3h
+9 border|│
+9 dim|eft 0.1.0 · yours aaaaaaaa
+9 border|││
+9 dim|2 active
+9 border|│
+10 border|│
+10 ask|1 fork · not all committed
+10 border|││
+10 error|1 missing
+10 border|│
+11 border|╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯
+13 you|╭
+13 you+1| New conversation 
+13 you|────────────────────────────────────────────────────────────────────╮
+14 you|│
+14 you|❯ 
+14 you|│
+15 you|╰ /w/app ──────────────────────────────────────────────────────────────────
+15 you+1| tab
+15 dim| folder 
+15 you|╯
 17 1|enter
 17 dim| start
 17 1|tab
@@ -103,29 +107,31 @@ expression: "all.join(\"\\n\")"
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 2 envs                                   │ ┊
+ │ 4 this week                              ││ from 1 folder                            │ ┊
  │                                          ││                                          │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
- │ 2 versions                               ││ 2 on                                     │ ┊
+ │ 2 versions                               ││ 3 plugins                                │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
  │ 1 fork · not all committed               ││ 1 missing                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
-                                                                                          ┊
  ╭ Folder ──────────────────────────────────────────────────────────────────────────────╮ ┊
  │ ❯  Type to find one, or a path                                                       │ ┊
  │  /w/app                                                                 1 minute ago │ ┊
  │▌ /w/web                                                                              │ ┊
  ╰──────────────────────────────────────────────────────────────────────────────────────╯ ┊
-   none                          none                          Sort the photos         3h ┊
                       ↑↓ choose   enter take   tab go in   esc back                       ┊
 
   eft                                                                                     ┊
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 2 envs                                   │ ┊
+ │ 4 this week                              ││ from 1 folder                            │ ┊
  │                                          ││                                          │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
- │ 2 versions                               ││ 2 on                                     │ ┊
+ │ 2 versions                               ││ 3 plugins                                │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
  │ 1 fork · not all committed               ││ 1 missing                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
                                                                                           ┊
@@ -133,6 +139,4 @@ expression: "all.join(\"\\n\")"
  │ ❯ q1 rn                                                                              │ ┊
  ╰ /w/web ────────────────────────────────────────────────────────────────── tab folder ╯ ┊
                                                                                           ┊
-   Pinned                        Needs you                     Recent                     ┊
-   none                          none                          Sort the photos         3h ┊
                                      no \u{1b}[2J key                                     ┊
