@@ -399,7 +399,11 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
             chat.view.waits();
         }
         let line = match first.take() {
-            Some(message) => message,
+            Some(message) => {
+                // The box is seen before a new version loads.
+                chat.view.draw();
+                message
+            }
             None => match chat.read_line()? {
                 Some(line) => line,
                 None if chat.within && chat.exit => return Ok(ExitCode::from(LEAVE_ALL)),
@@ -710,6 +714,7 @@ impl Chat {
     /// why it ended.
     fn turn(&mut self, text: &str) -> Result<EndReason, String> {
         self.view.sent(&clean(text));
+        self.view.draw();
         INTERRUPTS.store(0, SeqCst);
         TURN.store(true, SeqCst);
         self.since = Instant::now();
@@ -721,7 +726,13 @@ impl Chat {
         // message. Its state is logged just after its end.
         let mut ours = false;
         loop {
+            let mut drawn = Instant::now();
             while let Some(e) = self.poll_event()? {
+                // Many events at once are seen as they are read.
+                if drawn.elapsed() >= Duration::from_millis(REFRESH_MS as u64) {
+                    self.view.draw();
+                    drawn = Instant::now();
+                }
                 if matches!(e.body, Body::InputUser(_)) {
                     ours = true;
                     lines::started();
@@ -792,6 +803,7 @@ impl Chat {
     /// next refresh of a running command's output. In the box, you may type
     /// at any time, and a resize or a return from Ctrl-Z draws it again.
     fn wait(&mut self) -> Result<(), String> {
+        self.view.draw();
         let answers = self.asking.is_some() && self.tty;
         let typing = !self.eof && (self.view.always_reads() || answers);
         let pollfd = |fd| libc::pollfd {
@@ -842,6 +854,8 @@ impl Chat {
 
     /// A line you typed, or `None` at the end of input.
     fn read_line(&mut self) -> Result<Option<String>, String> {
+        // How the last turn ended is seen before the next one starts.
+        self.view.draw();
         loop {
             let queued = self.queued.pop_front();
             if let Some(line) = queued.or_else(|| self.view.line(self.eof)) {
@@ -878,6 +892,8 @@ impl Chat {
             }
         }
         self.status();
+        // What you sent waits, and a new version of the agent may load first.
+        self.view.draw();
         Ok(())
     }
 
@@ -957,6 +973,7 @@ impl Chat {
         if TURN.load(SeqCst) {
             return Err("a turn runs; Ctrl-C stops it, and /clear works after".into());
         }
+        self.view.draw();
         let said = |e: eft::Error| e.to_string();
         let conv = self
             .harness
@@ -1287,6 +1304,8 @@ impl Chat {
         if self.asking.is_some() {
             self.view.prompt(CHOOSE);
         }
+        // Seen as soon as what is typed may answer it.
+        self.view.draw();
     }
 
     /// Takes a line you typed at an ask. Only an explicit allow allows.
@@ -1338,6 +1357,8 @@ impl Chat {
         };
         let call = ask.call.clone();
         self.end_ask();
+        // Your answer is seen before it is sent, which may take a while.
+        self.view.draw();
         match self.conv.answer(&call, reply) {
             Ok(()) => {}
             Err(eft::Error::NotAsking(_)) => self.view.say(Kind::Ask, "the ask is over\n"),
