@@ -99,12 +99,14 @@ fn child(how: &str) -> std::io::Result<()> {
     let bytes: libc::c_int = bytes.parse().unwrap();
     let mut tui = Tui::start(Colors::None)?;
     tui.print(Style::Plain, "ready\n");
+    tui.draw();
     if what == "flush" {
         unread(bytes);
         tui.flush_input();
     }
     tui.only_typed(true);
     tui.print(Style::Plain, "asking\n");
+    tui.draw();
     if what == "read" {
         unread(bytes);
     }
@@ -116,6 +118,7 @@ fn child(how: &str) -> std::io::Result<()> {
             }
         }
         tui.print(Style::Plain, "seen\n");
+        tui.draw();
     }
 }
 
