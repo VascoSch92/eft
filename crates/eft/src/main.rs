@@ -7,6 +7,8 @@ use std::process::ExitCode;
 use clap::{CommandFactory, Parser, Subcommand};
 
 #[cfg(unix)]
+mod ask;
+#[cfg(unix)]
 mod call;
 mod cand_cli;
 #[cfg(unix)]
@@ -38,6 +40,8 @@ mod secret_cli;
 mod start;
 #[cfg(unix)]
 mod story;
+#[cfg(unix)]
+mod stream;
 #[cfg(unix)]
 mod text;
 #[cfg(unix)]
