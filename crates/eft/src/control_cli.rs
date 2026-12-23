@@ -54,6 +54,8 @@ const CARD: u16 = 5;
 const LISTED: usize = 5;
 const FOLLOW_MS: u64 = 2_000;
 
+const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
 /// The rows of one in the list: its name, what it says of it, and an empty
 /// one.
 const TALL: usize = 3;
@@ -1248,7 +1250,12 @@ impl Control {
             let lit = page == self.page && !self.start.typing && self.listed.is_none();
             let inner = framed(name, lit, self.cards[k], buffer);
             let width = usize::from(inner.width).saturating_sub(2);
-            for (row, y) in self.about(page).iter().zip(inner.top()..inner.bottom()) {
+            let mut about = self.about(page);
+            // With no room for all, what needs you is the last to go.
+            if inner.height < 3 && !about[2].is_empty() {
+                about.swap(1, 2);
+            }
+            for (row, y) in about.iter().zip(inner.top()..inner.bottom()) {
                 let line = Line::from(spans(&one_row(row, width)));
                 buffer.set_line(inner.x + 1, y, &line, width as u16);
             }
@@ -1328,80 +1335,86 @@ impl Control {
         plugins.map(Vec::as_slice).map_err(String::as_str)
     }
 
-    /// What the card of `page` says, a row each.
-    fn about(&self, page: Page) -> Vec<Spans> {
+    /// What the card of `page` says, a row each: how many there are, a word
+    /// about them, and only then what is wrong or waits for you.
+    fn about(&self, page: Page) -> [Spans; 3] {
         let seen = &self.seen;
-        let dim = |text: String| vec![(Style::Dim, text)];
         let bold = |text: String| vec![(Style::Bold, text)];
+        let dim = |text: String| vec![(Style::Dim, text)];
+        let error = |text: String| vec![(Style::Error, text)];
         match page {
             Page::Archive => {
-                let mut out = vec![bold(count(seen.conversations.len(), "conversation"))];
-                if let Some(last) = seen.conversations.first() {
-                    out.push(dim(format!("last {}", day(last.last))));
-                    out.push(dim(task(last)));
-                }
-                if !seen.unread.is_empty() {
-                    let unread = count(seen.unread.len(), "log");
-                    out.insert(1, vec![(Style::Error, format!("{unread} can't be read"))]);
-                }
-                out
+                let all = &seen.conversations;
+                let week = self.now.saturating_sub(WEEK_MS);
+                let lately = all.iter().filter(|t| t.last.as_ms() >= week).count();
+                let unread = seen.unread.len();
+                [
+                    bold(count(all.len(), "conversation")),
+                    dim(format!("{lately} this week")),
+                    if unread > 0 {
+                        error(format!("{} can't be read", count(unread, "log")))
+                    } else {
+                        Vec::new()
+                    },
+                ]
             }
             Page::Envs => {
-                let all = &seen.conversations;
-                let kept = all.iter().filter(|t| !matches!(t.lacks(), Lacks::Files(_)));
-                vec![
-                    bold(format!(
-                        "{} of {} kept their files",
-                        kept.count(),
-                        all.len()
-                    )),
-                    dim("None has a check yet.".into()),
+                let all = seen.conversations.iter();
+                let kept = all.filter(|t| !matches!(t.lacks(), Lacks::Files(_)));
+                let folders: Vec<_> = kept.map(|t| &t.workspace).collect();
+                let from = folders.iter().collect::<HashSet<_>>().len();
+                [
+                    bold(count(folders.len(), "env")),
+                    if from > 0 {
+                        dim(format!("from {}", count(from, "folder")))
+                    } else {
+                        Vec::new()
+                    },
+                    Vec::new(),
                 ]
             }
             Page::Versions => {
                 let agent = match &seen.agent {
                     Ok(agent) => agent,
-                    Err(e) => return vec![vec![(Style::Error, clean(e))]],
+                    Err(e) => return [error(clean(e)), Vec::new(), Vec::new()],
                 };
-                let mut first = bold(count(agent.versions.len(), "version"));
+                let is = agent.versions.iter().find(|v| v.commit == agent.live);
+                let tag = is.and_then(|v| v.tags.last());
+                let yours = tag.map_or_else(|| short(&agent.live), |tag| clean(tag));
+                let mut open = Vec::new();
                 let forks = agent.forks().count();
                 if forks > 0 {
-                    first.push((Style::Ask, format!(" · {}", count(forks, "fork"))));
+                    open.push(count(forks, "fork"));
                 }
                 if !agent.changes.is_empty() {
-                    first.push((Style::Ask, " · not all committed".into()));
+                    open.push("not all committed".into());
                 }
-                let live = vec![
-                    (Style::Math, "live ".into()),
-                    (Style::Dim, short(&agent.live)),
-                ];
-                let is = agent.versions.iter().find(|v| v.commit == agent.live);
-                vec![
-                    first,
-                    live,
-                    dim(is.map_or(String::new(), |v| clean(&v.subject))),
+                [
+                    bold(count(agent.versions.len(), "version")),
+                    dim(format!("eft {} · yours {yours}", env!("CARGO_PKG_VERSION"))),
+                    if open.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![(Style::Ask, open.join(" · "))]
+                    },
                 ]
             }
             Page::Plugins => match self.plugins() {
                 Ok(all) => {
-                    let names: Vec<String> = all.iter().map(|p| clean(&p.name)).collect();
                     let missing = all.iter().filter(|p| p.is.is_none()).count();
                     let off = all.iter().filter(|p| p.on.is_empty()).count();
-                    let on = all.len() - missing - off;
-                    let mut state = vec![(Style::Math, format!("{on} on"))];
-                    if off > 0 {
-                        state.push((Style::Dim, format!(" · {off} off")));
-                    }
-                    if missing > 0 {
-                        state.push((Style::Error, format!(" · {missing} missing")));
-                    }
-                    vec![
-                        bold(count(all.len() - missing, "plugin")),
-                        state,
-                        dim(names.join(", ")),
+                    let have = all.len() - missing;
+                    [
+                        bold(count(have, "plugin")),
+                        dim(format!("{} active", have - off)),
+                        if missing > 0 {
+                            error(format!("{missing} missing"))
+                        } else {
+                            Vec::new()
+                        },
                     ]
                 }
-                Err(e) => vec![vec![(Style::Error, clean(e))]],
+                Err(e) => [error(clean(e)), Vec::new(), Vec::new()],
             },
         }
     }

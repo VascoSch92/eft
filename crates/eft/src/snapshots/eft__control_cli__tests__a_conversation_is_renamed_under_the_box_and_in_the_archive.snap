@@ -7,14 +7,14 @@ expression: "all.join(\"\\n\")"
   eft                                                                                     ┊
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
- │ 4 conversations                          ││ 2 of 4 kept their files                  │ ┊
- │ last 2026-12-04 10:15                    ││ None has a check yet.                    │ ┊
- │ Sort the photos                          ││                                          │ ┊
+ │ 4 conversations                          ││ 2 envs                                   │ ┊
+ │ 4 this week                              ││ from 1 folder                            │ ┊
+ │                                          ││                                          │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
- │ 2 versions · 1 fork · not all committed  ││ 3 plugins                                │ ┊
- │ live aaaaaaaa                            ││ 2 on · 1 off · 1 missing                 │ ┊
- │ eft init                                 ││ policy-base, model-http, tool-typo, too… │ ┊
+ │ 2 versions                               ││ 3 plugins                                │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
+ │ 1 fork · not all committed               ││ 1 missing                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
                                                                                           ┊
  ╭ New conversation ────────────────────────────────────────────────────────────────────╮ ┊
@@ -34,14 +34,14 @@ expression: "all.join(\"\\n\")"
   eft                                                                                     ┊
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
- │ 4 conversations                          ││ 2 of 4 kept their files                  │ ┊
- │ last 2026-12-04 10:15                    ││ None has a check yet.                    │ ┊
- │ Sort the photos                          ││                                          │ ┊
+ │ 4 conversations                          ││ 2 envs                                   │ ┊
+ │ 4 this week                              ││ from 1 folder                            │ ┊
+ │                                          ││                                          │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
- │ 2 versions · 1 fork · not all committed  ││ 3 plugins                                │ ┊
- │ live aaaaaaaa                            ││ 2 on · 1 off · 1 missing                 │ ┊
- │ eft init                                 ││ policy-base, model-http, tool-typo, too… │ ┊
+ │ 2 versions                               ││ 3 plugins                                │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
+ │ 1 fork · not all committed               ││ 1 missing                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
                                                                                           ┊
  ╭ New conversation ────────────────────────────────────────────────────────────────────╮ ┊
@@ -61,14 +61,14 @@ expression: "all.join(\"\\n\")"
   eft                                                                                     ┊
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
- │ 4 conversations                          ││ 2 of 4 kept their files                  │ ┊
- │ last 2026-12-04 10:15                    ││ None has a check yet.                    │ ┊
- │ Sort the photos                          ││                                          │ ┊
+ │ 4 conversations                          ││ 2 envs                                   │ ┊
+ │ 4 this week                              ││ from 1 folder                            │ ┊
+ │                                          ││                                          │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
- │ 2 versions · 1 fork · not all committed  ││ 3 plugins                                │ ┊
- │ live aaaaaaaa                            ││ 2 on · 1 off · 1 missing                 │ ┊
- │ eft init                                 ││ policy-base, model-http, tool-typo, too… │ ┊
+ │ 2 versions                               ││ 3 plugins                                │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
+ │ 1 fork · not all committed               ││ 1 missing                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
                                                                                           ┊
  ╭ New conversation ────────────────────────────────────────────────────────────────────╮ ┊

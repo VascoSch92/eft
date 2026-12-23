@@ -2,7 +2,7 @@
 source: crates/eft/tests/run.rs
 expression: screen
 ---
- [#98e68c|e][#40c8b4|f][#5a96f5|t]                                                                                                                              ┊
+ [#d65480|e][#e288a4|f][#fab2c8|t]                                                                                                                              ┊
  [d|model: scripted · /help for help]                                                                                                                           ┊
                                                                                                                                                                 ┊
  [you|❯ Copy a.txt to b.txt, in capitals.]                                                                                                                      ┊
