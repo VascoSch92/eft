@@ -85,6 +85,11 @@ policy out. An `eft run` that is open keeps its version until it is started
 again. What happens to a candidate is written to the ledger, in the store:
 `show` reads it.
 
+With a train.toml on main, a candidate must also do better on conversations
+that are held back. If not, all it says is `rejected`. What was measured is
+in the store, in gate/log. A candidate that is deferred waits for more
+conversations: submit it again.
+
 Exit codes:
   0  ok
   1  error
