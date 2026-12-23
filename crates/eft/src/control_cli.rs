@@ -2,9 +2,12 @@
 //! on one screen. It only reads.
 
 use std::borrow::Cow;
-use std::io::{self, IsTerminal, Write};
+use std::collections::HashSet;
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Args;
 use tui::buffer::{look, spans};
@@ -27,14 +30,17 @@ use crate::list_cli::words;
 use crate::log_cli::clean;
 use crate::overview::{Lacks, Overview, Plugin, Talk, manifest};
 use crate::run_cli::home_short;
+use crate::start::{Asked, Start, folders};
 use crate::story::{Story, thousands};
 
 /// From this width on, what is chosen is shown beside the list.
 const WIDE: u16 = 90;
 
-/// From this width on the cards are all side by side, and from this one two
-/// by two. How high one is.
-const SIDE_BY_SIDE: u16 = 112;
+/// The widest the cards and the box under them are: on a larger screen they
+/// are in the middle of it.
+const HOME: u16 = 88;
+
+/// From this width on the cards are two by two. How high one is.
 const TWO_BY_TWO: u16 = 56;
 const CARD: u16 = 5;
 
@@ -58,6 +64,10 @@ const TALL: usize = 3;
     "chosen in it on the right. Up and Down choose, Enter goes to the right,\n",
     "and Escape goes back, up to the cards; a click on eft control does too. r\n",
     "reads all of it again, and q leaves.\n\n",
+    "n, or Down from the cards, starts a conversation: type what eft should\n",
+    "do, and Enter opens the chat with it. Tab picks the folder it works in.\n",
+    "c goes on with the conversation chosen in Archive. When you leave the\n",
+    "chat, you are back.\n\n",
     "A conversation is shown in parts: what you sent, what the agent thought\n",
     "or said before it acted, its tool calls, and its answer. Up and Down go\n",
     "from part to part, and Enter opens one or closes it; so does a click. a\n",
@@ -92,14 +102,28 @@ fn control(args: ControlArgs) -> Result<(), String> {
     }
     let source = eft::default_source();
     let read = || Overview::read(&store, source.as_deref());
-    let mut control = Control::new(read()?, store.clone(), source.clone());
+    let here = std::env::current_dir().map_err(|e| format!("the current directory: {e}"))?;
+    let mut control = Control::new(read()?, store.clone(), source.clone(), here, now_ms());
     let mut panel = Panel::start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
     loop {
         panel.draw(|buffer| control.draw(buffer));
         for key in panel.wait().map_err(|e| format!("the terminal: {e}"))? {
             match control.key(key) {
                 Then::Stay => {}
-                Then::Read => control.renew(read()?),
+                Then::Read => control.renew(read()?, now_ms()),
+                Then::Chat(chat) => {
+                    // Until the chat is drawn over it.
+                    control.opening = true;
+                    panel.draw(|buffer| control.draw(buffer));
+                    control.opening = false;
+                    let ran = other_store(&store, source.as_deref()).and_then(|()| {
+                        let ran = panel.aside(|| talk_in(&chat));
+                        ran.map_err(|e| format!("the terminal: {e}"))?
+                    });
+                    control.came_back(&chat, ran, read()?, now_ms());
+                    // What was typed after was for the chat.
+                    break;
+                }
                 Then::Copy(text) => {
                     panel.copy(&text);
                     pbcopy(&text);
@@ -108,6 +132,66 @@ fn control(args: ControlArgs) -> Result<(), String> {
             }
         }
     }
+}
+
+/// A chat to open.
+#[derive(Debug, PartialEq, Eq)]
+enum Chat {
+    New { folder: PathBuf, message: String },
+    Resume(String),
+}
+
+/// Fails if the agent keeps its conversations in another store than the
+/// one shown: a chat would not be in it.
+fn other_store(shown: &Path, source: Option<&Path>) -> Result<(), String> {
+    // If it can't be told, the chat says why it can't start.
+    let agents = source.and_then(|source| eft::agent_store(source).ok());
+    let same = |a: &Path| a.canonicalize().ok() == shown.canonicalize().ok();
+    match agents {
+        Some(agents) if agents.exists() && !same(&agents) => Err(format!(
+            "the agent's conversations are in {}, not in the store shown",
+            agents.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Runs `eft run` in this terminal until you leave it. Fails with what it
+/// said if it could not run.
+fn talk_in(chat: &Chat) -> Result<(), String> {
+    let eft = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut run = Command::new(eft);
+    run.args(["run", "--within"]);
+    match chat {
+        Chat::New { folder, message } => run.arg("--workspace").arg(folder).arg("--").arg(message),
+        Chat::Resume(id) => run.arg("--resume").arg(id),
+    };
+    let mut child = run
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("eft run: {e}"))?;
+    let ended = child.wait().map_err(|e| format!("eft run: {e}"))?;
+    if ended.success() {
+        return Ok(());
+    }
+    // What is there now: a command it left running may hold the other end.
+    let mut said = Vec::new();
+    if let Some(mut err) = child.stderr.take() {
+        // SAFETY: fcntl sets the flags of a pipe this process owns.
+        unsafe { libc::fcntl(err.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        let _ = err.read_to_end(&mut said);
+    }
+    let said = String::from_utf8_lossy(&said);
+    // Without a word it was a Ctrl-C.
+    match said.lines().find_map(|line| line.strip_prefix("eft: ")) {
+        Some(why) => Err(why.into()),
+        None => Ok(()),
+    }
+}
+
+fn now_ms() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| now.as_millis() as u64)
 }
 
 /// Puts `text` on the clipboard of a Mac. Its Terminal does not do it when
@@ -155,6 +239,7 @@ enum Then {
     Read,
     /// Put this on the clipboard.
     Copy(String),
+    Chat(Chat),
     Leave,
 }
 
@@ -187,6 +272,14 @@ struct Control {
     selection: Option<Selection>,
     /// The selection was put on the clipboard.
     copied: bool,
+    /// The box that starts a conversation.
+    start: Start,
+    /// A chat is about to open.
+    opening: bool,
+    /// Why the last chat could not run.
+    failed: Option<String>,
+    /// When all of it was read.
+    now: u64,
 }
 
 /// What one of a list opens on.
@@ -215,7 +308,14 @@ struct Item {
 }
 
 impl Control {
-    fn new(seen: Overview, store: PathBuf, source: Option<PathBuf>) -> Control {
+    fn new(
+        seen: Overview,
+        store: PathBuf,
+        source: Option<PathBuf>,
+        here: PathBuf,
+        now: u64,
+    ) -> Control {
+        let start = Start::new(here, folders(&seen.conversations, now));
         Control {
             seen,
             store,
@@ -235,13 +335,42 @@ impl Control {
             pressed: None,
             selection: None,
             copied: false,
+            start,
+            opening: false,
+            failed: None,
+            now,
         }
     }
 
     /// Takes what was read again. The same one stays chosen, by its place.
-    fn renew(&mut self, seen: Overview) {
-        self.seen = seen;
+    fn renew(&mut self, seen: Overview, now: u64) {
+        self.start.set_folders(folders(&seen.conversations, now));
+        (self.seen, self.now) = (seen, now);
         self.open = None;
+    }
+
+    /// `chat` was left, or could not run. `seen` is what there is now.
+    fn came_back(&mut self, chat: &Chat, ran: Result<(), String>, seen: Overview, now: u64) {
+        let had: HashSet<String> = self.ids().collect();
+        self.renew(seen, now);
+        match chat {
+            // However it ended, the message was sent if a conversation has
+            // it: not after a Ctrl-C before the chat was there.
+            Chat::New { .. } => {
+                let new = |t: &Talk| !had.contains(&t.id) && !t.said.is_empty();
+                if self.seen.conversations.iter().any(new) {
+                    self.start.sent();
+                }
+            }
+            // It is the last one that did something now.
+            Chat::Resume(_) if ran.is_ok() => self.chosen[Page::Archive as usize] = 0,
+            Chat::Resume(_) => {}
+        }
+        self.failed = ran.err();
+    }
+
+    fn ids(&self) -> impl Iterator<Item = String> {
+        self.seen.conversations.iter().map(|t| t.id.clone())
     }
 
     fn at(&self) -> usize {
@@ -252,7 +381,27 @@ impl Control {
         if !matches!(key, Key::Mouse(_)) {
             self.unselect();
         }
+        self.failed = None;
+        if self.home && self.start.typing && !matches!(key, Key::Mouse(_)) {
+            return match self.start.key(key) {
+                Asked::Nothing => Then::Stay,
+                Asked::Start(message) => Then::Chat(Chat::New {
+                    folder: self.start.folder.clone(),
+                    message,
+                }),
+            };
+        }
         match key {
+            Key::Char('c') if !self.home && self.page == Page::Archive => {
+                let talk = self.seen.conversations.get(self.chosen[self.at()]);
+                if let Some(talk) = talk {
+                    return Then::Chat(Chat::Resume(talk.id.clone()));
+                }
+            }
+            Key::Char('n') if !self.inside => {
+                self.home = true;
+                self.start.typing = true;
+            }
             Key::Char('q') | Key::CtrlD => return Then::Leave,
             Key::Char('r') => return Then::Read,
             Key::Char(c @ '1'..='4') => self.go(c as usize - '1' as usize),
@@ -278,14 +427,15 @@ impl Control {
     /// A key to the cards.
     fn card(&mut self, key: Key) {
         let at = self.at();
-        // Up and down go to the row above and under, if there are rows.
-        let row = self.across % PAGES.len();
+        let row = self.across;
         match key {
             Key::Enter | Key::Char(' ') => self.go(at),
             Key::Left => self.page = PAGES[at.saturating_sub(1)].0,
             Key::Right => self.page = PAGES[(at + 1).min(PAGES.len() - 1)].0,
             Key::Up if at >= row => self.page = PAGES[at - row].0,
             Key::Down if at + row < PAGES.len() => self.page = PAGES[at + row].0,
+            // Under the last row is the box.
+            Key::Down => self.start.typing = true,
             _ => {}
         }
     }
@@ -368,7 +518,9 @@ impl Control {
         match m.what {
             MouseDid::Press => {
                 self.unselect();
-                if let Some(page) = self.cards.iter().position(|c| c.contains(at)) {
+                if self.home && self.start.click(at) {
+                    // It was for the box.
+                } else if let Some(page) = self.cards.iter().position(|c| c.contains(at)) {
                     self.go(page);
                 } else if self.name.contains(at) {
                     self.home = true;
@@ -693,12 +845,11 @@ impl Control {
             Constraint::Length(1),
         ])
         .areas(buffer.area);
-        self.bar(bar, buffer);
-        self.keys(keys, buffer);
         (self.list, self.pane, self.cards) = (Rect::ZERO, Rect::ZERO, [Rect::ZERO; 4]);
         if self.home {
-            return self.draw_cards(body, buffer);
+            return self.draw_home(buffer);
         }
+        self.bar(bar, buffer);
         self.choose(|n| n);
         self.load();
         self.inside &= self.open.is_some();
@@ -712,6 +863,7 @@ impl Control {
         };
         self.draw_list(list, buffer);
         self.draw_pane(pane, buffer);
+        self.keys(keys, buffer);
     }
 
     /// The name of the program, which goes back to the cards, and the page.
@@ -733,14 +885,43 @@ impl Control {
         }
     }
 
-    /// A card for each page, as many side by side as there is room for.
+    /// The name, the cards and the box, in the middle of the screen, and the
+    /// keys in its last row.
+    fn draw_home(&mut self, buffer: &mut Buffer) {
+        let all = buffer.area;
+        let width = all.width.min(HOME);
+        self.across = if width >= TWO_BY_TWO { 2 } else { 1 };
+        let x = all.x + (all.width - width) / 2;
+        let [body, keys] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
+            .areas(Rect::new(x, all.y, width, all.height));
+        // The name, the cards, and a box of one row, each with an empty row
+        // before the next. A longer message grows the box down, so that
+        // nothing moves while you type.
+        let cards = CARD * (PAGES.len() / self.across) as u16;
+        let high = 1 + 1 + cards + 1 + 3;
+        let above = body.height.saturating_sub(high) / 2;
+        let gap = u16::from(body.height >= high);
+        let [_, name, _, rest] = Layout::vertical([
+            Constraint::Length(above),
+            Constraint::Length(1),
+            Constraint::Length(gap),
+            Constraint::Min(0),
+        ])
+        .areas(body);
+        self.bar(name, buffer);
+        self.draw_cards(rest, buffer);
+        self.keys(keys, buffer);
+    }
+
+    /// A card for each page, and the box that starts a conversation.
     fn draw_cards(&mut self, area: Rect, buffer: &mut Buffer) {
-        self.across = match area.width {
-            SIDE_BY_SIDE.. => PAGES.len(),
-            TWO_BY_TWO.. => 2,
-            _ => 1,
-        };
-        let rows = vec![Constraint::Max(CARD); PAGES.len() / self.across];
+        // The box first, and the cards in the room above it.
+        let high = self.start.height(area.width).min(area.height);
+        let whole = area;
+        let mut area = area;
+        area.height -= high;
+        let count = PAGES.len() / self.across;
+        let rows = vec![Constraint::Max(CARD); count];
         let rows = Layout::vertical(rows).split(area);
         let columns = Layout::horizontal(vec![Constraint::Fill(1); self.across]);
         let cards = rows.iter().flat_map(|row| columns.split(*row).to_vec());
@@ -748,13 +929,19 @@ impl Control {
             *card = at;
         }
         for (k, (page, name)) in PAGES.into_iter().enumerate() {
-            let inner = framed(name, page == self.page, self.cards[k], buffer);
+            let lit = page == self.page && !self.start.typing;
+            let inner = framed(name, lit, self.cards[k], buffer);
             let width = usize::from(inner.width).saturating_sub(2);
             for (row, y) in self.about(page).iter().zip(inner.top()..inner.bottom()) {
                 let line = Line::from(spans(&one_row(row, width)));
                 buffer.set_line(inner.x + 1, y, &line, width as u16);
             }
         }
+        // Under the cards, with an empty row if there is one.
+        let cards = (CARD * count as u16 + 1).min(area.height);
+        let place = Rect::new(area.x, area.y + cards, area.width, high);
+        self.start.draw(place, buffer);
+        self.start.draw_picker(whole, self.now, buffer);
     }
 
     /// The plugins of the version that runs.
@@ -843,8 +1030,21 @@ impl Control {
     fn keys(&self, area: Rect, buffer: &mut Buffer) {
         let story = matches!(self.open, Some((.., Open::Story(_))));
         let keys: &[(&str, &str)] = match (self.inside, story) {
+            _ if self.home && self.start.picking() => &[
+                ("↑↓", "choose"),
+                ("enter", "take"),
+                ("tab", "go in"),
+                ("esc", "back"),
+            ],
+            _ if self.home && self.start.typing => &[
+                ("enter", "start"),
+                ("tab", "folder"),
+                ("ctrl-j", "new line"),
+                ("↑", "cards"),
+            ],
             _ if self.home => &[
-                ("←→", "choose"),
+                ("n", "new conversation"),
+                ("←→↑↓", "choose"),
                 ("enter", "open"),
                 ("r", "read again"),
                 ("q", "leave"),
@@ -854,7 +1054,16 @@ impl Control {
                 ("enter", "open or close"),
                 ("a", "all"),
                 ("n p", "turn"),
+                ("c", "continue"),
                 ("esc", "list"),
+                ("q", "leave"),
+            ],
+            (false, true) => &[
+                ("↑↓", "choose"),
+                ("enter", "open"),
+                ("c", "continue"),
+                ("n", "new"),
+                ("esc", "home"),
                 ("q", "leave"),
             ],
             (true, false) => &[("↑↓", "scroll"), ("esc", "list"), ("q", "leave")],
@@ -866,6 +1075,15 @@ impl Control {
                 ("q", "leave"),
             ],
         };
+        if self.opening {
+            let line = Span::styled(" Starting…", look(Style::Ask));
+            return Line::from(line).render(area, buffer);
+        }
+        if let Some(why) = &self.failed {
+            let why = vec![(Style::Error, format!(" {}", clean(why)))];
+            let row = one_row(&why, usize::from(area.width));
+            return Line::from(spans(&row)).render(area, buffer);
+        }
         let mut line = vec![Span::raw(" ")];
         if self.copied {
             line.push(Span::styled("Copied   ", look(Style::Math)));
@@ -1146,6 +1364,7 @@ fn task(t: &Talk) -> String {
 mod tests {
     use super::*;
     use crate::overview::{Agent, Candidate};
+    use crate::start::Folder;
     use tui::buffer::snapshot;
     use types::{ConversationState, Snapshot};
     use versions::Version;
@@ -1243,7 +1462,14 @@ mod tests {
             }),
             unread: Vec::new(),
         };
-        Control::new(seen, "/s".into(), Some("/no/source".into()))
+        let now = at(4).as_ms() + 3 * 60 * 60 * 1000;
+        Control::new(
+            seen,
+            "/s".into(),
+            Some("/no/source".into()),
+            "/w/app".into(),
+            now,
+        )
     }
 
     /// The same, on the first page.
@@ -1380,7 +1606,7 @@ mod tests {
     #[test]
     fn a_card_for_each_page_wide_and_narrow() {
         let mut all = vec![
-            snapshot(&drawn(&mut home(), &[], 120, 8), true),
+            snapshot(&drawn(&mut home(), &[], 120, 24), true),
             after(&mut home(), &[Key::Down], 80, 13),
             after(&mut home(), &[Key::Right], 44, 22),
             after(&mut home(), &[], 44, 12),
@@ -1388,21 +1614,25 @@ mod tests {
         let mut c = home();
         c.seen.agent = Err("/no/source is not a git repo".into());
         c.seen.unread = vec!["conv_x: corrupt".into()];
-        all.push(after(&mut c, &[], 120, 8));
+        all.push(after(&mut c, &[], 88, 16));
         c.seen.conversations.clear();
-        all.push(after(&mut c, &[], 120, 8));
+        all.push(after(&mut c, &[], 88, 16));
         insta::assert_snapshot!(all.join("\n"));
     }
 
     #[test]
     fn the_cards_open_the_pages_and_escape_goes_back() {
         let mut c = home();
-        let shown = after(&mut c, &[], 120, 8);
+        let shown = after(&mut c, &[], 88, 18);
         for (k, (_, name)) in PAGES.iter().enumerate() {
             // A click on the card, by its name.
-            let row = shown.lines().nth(1).unwrap();
+            let (y, row) = shown
+                .lines()
+                .enumerate()
+                .find(|(_, row)| row.contains(&format!(" {name} ")))
+                .unwrap();
             let col = row[..row.find(name).unwrap()].chars().count() as u16;
-            let page = after(&mut c, &[press(col, 2)], 120, 8);
+            let page = after(&mut c, &[press(col, y as u16 + 1)], 88, 18);
             assert!(page.contains(&format!("eft control › {name}")), "{page}");
             assert!(!c.home && c.at() == k);
             // Escape goes to the list, then to the cards, on the same one.
@@ -1410,8 +1640,8 @@ mod tests {
             c.key(Key::Escape);
             assert!(!c.home && !c.inside);
             assert_eq!(
-                after(&mut c, &[Key::Escape], 120, 8).lines().next(),
-                shown.lines().next()
+                after(&mut c, &[Key::Escape], 88, 18).lines().nth(1),
+                shown.lines().nth(1)
             );
             assert!(c.home && c.at() == k);
         }
@@ -1427,26 +1657,41 @@ mod tests {
             c.key(key);
         }
         assert!(!c.home && c.at() == 1);
-        // Two by two, up and down go a row, and stop.
+        // Two by two, up and down go a row, and to the box and back.
         c.key(Key::Escape);
         after(&mut c, &[], 80, 13);
         let mut seen = Vec::new();
-        for key in [Key::Down, Key::Down, Key::Left, Key::Up, Key::Up] {
+        for key in [Key::Down, Key::Down, Key::Up, Key::Left, Key::Up, Key::Up] {
             c.key(key);
             seen.push(c.at());
         }
-        assert_eq!(seen, [3, 3, 2, 0, 0]);
+        assert_eq!(seen, [3, 3, 3, 2, 0, 0]);
+        // Under the last row is the box, and up from it the card you left.
+        for (width, height, downs) in [(200, 50, 2), (80, 18, 2), (44, 30, 4)] {
+            let mut c = home();
+            after(&mut c, &[], width, height);
+            for _ in 1..downs {
+                c.key(Key::Down);
+                assert!(!c.start.typing, "{width}");
+            }
+            let last = c.at();
+            c.key(Key::Down);
+            assert!(c.start.typing, "{width}");
+            c.key(Key::Char('q'));
+            c.key(Key::Up);
+            assert!(c.home && !c.start.typing && c.at() == last, "{width}");
+        }
         c.key(Key::Char('2'));
         // The name goes back, from inside too; elsewhere there is nothing.
-        after(&mut c, &[Key::Enter], 120, 8);
+        after(&mut c, &[Key::Enter], 88, 18);
         assert!(c.inside);
-        after(&mut c, &[press(3, 0)], 120, 8);
+        after(&mut c, &[press(3, 0)], 88, 18);
         assert!(c.home && !c.inside);
         after(
             &mut c,
-            &[press(3, 6), mouse(MouseDid::WheelDown, 3, 3)],
-            100,
-            8,
+            &[press(3, 0), mouse(MouseDid::WheelDown, 3, 4)],
+            88,
+            18,
         );
         assert!(c.home && c.chosen == [0; 4]);
     }
@@ -1524,10 +1769,145 @@ mod tests {
     }
 
     #[test]
+    fn the_box_starts_a_conversation_and_c_goes_on_with_one() {
+        let mut c = home();
+        c.start.set_folders(vec![
+            Folder {
+                path: "/w/app".into(),
+                last: Some(c.now - 60_000),
+            },
+            Folder {
+                path: "/w/web".into(),
+                last: None,
+            },
+        ]);
+        // The keys are text now, those of the pages too.
+        let text = "q1 r\u{1b}n".chars().map(Key::Char);
+        let keys: Vec<Key> = [Key::Char('n')].into_iter().chain(text).collect();
+        let mut all = vec![snapshot(&drawn(&mut c, &keys, 90, 18), true)];
+        all.push(after(&mut c, &[Key::Tab, Key::Down], 90, 18));
+        c.key(Key::Enter);
+        let started = c.key(Key::Enter);
+        let chat = Chat::New {
+            folder: "/w/web".into(),
+            message: "q1 rn".into(),
+        };
+        assert_eq!(started, Then::Chat(chat));
+        // Said until the chat is there.
+        c.opening = true;
+        let shown = after(&mut c, &[], 90, 18);
+        assert!(shown.contains("Starting…") && !shown.contains("ctrl-j"));
+        c.opening = false;
+        let Then::Chat(chat) = started else {
+            unreachable!()
+        };
+        // It could not run: why, and the message is still there.
+        let now = c.now;
+        let why = Err("no \u{1b}[2J key".into());
+        c.came_back(&chat, why, home().seen, now);
+        all.push(after(&mut c, &[], 90, 18));
+        insta::assert_snapshot!(all.join("\n"));
+        assert!(!after(&mut c, &[Key::Left], 90, 18).contains("[2J key"));
+        // A Ctrl-C before it was sent: it is there too, though a
+        // conversation started.
+        let with = |id: &str, said: &[&str]| {
+            let mut seen = home().seen;
+            seen.conversations.insert(0, talk(id, 5, 'b', said));
+            seen
+        };
+        c.came_back(&chat, Ok(()), with("conv_none", &[]), now);
+        assert!(after(&mut c, &[], 90, 18).contains("❯ q1 rn"));
+        // It was sent, and then the chat broke: not to send twice.
+        let sent = with("conv_sent", &["q1 rn"]);
+        c.came_back(&chat, Err("disk full".into()), sent, now);
+        let shown = after(&mut c, &[], 90, 18);
+        assert!(shown.contains("What should eft do?") && shown.contains("disk full"));
+        assert_eq!(c.key(Key::Char('q')), Then::Leave);
+
+        // In Archive, from the list and from inside, and nowhere else.
+        c.renew(home().seen, now);
+        c.key(Key::Char('1'));
+        c.key(Key::Down);
+        let on = || Then::Chat(Chat::Resume("conv_full".into()));
+        assert_eq!(c.key(Key::Char('c')), on());
+        after(&mut c, &[Key::Enter], 90, 18);
+        assert_eq!(c.key(Key::Char('c')), on());
+        let chat = Chat::Resume("conv_full".into());
+        c.came_back(&chat, Ok(()), home().seen, now);
+        assert_eq!(c.chosen[0], 0);
+        assert_eq!(c.key(Key::Char('2')), Then::Stay);
+        assert_eq!(c.key(Key::Char('c')), Then::Stay);
+        // From a list, n goes to the box.
+        c.key(Key::Char('n'));
+        assert!(c.home && c.start.typing);
+    }
+
+    #[test]
+    fn a_click_types_in_the_box_or_picks_the_folder() {
+        let mut c = home();
+        c.start.set_folders(vec![Folder {
+            path: "/w/web".into(),
+            last: None,
+        }]);
+        let shown = after(&mut c, &[], 120, 24);
+        let row =
+            |shown: &str, text: &str| shown.lines().position(|l| l.contains(text)).unwrap() as u16;
+        let (ask, place) = (row(&shown, "What should"), row(&shown, "to type"));
+        after(&mut c, &[press(30, ask)], 120, 24);
+        assert!(c.start.typing && !c.start.picking());
+        let list = after(&mut c, &[press(30, place)], 120, 24);
+        assert!(c.start.picking());
+        after(&mut c, &[press(30, row(&list, "/w/web"))], 120, 24);
+        assert!(!c.start.picking() && c.start.folder == Path::new("/w/web"));
+        // Outside the list closes it, and a card opens its page.
+        after(
+            &mut c,
+            &[Key::Tab, press(20, row(&shown, "Archive") + 1)],
+            120,
+            24,
+        );
+        assert!(c.home && !c.start.picking());
+        c.key(press(20, row(&shown, "Archive") + 1));
+        assert!(!c.home && !c.start.typing);
+    }
+
+    #[test]
+    fn the_home_page_is_in_the_middle_and_does_not_move_while_you_type() {
+        let mut c = home();
+        let shown = drawn(&mut c, &[], 200, 60);
+        let cells = shown.content.iter().enumerate();
+        let used: Vec<(usize, usize)> = cells
+            .filter(|(_, cell)| cell.symbol() != " ")
+            .map(|(k, _)| (k % 200, k / 200))
+            // Without the keys.
+            .filter(|(_, y)| *y < 59)
+            .collect();
+        let (left, right) = (
+            used.iter().map(|c| c.0).min().unwrap(),
+            used.iter().map(|c| c.0).max().unwrap(),
+        );
+        let (top, bottom) = (used[0].1, used[used.len() - 1].1);
+        assert_eq!((left, 199 - right), (56, 56));
+        assert!(top.abs_diff(58 - bottom) <= 1, "{top} {bottom}");
+        let before = c.cards;
+        c.key(Key::Char('n'));
+        c.key(Key::Paste("one\ntwo\nthree\nfour".into()));
+        assert!(after(&mut c, &[], 200, 60).contains("four"));
+        assert_eq!(c.cards, before);
+    }
+
+    #[test]
     fn no_screen_is_too_small() {
         for (width, height) in [(0, 0), (1, 1), (3, 2), (10, 4), (200, 3), (90, 5)] {
             let mut c = home();
             after(&mut c, &[], width, height);
+            after(&mut c, &[Key::Char('n')], width, height);
+            c.key(Key::Paste("long ".repeat(200)));
+            after(&mut c, &[], width, height);
+            after(&mut c, &[Key::Tab], width, height);
+            for key in [Key::Escape, Key::Escape] {
+                c.key(key);
+            }
             for page in ['1', '2', '3', '4'] {
                 let open = [Key::Char(page), Key::Enter, Key::End, Key::Down];
                 for keys in [&open[..1], &open] {
