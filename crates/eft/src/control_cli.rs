@@ -35,9 +35,11 @@ use crate::story::{Story, thousands};
 /// From this width on, what is chosen is shown beside the list.
 const WIDE: u16 = 90;
 
-/// From this width on the cards are all side by side, and from this one two
-/// by two. How high one is.
-const SIDE_BY_SIDE: u16 = 112;
+/// The widest the cards and the box under them are: on a larger screen they
+/// are in the middle of it.
+const HOME: u16 = 88;
+
+/// From this width on the cards are two by two. How high one is.
 const TWO_BY_TWO: u16 = 56;
 const CARD: u16 = 5;
 
@@ -823,12 +825,11 @@ impl Control {
             Constraint::Length(1),
         ])
         .areas(buffer.area);
-        self.bar(bar, buffer);
         (self.list, self.pane, self.cards) = (Rect::ZERO, Rect::ZERO, [Rect::ZERO; 4]);
         if self.home {
-            self.draw_cards(body, buffer);
-            return self.keys(keys, buffer);
+            return self.draw_home(buffer);
         }
+        self.bar(bar, buffer);
         self.choose(|n| n);
         self.load();
         self.inside &= self.open.is_some();
@@ -864,19 +865,41 @@ impl Control {
         }
     }
 
-    /// A card for each page, as many side by side as there is room for, and
-    /// the box that starts a conversation.
+    /// The name, the cards and the box, in the middle of the screen, and the
+    /// keys in its last row.
+    fn draw_home(&mut self, buffer: &mut Buffer) {
+        let all = buffer.area;
+        let width = all.width.min(HOME);
+        self.across = if width >= TWO_BY_TWO { 2 } else { 1 };
+        let x = all.x + (all.width - width) / 2;
+        let [body, keys] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
+            .areas(Rect::new(x, all.y, width, all.height));
+        // The name, the cards, and a box of one row, each with an empty row
+        // before the next. A longer message grows the box down, so that
+        // nothing moves while you type.
+        let cards = CARD * (PAGES.len() / self.across) as u16;
+        let high = 1 + 1 + cards + 1 + 3;
+        let above = body.height.saturating_sub(high) / 2;
+        let gap = u16::from(body.height >= high);
+        let [_, name, _, rest] = Layout::vertical([
+            Constraint::Length(above),
+            Constraint::Length(1),
+            Constraint::Length(gap),
+            Constraint::Min(0),
+        ])
+        .areas(body);
+        self.bar(name, buffer);
+        self.draw_cards(rest, buffer);
+        self.keys(keys, buffer);
+    }
+
+    /// A card for each page, and the box that starts a conversation.
     fn draw_cards(&mut self, area: Rect, buffer: &mut Buffer) {
         // The box first, and the cards in the room above it.
         let high = self.start.height(area.width).min(area.height);
         let whole = area;
         let mut area = area;
         area.height -= high;
-        self.across = match area.width {
-            SIDE_BY_SIDE.. => PAGES.len(),
-            TWO_BY_TWO.. => 2,
-            _ => 1,
-        };
         let count = PAGES.len() / self.across;
         let rows = vec![Constraint::Max(CARD); count];
         let rows = Layout::vertical(rows).split(area);
@@ -1559,7 +1582,7 @@ mod tests {
     #[test]
     fn a_card_for_each_page_wide_and_narrow() {
         let mut all = vec![
-            snapshot(&drawn(&mut home(), &[], 120, 8), true),
+            snapshot(&drawn(&mut home(), &[], 120, 24), true),
             after(&mut home(), &[Key::Down], 80, 13),
             after(&mut home(), &[Key::Right], 44, 22),
             after(&mut home(), &[], 44, 12),
@@ -1567,21 +1590,25 @@ mod tests {
         let mut c = home();
         c.seen.agent = Err("/no/source is not a git repo".into());
         c.seen.unread = vec!["conv_x: corrupt".into()];
-        all.push(after(&mut c, &[], 120, 8));
+        all.push(after(&mut c, &[], 88, 16));
         c.seen.conversations.clear();
-        all.push(after(&mut c, &[], 120, 8));
+        all.push(after(&mut c, &[], 88, 16));
         insta::assert_snapshot!(all.join("\n"));
     }
 
     #[test]
     fn the_cards_open_the_pages_and_escape_goes_back() {
         let mut c = home();
-        let shown = after(&mut c, &[], 120, 8);
+        let shown = after(&mut c, &[], 88, 18);
         for (k, (_, name)) in PAGES.iter().enumerate() {
             // A click on the card, by its name.
-            let row = shown.lines().nth(1).unwrap();
+            let (y, row) = shown
+                .lines()
+                .enumerate()
+                .find(|(_, row)| row.contains(&format!(" {name} ")))
+                .unwrap();
             let col = row[..row.find(name).unwrap()].chars().count() as u16;
-            let page = after(&mut c, &[press(col, 2)], 120, 8);
+            let page = after(&mut c, &[press(col, y as u16 + 1)], 88, 18);
             assert!(page.contains(&format!("eft control › {name}")), "{page}");
             assert!(!c.home && c.at() == k);
             // Escape goes to the list, then to the cards, on the same one.
@@ -1589,8 +1616,8 @@ mod tests {
             c.key(Key::Escape);
             assert!(!c.home && !c.inside);
             assert_eq!(
-                after(&mut c, &[Key::Escape], 120, 8).lines().next(),
-                shown.lines().next()
+                after(&mut c, &[Key::Escape], 88, 18).lines().nth(1),
+                shown.lines().nth(1)
             );
             assert!(c.home && c.at() == k);
         }
@@ -1616,7 +1643,7 @@ mod tests {
         }
         assert_eq!(seen, [3, 3, 3, 2, 0, 0]);
         // Under the last row is the box, and up from it the card you left.
-        for (width, height, downs) in [(120, 12, 1), (80, 18, 2), (44, 30, 4)] {
+        for (width, height, downs) in [(200, 50, 2), (80, 18, 2), (44, 30, 4)] {
             let mut c = home();
             after(&mut c, &[], width, height);
             for _ in 1..downs {
@@ -1632,15 +1659,15 @@ mod tests {
         }
         c.key(Key::Char('2'));
         // The name goes back, from inside too; elsewhere there is nothing.
-        after(&mut c, &[Key::Enter], 120, 8);
+        after(&mut c, &[Key::Enter], 88, 18);
         assert!(c.inside);
-        after(&mut c, &[press(3, 0)], 120, 8);
+        after(&mut c, &[press(3, 0)], 88, 18);
         assert!(c.home && !c.inside);
         after(
             &mut c,
-            &[press(3, 6), mouse(MouseDid::WheelDown, 3, 3)],
-            100,
-            8,
+            &[press(3, 0), mouse(MouseDid::WheelDown, 3, 4)],
+            88,
+            18,
         );
         assert!(c.home && c.chosen == [0; 4]);
     }
@@ -1778,21 +1805,51 @@ mod tests {
             path: "/w/web".into(),
             last: None,
         }]);
-        let shown = after(&mut c, &[], 120, 16);
+        let shown = after(&mut c, &[], 120, 24);
         let row =
             |shown: &str, text: &str| shown.lines().position(|l| l.contains(text)).unwrap() as u16;
         let (ask, place) = (row(&shown, "What should"), row(&shown, "to type"));
-        after(&mut c, &[press(20, ask)], 120, 16);
+        after(&mut c, &[press(30, ask)], 120, 24);
         assert!(c.start.typing && !c.start.picking());
-        let list = after(&mut c, &[press(20, place)], 120, 16);
+        let list = after(&mut c, &[press(30, place)], 120, 24);
         assert!(c.start.picking());
-        after(&mut c, &[press(20, row(&list, "/w/web"))], 120, 16);
+        after(&mut c, &[press(30, row(&list, "/w/web"))], 120, 24);
         assert!(!c.start.picking() && c.start.folder == Path::new("/w/web"));
         // Outside the list closes it, and a card opens its page.
-        after(&mut c, &[Key::Tab, press(3, 2)], 120, 16);
+        after(
+            &mut c,
+            &[Key::Tab, press(20, row(&shown, "Archive") + 1)],
+            120,
+            24,
+        );
         assert!(c.home && !c.start.picking());
-        c.key(press(3, 2));
+        c.key(press(20, row(&shown, "Archive") + 1));
         assert!(!c.home && !c.start.typing);
+    }
+
+    #[test]
+    fn the_home_page_is_in_the_middle_and_does_not_move_while_you_type() {
+        let mut c = home();
+        let shown = drawn(&mut c, &[], 200, 60);
+        let cells = shown.content.iter().enumerate();
+        let used: Vec<(usize, usize)> = cells
+            .filter(|(_, cell)| cell.symbol() != " ")
+            .map(|(k, _)| (k % 200, k / 200))
+            // Without the keys.
+            .filter(|(_, y)| *y < 59)
+            .collect();
+        let (left, right) = (
+            used.iter().map(|c| c.0).min().unwrap(),
+            used.iter().map(|c| c.0).max().unwrap(),
+        );
+        let (top, bottom) = (used[0].1, used[used.len() - 1].1);
+        assert_eq!((left, 199 - right), (56, 56));
+        assert!(top.abs_diff(58 - bottom) <= 1, "{top} {bottom}");
+        let before = c.cards;
+        c.key(Key::Char('n'));
+        c.key(Key::Paste("one\ntwo\nthree\nfour".into()));
+        assert!(after(&mut c, &[], 200, 60).contains("four"));
+        assert_eq!(c.cards, before);
     }
 
     #[test]
