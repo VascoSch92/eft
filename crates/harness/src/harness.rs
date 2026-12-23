@@ -263,6 +263,11 @@ impl Harness {
         &self.shared.config.commit
     }
 
+    /// The store its conversations are in.
+    pub fn store(&self) -> &Path {
+        &self.shared.root
+    }
+
     /// Conversation `id` as this version's policies would have decided it:
     /// they vote again on each call in its log, on the log as it was at the
     /// call. No model is called, and nothing is run or written.

@@ -49,24 +49,30 @@ impl Pins {
         if pin {
             all.push(id.into());
         }
-        // Whole or not at all, if eft ends meanwhile.
-        let new = self
-            .path
-            .with_extension(format!("json.{}", std::process::id()));
-        fs::write(&new, serde_json::to_string(&all)?)?;
-        fs::rename(&new, &self.path)?;
+        write_json(&self.path, &serde_json::to_string(&all)?)?;
         self.ids = all;
         Ok(())
     }
 }
 
-/// What the file at `path` holds: nothing if there is none.
 fn ids(path: &Path) -> io::Result<Vec<String>> {
+    Ok(serde_json::from_slice(&read_json(path, "[]")?)?)
+}
+
+/// The JSON in the file at `path`, or `none` if there is no file.
+pub fn read_json(path: &Path, none: &str) -> io::Result<Vec<u8>> {
     match fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(none.into()),
+        read => read,
     }
+}
+
+/// Writes `json` to the file at `path`: whole or not at all, if eft ends
+/// meanwhile.
+pub fn write_json(path: &Path, json: &str) -> io::Result<()> {
+    let new = path.with_extension(format!("json.{}", std::process::id()));
+    fs::write(&new, json)?;
+    fs::rename(&new, path)
 }
 
 /// Why a conversation needs you, if it does. That a turn failed or was cut
@@ -136,6 +142,7 @@ mod tests {
 
     fn talk(id: &str, state: ConversationState, live: bool, age: u64) -> Talk {
         Talk {
+            name: None,
             id: id.into(),
             state,
             last: Timestamp::from_ms(NOW - age),

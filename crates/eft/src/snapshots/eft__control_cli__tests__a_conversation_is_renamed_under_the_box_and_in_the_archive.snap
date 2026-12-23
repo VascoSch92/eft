@@ -1,0 +1,57 @@
+---
+source: crates/eft/src/control_cli.rs
+expression: "all.join(\"\\n\")"
+---
+                                                                                          ┊
+                                                                                          ┊
+  eft                                                                                     ┊
+                                                                                          ┊
+ ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
+ │ 4 conversations                          ││ 2 of 4 kept their files                  │ ┊
+ │ last 2026-12-04 10:15                    ││ None has a check yet.                    │ ┊
+ │ Sort the photos                          ││                                          │ ┊
+ ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
+ ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
+ │ 2 versions · 1 fork · not all committed  ││ 3 plugins                                │ ┊
+ │ live aaaaaaa╭ Rename ──────────────────────────────────────────────────╮             │ ┊
+ │ eft init    │  Write a parser for dates, with tests for leap years     │l-typo, too… │ ┊
+ ╰─────────────╰──────────────────────────────────────────────────────────╯─────────────╯ ┊
+                                                                                          ┊
+ ╭ New conversation ────────────────────────────────────────────────────────────────────╮ ┊
+ │ ❯ What should eft do?                                                                │ ┊
+ ╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯ ┊
+                                                                                          ┊
+   Pinned                        Needs you                     Recent                     ┊
+   none                          none                          Sort the photos         3h ┊
+                                                             ▌ Write a parser for da…  1d ┊
+                                                               Fix the \u{1b}[2J bui…  3d ┊
+                                                                                          ┊
+                                                                                          ┊
+                                 enter save   esc cancel                                  ┊
+
+                                                                                          ┊
+                                                                                          ┊
+  eft                                                                                     ┊
+                                                                                          ┊
+ ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
+ │ 4 conversations                          ││ 2 of 4 kept their files                  │ ┊
+ │ last 2026-12-04 10:15                    ││ None has a check yet.                    │ ┊
+ │ Sort the photos                          ││                                          │ ┊
+ ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
+ ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
+ │ 2 versions · 1 fork · not all committed  ││ 3 plugins                                │ ┊
+ │ live aaaaaaaa                            ││ 2 on · 1 off · 1 missing                 │ ┊
+ │ eft init                                 ││ policy-base, model-http, tool-typo, too… │ ┊
+ ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
+                                                                                          ┊
+ ╭ New conversation ────────────────────────────────────────────────────────────────────╮ ┊
+ │ ❯ What should eft do?                                                                │ ┊
+ ╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯ ┊
+                                                                                          ┊
+   Pinned                        Needs you                     Recent                     ┊
+   none                          none                          Sort the photos         3h ┊
+                                                             ▌ Date parser q           1d ┊
+                                                               Fix the \u{1b}[2J bui…  3d ┊
+                                                                                          ┊
+                                                                                          ┊
+        ←→↑↓ choose   enter open   p pin   R rename   n new conversation   q leave        ┊

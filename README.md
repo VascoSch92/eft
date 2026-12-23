@@ -31,7 +31,9 @@ the chat of `eft run`, and leaving it comes back.
 
 Under the box are three lists of conversations: those you pinned with `p`,
 those that need you, as one that waits for an answer in another terminal,
-and the recent ones. Each is in one of them. Enter goes on with it.
+and the recent ones. Each is in one of them. Enter goes on with it. `R`
+names it, as `/rename` does in its chat: the names are in `names.json` in
+the store.
 
 An env needs the files its conversation started from: `eft run` keeps them,
 in `snapshots.git` in the store. A check, which would say whether the task

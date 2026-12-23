@@ -29,8 +29,10 @@ use crate::copy;
 use crate::graph::{self, Node};
 use crate::list_cli::words;
 use crate::log_cli::clean;
+use crate::names;
 use crate::overview::{Agent, Candidate, Changes, Lacks, Overview, Plugin, Talk, manifest};
 use crate::recent::{self, Pins};
+use crate::rename::{Named, Rename};
 use crate::run_cli::LEAVE_ALL;
 use crate::start::{Asked, Start, folders};
 use crate::story::{Story, thousands};
@@ -287,6 +289,8 @@ struct Control {
     /// The box that starts a conversation.
     start: Start,
     pins: Pins,
+    /// The box that names a conversation, while it is open.
+    rename: Option<Rename>,
     /// The conversation chosen in the lists under the box, if the keys go
     /// there; and where the lists are, as last drawn, each with the first
     /// one it shows.
@@ -377,6 +381,7 @@ impl Control {
             listed: None,
             lists: [(Rect::ZERO, 0); 3],
             start,
+            rename: None,
             pose: Pose::default(),
             opening: false,
             failed: None,
@@ -452,6 +457,10 @@ impl Control {
                 self.pin(self.listed.clone());
                 return Some(Then::Stay);
             }
+            Key::Char('R') => {
+                self.start_rename(self.listed.clone());
+                return Some(Then::Stay);
+            }
             _ => return None,
         };
         match to {
@@ -486,6 +495,34 @@ impl Control {
         {
             self.failed = Some(format!("the pins can't be written: {e}"));
         }
+    }
+
+    /// Opens the box that names the conversation `id`.
+    fn start_rename(&mut self, id: Option<String>) {
+        let talk = self.seen.conversations.iter();
+        let talk = talk.into_iter().find(|t| Some(&t.id) == id.as_ref());
+        self.rename = talk.map(|t| Rename::new(&t.id, t.name.as_deref(), &first_said(t)));
+    }
+
+    /// A key to the box that names a conversation.
+    fn rename_key(&mut self, key: Key) {
+        let Some(rename) = &mut self.rename else {
+            return;
+        };
+        match rename.key(key) {
+            Named::NotYet => return,
+            Named::Never => {}
+            Named::As(name) => match names::set(&self.store, &rename.id, &name) {
+                Ok(name) => {
+                    let mut talks = self.seen.conversations.iter_mut();
+                    if let Some(talk) = talks.find(|t| t.id == rename.id) {
+                        talk.name = name;
+                    }
+                }
+                Err(e) => self.failed = Some(format!("the names can't be written: {e}")),
+            },
+        }
+        self.rename = None;
     }
 
     /// `chat` was left, or could not run. `seen` is what there is now.
@@ -524,6 +561,15 @@ impl Control {
             self.unselect();
         }
         self.failed = None;
+        if self.rename.is_some() {
+            match key {
+                // A click beside it closes it; the wheel does nothing.
+                Key::Mouse(m) if m.what == MouseDid::Press => self.rename = None,
+                Key::Mouse(_) => {}
+                key => self.rename_key(key),
+            }
+            return Then::Stay;
+        }
         if self.home && self.start.typing && !matches!(key, Key::Mouse(_)) {
             return match self.start.key(key) {
                 Asked::Nothing => Then::Stay,
@@ -557,6 +603,10 @@ impl Control {
             Key::Char('p') if !self.home && !self.inside && self.page == Page::Archive => {
                 let talk = self.seen.conversations.get(self.chosen[self.at()]);
                 self.pin(talk.map(|t| t.id.clone()));
+            }
+            Key::Char('R') if !self.home && self.page == Page::Archive => {
+                let talk = self.seen.conversations.get(self.chosen[self.at()]);
+                self.start_rename(talk.map(|t| t.id.clone()));
             }
             Key::Char('c') if !self.home && self.page == Page::Archive => {
                 let talk = self.seen.conversations.get(self.chosen[self.at()]);
@@ -1105,6 +1155,13 @@ impl Control {
 
     /// Draws the whole screen.
     fn draw(&mut self, buffer: &mut Buffer) {
+        self.draw_page(buffer);
+        if let Some(rename) = &self.rename {
+            rename.draw(buffer);
+        }
+    }
+
+    fn draw_page(&mut self, buffer: &mut Buffer) {
         let [bar, body, keys] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
@@ -1362,6 +1419,7 @@ impl Control {
     fn keys(&self, area: Rect, buffer: &mut Buffer) {
         let story = matches!(self.open, Some((.., Open::Story(_))));
         let keys: &[(&str, &str)] = match (self.inside, story) {
+            _ if self.rename.is_some() => &[("enter", "save"), ("esc", "cancel")],
             _ if self.home && self.start.picking() => &[
                 ("↑↓", "choose"),
                 ("enter", "take"),
@@ -1379,6 +1437,7 @@ impl Control {
                 ("←→↑↓", "choose"),
                 ("enter", "open"),
                 ("p", "pin"),
+                ("R", "rename"),
                 ("n", "new conversation"),
                 ("q", "leave"),
             ],
@@ -1403,6 +1462,7 @@ impl Control {
                 ("enter", "open"),
                 ("c", "continue"),
                 ("p", "pin"),
+                ("R", "rename"),
                 ("n", "new"),
                 ("esc", "home"),
                 ("q", "leave"),
@@ -1800,6 +1860,10 @@ fn place(t: &Talk) -> String {
 
 /// The first line of what you sent first.
 fn task(t: &Talk) -> String {
+    t.name.as_deref().map_or_else(|| first_said(t), clean)
+}
+
+fn first_said(t: &Talk) -> String {
     let first = t
         .said
         .first()
@@ -1837,6 +1901,7 @@ mod tests {
     fn talk(id: &str, day: u32, version: char, said: &[&str]) -> Talk {
         Talk {
             id: id.into(),
+            name: None,
             state: ConversationState::Idle,
             last: at(day),
             workspace: Some("/w/app".into()),
@@ -2413,6 +2478,53 @@ mod tests {
             rows.map(|row| row.chars().take(30).collect::<String>() + "\n")
                 .collect::<String>()
         });
+        insta::assert_snapshot!(all.join("\n"));
+    }
+
+    #[test]
+    fn a_conversation_is_renamed_under_the_box_and_in_the_archive() {
+        let (_tmp, mut c) = with_pins();
+        c.key(Key::Down);
+        c.listed = Some("conv_full".into());
+        let typed = |c: &mut Control, text: &str| {
+            text.chars().for_each(|x| {
+                c.key(Key::Char(x));
+            })
+        };
+        // What it is called now is dim, until you type.
+        let mut all = vec![after(&mut c, &[Key::Char('R')], 90, 26)];
+        typed(&mut c, "Date parser q");
+        assert_eq!(c.key(Key::Enter), Then::Stay);
+        assert!(c.rename.is_none());
+        all.push(after(&mut c, &[], 90, 26));
+        let name = |c: &Control| {
+            let mut talks = c.seen.conversations.iter();
+            talks.find(|t| t.id == "conv_full").unwrap().name.clone()
+        };
+        assert_eq!(name(&c).as_deref(), Some("Date parser q"));
+        // In the archive its name is there to change, and Escape leaves it.
+        c.go(0);
+        let k = c
+            .seen
+            .conversations
+            .iter()
+            .position(|t| t.id == "conv_full");
+        c.chosen[0] = k.unwrap();
+        let shown = after(&mut c, &[Key::Char('R'), Key::Backspace], 90, 26);
+        assert!(shown.contains("╭ Rename ") && shown.contains("│ Date parser "));
+        c.key(Key::Escape);
+        assert_eq!(name(&c).as_deref(), Some("Date parser q"));
+        // An empty name takes it away.
+        for key in [Key::Char('R'), Key::DeleteToStart, Key::Enter] {
+            c.key(key);
+        }
+        assert_eq!(name(&c), None);
+        assert!(after(&mut c, &[], 90, 26).contains("Write a parser for dates"));
+        // It fits on any screen.
+        c.key(Key::Char('R'));
+        for (width, height) in [(1, 1), (3, 2), (9, 4), (200, 60)] {
+            after(&mut c, &[], width, height);
+        }
         insta::assert_snapshot!(all.join("\n"));
     }
 

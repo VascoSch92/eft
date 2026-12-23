@@ -17,7 +17,7 @@ expression: "all.join(\"\\n\")"
 │  2026-12-01 10:15 · 9 calls · /… ││                                                                        │┊
 │                                  ││                                                                        │┊
 ╰──────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────╯┊
-                   ↑↓ choose   enter open   c continue   p pin   n new   esc home   q leave                   ┊
+             ↑↓ choose   enter open   c continue   p pin   R rename   n new   esc home   q leave              ┊
 
  eft › Archive                              ┊
 ╭ 4 conversations ─────────────────────────╮┊
