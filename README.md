@@ -28,6 +28,10 @@ off. Versions draws the branches of the agent's source as git has them:
 `n` starts a conversation from there and `c` goes on with one: each opens
 the chat of `eft run`, and leaving it comes back.
 
+Under the box are three lists of conversations: those you pinned with `p`,
+those that need you, as one that waits for an answer in another terminal,
+and the recent ones. Each is in one of them. Enter goes on with it.
+
 An env needs the files its conversation started from: `eft run` keeps them,
 in `snapshots.git` in the store. A check, which would say whether the task
 was done, can't be named yet. A conversation is shown in parts that open

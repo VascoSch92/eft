@@ -60,6 +60,8 @@ pub enum Asked {
     Nothing,
     /// To send this in a new conversation.
     Start(String),
+    /// To go to the conversations under it.
+    Down,
     /// To leave: with `/exit`, or Ctrl-D in the empty box.
     Leave,
     /// This is no command, and a chat would not send it.
@@ -98,6 +100,7 @@ impl Start {
         match key {
             // The cards are above.
             Key::Escape | Key::Up => self.typing = false,
+            Key::Down => return Asked::Down,
             Key::Tab => self.open_picker(),
             Key::Enter => {
                 // As in a chat.
@@ -361,6 +364,11 @@ impl Start {
         }
     }
 
+    /// The row under it.
+    pub fn bottom(&self) -> u16 {
+        self.area.bottom()
+    }
+
     /// Whether the list of folders is open.
     pub fn picking(&self) -> bool {
         self.picker.is_some()
@@ -596,6 +604,8 @@ mod tests {
             denied: 0,
             calls: 0,
             tokens: 0,
+            live: false,
+            size: 0,
         };
         let mut talks = vec![
             talk(dir("once"), HOUR / 2),

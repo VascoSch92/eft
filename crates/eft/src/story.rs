@@ -925,6 +925,8 @@ mod tests {
                 denied: 1,
                 calls: 5,
                 tokens: 360,
+                live: false,
+                size: 0,
             };
             Story::tell(&t, &self.0, &|b| b.blob.0.clone())
         }

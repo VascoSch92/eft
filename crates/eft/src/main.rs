@@ -29,6 +29,8 @@ mod markdown;
 #[cfg(unix)]
 mod overview;
 #[cfg(unix)]
+mod recent;
+#[cfg(unix)]
 mod run_cli;
 #[cfg(unix)]
 mod secret_cli;

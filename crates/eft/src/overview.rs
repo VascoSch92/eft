@@ -64,6 +64,7 @@ pub struct Candidate {
 }
 
 /// One conversation.
+#[derive(Clone)]
 pub struct Talk {
     pub id: String,
     pub state: ConversationState,
@@ -81,6 +82,10 @@ pub struct Talk {
     pub calls: usize,
     /// In and out.
     pub tokens: u64,
+    /// An eft runs a turn of it now.
+    pub live: bool,
+    /// How long its log is, to tell whether there is more.
+    pub size: u64,
 }
 
 /// What a conversation lacks to be an env: the files it started from, a
@@ -109,16 +114,7 @@ impl Talk {
 
 impl Overview {
     pub fn read(store: &Path, source: Option<&Path>) -> Result<Overview, String> {
-        let log = JsonlStore::new(store);
-        let blobs = LocalBlobStore::new(store);
-        let (mut conversations, mut unread) = (Vec::new(), Vec::new());
-        for id in log.conversations().map_err(|e| e.to_string())? {
-            match log.read(&id, 1, u32::MAX) {
-                Ok(events) => conversations.extend(talk(&id, &events, &blobs)),
-                Err(e) => unread.push(format!("{}: {e}", id.0)),
-            }
-        }
-        conversations.sort_by(|a, b| (b.last, &a.id).cmp(&(a.last, &b.id)));
+        let (conversations, unread) = talks(store, Vec::new())?;
         let agent = match source {
             Some(source) => agent(source, store).map_err(|e| e.to_string()),
             None => Err("HOME is not set".into()),
@@ -131,6 +127,14 @@ impl Overview {
     }
 
     /// The conversations with a turn that ran on `version`.
+    /// Reads what the conversations did since, and not the agent's source.
+    /// If the store can't be read, what was there stays.
+    pub fn follow(&mut self, store: &Path) {
+        if let Ok((now, unread)) = talks(store, self.conversations.clone()) {
+            (self.conversations, self.unread) = (now, unread);
+        }
+    }
+
     pub fn ran_on(&self, version: &Commit) -> impl Iterator<Item = &Talk> {
         let version = version.clone();
         let ran = move |t: &&Talk| t.versions.contains(&version);
@@ -216,6 +220,51 @@ fn plugins(versions: &Versions, version: &Commit) -> Result<Vec<Plugin>, version
     Ok(all)
 }
 
+/// The conversations of `store`, the latest first, and the logs that can't be
+/// read. Of those in `known`, only a log that is longer now is read.
+fn talks(store: &Path, mut known: Vec<Talk>) -> Result<(Vec<Talk>, Vec<String>), String> {
+    let log = JsonlStore::new(store);
+    let blobs = LocalBlobStore::new(store);
+    let (mut all, mut unread) = (Vec::new(), Vec::new());
+    for id in log.conversations().map_err(|e| e.to_string())? {
+        // Before it is read: what comes meanwhile is read the next time.
+        let size = size(&store.join("conversations").join(&id.0).join("log"));
+        let same = known.iter().position(|t| t.id == id.0 && t.size == size);
+        let mut talk = match same {
+            Some(k) => known.swap_remove(k),
+            None => match log.read(&id, 1, u32::MAX) {
+                Ok(events) => match talk(&id, &events, &blobs) {
+                    Some(talk) => Talk { size, ..talk },
+                    None => continue,
+                },
+                Err(e) => {
+                    unread.push(format!("{}: {e}", id.0));
+                    continue;
+                }
+            },
+        };
+        let runs = matches!(
+            talk.state,
+            ConversationState::Running { .. }
+                | ConversationState::AwaitingAnswer
+                | ConversationState::Recovering
+        );
+        talk.live = runs && log.held(&id).unwrap_or(false);
+        all.push(talk);
+    }
+    all.sort_by(|a, b| (b.last, &a.id).cmp(&(a.last, &b.id)));
+    Ok((all, unread))
+}
+
+/// How many bytes the files in `dir` have.
+fn size(dir: &Path) -> u64 {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    files
+        .filter_map(|f| f.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
 /// `eft.toml` of `version`.
 pub fn manifest(source: Option<&Path>, version: &Commit) -> Result<Manifest, String> {
     let source = source.ok_or("HOME is not set")?;
@@ -237,6 +286,8 @@ fn talk(id: &ConversationId, events: &[Event], blobs: &LocalBlobStore) -> Option
         denied: 0,
         calls: 0,
         tokens: 0,
+        live: false,
+        size: 0,
     };
     for e in events {
         match &e.body {
