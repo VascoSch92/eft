@@ -343,7 +343,8 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     let mut chat = Chat::new(harness, conv)?;
     chat.log.allow = args.allow;
     chat.within = args.within;
-    chat.workspace = chat.catch_up()?;
+    let past;
+    (chat.workspace, past) = chat.catch_up()?;
     // A version you named is run as it is, whatever is not committed.
     let warning = (version.is_none() && uncommitted(&source)).then(|| {
         format!(
@@ -362,8 +363,9 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
         view.tui.set_commands(&MENU);
         chat.view = Box::new(view);
         chat.header();
+        chat.show_past(past);
         if let Some(warning) = warning {
-            chat.view.say(Kind::Error, &warning);
+            chat.view.say_line(Kind::Error, warning.trim_end());
         }
         chat.status();
     } else {
@@ -586,15 +588,68 @@ impl Chat {
         })
     }
 
-    /// Reads the events already logged, and returns the workspace.
-    fn catch_up(&mut self) -> Result<String, String> {
-        let mut workspace = String::new();
+    /// Reads what the log has already: the workspace, and every event.
+    fn catch_up(&mut self) -> Result<(String, Vec<Event>), String> {
+        let (mut workspace, mut past) = (String::new(), Vec::new());
         while let Some(e) = self.poll_event()? {
-            if let Body::ConversationStarted(s) = e.body {
-                workspace = s.workspace;
+            if let Body::ConversationStarted(s) = &e.body {
+                workspace.clone_from(&s.workspace);
+            }
+            past.push(e);
+        }
+        Ok((workspace, past))
+    }
+
+    /// Shows the turns of `past`, events from before eft run started, as
+    /// they were shown then. What was asked is not: it was answered, and a
+    /// call says how it ended where its line opens.
+    fn show_past(&mut self, past: Vec<Event>) {
+        // When the turn that is read started.
+        let mut since = None;
+        for e in past {
+            let (at, call) = (e.ts, e.call.clone());
+            match &e.body {
+                Body::InputUser(m) | Body::InputSteer(m) => {
+                    since.get_or_insert(at);
+                    let text = clean(&self.text(&m.message));
+                    self.view.sent(&text);
+                }
+                Body::ConversationState(ConversationState::Ended { reason }) => {
+                    if let Some(since) = since.take() {
+                        let took = at.as_ms().saturating_sub(since.as_ms());
+                        let text = worked(*reason, Duration::from_millis(took), at.as_ms());
+                        self.view.worked(&text);
+                    }
+                }
+                Body::ConversationState(_) => {}
+                Body::CallDeclared(_) | Body::CallState(_) | Body::CallResult(_) => {
+                    let conv = &self.conv;
+                    call::take(&mut self.log.calls, &e, |_, args| {
+                        text::blob(conv.blob(args))
+                    });
+                    if let Body::CallState(s) = &e.body
+                        && matches!(s.state, CallState::Refused | CallState::Failed)
+                    {
+                        self.log.failure.clone_from(&s.reason);
+                    }
+                }
+                _ => self.show(e),
+            }
+            // It is over: no other event of it comes, but of a turn that a
+            // crash left open.
+            if let Some(call) = call.and_then(|id| self.log.calls.get_mut(&id)) {
+                call.running = false;
             }
         }
-        Ok(workspace)
+        self.log.failure = None;
+        self.log
+            .calls
+            .retain(|_, c| c.tool != agent_loop::MODEL_TOOL);
+        // What each line opens on, now that all of it is known.
+        for k in 0..self.log.groups.len() {
+            let fold = self.fold(k);
+            self.view.set_fold(k, fold);
+        }
     }
 
     /// The next event if there is one now.
@@ -741,13 +796,8 @@ impl Chat {
                 lines::event(&e)?;
                 // How long it took, before the status says it is over.
                 if ours && let Some(reason) = ended {
-                    let word = match reason {
-                        EndReason::Completed => "done",
-                        _ => "ended",
-                    };
-                    let took = took(self.since.elapsed());
-                    self.view
-                        .worked(&format!("Worked for {took} · {word} {}", clock()));
+                    let text = worked(reason, self.since.elapsed(), now_ms());
+                    self.view.worked(&text);
                 }
                 let call = e.call.clone();
                 self.show(e);
@@ -1655,23 +1705,41 @@ fn uncommitted(source: &Path) -> bool {
     out.is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
 }
 
-/// The time of day here, as `9:00 AM`.
-fn clock() -> String {
-    // SAFETY: time takes a null pointer; localtime_r writes into a tm.
-    let (hour, min) = unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&now, &mut tm).is_null() {
-            return String::new();
-        }
-        (tm.tm_hour, tm.tm_min)
+/// That a turn ended: after how long, how, and when.
+fn worked(reason: EndReason, lasted: Duration, at_ms: u64) -> String {
+    let word = match reason {
+        EndReason::Completed => "done",
+        _ => "ended",
     };
-    let half = if hour < 12 { "AM" } else { "PM" };
-    let hour = match hour % 12 {
+    let when = clock(at_ms, now_ms());
+    format!("Worked for {} · {word} {when}", took(lasted))
+}
+
+/// When `ms` was, where you are, as `9:05 AM`, with the day before it if
+/// that is another than the day of `now`.
+fn clock(ms: u64, now: u64) -> String {
+    let local = |ms: u64| {
+        let time = (ms / 1000) as libc::time_t;
+        // SAFETY: a zeroed tm is valid, and localtime_r writes into it.
+        unsafe {
+            let mut tm: libc::tm = std::mem::zeroed();
+            (!libc::localtime_r(&time, &mut tm).is_null()).then_some(tm)
+        }
+    };
+    let (Some(at), Some(now)) = (local(ms), local(now)) else {
+        return String::new();
+    };
+    let half = if at.tm_hour < 12 { "AM" } else { "PM" };
+    let hour = match at.tm_hour % 12 {
         0 => 12,
         h => h,
     };
-    format!("{hour}:{min:02} {half}")
+    let time = format!("{hour}:{:02} {half}", at.tm_min);
+    if (at.tm_year, at.tm_yday) == (now.tm_year, now.tm_yday) {
+        return time;
+    }
+    let (year, month) = (at.tm_year + 1900, at.tm_mon + 1);
+    format!("{year}-{month:02}-{:02} {time}", at.tm_mday)
 }
 
 fn now_ms() -> u64 {
@@ -1701,12 +1769,18 @@ mod tests {
 
     #[test]
     fn the_clock_is_hours_and_minutes_with_am_or_pm() {
-        let c = clock();
+        let now = now_ms();
+        let c = clock(now, now);
         let (time, half) = c.split_once(' ').unwrap();
         assert!(half == "AM" || half == "PM", "{c}");
         let (h, m) = time.split_once(':').unwrap();
         assert!((1..=12).contains(&h.parse::<u32>().unwrap()), "{c}");
         assert!(m.len() == 2 && m.parse::<u32>().unwrap() < 60, "{c}");
+        // Another day has its date before it.
+        let old = clock(now - 48 * 60 * 60 * 1000, now);
+        let (date, time) = old.split_once(' ').unwrap();
+        assert!(date.len() == 10 && date.starts_with("20"), "{old}");
+        assert!(time.contains(':') && time.ends_with('M'), "{old}");
     }
 
     #[test]

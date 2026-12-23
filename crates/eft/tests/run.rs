@@ -4471,6 +4471,9 @@ fn control_starts_a_conversation_and_goes_on_with_it() {
     s.shows("▸ User  --say hello");
     s.send("c");
     s.shows("· idle");
+    // With what was said before.
+    s.shows("❯ --say hello");
+    s.shows("Hello from the chat.");
     s.send("And now?\r");
     s.shows("Hello again.");
     s.shows("· idle");
@@ -4596,4 +4599,83 @@ fn left_during_a_turn_goes_back_after_it_and_you_can_still_answer() {
     s.send("/exit\r");
     assert_eq!(s.end().0, 0);
     server.join().unwrap();
+}
+
+/// A conversation gone on with is there as it was: what you sent, what was
+/// said and done, but not what you were asked.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_resumed_conversation_shows_what_was_before() {
+    let h = home();
+    let calls = [shell(&h.work, "echo one"), shell(&h.work, "echo two")];
+    let (port, _, server) = serve(vec![
+        now(reply("I'll run **two**.", &calls)),
+        now(reply("Both ran.\n\n- one\n- two", &[])),
+        now(reply("Still here.", &[])),
+    ]);
+    source(&h, port, 60_000);
+    let mut s = Session::spawn(
+        boxed(&h, &["First line\nand second"]),
+        Some((24, 80)),
+        false,
+    );
+    s.shows("allow, deny or edit");
+    s.send("allow\r");
+    s.until("the second ask", |screen| {
+        let shown = rows(screen).join("\n");
+        shown.contains("echo two") && shown.contains("allow, deny or edit")
+    });
+    s.send("deny\r");
+    s.shows("Both ran.");
+    s.shows("· idle");
+    s.send("/exit\r");
+    assert_eq!(s.end().0, 0);
+    let list = Command::new(env!("CARGO_BIN_EXE_eft"))
+        .arg("list")
+        .env("HOME", &h.home)
+        .output()
+        .unwrap();
+    let list = String::from_utf8(list.stdout).unwrap();
+    let id = list.split_whitespace().next().unwrap().to_string();
+
+    let mut s = Session::spawn(boxed(&h, &["--resume", &id]), Some((30, 80)), false);
+    s.shows("· idle");
+    let shown = rows_until(&s, "Both ran.");
+    let row = |text: &str| {
+        let k = shown.iter().position(|r| r.contains(text));
+        k.unwrap_or_else(|| panic!("no {text:?} in {shown:#?}"))
+    };
+    let order = [
+        "❯ First line",
+        "and second",
+        "I'll run two.",
+        "2 tool calls",
+        "Both ran.",
+        "• one",
+        "Worked for",
+    ];
+    let order = order.map(row);
+    assert!(order.is_sorted(), "{order:?} {shown:#?}");
+    let all = shown.join("\n");
+    assert!(!all.contains("allow, deny or edit"), "{all}");
+    // The tool calls open on what they gave, and how they ended.
+    s.send(&format!(
+        "\x1b[<0;5;{0}M\x1b[<0;5;{0}m",
+        row("2 tool calls") + 1
+    ));
+    s.shows("exit code 0");
+    s.shows("refused");
+    // And it goes on.
+    s.send("Are you there?\r");
+    s.shows("Still here.");
+    s.shows("· idle");
+    s.send("/exit\r");
+    assert_eq!(s.end().0, 0);
+    let asked = server.join().unwrap();
+    assert!(asked[2].contains("Both ran.") && asked[2].contains("Are you there?"));
+}
+
+/// The rows of the screen once it shows `text`.
+fn rows_until(s: &Session, text: &str) -> Vec<String> {
+    s.until(text, |screen| rows(screen).join("\n").contains(text))
 }
