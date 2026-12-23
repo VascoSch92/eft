@@ -75,10 +75,6 @@ enum Command {
     Bump(cand_cli::BumpArgs),
     /// Make, check and remove candidates: changes to the agent.
     Cand(cand_cli::CandArgs),
-    /// What eft does with no command, by its name of before.
-    #[cfg(unix)]
-    #[command(hide = true)]
-    Control(control_cli::ControlArgs),
     /// Make the agent's source, ~/.eft/source, and the store.
     Init(init::InitArgs),
     /// List the conversations.
@@ -103,8 +99,6 @@ fn main() -> ExitCode {
     match command {
         Command::Bump(args) => cand_cli::bump(args),
         Command::Cand(args) => cand_cli::run(args),
-        #[cfg(unix)]
-        Command::Control(args) => control_cli::run(args),
         Command::Init(args) => init::run(args),
         Command::List(args) => list_cli::run(args),
         Command::Log(args) => log_cli::run(args),
@@ -121,7 +115,7 @@ fn main() -> ExitCode {
 fn alone(store: Option<PathBuf>) -> ExitCode {
     #[cfg(unix)]
     if store.is_some() || io::stdin().is_terminal() && io::stdout().is_terminal() {
-        return control_cli::run(control_cli::ControlArgs { store });
+        return control_cli::run(store);
     }
     let _ = store;
     eprint!("{}", Cli::command().render_help());

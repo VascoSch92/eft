@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::Args;
 use tui::buffer::{look, spans};
 use tui::draw::one_row;
 use tui::keys::{Key, Mouse, MouseDid};
@@ -47,15 +46,9 @@ const CARD: u16 = 5;
 /// one.
 const TALL: usize = 3;
 
-#[derive(Args)]
-pub struct ControlArgs {
-    /// The store [default: ~/.eft/store].
-    #[arg(long, value_name = "DIR")]
-    pub store: Option<PathBuf>,
-}
-
-pub fn run(args: ControlArgs) -> ExitCode {
-    match control(args) {
+/// Shows `store`, or the default one.
+pub fn run(store: Option<PathBuf>) -> ExitCode {
+    match control(store) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("eft: {}", clean(&e));
@@ -64,17 +57,17 @@ pub fn run(args: ControlArgs) -> ExitCode {
     }
 }
 
-fn control(args: ControlArgs) -> Result<(), String> {
+fn control(store: Option<PathBuf>) -> Result<(), String> {
     if let Some(source) = eft::default_source()
         && !source.exists()
-        && args.store.is_none()
+        && store.is_none()
     {
         let source = source.display();
         return Err(format!(
             "there is no agent at {source}; run `eft init` to make one"
         ));
     }
-    let store = args.store.or_else(event_log::default_store);
+    let store = store.or_else(event_log::default_store);
     let store = store.ok_or("HOME is not set; pass --store DIR")?;
     if !store.is_dir() {
         return Err(format!("there is no store at {}", store.display()));

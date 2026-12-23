@@ -4227,8 +4227,8 @@ fn without_a_terminal_on_stdout_it_is_lines() {
     assert_eq!(server.join().unwrap().len(), 1);
 }
 
-/// `eft control`, the name `eft` alone had before, in a terminal, on one
-/// conversation with its files and an agent's source of one version.
+/// `eft` alone in a terminal, on one conversation with its files and an
+/// agent's source of one version.
 fn control() -> (Home, Session) {
     use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
     use types::{Body, By, ConversationId, ConversationStarted, InputBody};
@@ -4267,8 +4267,7 @@ fn control() -> (Home, Session) {
     fs::set_permissions(&pbcopy, fs::Permissions::from_mode(0o755)).unwrap();
     let path = std::env::var("PATH").unwrap_or_default();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
-    cmd.arg("control")
-        .env("HOME", &h.home)
+    cmd.env("HOME", &h.home)
         .env("PATH", format!("{}:{path}", h.home.display()))
         .env_remove("SSH_CONNECTION");
     let s = Session::spawn(cmd, Some((20, 90)), false);
@@ -4354,6 +4353,8 @@ fn eft_alone_without_a_terminal_shows_its_help() {
     let (code, help) = eft(&[]);
     assert_eq!(code, Some(2));
     assert!(help.contains("eft opens its screen"), "{help}");
+    // The name it had before is gone.
+    assert_eq!(eft(&["control"]).0, Some(2));
     // With a store to show there is no doubt what was meant.
     fs::create_dir_all(h.home.join(".eft/store")).unwrap();
     let store = h.home.join(".eft/store");
