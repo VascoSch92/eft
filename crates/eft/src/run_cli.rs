@@ -666,6 +666,7 @@ impl Chat {
     /// why it ended.
     fn turn(&mut self, text: &str) -> Result<EndReason, String> {
         self.view.sent(&clean(text));
+        self.view.draw();
         INTERRUPTS.store(0, SeqCst);
         TURN.store(true, SeqCst);
         self.since = Instant::now();
@@ -748,6 +749,7 @@ impl Chat {
     /// next refresh of a running command's output. In the box, you may type
     /// at any time, and a resize or a return from Ctrl-Z draws it again.
     fn wait(&mut self) -> Result<(), String> {
+        self.view.draw();
         let answers = self.asking.is_some() && self.tty;
         let typing = !self.eof && (self.view.always_reads() || answers);
         let pollfd = |fd| libc::pollfd {
@@ -798,6 +800,8 @@ impl Chat {
 
     /// A line you typed, or `None` at the end of input.
     fn read_line(&mut self) -> Result<Option<String>, String> {
+        // How the last turn ended is seen before the next one starts.
+        self.view.draw();
         loop {
             let queued = self.queued.pop_front();
             if let Some(line) = queued.or_else(|| self.view.line(self.eof)) {
@@ -1233,6 +1237,8 @@ impl Chat {
         if self.asking.is_some() {
             self.view.prompt(CHOOSE);
         }
+        // Seen as soon as what is typed may answer it.
+        self.view.draw();
     }
 
     /// Takes a line you typed at an ask. Only an explicit allow allows.

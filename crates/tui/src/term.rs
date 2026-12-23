@@ -179,6 +179,8 @@ pub struct Tui {
     /// key is pressed or the screen changes size.
     selection: Option<Selection>,
     drawn: Vec<String>,
+    /// Something may look other than as last drawn.
+    changed: bool,
     width: usize,
     height: usize,
     /// Readable when a signal came: a resize, or a return from Ctrl-Z.
@@ -206,6 +208,7 @@ impl Tui {
             pressed: None,
             selection: None,
             drawn: Vec::new(),
+            changed: true,
             width,
             height,
             signals,
@@ -217,27 +220,27 @@ impl Tui {
     /// Sets what fold `k` shows: its line, and the rows it opens on.
     pub fn set_fold(&mut self, k: usize, fold: Fold) {
         conversation().set_fold(k, fold);
-        self.draw();
+        self.changed = true;
     }
 
     /// Prints `text` on a line of its own, in the title's colours.
     pub fn title(&mut self, text: &str) {
         conversation().end(Logged::Title(text.to_string()));
-        self.draw();
+        self.changed = true;
     }
 
     /// What the box starts with, `❯ ` at first.
     pub fn set_prompt(&mut self, prompt: &str, style: Style) {
         self.prompt = prompt.into();
         self.prompt_style = style;
-        self.draw();
+        self.changed = true;
     }
 
-    /// Sets the status line. Nothing is drawn if it already says so.
+    /// Sets the status line.
     pub fn set_status(&mut self, status: &str) {
         if self.status != status {
             self.status = status.into();
-            self.draw();
+            self.changed = true;
         }
     }
 
@@ -245,7 +248,7 @@ impl Tui {
     /// type starts one.
     pub fn set_commands(&mut self, commands: &'static [Command]) {
         self.input.set_commands(commands);
-        self.draw();
+        self.changed = true;
     }
 
     /// Empties the conversation above the box, its folds too, and
@@ -256,13 +259,13 @@ impl Tui {
         self.top = None;
         self.pressed = None;
         self.selection = None;
-        self.draw();
+        self.changed = true;
     }
 
     /// Puts `text` in the box, with the cursor at its end.
     pub fn set_text(&mut self, text: &str) {
         self.input.set(text);
-        self.draw();
+        self.changed = true;
     }
 
     /// Whether only what is typed goes in the box: a paste is dropped, and
@@ -272,7 +275,7 @@ impl Tui {
     /// as it was.
     pub fn only_typed(&mut self, on: bool) {
         self.input.only_typed(on);
-        self.draw();
+        self.changed = true;
     }
 
     /// Drops what was typed and not read yet, and a key or paste half
@@ -366,6 +369,7 @@ impl Tui {
                 None => {}
             }
         }
+        self.changed = true;
         self.draw();
         Ok(events)
     }
@@ -387,6 +391,7 @@ impl Tui {
         }
         (self.width, self.height) = size;
         self.drawn.clear();
+        self.changed = true;
         self.draw();
         if resized {
             vec![Event::Resize]
@@ -485,10 +490,16 @@ impl Tui {
         }
     }
 
-    /// Draws the screen: the conversation from the top, then an empty row,
-    /// the box, the status line, and the menu while there is one, as
-    /// [`screen`] lays them out. Only the rows that changed are written.
-    fn draw(&mut self) {
+    /// Draws the screen, if something changed since: the conversation from
+    /// the top, then an empty row, the box, the status line, and the menu
+    /// while there is one, as [`screen`] lays them out. Only the rows that
+    /// changed are written. What is printed or set is not seen until then,
+    /// or until [`Tui::read`] or [`Tui::signaled`], which draw: so draw
+    /// before you wait for anything.
+    pub fn draw(&mut self) {
+        if !std::mem::take(&mut self.changed) {
+            return;
+        }
         self.lay_out();
         let view = View {
             prompt: &self.prompt,
@@ -514,32 +525,32 @@ impl Tui {
 impl Print for Tui {
     fn print(&mut self, style: Style, text: &str) {
         conversation().print(style, text);
-        self.draw();
+        self.changed = true;
     }
 
     fn lead(&mut self, style: Style, text: &str) {
         Print::lead(&mut *conversation(), style, text);
-        self.draw();
+        self.changed = true;
     }
 
     fn rule(&mut self, style: Style) {
         Print::rule(&mut *conversation(), style);
-        self.draw();
+        self.changed = true;
     }
 
     fn grid(&mut self, grid: Grid) {
         conversation().grid(grid);
-        self.draw();
+        self.changed = true;
     }
 
     fn table(&mut self, title: &str, rows: &[(&str, &str)]) {
         conversation().table(title, rows);
-        self.draw();
+        self.changed = true;
     }
 
     fn fold_line(&mut self, k: usize, fold: Fold) {
         Print::fold_line(&mut *conversation(), k, fold);
-        self.draw();
+        self.changed = true;
     }
 
     fn at_line_start(&self) -> bool {
@@ -550,8 +561,7 @@ impl Print for Tui {
 /// Draws `screen`, each row as the bytes that draw it. Only those that are not as
 /// `drawn` has them are written.
 fn paint(drawn: &mut Vec<String>, screen: Vec<String>) {
-    // Drawn at once where the terminal can, so it never shows half.
-    let mut out = String::from("\x1b[?2026h");
+    let mut out = String::new();
     for (y, row) in screen.iter().enumerate() {
         if drawn.get(y) != Some(row) {
             // Erased first: after a row as wide as the screen the cursor
@@ -559,9 +569,11 @@ fn paint(drawn: &mut Vec<String>, screen: Vec<String>) {
             let _ = write!(out, "\x1b[{};1H\x1b[K{row}", y + 1);
         }
     }
-    out.push_str("\x1b[?2026l");
     *drawn = screen;
-    guarded(out.as_bytes());
+    if !out.is_empty() {
+        // Drawn at once where the terminal can, so it never shows half.
+        guarded(format!("\x1b[?2026h{out}\x1b[?2026l").as_bytes());
+    }
 }
 
 /// The whole screen, for a program that draws all of it and has no box.

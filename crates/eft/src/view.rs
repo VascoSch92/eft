@@ -95,6 +95,10 @@ pub trait Show {
 /// All that the chat needs of its view: to show, to ask you, and to read
 /// what you type. What only the box has does nothing with lines.
 pub trait View: Show {
+    /// Draws what changed since the last time. The box shows nothing new
+    /// before, so this comes before anything that may take a while.
+    fn draw(&mut self) {}
+
     /// A message is waited for.
     fn waits(&mut self) {}
 
@@ -285,6 +289,10 @@ impl<T: Print> Show for Boxed<T> {
 }
 
 impl View for Boxed {
+    fn draw(&mut self) {
+        self.tui.draw();
+    }
+
     /// Above the box, as a terminal would echo it.
     fn sent(&mut self, text: &str) {
         self.item(Kind::You, PROMPT, &text.replace('\n', "\n  "));
