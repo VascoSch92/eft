@@ -140,17 +140,19 @@ Options:
 Examples:
   eft control
 
-Three tabs: the conversations; the envs, which are conversations whose
-task could be done again; and the versions of the agent, with the
-candidates. It changes nothing.
+It opens on a card for each of its pages. Archive has the conversations;
+Envs those whose task could be done again; and Versions the versions of
+the agent, with the candidates. It changes nothing.
 
 An env needs the files its conversation started from, a task, and a
 check. eft keeps the files of each conversation it starts, in
 snapshots.git in the store. There is no way to name a check yet.
 
-The list is on the left, and what is chosen in it on the right. Tab,
-1, 2 and 3 change the tab. Up and Down choose, Enter goes to the right,
-and Escape goes back. r reads all of it again, and q leaves.
+A click opens a card, and so does Enter. 1, 2 and 3 go to a page from
+anywhere, and Tab to the next. A page has a list on the left, and what is
+chosen in it on the right. Up and Down choose, Enter goes to the right,
+and Escape goes back, up to the cards; a click on eft control does too. r
+reads all of it again, and q leaves.
 
 A conversation is shown in parts: what you sent, what the agent thought
 or said before it acted, its tool calls, and its answer. Up and Down go

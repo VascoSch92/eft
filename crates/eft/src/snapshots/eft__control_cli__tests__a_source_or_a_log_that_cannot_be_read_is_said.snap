@@ -2,7 +2,7 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
- eft control   1 Conversations   2 Envs   3 Versions        ┊
+ eft control › Archive                                      ┊
 ╭ 4 conversations ─────────────────────────────────────────╮┊
 │ 1 log can't be read: conv_x: corrupt                     ┃┊
 │                                                          │┊
@@ -10,9 +10,9 @@ expression: "all.join(\"\\n\")"
 │▌ 2026-12-04 10:15 · 9 calls · /w/app                     │┊
 │                                                          │┊
 ╰──────────────────────────────────────────────────────────╯┊
- ↑↓ choose   enter open   tab next tab   r read again   q le┊
+ ↑↓ choose   enter open   esc home   r read again   q leave ┊
 
- eft control   1 Conversations   2 Envs   3 Versions        ┊
+ eft control › Versions                                     ┊
 ╭ versions ────────────────────────────────────────────────╮┊
 │ The agent's source can't be read: /no/source is not a git│┊
 │ repo                                                     │┊
@@ -20,4 +20,4 @@ expression: "all.join(\"\\n\")"
 │                                                          │┊
 │                                                          │┊
 ╰──────────────────────────────────────────────────────────╯┊
- ↑↓ choose   enter open   tab next tab   r read again   q le┊
+ ↑↓ choose   enter open   esc home   r read again   q leave ┊
