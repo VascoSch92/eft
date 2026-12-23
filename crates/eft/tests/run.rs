@@ -2982,11 +2982,12 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
     assert_eq!(server.join().unwrap().len(), 3);
 }
 
-/// /allow says what runs without asking, and sets it: between turns with
-/// the next message, and during a turn from the next step.
+/// /permissions says what runs without asking and offers the choices in a
+/// menu; a choice is set between turns with the next message, and during
+/// a turn from the next step.
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn allow_in_the_box_says_and_sets_what_runs_without_asking() {
+fn permissions_in_the_box_say_and_set_what_runs_without_asking() {
     let h = home();
     let (a, b) = (h.work.join("a.txt"), h.work.join("b.txt"));
     let (port, _, server) = serve(vec![
@@ -3006,28 +3007,47 @@ fn allow_in_the_box_says_and_sets_what_runs_without_asking() {
 
     let mut s = Session::spawn(boxed(&h, &[]), Some((40, 120)), false);
     s.shows("· idle");
-    s.send("/allow\r");
-    s.shows(" allow ask: every call that asks waits for your answer");
-    s.send("/allow nope\r");
-    s.shows(" /allow takes ask, edits or all, not nope");
-    // Between turns: from the next message, and the status line says it.
-    s.send("/allow edits\r");
-    s.shows(" allow edits, from your next message: reading and writing files");
-    s.shows(" · idle · allow: edits");
+    s.send("/permissions nope\r");
+    s.shows(" /permissions takes ask, edits or all, not nope");
+    // It says what runs now, and the box offers the choices.
+    s.send("/permissions\r");
+    s.shows(" permissions: ask, every call that asks waits for your answer");
+    let shown = s.shows("enter to run");
+    let at = shown
+        .iter()
+        .position(|r| r.contains("❯ /permissions "))
+        .unwrap();
+    assert_eq!(
+        shown[at + 3..at + 7],
+        [
+            " /permissions ask    ·  Ask before each call that a policy asks about",
+            " /permissions edits  ·  Read and write files in the workspace without asking",
+            " /permissions all    ·  Run every call without asking; a deny still refuses",
+            " ↑↓ to select  ·  tab to complete  ·  enter to run",
+        ],
+        "{}",
+        shown.join("\n")
+    );
+    // Down and Enter choose edits: from the next message, and the status
+    // line says it.
+    s.send("\x1b[B\r");
+    s.shows(" permissions: edits, from your next message: reading and writing files");
+    s.shows(" · idle · permissions: edits");
     s.send("Write a.txt.\r");
     s.until("the first reply", idle_after(" Wrote a."));
     assert_eq!(fs::read_to_string(&a).unwrap(), "x");
     // During an ask: from the next step. It doesn't answer the ask.
     s.send("Run two commands.\r");
     s.shows("waiting for your answer");
-    s.send("/allow all\r");
-    s.shows(" allow all, from the next step: every call runs without asking");
+    s.send("/permissions all\r");
+    s.shows(" permissions: all, from the next step: every call runs without asking");
     s.send("allow\r");
     s.until("the second reply", idle_after(" Ran both."));
-    s.shows(" · idle · allow: all");
-    s.send("/allow\r");
-    s.shows(" allow all: every call runs without asking; a policy's deny still refuses");
-    s.send("\x04");
+    s.shows(" · idle · permissions: all");
+    s.send("/permissions\r");
+    s.shows(" permissions: all, every call runs without asking; a policy's deny still refuses");
+    // The menu goes with what is in the box.
+    s.send("\x15\x04");
     let (code, _) = s.end();
     assert_eq!(code, 0);
     assert!(b.exists());
@@ -3660,9 +3680,9 @@ fn a_slash_shows_the_commands_and_enter_runs_the_chosen_one() {
     assert_eq!(
         shown[at + 1..at + 5],
         [
-            " /allow  ·  What runs without asking: ask, edits or all",
-            " /help   ·  Show the keys",
-            " /quit   ·  Leave",
+            " /help         ·  Show the keys",
+            " /permissions  ·  What runs without asking you",
+            " /quit         ·  Leave",
             " ↑↓ to select  ·  tab to complete  ·  enter to run",
         ]
     );
@@ -3713,7 +3733,7 @@ fn help_shows_the_keys_in_a_frame_and_other_commands_are_not_sent() {
     assert_eq!(shown[at + 1..at + 5], help);
     assert_eq!(
         shown[at + 12],
-        " │ /allow             What runs without asking: ask, edits or all         │"
+        " │ /permissions       What runs without asking: ask, edits or all         │"
     );
     assert_eq!(
         shown[at + 13],
@@ -4161,15 +4181,23 @@ fn control() -> (Home, Session) {
         log.append(&id, draft, fence).unwrap();
     }
     log.release(&id, fence).unwrap();
+    // A `pbcopy` of its own: a test leaves the clipboard of the Mac alone.
+    let pbcopy = h.home.join("pbcopy");
+    fs::write(&pbcopy, "#!/bin/sh\ncat > \"$HOME/copied\"\n").unwrap();
+    fs::set_permissions(&pbcopy, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
-    cmd.arg("control").env("HOME", &h.home);
+    cmd.arg("control")
+        .env("HOME", &h.home)
+        .env("PATH", format!("{}:{path}", h.home.display()))
+        .env_remove("SSH_CONNECTION");
     let s = Session::spawn(cmd, Some((20, 90)), false);
     (h, s)
 }
 
 #[test]
 fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
-    let (_h, mut s) = control();
+    let (h, mut s) = control();
     // The list, and beside it the conversation.
     s.shows("1 conversation");
     s.shows("eft run --resume conv_1");
@@ -4197,8 +4225,18 @@ fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
     s.shows("1 conversation");
     s.send("\x1b[<0;5;3M");
     s.shows("▸ User");
-    s.send("\x1b[<0;5;8M");
+    s.send("\x1b[<0;5;8M\x1b[<0;5;8m");
     s.shows("▾ User");
+    // A drag over what it opened on: the text in the box is copied.
+    s.send("\x1b[<0;4;9M\x1b[<32;50;9M\x1b[<0;50;9m");
+    s.shows("Copied");
+    // "What does a.txt say?", in base64.
+    let copied = "\x1b]52;c;V2hhdCBkb2VzIGEudHh0IHNheT8=\x07";
+    assert!(s.shown().contains(copied), "{}", s.shown());
+    if cfg!(target_os = "macos") {
+        let copied = fs::read_to_string(h.home.join("copied")).unwrap();
+        assert_eq!(copied, "What does a.txt say?");
+    }
     s.send("q");
     let (code, _) = s.end();
     assert_eq!(code, 0);

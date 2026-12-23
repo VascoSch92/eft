@@ -1,9 +1,10 @@
 //! `eft control`: the conversations, the envs and the versions of the agent
 //! on one screen. It only reads.
 
-use std::io::{self, IsTerminal};
+use std::borrow::Cow;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 
 use clap::Args;
 use tui::buffer::{look, spans};
@@ -17,9 +18,10 @@ use tui::ratatui::widgets::{
     Block, BorderType, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget,
     Widget,
 };
-use tui::{Colors, Panel, Print, Printed, Spans, Style};
+use tui::{Colors, Panel, Print, Printed, Selection, Spans, Style};
 use types::{Commit, Timestamp};
 
+use crate::copy;
 use crate::exit_codes;
 use crate::list_cli::words;
 use crate::log_cli::clean;
@@ -50,8 +52,8 @@ const TALL: usize = 3;
     "A conversation is shown in parts: what you sent, what the agent thought\n",
     "or said before it acted, its tool calls, and its answer. Up and Down go\n",
     "from part to part, and Enter opens one or closes it; so does a click. a\n",
-    "opens all of them, n and p go to the next turn and the one before. To\n",
-    "select text, hold Option or Shift, as your terminal has it.\n\n",
+    "opens all of them, n and p go to the next turn and the one before.\n\n",
+    "A drag on the right selects text, and copies it when you let go.\n\n",
     exit_codes!()
 ))]
 pub struct ControlArgs {
@@ -89,9 +91,36 @@ fn control(args: ControlArgs) -> Result<(), String> {
             match control.key(key) {
                 Then::Stay => {}
                 Then::Read => control.renew(read()?),
+                Then::Copy(text) => {
+                    panel.copy(&text);
+                    pbcopy(&text);
+                }
                 Then::Leave => return Ok(()),
             }
         }
+    }
+}
+
+/// Puts `text` on the clipboard of a Mac. Its Terminal does not do it when
+/// told to, and iTerm2 only once allowed to. Not over ssh, where the Mac is
+/// not the one you are at.
+fn pbcopy(text: &str) {
+    if !cfg!(target_os = "macos") || std::env::var_os("SSH_CONNECTION").is_some() {
+        return;
+    }
+    let child = Command::new("pbcopy")
+        // What it reads is UTF-8, whatever the locale is.
+        .env("LC_CTYPE", "UTF-8")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    // The terminal was told too: there is nothing more to do if it fails.
+    if let Ok(mut child) = child {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
     }
 }
 
@@ -109,9 +138,12 @@ const TABS: [(Tab, &str); 3] = [
 ];
 
 /// What to do after a key.
+#[derive(Debug, PartialEq, Eq)]
 enum Then {
     Stay,
     Read,
+    /// Put this on the clipboard.
+    Copy(String),
     Leave,
 }
 
@@ -131,6 +163,14 @@ struct Control {
     list: Rect,
     top: usize,
     pane: Rect,
+    /// The room in the pane, for its text.
+    inner: Rect,
+    /// Where on the text the mouse went down, if it still is, and what it
+    /// went over since: a row and a column of all of it.
+    pressed: Option<(usize, usize)>,
+    selection: Option<Selection>,
+    /// The selection was put on the clipboard.
+    copied: bool,
 }
 
 /// What one of a list opens on.
@@ -172,6 +212,10 @@ impl Control {
             list: Rect::ZERO,
             top: 0,
             pane: Rect::ZERO,
+            inner: Rect::ZERO,
+            pressed: None,
+            selection: None,
+            copied: false,
         }
     }
 
@@ -186,12 +230,15 @@ impl Control {
     }
 
     fn key(&mut self, key: Key) -> Then {
+        if !matches!(key, Key::Mouse(_)) {
+            self.unselect();
+        }
         match key {
             Key::Char('q') | Key::CtrlD => return Then::Leave,
             Key::Char('r') => return Then::Read,
             Key::Char(c @ '1'..='3') => self.go(c as usize - '1' as usize),
             Key::Tab => self.go((self.at() + 1) % TABS.len()),
-            Key::Mouse(m) => self.mouse(m),
+            Key::Mouse(m) => return self.mouse(m),
             Key::Escape | Key::Backspace | Key::Left => self.inside = false,
             key if self.inside => self.inside(key),
             Key::Enter | Key::Right => self.enter(),
@@ -235,11 +282,55 @@ impl Control {
         }
     }
 
-    fn mouse(&mut self, m: Mouse) {
+    fn unselect(&mut self) {
+        (self.pressed, self.selection, self.copied) = (None, None, false);
+    }
+
+    /// The text of what is chosen, all its rows, and the first shown.
+    fn text(&self) -> (Cow<'_, [Line<'static>]>, usize) {
+        let (rows, top): (Cow<[Line]>, usize) = match &self.open {
+            Some((.., Open::Story(story))) => (story.text().into(), story.place().1),
+            Some((.., Open::Lines(lines, top))) => {
+                let rows = lines.iter().flat_map(|l| wrapped(l, self.inner.width));
+                (rows.collect::<Vec<_>>().into(), *top)
+            }
+            None => (Vec::new().into(), 0),
+        };
+        // It may be scrolled past the end since it was drawn.
+        let most = rows.len().saturating_sub(self.inner.height.into());
+        (rows, top.min(most))
+    }
+
+    /// Whether that text has frames of our own in it.
+    fn framed(&self) -> bool {
+        matches!(self.open, Some((.., Open::Story(_))))
+    }
+
+    /// Scrolls what is chosen.
+    fn wheel(&mut self, down: bool) {
+        match &mut self.open {
+            Some((.., Open::Story(story))) => story.wheel(down),
+            Some((.., Open::Lines(_, top))) if down => *top = top.saturating_add(WHEEL),
+            Some((.., Open::Lines(_, top))) => *top = top.saturating_sub(WHEEL),
+            None => {}
+        }
+    }
+
+    /// Where on the text the mouse is: on its nearest row that is shown.
+    fn on_text(&self, m: Mouse) -> Option<(usize, usize)> {
+        let (text, top) = self.text();
+        let row = m.row.saturating_sub(self.inner.y);
+        let row = usize::from(row.min(self.inner.height.saturating_sub(1)));
+        let col = usize::from(m.col.saturating_sub(self.inner.x));
+        Some((top.saturating_add(row).min(text.len().checked_sub(1)?), col))
+    }
+
+    fn mouse(&mut self, m: Mouse) -> Then {
         let at = Position::new(m.col, m.row);
         let down = m.what == MouseDid::WheelDown;
         match m.what {
             MouseDid::Press => {
+                self.unselect();
                 if let Some(tab) = self.tabs.iter().position(|t| t.contains(at)) {
                     self.go(tab);
                 } else if self.list.contains(at) {
@@ -250,27 +341,57 @@ impl Control {
                     }
                 } else if self.pane.contains(at) {
                     self.enter();
-                    if let Some((.., Open::Story(story))) = &mut self.open {
-                        story.click(m.row);
+                    // It is a click if it goes up where it went down.
+                    if self.inner.contains(at) {
+                        self.pressed = self.on_text(m);
                     }
                 }
             }
             MouseDid::WheelUp | MouseDid::WheelDown => {
                 if self.pane.contains(at) {
-                    match &mut self.open {
-                        Some((.., Open::Story(story))) => story.wheel(down),
-                        Some((.., Open::Lines(_, top))) if down => *top = top.saturating_add(WHEEL),
-                        Some((.., Open::Lines(_, top))) => *top = top.saturating_sub(WHEEL),
-                        None => {}
-                    }
+                    self.wheel(down);
                 } else if down {
                     self.choose(|n| n + 1);
                 } else {
                     self.choose(|n| n.saturating_sub(1));
                 }
             }
-            MouseDid::Drag | MouseDid::Release => {}
+            MouseDid::Drag => {
+                if let Some(from) = self.pressed {
+                    // Past the edge, there is more to select.
+                    if m.row < self.inner.top() {
+                        self.wheel(false);
+                    } else if m.row >= self.inner.bottom() {
+                        self.wheel(true);
+                    }
+                    if let Some(to) = self.on_text(m) {
+                        let margin = 0;
+                        self.selection = Some(Selection { from, to, margin });
+                    }
+                }
+            }
+            MouseDid::Release => {
+                if self.pressed.take().is_none() {
+                    return Then::Stay;
+                }
+                match self.selection.filter(Selection::moved) {
+                    Some(selection) => {
+                        let text = copy::text(&selection, &self.text().0, self.framed());
+                        if !text.trim().is_empty() {
+                            self.copied = true;
+                            return Then::Copy(text);
+                        }
+                    }
+                    None => {
+                        self.selection = None;
+                        if let Some((.., Open::Story(story))) = &mut self.open {
+                            story.click(m.row);
+                        }
+                    }
+                }
+            }
         }
+        Then::Stay
     }
 
     fn go(&mut self, tab: usize) {
@@ -565,6 +686,9 @@ impl Control {
             ],
         };
         let mut line = vec![Span::raw(" ")];
+        if self.copied {
+            line.push(Span::styled("Copied   ", look(Style::Math)));
+        }
         for (key, does) in keys {
             line.push(Span::styled(*key, look(Style::Bold)));
             line.push(Span::styled(format!(" {does}   "), look(Style::Dim)));
@@ -633,6 +757,11 @@ impl Control {
         let mut inner = framed(&name.unwrap_or_default(), inside, area, buffer);
         // A column between it and the scrollbar.
         inner.width = inner.width.saturating_sub(1);
+        // What was selected is not in the same place at another width.
+        if inner.width != self.inner.width {
+            self.unselect();
+        }
+        self.inner = inner;
         let height = usize::from(inner.height);
         let (all, top) = match &mut self.open {
             Some((.., Open::Story(story))) => {
@@ -649,6 +778,10 @@ impl Control {
             }
             None => (0, 0),
         };
+        if let Some(selection) = self.selection.filter(Selection::moved) {
+            let shown = (&self.text().0[..], self.framed());
+            copy::mark(&selection, shown, top, inner, buffer);
+        }
         scrollbar(area, all, top, height, buffer);
     }
 }
@@ -883,6 +1016,13 @@ mod tests {
         buffer
     }
 
+    /// A click: down, then up.
+    fn click(control: &mut Control, col: u16, row: u16) {
+        for what in [MouseDid::Press, MouseDid::Release] {
+            assert_eq!(control.key(mouse(what, col, row)), Then::Stay);
+        }
+    }
+
     fn after(control: &mut Control, keys: &[Key], width: u16, height: u16) -> String {
         snapshot(&drawn(control, keys, width, height), false)
     }
@@ -987,6 +1127,78 @@ mod tests {
         let shown = after(&mut c, &[mouse(MouseDid::WheelDown, 60, 4)], 110, 8);
         assert!(!shown.contains(&"b".repeat(40)), "{shown}");
         assert_eq!((c.chosen[2], c.inside), (1, false));
+    }
+
+    #[test]
+    fn a_drag_on_the_right_copies_what_it_goes_over() {
+        let mut c = control();
+        let shown = after(&mut c, &[Key::Char('3'), Key::Down], 110, 16);
+        let row = |text: &str| shown.lines().position(|l| l.contains(text)).unwrap() as u16;
+        // From the first cell of the date to past the end of the next row.
+        let (date, change) = (row("2026-12-02 10:15"), row("change"));
+        let line: Vec<char> = shown.lines().nth(date.into()).unwrap().chars().collect();
+        let cells = |from: usize| line[from..].iter().take(16).collect::<String>();
+        let col = (50..110).find(|&k| cells(k) == "2026-12-02 10:15").unwrap() as u16;
+        c.key(press(col, date));
+        c.key(mouse(MouseDid::Drag, 109, change));
+        let marked = drawn(&mut c, &[], 110, 16);
+        let on = |x, y| marked[(x, y)].modifier.contains(Modifier::REVERSED);
+        assert!(on(col, date) && !on(col - 1, date) && !on(109, date));
+        let copied = c.key(mouse(MouseDid::Release, 109, change));
+        let text = "2026-12-02 10:15\nchange          Add policy-no-rm";
+        assert_eq!(copied, Then::Copy(text.into()));
+        assert!(after(&mut c, &[], 110, 16).contains("Copied"));
+        // A key ends it, and so does a click.
+        assert!(!after(&mut c, &[Key::Up], 110, 16).contains("Copied"));
+        assert!(c.selection.is_none());
+        click(&mut c, col, date);
+        assert!(c.selection.is_none() && !c.copied);
+        // Over nothing but the room under the text, there is nothing to copy.
+        c.key(press(1, 12));
+        c.key(mouse(MouseDid::Drag, 60, 5));
+        assert_eq!(c.key(mouse(MouseDid::Release, 60, 5)), Then::Stay);
+    }
+
+    #[test]
+    fn a_drag_faster_than_the_screen_selects_what_is_under_the_mouse() {
+        let mut c = control();
+        after(&mut c, &[Key::Char('3'), Key::Down], 110, 8);
+        c.key(press(40, 2));
+        // Past the end many times, with nothing drawn, then back in.
+        for _ in 0..50 {
+            c.key(mouse(MouseDid::Drag, 109, 7));
+        }
+        c.key(mouse(MouseDid::Drag, 109, 3));
+        let to = c.selection.unwrap().to.0;
+        let (rows, _) = c.text();
+        // The frame is 1 row down, with room for 4.
+        assert_eq!(to, rows.len() - 4 + 1);
+    }
+
+    #[test]
+    fn a_drag_past_the_edge_scrolls_and_goes_on() {
+        let mut c = control();
+        after(&mut c, &[Key::Char('3'), Key::Down], 110, 8);
+        c.key(press(40, 2));
+        let mut before = String::new();
+        loop {
+            c.key(mouse(MouseDid::Drag, 109, 7));
+            let now = after(&mut c, &[], 110, 8);
+            if now == before {
+                break;
+            }
+            before = now;
+        }
+        let Then::Copy(text) = c.key(mouse(MouseDid::Release, 109, 7)) else {
+            panic!("nothing copied");
+        };
+        for part in [
+            "Add policy-no-rm",
+            "Conversations that ran",
+            "eft rollback bbbbbbbb",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
     }
 
     #[test]

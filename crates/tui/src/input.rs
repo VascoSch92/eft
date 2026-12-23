@@ -17,7 +17,10 @@ pub enum Done {
     CtrlO,
 }
 
-/// A command you can type, with its `/`, and what it does.
+/// A command you can type, with its `/`, and what it does. One with a
+/// space, as `/permissions all`, is a choice of the command before its
+/// last space: the menu offers it once that command and the space are
+/// typed.
 pub type Command = (&'static str, &'static str);
 
 /// The text in the box and the cursor, a byte index into it. The cursor is
@@ -59,16 +62,35 @@ impl Input {
         self.chosen = 0;
     }
 
-    /// The menu: the commands that start with what is typed, and which of
-    /// them is chosen. Empty when there is none, or when an answer must be
-    /// typed.
+    /// The menu: the commands that start with what is typed and have no
+    /// space after it, and which of them is chosen. Empty when there is
+    /// none, or when an answer must be typed.
     pub fn menu(&self) -> (Vec<Command>, usize) {
         if self.typed_only || !self.text.starts_with('/') {
             return (Vec::new(), 0);
         }
-        let starts = |(name, _): &&Command| name.starts_with(&self.text);
-        let menu = self.commands.iter().filter(starts).copied().collect();
+        let menu = self
+            .commands
+            .iter()
+            .filter(|c| self.offers(c))
+            .copied()
+            .collect();
         (menu, self.chosen)
+    }
+
+    /// Whether the menu offers `command` for what is typed.
+    fn offers(&self, (name, _): &Command) -> bool {
+        name.strip_prefix(self.text.as_str())
+            .is_some_and(|rest| !rest.contains(' '))
+    }
+
+    /// The commands of the menu's level: those with as many spaces as
+    /// what is typed. The menu is as wide as the widest of them.
+    pub(crate) fn level(&self) -> impl Iterator<Item = &Command> {
+        let spaces = self.text.matches(' ').count();
+        self.commands
+            .iter()
+            .filter(move |(name, _)| name.matches(' ').count() == spaces)
     }
 
     /// Puts the menu's chosen command in the box, if there is a menu.
@@ -346,6 +368,34 @@ mod tests {
             i.set(other);
             assert_eq!(menu(&i), "", "{other:?}");
         }
+    }
+
+    #[test]
+    fn a_choice_of_a_command_is_offered_once_the_command_and_a_space_are_typed() {
+        let mut i = Input::default();
+        i.set_commands(&[
+            ("/help", "Keys"),
+            ("/permissions", "What runs"),
+            ("/permissions ask", "Ask"),
+            ("/permissions all", "All"),
+        ]);
+        typed(&mut i, "/");
+        assert_eq!(menu(&i), "[/help] /permissions");
+        typed(&mut i, "permissions");
+        assert_eq!(menu(&i), "[/permissions]");
+        typed(&mut i, " ");
+        assert_eq!(menu(&i), "[/permissions ask] /permissions all");
+        i.key(Key::Down);
+        assert_eq!(
+            i.key(Key::Enter),
+            Some(Done::Line("/permissions all".into()))
+        );
+        typed(&mut i, "/permissions a");
+        assert_eq!(menu(&i), "[/permissions ask] /permissions all");
+        typed(&mut i, "l");
+        assert_eq!(menu(&i), "[/permissions all]");
+        let level: Vec<&str> = i.level().map(|(name, _)| *name).collect();
+        assert_eq!(level, ["/permissions ask", "/permissions all"]);
     }
 
     #[test]

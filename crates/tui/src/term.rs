@@ -586,6 +586,11 @@ impl Panel {
         paint(&mut self.drawn, buffer::render(&buffer, self.colors));
     }
 
+    /// Tells the terminal to put `text` on the clipboard.
+    pub fn copy(&self, text: &str) {
+        guarded(select::clipboard(text).as_bytes());
+    }
+
     /// Waits for you, and returns the keys you pressed: none when the
     /// screen has to be drawn again, at its new size. The end of input is
     /// Ctrl-D.

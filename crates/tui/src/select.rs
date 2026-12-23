@@ -7,7 +7,7 @@ use crate::draw::Row;
 /// conversation and a column, from 0. Both cells are in it, but not the
 /// `margin` columns every row starts with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Selection {
+pub struct Selection {
     pub from: (usize, usize),
     pub to: (usize, usize),
     pub margin: usize,
@@ -21,7 +21,7 @@ impl Selection {
 
     /// The columns of row `y` it holds, from the first to the one after
     /// the last; none if it does not reach the row.
-    fn cols(&self, y: usize) -> Option<(usize, usize)> {
+    pub fn cols(&self, y: usize) -> Option<(usize, usize)> {
         let (start, end) = if self.from <= self.to {
             (self.from, self.to)
         } else {

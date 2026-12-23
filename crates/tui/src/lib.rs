@@ -38,6 +38,7 @@ mod transcript;
 pub use draw::{Align, Colors, Grid, Spans, Style};
 pub use input::Command;
 pub use ratatui;
+pub use select::Selection;
 #[cfg(unix)]
 pub use term::{Panel, Tui, restore_and_print};
 pub use transcript::{Fold, Print, Printed};
