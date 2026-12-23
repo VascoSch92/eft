@@ -13,7 +13,7 @@ use host::Host;
 use kernel::{Budget, Judged};
 use train::{Asked, Held, Record};
 use types::{Body, By, CandId, Commit, ConversationId, ConversationStarted, Decision, Timestamp};
-use versions::{Bumped, Frozen, Ledger, Passed, RecipeFile, Upstream, Versions};
+use versions::{Bumped, Ledger, Passed, RecipeFile, Review, Rules, Upstream, Versions};
 
 use crate::{Conversation, Error, shipped, snapshot};
 
@@ -114,14 +114,21 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
     };
     let none = train::Params::default();
     let params = recipe.as_ref().map_or(&none, |(recipe, _)| &recipe.params);
-    let frozen = Frozen {
+    let (host, kept) = loader(source, &versions)?;
+    // One that does not build or load is `main`'s to fix: nothing is asked
+    // of the candidate, and no step is taken.
+    let extra = recipe
+        .as_ref()
+        .map_or(&[][..], |(r, _)| &r.validators.extra);
+    let validators = versions.validators(&main, extra, &host, &kept)?;
+    let rules = Rules {
         main: &main,
         upstream: &upstream,
         params: params.lists(),
+        validators: &validators,
     };
-    let (host, kept) = loader(source, &versions)?;
     let ledger = ledger(source)?;
-    let passed = versions.gate(id, &ledger, &host, &kept, &shipped::built(), frozen)?;
+    let passed = versions.gate(id, &ledger, &host, &kept, &shipped::built(), rules)?;
     let Some(recipe) = &recipe else {
         return Ok(versions.promote(passed, None, &ledger)?);
     };
@@ -134,6 +141,16 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
     versions.may_land(&passed, &ledger)?;
     let judged = judge(&root, &held, &versions, recipe, id, &passed, (&host, &kept))?;
     Ok(versions.promote(passed, Some(judged), &ledger)?)
+}
+
+/// The candidate `id`, which waits for your review, with what it changes.
+pub fn review(source: &Path, id: &CandId) -> Result<Review, Error> {
+    Ok(Versions::open(source)?.review(id, &ledger(source)?)?)
+}
+
+/// Your answer to it. A yes lands it, and returns the tag that it got.
+pub fn answer(source: &Path, review: Review, yes: bool) -> Result<Option<String>, Error> {
+    Ok(Versions::open(source)?.answer(review, yes, &ledger(source)?)?)
 }
 
 /// What the gate of training says of a candidate that the mechanical gate

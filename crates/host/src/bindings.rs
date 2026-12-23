@@ -58,6 +58,13 @@ pub mod model_adapter {
     });
 }
 
+pub mod validator {
+    wasmtime::component::bindgen!({
+        path: "../../wit",
+        world: "harness:api/validator",
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::Grant;

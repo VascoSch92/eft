@@ -25,6 +25,15 @@ use crate::Error;
 /// How long a write waits for another eft that writes the ledger.
 const WAIT: Duration = Duration::from_secs(10);
 
+/// How long a candidate waits for your review: a week.
+const REVIEW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// The time now.
+pub(crate) fn now() -> Timestamp {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    Timestamp::from_ms(now.map_or(0, |d| d.as_millis() as u64))
+}
+
 /// The ledger of one store.
 pub struct Ledger {
     store: JsonlStore,
@@ -133,6 +142,31 @@ impl Ledger {
         Ok(all)
     }
 
+    /// Ends the run of every candidate whose time for your review is over:
+    /// it is rejected (V2). Nothing of eft runs while you are away, so this
+    /// is done when eft next looks at the candidates.
+    pub fn expire(&self) -> Result<(), Error> {
+        let late = |r: &Record| r.last.as_ref().is_some_and(|e| too_late(&e.change));
+        if !self.records()?.values().any(late) {
+            return Ok(());
+        }
+        let held = self.hold()?;
+        for (id, record) in self.records()? {
+            let Some(last) = record.last.filter(|e| too_late(&e.change)) else {
+                continue;
+            };
+            if let (Some(commit), Some(main)) = (&last.change.commit, &last.change.main) {
+                let at = At {
+                    commit,
+                    main,
+                    reason: None,
+                };
+                held.step(&id, Some(last.seq), CandStep::Expire, at)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Takes the ledger: until what it returns is dropped, no other eft
     /// writes it.
     pub(crate) fn hold(&self) -> Result<Held<'_>, Error> {
@@ -171,6 +205,11 @@ impl Ledger {
     ) -> Result<Seq, Error> {
         self.hold()?.step(id, last, step, at)
     }
+}
+
+/// Whether a candidate waits for your review, and the time for it is over.
+pub(crate) fn too_late(change: &CandStateChange) -> bool {
+    change.state == CandState::Asking && change.deadline.is_some_and(|until| until <= now())
 }
 
 /// What a line says besides the state.
@@ -252,9 +291,12 @@ impl Held<'_> {
     }
 
     fn write(&self, id: &CandId, state: CandState, at: At) -> Result<Seq, Error> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let ts = now();
+        // Every ask has a time by which it is answered (V2).
+        let until = ts.as_ms() + REVIEW.as_millis() as u64;
+        let deadline = (state == CandState::Asking).then(|| Timestamp::from_ms(until));
         let draft = EventDraft {
-            ts: Timestamp::from_ms(now.map_or(0, |d| d.as_millis() as u64)),
+            ts,
             call: None,
             cand: Some(id.clone()),
             by: By::Kernel,
@@ -263,6 +305,7 @@ impl Held<'_> {
                 commit: Some(at.commit.clone()),
                 main: Some(at.main.clone()),
                 reason: at.reason,
+                deadline,
             }),
         };
         let stream = &self.ledger.stream;

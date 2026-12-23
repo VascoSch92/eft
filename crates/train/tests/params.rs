@@ -104,3 +104,20 @@ fn a_name_that_eft_does_not_read_is_an_error() {
     let e = why("[params]\nfrozen = [1]\n");
     assert!(e.contains("frozen"), "{e}");
 }
+
+#[test]
+fn validators_are_named_by_where_they_are_in_the_source() {
+    assert!(with("").unwrap().validators.extra.is_empty());
+    let two = "[validators]\nextra = [\"./validators/no-keys\", \"./validators/b\"]\n";
+    assert_eq!(with(two).unwrap().validators.extra, ["no-keys", "b"]);
+    for wrong in [
+        "no-keys",
+        "./no-keys",
+        "./validators/",
+        "./validators/../plugins/mine",
+        "check://ci.local/harness",
+    ] {
+        let e = with(&format!("[validators]\nextra = [\"{wrong}\"]\n")).unwrap_err();
+        assert!(e.to_string().contains("names no validator"), "{wrong}: {e}");
+    }
+}

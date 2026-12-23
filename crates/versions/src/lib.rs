@@ -23,7 +23,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 
 use agent_loop::{LoadedPlugin, Plugins};
-use host::Host;
+use host::{Host, Validator};
 use kernel::is_name;
 use serde::Deserialize;
 use types::{CandId, Commit, Digest, Timestamp};
@@ -36,7 +36,7 @@ mod plugin;
 
 pub use build::{Files, Shipped, component};
 pub use bump::{Bumped, Upstream};
-pub use gate::{Candidate, Frozen, Passed, Rejected, SUPERSEDED, brief};
+pub use gate::{Candidate, Passed, Rejected, Review, Rules, SUPERSEDED, brief};
 pub use ledger::{Entry, Ledger};
 pub use plugin::PluginFile;
 
@@ -497,22 +497,54 @@ impl Versions {
         if !is_name(name) {
             return Err(Error::Manifest(format!("`{name}` is not a plugin name")));
         }
-        let file = format!("plugins/{name}.wasm");
-        let krate = self.at(commit, &format!("plugins/{name}"))?;
+        self.component(commit, &format!("plugins/{name}"), kept, shipped)
+    }
+
+    /// The validators of `main` with these names, loaded on `host`. Each is
+    /// the crate at `validators/<name>/`, or the built file
+    /// `validators/<name>.wasm`. No candidate changes them: the gate lets
+    /// none change a path there (C4).
+    pub fn validators(
+        &self,
+        main: &Commit,
+        names: &[String],
+        host: &Host,
+        kept: &Path,
+    ) -> Result<Vec<(String, Validator)>, Error> {
+        let load = |name: &String| {
+            let (_, bytes) = self.component(main, &format!("validators/{name}"), kept, &[])?;
+            let loaded = host.validator(&bytes);
+            let loaded = loaded.map_err(|e| Error::Plugin(name.clone(), e))?;
+            Ok((name.clone(), loaded))
+        };
+        names.iter().map(load).collect()
+    }
+
+    /// The component at `path` in `commit`, and its hash: the built file
+    /// `<path>.wasm`, or what the crate `<path>/` builds into.
+    fn component(
+        &self,
+        commit: &Commit,
+        path: &str,
+        kept: &Path,
+        shipped: &[Shipped<'_>],
+    ) -> Result<(Digest, Vec<u8>), Error> {
+        let file = format!("{path}.wasm");
+        let krate = self.at(commit, path)?;
         let krate = krate.filter(|dir| dir.kind == "tree");
         let hash = &commit.0[..12];
         let bytes = match (self.at(commit, &file)?, krate) {
             // Which of the two would be the plugin? With the built
             // file, a change to the crate would change nothing.
             (Some(_), Some(_)) => {
-                let why = format!("commit {hash} has both {file} and plugins/{name}/");
+                let why = format!("commit {hash} has both {file} and {path}/");
                 return Err(Error::Source(why));
             }
             (Some(built), None) if built.kind == "blob" => built.bytes,
             (Some(_), None) => return Err(Error::Source(format!("{file} is not a file"))),
-            (None, Some(krate)) => self.built(commit, name, &krate, kept, shipped)?,
+            (None, Some(krate)) => self.built(commit, path, &krate, kept, shipped)?,
             (None, None) => {
-                let why = format!("commit {hash} has no {file}, and no plugins/{name}/");
+                let why = format!("commit {hash} has no {file}, and no {path}/");
                 return Err(Error::Source(why));
             }
         };

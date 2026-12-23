@@ -234,6 +234,7 @@ fn examples() -> Vec<Event> {
                     commit: Some(Commit("6".repeat(40))),
                     main: Some(Commit("5".repeat(40))),
                     reason: Some("plugin `mine` was not built".into()),
+                    deadline: Some(Timestamp::from_ms(1_790_000_000_000)),
                 }),
             )
         },

@@ -85,10 +85,10 @@ pub fn component(module: &[u8]) -> Result<Vec<u8>, String> {
 /// What a crate of a commit is built from, and where its component is
 /// kept.
 struct Recipe {
-    /// `plugins/<name>`.
+    /// `plugins/<name>`, or `validators/<name>`.
     path: String,
     toolchain: Object,
-    /// The hashes of the directories `wit/` and `plugins/<name>/`.
+    /// The hashes of the directories `wit/` and `path`.
     wit: String,
     krate: String,
     /// The file in `kept`, named by the hash of the three.
@@ -96,18 +96,18 @@ struct Recipe {
 }
 
 impl Versions {
-    /// The component of `krate`, the directory `plugins/<name>/` of
-    /// `commit`. It is built once and kept in `kept`, unless it is one of
+    /// The component of `krate`, the directory `path` of `commit`, as
+    /// `plugins/<name>`. It is built once and kept in `kept`, unless it is one of
     /// `shipped`, which is kept as it is.
     pub(crate) fn built(
         &self,
         commit: &Commit,
-        name: &str,
+        path: &str,
         krate: &Object,
         kept: &Path,
         shipped: &[Shipped<'_>],
     ) -> Result<Vec<u8>, Error> {
-        let r = self.recipe(commit, name, krate, kept)?;
+        let r = self.recipe(commit, path, krate, kept)?;
         if let Ok(component) = fs::read(&r.file) {
             return Ok(component);
         }
@@ -123,21 +123,21 @@ impl Versions {
             keep(kept, &r.file, &component)?;
             Ok(component)
         };
-        build().map_err(|why| Error::Build(name.into(), why))
+        build().map_err(|why| Error::Build(named(path), why))
     }
 
-    /// Builds `krate`, the directory `plugins/<name>/` of `commit`, anew,
+    /// Builds `krate`, the directory `path` of `commit`, anew,
     /// and keeps its component. `false` if the crate does not build into
     /// one file: the build is not what is kept for it or, with nothing
     /// kept, two builds differ. What is kept is then left as it was.
     pub(crate) fn rebuilt(
         &self,
         commit: &Commit,
-        name: &str,
+        path: &str,
         krate: &Object,
         kept: &Path,
     ) -> Result<bool, Error> {
-        let r = self.recipe(commit, name, krate, kept)?;
+        let r = self.recipe(commit, path, krate, kept)?;
         let build = || -> Result<bool, String> {
             let (wit, krate) = (self.files(&r.wit)?, self.files(&r.krate)?);
             let new = compile(&r, &wit, &krate, kept)?;
@@ -151,30 +151,29 @@ impl Versions {
             keep(kept, &r.file, &new)?;
             Ok(true)
         };
-        build().map_err(|why| Error::Build(name.into(), why))
+        build().map_err(|why| Error::Build(named(path), why))
     }
 
-    /// What `krate`, the directory `plugins/<name>/` of `commit`, is built
-    /// from.
+    /// What `krate`, the directory `path` of `commit`, is built from.
     fn recipe(
         &self,
         commit: &Commit,
-        name: &str,
+        path: &str,
         krate: &Object,
         kept: &Path,
     ) -> Result<Recipe, Error> {
-        let need = |path: &str, kind: &str| match self.at(commit, path)? {
+        let need = |needed: &str, kind: &str| match self.at(commit, needed)? {
             Some(o) if o.kind == kind => Ok(o),
             _ => Err(Error::Build(
-                name.into(),
-                format!("the commit has no {path}, which a crate is built with"),
+                named(path),
+                format!("the commit has no {needed}, which a crate is built with"),
             )),
         };
         let (toolchain, wit) = (need(TOOLCHAIN, "blob")?, need(WIT, "tree")?);
         let key = format!("{RECIPE}\n{}\n{}\n{}", toolchain.id, wit.id, krate.id);
         let key = event_log::line_digest(key.as_bytes()).0;
         Ok(Recipe {
-            path: format!("plugins/{name}"),
+            path: path.into(),
             toolchain,
             wit: wit.id,
             krate: krate.id.clone(),
@@ -214,6 +213,11 @@ impl Versions {
         }
         Ok(files)
     }
+}
+
+/// The name of the crate at `path`: `mine` for `plugins/mine`.
+fn named(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).into()
 }
 
 /// Whether the files of a commit are those that eft ships, no more and no

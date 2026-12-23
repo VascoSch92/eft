@@ -21,6 +21,8 @@ pub struct Recipe {
     pub gate: GateLimits,
     #[serde(default)]
     pub params: Params,
+    #[serde(default)]
+    pub validators: Validators,
 }
 
 /// `[objective]`: what a conversation is scored by.
@@ -121,6 +123,29 @@ impl Params {
             frozen: &self.frozen,
         }
     }
+}
+
+/// `[validators]`: your checks of a candidate, besides eft's own (C2).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Validators {
+    /// The names of those in the source: `./validators/no-task-ids` is the
+    /// one named `no-task-ids`.
+    #[serde(default, deserialize_with = "validators")]
+    pub extra: Vec<String>,
+}
+
+fn validators<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    let name = |text: String| match text.strip_prefix("./validators/") {
+        Some(name) if kernel::is_name(name) => Ok(name.to_string()),
+        _ => Err(serde::de::Error::custom(format!(
+            "`{text}` names no validator: one is in the source, as `./validators/no-task-ids`"
+        ))),
+    };
+    Vec::<String>::deserialize(from)?
+        .into_iter()
+        .map(name)
+        .collect()
 }
 
 fn names<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Param>, D::Error> {
