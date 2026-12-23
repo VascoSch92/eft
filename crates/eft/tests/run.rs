@@ -2943,6 +2943,9 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
         at + 7,
         &[(&work, "[work]")],
     );
+    // The last border ends where the length of the path in it says.
+    let rest = format!("{}╯", "─".repeat(cols - 4 - work.len()));
+    let (screen, _) = screen.split_once(&rest).unwrap();
     insta::assert_snapshot!("an_ask_in_the_box", screen);
 
     s.send("y");
