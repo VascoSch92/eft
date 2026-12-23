@@ -2,14 +2,14 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
- eft control                                                                                        ┊
-╭ Archive ──────────────────────╮╭ Envs ──────────────────────────╮╭ Versions ─────────────────────╮┊
-│ 4 conversations               ││ 2 of 4 kept their files        ││ 2 versions · 1 candidate      │┊
-│ last 2026-12-04 10:15         ││ None has a check yet.          ││ live aaaaaaaa                 │┊
-│ Sort the photos               ││                                ││ eft init                      │┊
-╰───────────────────────────────╯╰────────────────────────────────╯╰───────────────────────────────╯┊
-                                                                                                    ┊
- ←→ choose   enter open   r read again   q leave                                                    ┊
+ eft control                                                                                                            ┊
+╭ Archive ───────────────────╮╭ Envs ──────────────────────╮╭ Versions ──────────────────╮╭ Plugins ───────────────────╮┊
+│ 4 conversations            ││ 2 of 4 kept their files    ││ 2 versions · 1 candidate   ││ 3 plugins                  │┊
+│ last 2026-12-04 10:15      ││ None has a check yet.      ││ live aaaaaaaa              ││ 2 on · 1 off · 1 missing   │┊
+│ Sort the photos            ││                            ││ eft init                   ││ policy-base, model-http, … │┊
+╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯┊
+                                                                                                                        ┊
+ ←→ choose   enter open   r read again   q leave                                                                        ┊
 0 #98e68c+1|e
 0 #86e094+1|f
 0 #75da9c+1|t
@@ -22,12 +22,14 @@ expression: "all.join(\"\\n\")"
 0 #5a96f5+1|l
 1 you|╭
 1 you+1| Archive 
-1 you|──────────────────────╮
+1 you|───────────────────╮
 1 border|╭
 1 dim| Envs 
-1 border|──────────────────────────╮╭
+1 border|──────────────────────╮╭
 1 dim| Versions 
-1 border|─────────────────────╮
+1 border|──────────────────╮╭
+1 dim| Plugins 
+1 border|───────────────────╮
 2 you|│
 2 1|4 conversations
 2 you|│
@@ -36,6 +38,8 @@ expression: "all.join(\"\\n\")"
 2 border|││
 2 1|2 versions
 2 ask| · 1 candidate
+2 border|││
+2 1|3 plugins
 2 border|│
 3 you|│
 3 dim|last 2026-12-04 10:15
@@ -45,6 +49,10 @@ expression: "all.join(\"\\n\")"
 3 border|││
 3 math|live 
 3 dim|aaaaaaaa
+3 border|││
+3 math|2 on
+3 dim| · 1 off
+3 error| · 1 missing
 3 border|│
 4 you|│
 4 dim|Sort the photos
@@ -52,9 +60,11 @@ expression: "all.join(\"\\n\")"
 4 border|│
 4 border|││
 4 dim|eft init
+4 border|││
+4 dim|policy-base, model-http, …
 4 border|│
-5 you|╰───────────────────────────────╯
-5 border|╰────────────────────────────────╯╰───────────────────────────────╯
+5 you|╰────────────────────────────╯
+5 border|╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯
 7 1|←→
 7 dim| choose   
 7 1|enter
@@ -63,6 +73,20 @@ expression: "all.join(\"\\n\")"
 7 dim| read again   
 7 1|q
 7 dim| leave   
+
+ eft control                                                                    ┊
+╭ Archive ─────────────────────────────╮╭ Envs ────────────────────────────────╮┊
+│ 4 conversations                      ││ 2 of 4 kept their files              │┊
+│ last 2026-12-04 10:15                ││ None has a check yet.                │┊
+│ Sort the photos                      ││                                      │┊
+╰──────────────────────────────────────╯╰──────────────────────────────────────╯┊
+╭ Versions ────────────────────────────╮╭ Plugins ─────────────────────────────╮┊
+│ 2 versions · 1 candidate             ││ 3 plugins                            │┊
+│ live aaaaaaaa                        ││ 2 on · 1 off · 1 missing             │┊
+│ eft init                             ││ policy-base, model-http, tool-typo,… │┊
+╰──────────────────────────────────────╯╰──────────────────────────────────────╯┊
+                                                                                ┊
+ ←→ choose   enter open   r read again   q leave                                ┊
 
  eft control                                ┊
 ╭ Archive ─────────────────────────────────╮┊
@@ -80,6 +104,11 @@ expression: "all.join(\"\\n\")"
 │ live aaaaaaaa                            │┊
 │ eft init                                 │┊
 ╰──────────────────────────────────────────╯┊
+╭ Plugins ─────────────────────────────────╮┊
+│ 3 plugins                                │┊
+│ 2 on · 1 off · 1 missing                 │┊
+│ policy-base, model-http, tool-typo, too… │┊
+╰──────────────────────────────────────────╯┊
  ←→ choose   enter open   r read again   q l┊
 
  eft control                                ┊
@@ -87,28 +116,28 @@ expression: "all.join(\"\\n\")"
 │ 4 conversations                          │┊
 ╰──────────────────────────────────────────╯┊
 ╭ Envs ────────────────────────────────────╮┊
-│ 2 of 4 kept their files                  │┊
-│ None has a check yet.                    │┊
 ╰──────────────────────────────────────────╯┊
 ╭ Versions ────────────────────────────────╮┊
 │ 2 versions · 1 candidate                 │┊
 ╰──────────────────────────────────────────╯┊
+╭ Plugins ─────────────────────────────────╮┊
+╰──────────────────────────────────────────╯┊
  ←→ choose   enter open   r read again   q l┊
 
- eft control                                                                                        ┊
-╭ Archive ──────────────────────╮╭ Envs ──────────────────────────╮╭ Versions ─────────────────────╮┊
-│ 4 conversations               ││ 2 of 4 kept their files        ││ /no/source is not a git repo  │┊
-│ 1 log can't be read           ││ None has a check yet.          ││                               │┊
-│ last 2026-12-04 10:15         ││                                ││                               │┊
-╰───────────────────────────────╯╰────────────────────────────────╯╰───────────────────────────────╯┊
-                                                                                                    ┊
- ←→ choose   enter open   r read again   q leave                                                    ┊
+ eft control                                                                                                            ┊
+╭ Archive ───────────────────╮╭ Envs ──────────────────────╮╭ Versions ──────────────────╮╭ Plugins ───────────────────╮┊
+│ 4 conversations            ││ 2 of 4 kept their files    ││ /no/source is not a git r… ││ /no/source is not a git r… │┊
+│ 1 log can't be read        ││ None has a check yet.      ││                            ││                            │┊
+│ last 2026-12-04 10:15      ││                            ││                            ││                            │┊
+╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯┊
+                                                                                                                        ┊
+ ←→ choose   enter open   r read again   q leave                                                                        ┊
 
- eft control                                                                                        ┊
-╭ Archive ──────────────────────╮╭ Envs ──────────────────────────╮╭ Versions ─────────────────────╮┊
-│ 0 conversations               ││ 0 of 0 kept their files        ││ /no/source is not a git repo  │┊
-│ 1 log can't be read           ││ None has a check yet.          ││                               │┊
-│                               ││                                ││                               │┊
-╰───────────────────────────────╯╰────────────────────────────────╯╰───────────────────────────────╯┊
-                                                                                                    ┊
- ←→ choose   enter open   r read again   q leave                                                    ┊
+ eft control                                                                                                            ┊
+╭ Archive ───────────────────╮╭ Envs ──────────────────────╮╭ Versions ──────────────────╮╭ Plugins ───────────────────╮┊
+│ 0 conversations            ││ 0 of 0 kept their files    ││ /no/source is not a git r… ││ /no/source is not a git r… │┊
+│ 1 log can't be read        ││ None has a check yet.      ││                            ││                            │┊
+│                            ││                            ││                            ││                            │┊
+╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯┊
+                                                                                                                        ┊
+ ←→ choose   enter open   r read again   q leave                                                                        ┊

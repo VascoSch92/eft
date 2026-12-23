@@ -18,13 +18,17 @@ The design lives in the architecture repo:
 
 ## Control
 
-`eft control` opens on a card for each of its pages: Archive, with the
-conversations, Envs, and Versions, with those of the agent. An env is a conversation whose task could be done
-again: `eft run` keeps the files each one starts from, in `snapshots.git`
-in the store. A check, which would say whether the task was done, can't be
-named yet. A conversation is shown in parts that open and close: what you
-sent, what the agent thought or said before it acted, its tool calls, each
-with what it did, who allowed it and what it gave, and its answer.
+`eft control` opens on a card for each of its pages: Archive has the
+conversations, Envs those whose task could be done again, Versions the
+versions of the agent, and Plugins those of the version that runs, on or
+off.
+
+An env needs the files its conversation started from: `eft run` keeps them,
+in `snapshots.git` in the store. A check, which would say whether the task
+was done, can't be named yet. A conversation is shown in parts that open
+and close: what you sent, what the agent thought or said before it acted,
+its tool calls, each with what it did, who allowed it and what it gave, and
+its answer.
 
 ## Build
 

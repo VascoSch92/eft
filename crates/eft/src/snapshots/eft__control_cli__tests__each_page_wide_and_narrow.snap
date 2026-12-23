@@ -92,6 +92,36 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────╯┊
  ↑↓ choose   enter open   esc home   r read ┊
 
+ eft control › Plugins                                                                                        ┊
+╭ 4 plugins ───────────────────────╮╭ policy-base ───────────────────────────────────────────────────────────╮┊
+│▌ policy-base                     ││ Allows reads in the workspace.                                         │┊
+│▌ on · policy                     ││                                                                        │┊
+│                                  ││ state           on · policy                                            │┊
+│  model-http                      ││ version         aaaaaaaa                                               │┊
+│  on · model, context             ││ source          /no/source/plugins/policy-base                         │┊
+│                                  ││                                                                        │┊
+│  tool-typo                       ││                                                                        │┊
+│  missing · tool                  ││                                                                        │┊
+│                                  ││                                                                        │┊
+│  tool-old                        ││                                                                        │┊
+│  off                             ││                                                                        │┊
+│                                  ││                                                                        │┊
+╰──────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────╯┊
+ ↑↓ choose   enter open   esc home   r read again   q leave                                                   ┊
+
+ eft control › Plugins                      ┊
+╭ 4 plugins ───────────────────────────────╮┊
+│▌ policy-base                             ┃┊
+│▌ on · policy                             ┃┊
+│                                          ┃┊
+│  model-http                              ┃┊
+│  on · model, context                     ┃┊
+│                                          ┃┊
+│  tool-typo                               │┊
+│  missing · tool                          │┊
+╰──────────────────────────────────────────╯┊
+ ↑↓ choose   enter open   esc home   r read ┊
+
  eft control › Envs                                                                                 ┊
 ╭ 2 of 4 kept their files ───────╮╭ Write a parser for dates, with tests for leap years ───────────╮┊
 │ None has a check yet.          ┃│ conversation    conv_full                                      ┃┊
