@@ -152,6 +152,7 @@ const HELP: [(&str, &str); 21] = [
 #[command(after_help = concat!(
     "Examples:\n",
     "  eft run\n",
+    "  eft run 'Why does the build fail?'\n",
     "  eft run --workspace ~/code/app\n",
     "  eft run --resume conv_01JE7Q\n",
     "  eft run -p 'What does this repo do?'\n",
@@ -172,6 +173,9 @@ const HELP: [(&str, &str); 21] = [
     exit_codes!()
 ))]
 pub struct RunArgs {
+    /// Send this first, and go on from there.
+    #[arg(value_name = "MESSAGE", value_parser = not_empty, conflicts_with = "prompt")]
+    message: Option<String>,
     /// The directory the conversation works in [default: the current directory].
     #[arg(long, value_name = "DIR")]
     workspace: Option<PathBuf>,
@@ -311,12 +315,17 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
             EndReason::BudgetExhausted | EndReason::Failed => ExitCode::FAILURE,
         });
     }
+    let mut first = args.message;
     loop {
-        if chat.tty && matches!(chat.screen, Screen::Lines) {
+        if first.is_none() && chat.tty && matches!(chat.screen, Screen::Lines) {
             say(PROMPT);
         }
-        let Some(line) = chat.read_line()? else {
-            return Ok(ExitCode::SUCCESS);
+        let line = match first.take() {
+            Some(message) => message,
+            None => match chat.read_line()? {
+                Some(line) => line,
+                None => return Ok(ExitCode::SUCCESS),
+            },
         };
         if !line.trim().is_empty() {
             // A version you named is the one that runs, whatever comes.

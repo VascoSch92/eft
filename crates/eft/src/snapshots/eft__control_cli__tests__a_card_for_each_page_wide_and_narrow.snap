@@ -5,11 +5,11 @@ expression: "all.join(\"\\n\")"
  eft control                                                                                                            ┊
 ╭ Archive ───────────────────╮╭ Envs ──────────────────────╮╭ Versions ──────────────────╮╭ Plugins ───────────────────╮┊
 │ 4 conversations            ││ 2 of 4 kept their files    ││ 2 versions · 1 candidate   ││ 3 plugins                  │┊
-│ last 2026-12-04 10:15      ││ None has a check yet.      ││ live aaaaaaaa              ││ 2 on · 1 off · 1 missing   │┊
-│ Sort the photos            ││                            ││ eft init                   ││ policy-base, model-http, … │┊
 ╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯┊
-                                                                                                                        ┊
- ←→ choose   enter open   r read again   q leave                                                                        ┊
+╭ New conversation ────────────────────────────────────────────────────────────────────────────────────────────────────╮┊
+│ ❯ What should eft do?                                                                                                │┊
+╰ /w/app ─────────────────────────────────────────────────────────────────────────────────────────────────── n to type ╯┊
+ n new conversation   ←→ choose   enter open   r read again   q leave                                                   ┊
 0 #98e68c+1|e
 0 #86e094+1|f
 0 #75da9c+1|t
@@ -41,30 +41,21 @@ expression: "all.join(\"\\n\")"
 2 border|││
 2 1|3 plugins
 2 border|│
-3 you|│
-3 dim|last 2026-12-04 10:15
-3 you|│
-3 border|│
-3 dim|None has a check yet.
-3 border|││
-3 math|live 
-3 dim|aaaaaaaa
-3 border|││
-3 math|2 on
-3 dim| · 1 off
-3 error| · 1 missing
-3 border|│
-4 you|│
-4 dim|Sort the photos
-4 you|│
-4 border|│
-4 border|││
-4 dim|eft init
-4 border|││
-4 dim|policy-base, model-http, …
-4 border|│
-5 you|╰────────────────────────────╯
-5 border|╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯
+3 you|╰────────────────────────────╯
+3 border|╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯
+4 border|╭
+4 dim| New conversation 
+4 border|────────────────────────────────────────────────────────────────────────────────────────────────────╮
+5 border|│
+5 you|❯ 
+5 dim|What should eft do?
+5 border|│
+6 border|╰ /w/app ───────────────────────────────────────────────────────────────────────────────────────────────────
+6 border+1| n
+6 dim| to type 
+6 border|╯
+7 1|n
+7 dim| new conversation   
 7 1|←→
 7 dim| choose   
 7 1|enter
@@ -78,21 +69,20 @@ expression: "all.join(\"\\n\")"
 ╭ Archive ─────────────────────────────╮╭ Envs ────────────────────────────────╮┊
 │ 4 conversations                      ││ 2 of 4 kept their files              │┊
 │ last 2026-12-04 10:15                ││ None has a check yet.                │┊
-│ Sort the photos                      ││                                      │┊
 ╰──────────────────────────────────────╯╰──────────────────────────────────────╯┊
 ╭ Versions ────────────────────────────╮╭ Plugins ─────────────────────────────╮┊
 │ 2 versions · 1 candidate             ││ 3 plugins                            │┊
 │ live aaaaaaaa                        ││ 2 on · 1 off · 1 missing             │┊
-│ eft init                             ││ policy-base, model-http, tool-typo,… │┊
 ╰──────────────────────────────────────╯╰──────────────────────────────────────╯┊
-                                                                                ┊
- ←→ choose   enter open   r read again   q leave                                ┊
+╭ New conversation ────────────────────────────────────────────────────────────╮┊
+│ ❯ What should eft do?                                                        │┊
+╰ /w/app ─────────────────────────────────────────────────────────── n to type ╯┊
+ n new conversation   ←→ choose   enter open   r read again   q leave           ┊
 
  eft control                                ┊
 ╭ Archive ─────────────────────────────────╮┊
 │ 4 conversations                          │┊
 │ last 2026-12-04 10:15                    │┊
-│ Sort the photos                          │┊
 ╰──────────────────────────────────────────╯┊
 ╭ Envs ────────────────────────────────────╮┊
 │ 2 of 4 kept their files                  │┊
@@ -102,42 +92,43 @@ expression: "all.join(\"\\n\")"
 ╭ Versions ────────────────────────────────╮┊
 │ 2 versions · 1 candidate                 │┊
 │ live aaaaaaaa                            │┊
-│ eft init                                 │┊
 ╰──────────────────────────────────────────╯┊
 ╭ Plugins ─────────────────────────────────╮┊
 │ 3 plugins                                │┊
 │ 2 on · 1 off · 1 missing                 │┊
-│ policy-base, model-http, tool-typo, too… │┊
 ╰──────────────────────────────────────────╯┊
- ←→ choose   enter open   r read again   q l┊
+╭ New conversation ────────────────────────╮┊
+│ ❯ What should eft do?                    │┊
+╰ /w/app ─────────────────────── n to type ╯┊
+ n new conversation   ←→ choose   enter open┊
 
  eft control                                ┊
 ╭ Archive ─────────────────────────────────╮┊
-│ 4 conversations                          │┊
 ╰──────────────────────────────────────────╯┊
 ╭ Envs ────────────────────────────────────╮┊
 ╰──────────────────────────────────────────╯┊
 ╭ Versions ────────────────────────────────╮┊
-│ 2 versions · 1 candidate                 │┊
-╰──────────────────────────────────────────╯┊
 ╭ Plugins ─────────────────────────────────╮┊
 ╰──────────────────────────────────────────╯┊
- ←→ choose   enter open   r read again   q l┊
+╭ New conversation ────────────────────────╮┊
+│ ❯ What should eft do?                    │┊
+╰ /w/app ─────────────────────── n to type ╯┊
+ n new conversation   ←→ choose   enter open┊
 
  eft control                                                                                                            ┊
 ╭ Archive ───────────────────╮╭ Envs ──────────────────────╮╭ Versions ──────────────────╮╭ Plugins ───────────────────╮┊
 │ 4 conversations            ││ 2 of 4 kept their files    ││ /no/source is not a git r… ││ /no/source is not a git r… │┊
-│ 1 log can't be read        ││ None has a check yet.      ││                            ││                            │┊
-│ last 2026-12-04 10:15      ││                            ││                            ││                            │┊
 ╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯┊
-                                                                                                                        ┊
- ←→ choose   enter open   r read again   q leave                                                                        ┊
+╭ New conversation ────────────────────────────────────────────────────────────────────────────────────────────────────╮┊
+│ ❯ What should eft do?                                                                                                │┊
+╰ /w/app ─────────────────────────────────────────────────────────────────────────────────────────────────── n to type ╯┊
+ n new conversation   ←→ choose   enter open   r read again   q leave                                                   ┊
 
  eft control                                                                                                            ┊
 ╭ Archive ───────────────────╮╭ Envs ──────────────────────╮╭ Versions ──────────────────╮╭ Plugins ───────────────────╮┊
 │ 0 conversations            ││ 0 of 0 kept their files    ││ /no/source is not a git r… ││ /no/source is not a git r… │┊
-│ 1 log can't be read        ││ None has a check yet.      ││                            ││                            │┊
-│                            ││                            ││                            ││                            │┊
 ╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯┊
-                                                                                                                        ┊
- ←→ choose   enter open   r read again   q leave                                                                        ┊
+╭ New conversation ────────────────────────────────────────────────────────────────────────────────────────────────────╮┊
+│ ❯ What should eft do?                                                                                                │┊
+╰ /w/app ─────────────────────────────────────────────────────────────────────────────────────────────────── n to type ╯┊
+ n new conversation   ←→ choose   enter open   r read again   q leave                                                   ┊

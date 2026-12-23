@@ -597,6 +597,25 @@ impl Panel {
         paint(&mut self.drawn, buffer::render(&buffer, self.colors));
     }
 
+    /// Gives the terminal back while `run` runs, which may start a program
+    /// that takes it, and takes it again after. A Ctrl-C meanwhile is for
+    /// that program: it does not end this one.
+    pub fn aside<T>(&mut self, run: impl FnOnce() -> T) -> io::Result<T> {
+        // Handled, and not ignored: the program would ignore them too.
+        for signal in [libc::SIGINT, libc::SIGQUIT] {
+            install(signal, on_nothing)?;
+        }
+        restore();
+        let done = run();
+        for signal in [libc::SIGINT, libc::SIGQUIT] {
+            install(signal, on_exit)?;
+        }
+        STATE.store(ON, SeqCst);
+        take();
+        self.drawn.clear();
+        Ok(done)
+    }
+
     /// Tells the terminal to put `text` on the clipboard.
     pub fn copy(&self, text: &str) {
         guarded(select::clipboard(text).as_bytes());
@@ -720,6 +739,8 @@ extern "C" fn on_exit(signal: libc::c_int) {
         libc::raise(signal);
     }
 }
+
+extern "C" fn on_nothing(_: libc::c_int) {}
 
 extern "C" fn on_resize(_: libc::c_int) {
     let errno = Errno::save();

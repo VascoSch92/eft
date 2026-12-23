@@ -4352,3 +4352,87 @@ fn control_without_a_terminal_says_so() {
         "eft: eft control needs a terminal; `eft list` does not\n"
     );
 }
+
+/// `eft control`, on an agent whose model is at `port`, with one
+/// conversation there already.
+fn control_of(h: &Home, port: u16) -> Session {
+    source(h, port, 60_000);
+    fs::create_dir_all(h.home.join(".eft/store")).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
+    cmd.arg("control")
+        .env("HOME", &h.home)
+        .env("TERM", "xterm-256color")
+        .current_dir(&h.work);
+    Session::spawn(cmd, Some((24, 100)), false)
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn control_starts_a_conversation_and_goes_on_with_it() {
+    let h = home();
+    let (port, _, server) = serve(vec![
+        now(reply("Hello from the chat.", &[])),
+        now(reply("Hello again.", &[])),
+    ]);
+    let mut s = control_of(&h, port);
+    s.shows("0 conversations");
+    s.send("n");
+    s.shows("enter start");
+    s.send("--say hello\r");
+    // The chat, with the message sent.
+    s.shows("Hello from the chat.");
+    s.shows("· idle");
+    // A Ctrl-C there leaves the chat, and not the control.
+    s.send("\x03");
+    s.shows("1 conversation");
+    s.shows("What should eft do?");
+    assert_eq!(mouse(&s), vt100::MouseProtocolMode::ButtonMotion);
+    s.send("1");
+    s.shows("▸ User  --say hello");
+    s.send("c");
+    s.shows("· idle");
+    s.send("And now?\r");
+    s.shows("Hello again.");
+    s.shows("· idle");
+    s.send("/exit\r");
+    s.shows("▸ User  And now?");
+    s.send("q");
+    let (code, _) = s.end();
+    assert_eq!(code, 0);
+    assert_eq!(s.mode(), s.before);
+    let asked = server.join().unwrap();
+    assert_eq!(asked.len(), 2);
+}
+
+#[test]
+fn control_says_why_a_chat_could_not_start_and_keeps_the_message() {
+    // Its `eft.toml` has nothing in it.
+    let (_h, mut s) = control();
+    s.shows("0 of 1 kept their files");
+    s.send("nFix it\r");
+    s.shows("eft.toml");
+    s.shows("❯ Fix it");
+    s.send("\x1b");
+    s.shows("n new conversation");
+    s.send("q");
+    let (code, _) = s.end();
+    assert_eq!(code, 0);
+    assert_eq!(s.mode(), s.before);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_first_message_is_sent_and_the_chat_goes_on() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("First.", &[])), now(reply("Second.", &[]))]);
+    source(&h, port, 60_000);
+    let mut s = Session::spawn(boxed(&h, &["One?"]), Some((20, 60)), false);
+    s.shows("First.");
+    s.shows("· idle");
+    s.send("Two?\r");
+    s.shows("Second.");
+    s.shows("· idle");
+    s.send("/exit\r");
+    assert_eq!(s.end().0, 0);
+    assert_eq!(server.join().unwrap().len(), 2);
+}
