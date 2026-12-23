@@ -9,6 +9,8 @@ use clap::{CommandFactory, Parser, Subcommand};
 #[cfg(unix)]
 mod ask;
 #[cfg(unix)]
+mod axolotl;
+#[cfg(unix)]
 mod call;
 mod cand_cli;
 #[cfg(unix)]
