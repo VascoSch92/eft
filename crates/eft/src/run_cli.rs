@@ -5,7 +5,7 @@
 //! under it. Otherwise, and with `--plain`, it is lines: the model's text
 //! is the output, on stdout, and everything else goes to stderr: what the
 //! agent does, its asks, the prompts and the errors. The conversation is
-//! the same either way; only [`Screen`] differs.
+//! the same either way; only [`View`] differs.
 //!
 //! Above the box, an empty line sets apart what you sent, what the model
 //! thought, what it said and what the agent did, and the model's text is
@@ -30,7 +30,7 @@
 //! you type do, and can't be told apart.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Write};
+use std::io;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -46,7 +46,7 @@ use eft::{Chunk, Conversation, ConversationSpec, FileSecrets, Harness, UserAnswe
 use event_log::{Subscription, SubscriptionItem};
 use gateway::{Pipe, Secrets};
 use serde_json::Value;
-use tui::{Colors, Print, Style, Tui};
+use tui::{Colors, Tui};
 use types::{
     Allow, BlobRef, Body, CallId, CallState, Claims, Commit, ConversationId, ConversationState,
     EndReason, Event, Risk, Seq, Timestamp,
@@ -55,8 +55,10 @@ use versions::Versions;
 
 use crate::call::{self, Call, Calls, SUMMARY_CHARS, summary};
 use crate::exit_codes;
-use crate::markdown::{Markdown, Piece};
+use crate::lines::{self, Lines, raw_say, say};
+use crate::markdown::Markdown;
 use crate::text::{self, clean, cut, home_short, took};
+use crate::view::{Boxed, Kind, Show, View};
 
 /// The exit code when you leave with Ctrl-C.
 const STOPPED: i32 = 3;
@@ -80,7 +82,6 @@ const SHOWN_CHARS: usize = 4000;
 /// What the line of a call's group opens on of its output, at most.
 const OUTPUT_LINES: usize = 20;
 
-const PROMPT: &str = "❯ ";
 const CHOOSE: &str = "allow, deny or edit? ";
 const EDIT: &str = "new arguments, as JSON on one line (empty to go back): ";
 /// What the box says when it drops a paste at an ask.
@@ -104,7 +105,7 @@ const COMMANDS: [Slash; 4] = [
         menu: ("/help", "Show the keys"),
         help: ("/help", "Show this"),
         choices: &[],
-        run: |chat, _| chat.screen.table("help", &help()),
+        run: |chat, _| chat.view.table("help", &help()),
     },
     Slash {
         menu: ("/permissions", "What runs without asking you"),
@@ -134,7 +135,7 @@ const COMMANDS: [Slash; 4] = [
         choices: &[],
         run: |chat, _| {
             if let Err(e) = chat.clear() {
-                chat.screen.say_line(Kind::Error, &format!("/clear: {e}"));
+                chat.view.say_line(Kind::Error, &format!("/clear: {e}"));
             }
         },
     },
@@ -278,7 +279,7 @@ pub fn run(args: RunArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let result = chat(args);
-    if !FRESH.load(SeqCst) {
+    if !lines::fresh() {
         say("\n");
     }
     if let Err(e) = &result {
@@ -335,13 +336,12 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     if !args.plain && args.prompt.is_none() && chat.tty && boxable() {
         let tui = Tui::start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
         BOXED.store(true, SeqCst);
-        chat.screen = Screen::Boxed(Box::new(tui), None, false);
-        if let Screen::Boxed(tui, ..) = &mut chat.screen {
-            tui.set_commands(&MENU);
-        }
+        let mut view = Boxed::new(tui);
+        view.tui.set_commands(&MENU);
+        chat.view = Box::new(view);
         chat.header();
         if let Some(warning) = warning {
-            chat.screen.say(Kind::Error, &warning);
+            chat.view.say(Kind::Error, &warning);
         }
         chat.status();
     } else {
@@ -358,9 +358,8 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
         }
     }
     if let Some(prompt) = &args.prompt {
-        JSON.store(args.json, SeqCst);
         // A turn that a crash left open runs first, and is not the prompt's.
-        WAITING.store(true, SeqCst);
+        lines::only_prompt(args.json);
         return Ok(match chat.turn(prompt)? {
             EndReason::Completed => ExitCode::SUCCESS,
             EndReason::StoppedByYou => ExitCode::from(STOPPED as u8),
@@ -368,9 +367,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
         });
     }
     loop {
-        if chat.tty && matches!(chat.screen, Screen::Lines) {
-            say(PROMPT);
-        }
+        chat.view.waits();
         let Some(line) = chat.read_line()? else {
             return Ok(ExitCode::SUCCESS);
         };
@@ -403,168 +400,6 @@ fn boxable() -> bool {
     let tty = unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
     let term = std::env::var_os("TERM");
     tty && term.is_some_and(|t| !t.is_empty() && t != "dumb")
-}
-
-/// How the chat is shown.
-enum Screen<T = Tui> {
-    /// Lines, as the terminal shows them: the model's text on stdout, the
-    /// rest on stderr, and what you type echoed by the terminal.
-    Lines,
-    /// The box, under the conversation, the kind of what the last line
-    /// above it started with, and whether that line counts the tool calls
-    /// that run now: it changes while they come.
-    Boxed(Box<T>, Option<Kind>, bool),
-}
-
-/// What a piece of text is: in the box, each looks its own way, and an
-/// empty line sets apart what is of another kind.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// What eft says of itself: the header and the help.
-    Header,
-    /// The model's text.
-    Plain,
-    /// What you sent.
-    You,
-    /// What the model thought.
-    Thought,
-    /// What the agent does.
-    Doing,
-    Ask,
-    Error,
-}
-
-impl Kind {
-    /// How text of this kind looks.
-    fn style(self) -> Style {
-        match self {
-            Kind::Plain => Style::Plain,
-            Kind::You => Style::You,
-            Kind::Header | Kind::Thought | Kind::Doing => Style::Dim,
-            Kind::Ask => Style::Ask,
-            Kind::Error => Style::Error,
-        }
-    }
-}
-
-impl<T: Print> Screen<T> {
-    /// Shows `text`: on stderr, or above the box.
-    fn say(&mut self, kind: Kind, text: &str) {
-        self.put(kind, Piece::Text(kind.style(), text.to_string()));
-    }
-
-    /// Shows `text` as the start of a line. In the box, the other rows of
-    /// the line start under what comes after it.
-    fn lead(&mut self, kind: Kind, text: &str) {
-        self.put(kind, Piece::Lead(kind.style(), text.to_string()));
-    }
-
-    /// Shows the model's text above the box, as the Markdown it is.
-    fn show(&mut self, pieces: Vec<Piece>) {
-        for piece in pieces {
-            self.put(Kind::Plain, piece);
-        }
-    }
-
-    fn put(&mut self, kind: Kind, piece: Piece) {
-        let text = match &piece {
-            Piece::Text(_, text) | Piece::Lead(_, text) => Some(text.as_str()),
-            Piece::Rule(_) | Piece::Table(_) => None,
-        };
-        if text == Some("") {
-            return;
-        }
-        let (tui, last, counting) = match self {
-            Screen::Lines => return say(text.unwrap_or_default()),
-            Screen::Boxed(tui, last, counting) => (tui, last, counting),
-        };
-        // What comes after the count of the tool calls ends it.
-        if std::mem::take(counting) {
-            tui.print(Style::Plain, "\n");
-        }
-        // A line starts: a rule and a table each start one, and text does
-        // if it is more than a line's end.
-        if tui.at_line_start() && text.is_none_or(|t| !t.trim_matches('\n').is_empty()) {
-            set_apart(&mut **tui, last, kind);
-        }
-        match piece {
-            Piece::Text(style, text) => tui.print(style, &text),
-            Piece::Lead(style, text) => tui.lead(style, &text),
-            Piece::Rule(style) => tui.rule(style),
-            Piece::Table(grid) => tui.grid(grid),
-        }
-    }
-
-    /// Shows `rows` in a frame with `title` above the box, set apart from
-    /// what is around it.
-    fn table(&mut self, title: &str, rows: &[(&str, &str)]) {
-        if !self.fresh() {
-            self.say(Kind::Header, "\n");
-        }
-        if let Screen::Boxed(tui, last, counting) = self {
-            if std::mem::take(counting) {
-                tui.print(Style::Plain, "\n");
-            }
-            tui.print(Style::Plain, "\n");
-            tui.table(title, rows);
-            *last = Some(Kind::Header);
-        }
-    }
-
-    /// Shows `fold`, the line of `group`, which counts its tool calls:
-    /// a line that changes with each one, and ends when anything else
-    /// comes. A click on it opens the group's calls.
-    fn count_calls(&mut self, group: usize, fold: tui::Fold) {
-        let Screen::Boxed(tui, last, counting) = self else {
-            return;
-        };
-        if !std::mem::replace(counting, true) {
-            if !tui.at_line_start() {
-                tui.print(Style::Plain, "\n");
-            }
-            set_apart(&mut **tui, last, Kind::Doing);
-        }
-        tui.fold_line(group, fold);
-    }
-
-    /// Whether the line of the tool calls still counts them.
-    fn counting(&self) -> bool {
-        matches!(self, Screen::Boxed(_, _, true))
-    }
-
-    /// Shows `text` on a line of its own.
-    fn say_line(&mut self, kind: Kind, text: &str) {
-        self.item(kind, "", text);
-    }
-
-    /// Shows `mark` and `text` on a line of their own, the text's other
-    /// rows under its first.
-    fn item(&mut self, kind: Kind, mark: &str, text: &str) {
-        if !self.fresh() {
-            self.say(kind, "\n");
-        }
-        self.lead(kind, mark);
-        self.say(kind, text);
-        self.say(kind, "\n");
-    }
-
-    /// Whether what is shown is at the start of a line.
-    fn fresh(&self) -> bool {
-        match self {
-            Screen::Lines => FRESH.load(SeqCst),
-            Screen::Boxed(tui, _, counting) => *counting || tui.at_line_start(),
-        }
-    }
-}
-
-impl Screen {
-    /// Asks for an answer: after what is shown, or at the start of the box.
-    fn prompt(&mut self, text: &str) {
-        match self {
-            Screen::Lines => say(text),
-            Screen::Boxed(tui, ..) => tui.set_prompt(text, Style::Ask),
-        }
-    }
 }
 
 /// What a call puts out while it runs: a command's output, or the reply
@@ -657,12 +492,10 @@ struct Chat {
     woken: RawFd,
     /// Stdin is a terminal, so an ask can be answered.
     tty: bool,
-    /// What was read from stdin and not used yet.
-    typed: Vec<u8>,
     /// Stdin has ended.
     eof: bool,
     asking: Option<Ask>,
-    screen: Screen,
+    view: Box<dyn View>,
     // What only the box uses.
     /// Messages you sent during a turn, to send after it.
     queued: VecDeque<String>,
@@ -684,6 +517,8 @@ impl Chat {
         WAKE.store(wake, SeqCst);
         // Subscribed before the first send, so no event is missed.
         let events = conv.subscribe(1).map_err(|e| e.to_string())?;
+        // SAFETY: isatty only reads its argument.
+        let tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
         Ok(Chat {
             conv,
             harness,
@@ -692,12 +527,10 @@ impl Chat {
             log: Log::new(events),
             waker: Waker::from(Arc::new(Wakeup(wake))),
             woken,
-            // SAFETY: isatty only reads its argument.
-            tty: unsafe { libc::isatty(libc::STDIN_FILENO) } == 1,
-            typed: Vec::new(),
+            tty,
             eof: false,
             asking: None,
-            screen: Screen::Lines,
+            view: Box::new(Lines::new(tty)),
             queued: VecDeque::new(),
             place: String::new(),
             workspace: String::new(),
@@ -752,7 +585,7 @@ impl Chat {
                 if !std::mem::replace(&mut self.lost, true) {
                     let text =
                         format!("the agent's source: {e}; version {} goes on\n", short(&ran));
-                    self.screen.say(Kind::Error, &text);
+                    self.view.say(Kind::Error, &text);
                 }
                 return Ok(());
             }
@@ -793,7 +626,7 @@ impl Chat {
             return Ok(());
         }
         let text = format!("the agent is now version {}\n", short(&now));
-        self.screen.say(Kind::Header, &text);
+        self.view.say(Kind::Header, &text);
         (self.harness, self.refused) = (harness, None);
         Ok(())
     }
@@ -808,7 +641,7 @@ impl Chat {
             short(self.harness.version()),
             clean(why)
         );
-        self.screen.say(Kind::Error, &text);
+        self.view.say(Kind::Error, &text);
         self.refused = Some(new);
     }
 
@@ -832,11 +665,7 @@ impl Chat {
     /// Sends `text` and shows the turn it opens, until it ends. Returns
     /// why it ended.
     fn turn(&mut self, text: &str) -> Result<EndReason, String> {
-        if let Screen::Boxed(..) = self.screen {
-            // What you sent, above the box, as a terminal would echo it.
-            let shown = clean(text).replace('\n', "\n  ");
-            self.screen.item(Kind::You, PROMPT, &shown);
-        }
+        self.view.sent(&clean(text));
         INTERRUPTS.store(0, SeqCst);
         TURN.store(true, SeqCst);
         self.since = Instant::now();
@@ -851,28 +680,22 @@ impl Chat {
             while let Some(e) = self.poll_event()? {
                 if matches!(e.body, Body::InputUser(_)) {
                     ours = true;
-                    WAITING.store(false, SeqCst);
+                    lines::started();
                 }
                 let ended = match e.body {
                     Body::ConversationState(ConversationState::Ended { reason }) => Some(reason),
                     _ => None,
                 };
-                if JSON.load(SeqCst) {
-                    let line = serde_json::to_string(&e).map_err(|e| e.to_string())?;
-                    put(&format!("{line}\n"));
-                }
+                lines::event(&e)?;
                 // How long it took, before the status says it is over.
-                if ours
-                    && let Some(reason) = ended
-                    && let Screen::Boxed(..) = self.screen
-                {
+                if ours && let Some(reason) = ended {
                     let word = match reason {
                         EndReason::Completed => "done",
                         _ => "ended",
                     };
                     let took = took(self.since.elapsed());
-                    let text = format!("Worked for {took} · {word} {}", clock());
-                    self.screen.say_line(Kind::Doing, &text);
+                    self.view
+                        .worked(&format!("Worked for {took} · {word} {}", clock()));
                 }
                 let call = e.call.clone();
                 self.show(e);
@@ -925,10 +748,8 @@ impl Chat {
     /// next refresh of a running command's output. In the box, you may type
     /// at any time, and a resize or a return from Ctrl-Z draws it again.
     fn wait(&mut self) -> Result<(), String> {
-        let (typing, signals) = match &self.screen {
-            Screen::Lines => (self.asking.is_some() && self.tty && !self.eof, -1),
-            Screen::Boxed(tui, ..) => (!self.eof, tui.signal_fd()),
-        };
+        let answers = self.asking.is_some() && self.tty;
+        let typing = !self.eof && (self.view.always_reads() || answers);
         let pollfd = |fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -936,10 +757,11 @@ impl Chat {
         };
         // A negative fd is not polled.
         let stdin = if typing { libc::STDIN_FILENO } else { -1 };
+        let signals = self.view.signal_fd().unwrap_or(-1);
         let mut fds = [pollfd(self.woken), pollfd(stdin), pollfd(signals)];
         let timeout = if self.log.calls.values().any(|c| c.running) {
             REFRESH_MS
-        } else if self.working && matches!(self.screen, Screen::Boxed(..)) {
+        } else if self.working && self.view.always_reads() {
             MARK_MS
         } else if TURN.load(SeqCst) {
             ALIVE_MS
@@ -960,20 +782,15 @@ impl Chat {
         while unsafe { libc::read(self.woken, byte.as_mut_ptr().cast(), byte.len()) } > 0 {}
         if STOPPING.swap(false, SeqCst) {
             let text = "stopping... (Ctrl-C again leaves at once)";
-            self.screen.say_line(Kind::Doing, text);
+            self.view.say_line(Kind::Doing, text);
         }
-        if let Screen::Boxed(tui, ..) = &mut self.screen
-            && fds[2].revents != 0
-        {
-            tui.signaled();
+        if fds[2].revents != 0 {
+            self.view.signaled();
         }
         if typing && fds[1].revents != 0 {
             self.fill()?;
             if self.eof && self.asking.is_some() {
-                match &mut self.screen {
-                    Screen::Lines => say("\nno more input: the ask will expire\n"),
-                    s => s.say_line(Kind::Ask, "no more input: the ask will expire"),
-                }
+                self.view.no_answer("no more input: the ask will expire");
             }
         }
         Ok(())
@@ -981,73 +798,39 @@ impl Chat {
 
     /// A line you typed, or `None` at the end of input.
     fn read_line(&mut self) -> Result<Option<String>, String> {
-        if let Screen::Boxed(..) = self.screen {
-            loop {
-                if let Some(line) = self.queued.pop_front() {
-                    return Ok(Some(line));
-                }
-                if self.eof {
-                    return Ok(None);
-                }
-                self.wait()?;
-            }
-        }
         loop {
-            if let Some(line) = self.take_line() {
+            let queued = self.queued.pop_front();
+            if let Some(line) = queued.or_else(|| self.view.line(self.eof)) {
                 return Ok(Some(line));
             }
             if self.eof {
                 return Ok(None);
             }
-            self.fill()?;
+            if self.view.always_reads() {
+                self.wait()?;
+            } else {
+                self.fill()?;
+            }
         }
     }
 
+    /// The next line you typed at an ask.
     fn take_line(&mut self) -> Option<String> {
-        if let Screen::Boxed(..) = self.screen {
-            return self.log.answers.pop_front();
-        }
-        let end = match self.typed.iter().position(|&b| b == b'\n') {
-            Some(k) => k + 1,
-            None if self.eof && !self.typed.is_empty() => self.typed.len(),
-            None => return None,
-        };
-        let line: Vec<u8> = self.typed.drain(..end).collect();
-        FRESH.store(true, SeqCst);
-        Some(
-            String::from_utf8_lossy(&line)
-                .trim_end_matches(['\n', '\r'])
-                .to_string(),
-        )
+        let answer = self.log.answers.pop_front();
+        answer.or_else(|| self.view.line(self.eof))
     }
 
     /// Reads what stdin has, waiting for it.
     fn fill(&mut self) -> Result<(), String> {
-        if let Screen::Boxed(tui, ..) = &mut self.screen {
-            for event in tui.read().map_err(|e| format!("stdin: {e}"))? {
-                match event {
-                    tui::Event::Line(line) => self.entered(line),
-                    tui::Event::Leave => self.eof = true,
-                    tui::Event::Resize => {}
-                    tui::Event::PasteDropped => self.screen.say_line(Kind::Ask, NO_PASTE),
-                }
-            }
-            self.status();
-            return Ok(());
-        }
-        let mut buf = [0u8; 4096];
-        // SAFETY: reads into a valid buffer.
-        let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
-        match n {
-            0 => self.eof = true,
-            n if n > 0 => self.typed.extend_from_slice(&buf[..n as usize]),
-            _ => {
-                let e = io::Error::last_os_error();
-                if e.kind() != io::ErrorKind::Interrupted {
-                    return Err(format!("stdin: {e}"));
-                }
+        for event in self.view.read().map_err(|e| format!("stdin: {e}"))? {
+            match event {
+                tui::Event::Line(line) => self.entered(line),
+                tui::Event::Leave => self.eof = true,
+                tui::Event::Resize => {}
+                tui::Event::PasteDropped => self.view.say_line(Kind::Ask, NO_PASTE),
             }
         }
+        self.status();
         Ok(())
     }
 
@@ -1057,9 +840,7 @@ impl Chat {
             return;
         };
         let fold = self.fold(k);
-        if let Screen::Boxed(tui, ..) = &mut self.screen {
-            tui.set_fold(k, fold);
-        }
+        self.view.set_fold(k, fold);
     }
 
     /// The line of group `k`, and its calls in full, which it opens on.
@@ -1098,7 +879,7 @@ impl Chat {
         if typed.starts_with('/') {
             let name = clean(typed.split_whitespace().next().unwrap_or(typed));
             let text = format!("{name} is not a command, so it was not sent; /help lists them");
-            self.screen.say_line(Kind::Error, &text);
+            self.view.say_line(Kind::Error, &text);
             return;
         }
         if self.asking.is_some() {
@@ -1111,12 +892,10 @@ impl Chat {
     /// Says in the box, at the top of a conversation, what it runs on, and
     /// takes its place for the status line.
     fn header(&mut self) {
-        if let Screen::Boxed(tui, ..) = &mut self.screen {
-            tui.title("eft");
-        }
+        self.view.title("eft");
         let model = clean(&self.harness.model().name);
         let about = format!("model: {model} · /help for help\n");
-        self.screen.say(Kind::Header, &about);
+        self.view.say(Kind::Header, &about);
         let workspace = clean(&home_short(&self.workspace));
         self.place = format!("{workspace} · {}", self.conv.id().0);
     }
@@ -1143,13 +922,10 @@ impl Chat {
         };
         self.hand(conv);
         go_on(self.conv.id());
-        if let Screen::Boxed(tui, last, counting) = &mut self.screen {
-            tui.clear();
-            (*last, *counting) = (None, false);
-        }
+        self.view.clear();
         self.header();
         let text = format!("a new conversation; the last one goes on with eft run --resume {old}");
-        self.screen.say_line(Kind::Header, &text);
+        self.view.say_line(Kind::Header, &text);
         self.status();
         Ok(())
     }
@@ -1175,21 +951,21 @@ impl Chat {
             if self.asking.is_some() {
                 // The box takes your answer: no menu, but what to type.
                 text.push_str("; /permissions ask, edits or all changes it");
-            } else if let Screen::Boxed(tui, ..) = &mut self.screen {
-                tui.set_text("/permissions ");
+            } else {
+                self.view.offer("/permissions ");
             }
-            self.screen.say_line(Kind::Header, &text);
+            self.view.say_line(Kind::Header, &text);
             return;
         }
         let Ok(allow) = allowed(what) else {
             let text = format!("/permissions takes ask, edits or all, not {}", clean(what));
-            self.screen.say_line(Kind::Error, &text);
+            self.view.say_line(Kind::Error, &text);
             return;
         };
         let when = if TURN.load(SeqCst) {
             self.log.allow = None;
             if let Err(e) = self.conv.allow(allow) {
-                self.screen
+                self.view
                     .say_line(Kind::Error, &format!("/permissions: {e}"));
                 return;
             }
@@ -1199,15 +975,12 @@ impl Chat {
             "from your next message"
         };
         let text = format!("permissions: {}, {when}: {}", allow.name(), means(allow));
-        self.screen.say_line(Kind::Header, &text);
+        self.view.say_line(Kind::Header, &text);
         self.status();
     }
 
     /// Shows in the status line what the conversation does, and what waits.
     fn status(&mut self) {
-        let Screen::Boxed(tui, ..) = &mut self.screen else {
-            return;
-        };
         let mut status = self.place.clone();
         if self.working {
             let ms = self.since.elapsed().as_millis();
@@ -1231,7 +1004,7 @@ impl Chat {
         if self.eof && TURN.load(SeqCst) {
             status.push_str(" · eft leaves after this turn");
         }
-        tui.set_status(&status);
+        self.view.status(&status);
     }
 
     /// The ask is over: the box asks for messages again, with what you
@@ -1239,10 +1012,7 @@ impl Chat {
     fn end_ask(&mut self) {
         self.asking = None;
         self.log.answers.clear();
-        if let Screen::Boxed(tui, ..) = &mut self.screen {
-            tui.only_typed(false);
-            tui.set_prompt(PROMPT, Style::Plain);
-        }
+        self.view.after_ask();
     }
 
     fn show(&mut self, e: Event) {
@@ -1263,7 +1033,7 @@ impl Chat {
                 }
                 Body::TurnEnded(t) => {
                     let failure = self.log.failure.take();
-                    let s = &mut self.screen;
+                    let s = &mut self.view;
                     match t.reason {
                         EndReason::Completed => {}
                         EndReason::StoppedByYou => s.say_line(Kind::Doing, "stopped"),
@@ -1299,21 +1069,20 @@ impl Chat {
             Body::CallProposed(p) => {
                 let shown = p.tool != agent_loop::MODEL_TOOL;
                 if shown {
-                    if let Screen::Boxed(..) = self.screen {
+                    if self.view.folds() {
                         // One line counts the calls that come together;
                         // A click on it opens them.
-                        if !self.screen.counting() {
+                        if !self.view.counting() {
                             self.log.groups.push(Vec::new());
                         }
                         let k = self.log.groups.len() - 1;
                         self.log.group_of.insert(id.clone(), k);
                         self.log.groups[k].push(id);
                         let fold = self.fold(k);
-                        self.screen.count_calls(k, fold);
+                        self.view.count_calls(k, fold);
                     } else {
                         let text = self.log.calls.get(&id).map(|c| summary(&c.tool, &c.args));
-                        self.screen
-                            .item(Kind::Doing, "- ", &text.unwrap_or_default());
+                        self.view.item(Kind::Doing, "- ", &text.unwrap_or_default());
                     }
                 }
             }
@@ -1344,14 +1113,14 @@ impl Chat {
             Body::CallResult(r) => {
                 self.finished(&id, r.state, None);
                 // A command that failed says how; in the box, its line does.
-                if let Screen::Lines = self.screen
+                if !self.view.folds()
                     && let Some(call) = self.log.calls.get(&id)
                     && call.tool == "shell"
                     && let Some(code) = call.gave(&self.text(&r.output)).1
                     && code != 0
                 {
                     let text = format!("  exit code {code}");
-                    self.screen.say_line(Kind::Doing, &text);
+                    self.view.say_line(Kind::Doing, &text);
                 }
             }
             _ => {}
@@ -1361,19 +1130,15 @@ impl Chat {
     /// A call reached its final state.
     fn finished(&mut self, id: &CallId, state: CallState, reason: Option<String>) {
         if let Some(mut s) = self.log.streams.remove(id) {
-            print_stream(&mut self.screen, &mut s);
-            if let Screen::Lines = self.screen {
-                let rest = clean(&String::from_utf8_lossy(&s.cut));
-                self.screen.say(Kind::Doing, &rest);
-            }
-            end_part(&mut self.screen, &mut s);
+            print_stream(&mut *self.view, &mut s);
+            let rest = clean(&String::from_utf8_lossy(&s.cut));
+            self.view.printed(&rest);
+            end_part(&mut *self.view, &mut s);
             self.log.streamed = (s.thought, s.said);
         }
         if self.asking.as_ref().is_some_and(|a| a.call == *id) {
             self.end_ask();
-            if !self.screen.fresh() {
-                self.screen.say(Kind::Doing, "\n");
-            }
+            self.view.end_line(Kind::Doing);
         }
         let call = self.log.calls.get(id);
         let asked = call.is_some_and(|c| c.asked);
@@ -1389,11 +1154,11 @@ impl Chat {
         }
         // In the box, its group's line opens on it, but the end of a call you were
         // asked about is shown with the ask.
-        if !model && (asked || matches!(self.screen, Screen::Lines)) {
+        if !model && (asked || !self.view.folds()) {
             let why = reason
                 .map(|r| format!(": {}", clean(&r)))
                 .unwrap_or_default();
-            self.screen.say_line(Kind::Doing, &format!("  {word}{why}"));
+            self.view.say_line(Kind::Doing, &format!("  {word}{why}"));
         }
     }
 
@@ -1412,7 +1177,7 @@ impl Chat {
                 text.push_str(line);
             }
         }
-        self.screen.say_line(Kind::Thought, &text);
+        self.view.say_line(Kind::Thought, &text);
     }
 
     fn model_text(&mut self, response: &BlobRef) {
@@ -1425,44 +1190,15 @@ impl Chat {
         if text.is_empty() {
             return;
         }
-        if let Screen::Boxed(..) = self.screen {
-            if !self.screen.fresh() {
-                self.screen.say(Kind::Plain, "\n");
-            }
-            let mut markdown = Markdown::default();
-            let mut pieces = markdown.push(&clean(text));
-            pieces.extend(markdown.end());
-            self.screen.show(pieces);
-            if !self.screen.fresh() {
-                self.screen.say(Kind::Plain, "\n");
-            }
-            return;
-        }
-        if !FRESH.load(SeqCst) {
-            say("\n");
-        }
-        answer(&format!("{}\n", clean(text)));
+        self.view.reply(&clean(text));
     }
 
     /// Shows an ask, and waits for your answer if there is a terminal.
     fn ask(&mut self, id: CallId, deadline: Option<Timestamp>) {
         if self.tty {
             // Nothing typed before the ask was shown may answer it.
-            match &mut self.screen {
-                Screen::Lines => {
-                    // SAFETY: tcflush takes no pointers.
-                    unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
-                    self.typed.clear();
-                }
-                // What is in the box waits for the ask to be over. Until
-                // then the box takes only what you type: not a paste, nor
-                // a message you sent before.
-                Screen::Boxed(tui, ..) => {
-                    tui.flush_input();
-                    self.log.answers.clear();
-                    tui.only_typed(true);
-                }
-            }
+            self.log.answers.clear();
+            self.view.before_ask();
         }
         let mut text = match self.log.calls.get(&id) {
             Some(call) => describe(call),
@@ -1492,12 +1228,10 @@ impl Chat {
                 editing: false,
             });
         }
-        if !self.screen.fresh() {
-            self.screen.say(Kind::Ask, "\n");
-        }
-        self.screen.say(Kind::Ask, &text);
+        self.view.end_line(Kind::Ask);
+        self.view.say(Kind::Ask, &text);
         if self.asking.is_some() {
-            self.screen.prompt(CHOOSE);
+            self.view.prompt(CHOOSE);
         }
     }
 
@@ -1506,24 +1240,20 @@ impl Chat {
         let Some(ask) = &mut self.asking else {
             return;
         };
-        let screen = &mut self.screen;
-        if let Screen::Boxed(..) = screen {
-            // The question and your answer, above the box.
-            screen.say(Kind::Ask, if ask.editing { EDIT } else { CHOOSE });
-            screen.say(Kind::You, &format!("{}\n", clean(line)));
-        }
+        let view = &mut self.view;
+        view.answered(if ask.editing { EDIT } else { CHOOSE }, &clean(line));
         let line = line.trim();
         let reply = if ask.editing {
             if line.is_empty() {
                 ask.editing = false;
-                screen.prompt(CHOOSE);
+                view.prompt(CHOOSE);
                 return;
             }
             match serde_json::from_str::<Value>(line) {
                 Ok(args) => UserAnswer::Edit(args.to_string()),
                 Err(e) => {
-                    screen.say(Kind::Ask, &format!("not JSON: {e}\n"));
-                    screen.prompt(EDIT);
+                    view.say(Kind::Ask, &format!("not JSON: {e}\n"));
+                    view.prompt(EDIT);
                     return;
                 }
             }
@@ -1542,12 +1272,12 @@ impl Chat {
                     let args = serde_json::from_str::<Value>(args)
                         .map_or_else(|_| args.to_string(), |v| v.to_string());
                     let text = format!("the arguments now:\n    {}\n", clean(&args));
-                    screen.say(Kind::Ask, &text);
-                    screen.prompt(EDIT);
+                    view.say(Kind::Ask, &text);
+                    view.prompt(EDIT);
                     return;
                 }
                 _ => {
-                    screen.prompt(CHOOSE);
+                    view.prompt(CHOOSE);
                     return;
                 }
             }
@@ -1556,14 +1286,14 @@ impl Chat {
         self.end_ask();
         match self.conv.answer(&call, reply) {
             Ok(()) => {}
-            Err(eft::Error::NotAsking(_)) => self.screen.say(Kind::Ask, "the ask is over\n"),
-            Err(e) => self.screen.say(Kind::Error, &format!("eft: {e}\n")),
+            Err(eft::Error::NotAsking(_)) => self.view.say(Kind::Ask, "the ask is over\n"),
+            Err(e) => self.view.say(Kind::Error, &format!("eft: {e}\n")),
         }
     }
 
     fn print_streams(&mut self) {
         for s in self.log.streams.values_mut() {
-            print_stream(&mut self.screen, s);
+            print_stream(&mut *self.view, s);
         }
     }
 
@@ -1575,25 +1305,22 @@ impl Chat {
 
 /// Shows what came since last time: what a command printed, stdout and
 /// stderr alike, or what a model wrote.
-fn print_stream(screen: &mut Screen<impl Print>, s: &mut Stream) {
+fn print_stream(view: &mut dyn Show, s: &mut Stream) {
     let mut text = String::new();
     while let Ok(chunk) = s.rx.try_recv() {
         match chunk.pipe {
             Pipe::Stdout | Pipe::Stderr => text.push_str(&decode(&mut s.cut, &chunk.bytes)),
-            part => print_piece(screen, s, part, &String::from_utf8_lossy(&chunk.bytes)),
+            part => print_piece(view, s, part, &String::from_utf8_lossy(&chunk.bytes)),
         }
     }
-    // In the box, its group's line opens on it.
-    if let Screen::Lines = screen {
-        screen.say(Kind::Doing, &clean(&text));
-    }
+    view.printed(&clean(&text));
 }
 
 /// Shows a piece of the reply a model writes, as the whole reply is shown
 /// once it is there: its reasoning under `thinking`, then its text.
-fn print_piece(screen: &mut Screen<impl Print>, s: &mut Stream, part: Pipe, piece: &str) {
+fn print_piece(view: &mut dyn Show, s: &mut Stream, part: Pipe, piece: &str) {
     if s.part != Some(part) {
-        end_part(screen, s);
+        end_part(view, s);
         (s.part, s.shown) = (Some(part), false);
         s.held.clear();
     }
@@ -1613,38 +1340,32 @@ fn print_piece(screen: &mut Screen<impl Print>, s: &mut Stream, part: Pipe, piec
             return;
         }
         if reasoning {
-            screen.say_line(Kind::Thought, "thinking");
-            screen.say(Kind::Thought, "  ");
-        } else if !screen.fresh() {
-            screen.say(Kind::Doing, "\n");
+            view.say_line(Kind::Thought, "thinking");
+            view.say(Kind::Thought, "  ");
+        } else {
+            view.end_line(Kind::Doing);
         }
         s.shown = true;
     }
     let text = clean(text);
     if reasoning {
         s.thought = true;
-        screen.say(Kind::Thought, &text.replace('\n', "\n  "));
+        view.say(Kind::Thought, &text.replace('\n', "\n  "));
     } else {
         s.said = true;
-        match *screen {
-            Screen::Boxed(..) => screen.show(s.markdown.push(&text)),
-            Screen::Lines => answer(&text),
-        }
+        view.written(&mut s.markdown, &text);
     }
 }
 
 /// Ends the line of the part of the model's reply that was shown last.
-fn end_part(screen: &mut Screen<impl Print>, s: &mut Stream) {
+fn end_part(view: &mut dyn Show, s: &mut Stream) {
     if !s.shown {
         return;
     }
-    if s.part == Some(Pipe::Text) && matches!(*screen, Screen::Lines) {
-        return answer("\n");
-    }
-    // What the Markdown held back, since no more of the text comes.
-    screen.show(s.markdown.end());
-    if !screen.fresh() {
-        screen.say(Kind::Doing, "\n");
+    if s.part == Some(Pipe::Text) {
+        view.written_all(&mut s.markdown);
+    } else {
+        view.end_line(Kind::Doing);
     }
 }
 
@@ -1904,14 +1625,6 @@ static WAKE: AtomicI32 = AtomicI32::new(-1);
 static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
 /// The write end of the pipe the handler writes to.
 static SIGNALS: AtomicI32 = AtomicI32::new(-1);
-/// Stderr is at the start of a line.
-static FRESH: AtomicBool = AtomicBool::new(true);
-/// Stdout gets the events, as JSON, and not the model's text.
-static JSON: AtomicBool = AtomicBool::new(false);
-/// Stdout gets nothing yet: the turn of `-p` has not started.
-static WAITING: AtomicBool = AtomicBool::new(false);
-/// Stdout was closed, as by `| head`.
-static CLOSED: AtomicBool = AtomicBool::new(false);
 /// How to go on with the conversation, said on the way out.
 static HINT: Mutex<String> = Mutex::new(String::new());
 /// The conversation Ctrl-C stops.
@@ -1988,15 +1701,6 @@ fn on_ctrl_c() -> io::Result<()> {
     Ok(())
 }
 
-/// Starts a line of `kind` in the box: after one of another kind, an empty
-/// line sets it apart.
-fn set_apart(tui: &mut impl Print, last: &mut Option<Kind>, kind: Kind) {
-    if last.is_some_and(|last| last != kind) {
-        tui.print(Style::Plain, "\n");
-    }
-    *last = Some(kind);
-}
-
 /// Leaves at once, with the exit code for Ctrl-C: no turn is waited for.
 /// Not for a signal handler: it takes the conversation's lock to print it.
 fn leave() -> ! {
@@ -2011,56 +1715,6 @@ fn leave() -> ! {
     }
     // SAFETY: ends the process; nothing runs after it.
     unsafe { libc::_exit(STOPPED) }
-}
-
-/// Writes to stderr without its lock, which the main thread may hold.
-fn raw_say(text: &str) {
-    let mut bytes = text.as_bytes();
-    while !bytes.is_empty() {
-        // SAFETY: writes from a valid buffer.
-        let n = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
-        if n <= 0 {
-            return;
-        }
-        bytes = &bytes[n as usize..];
-    }
-    FRESH.store(true, SeqCst);
-}
-
-/// Writes the model's text to stdout, the only thing eft writes there
-/// when it does not draw the box, unless `--json` asked for the events.
-fn answer(text: &str) {
-    if !JSON.load(SeqCst) && put(text) {
-        // On a terminal, what stderr says next goes on the same line.
-        FRESH.store(text.ends_with('\n'), SeqCst);
-    }
-}
-
-/// Writes to stdout, and returns whether it did. Once stdout is closed,
-/// nothing more is written: the turn goes on, and eft exits as it would
-/// have.
-fn put(text: &str) -> bool {
-    if WAITING.load(SeqCst) || CLOSED.load(SeqCst) {
-        return false;
-    }
-    let mut out = io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-        Ok(()) => true,
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
-            CLOSED.store(true, SeqCst);
-            false
-        }
-        Err(_) => std::process::exit(1),
-    }
-}
-
-/// Writes to stderr. A failed write is not worth stopping for.
-fn say(text: &str) {
-    if text.is_empty() {
-        return;
-    }
-    let _ = io::stderr().write_all(text.as_bytes());
-    FRESH.store(text.ends_with('\n'), SeqCst);
 }
 
 /// Wakes [`Chat::wait`] by writing to its pipe.
@@ -2098,6 +1752,7 @@ fn pipe() -> io::Result<(RawFd, RawFd)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view::PROMPT;
 
     #[test]
     fn the_clock_is_hours_and_minutes_with_am_or_pm() {
@@ -2326,30 +1981,23 @@ mod tests {
         (tx, stream)
     }
 
-    fn printed(screen: Screen<tui::Printed>) -> tui::Printed {
-        match screen {
-            Screen::Boxed(printed, ..) => *printed,
-            Screen::Lines => unreachable!(),
-        }
-    }
-
     /// `text`, a reply of the model, as the box shows it: through the
     /// stream, the Markdown and the screen, in pieces of `size` bytes or
     /// a little more, so as not to cut a character.
     fn reply(text: &str, size: usize) -> tui::Printed {
         let (_tx, mut s) = stream();
-        let mut screen = Screen::Boxed(Box::default(), None, false);
+        let mut view = Boxed::new(tui::Printed::default());
         let mut rest = text;
         while !rest.is_empty() {
             let mut k = size.min(rest.len());
             while !rest.is_char_boundary(k) {
                 k += 1;
             }
-            print_piece(&mut screen, &mut s, Pipe::Text, &rest[..k]);
+            print_piece(&mut view, &mut s, Pipe::Text, &rest[..k]);
             rest = &rest[k..];
         }
-        end_part(&mut screen, &mut s);
-        printed(screen)
+        end_part(&mut view, &mut s);
+        view.tui
     }
 
     /// Each reply in `tests/markdown` at 40 and 80 columns: what it looks
@@ -2377,25 +2025,25 @@ mod tests {
     #[test]
     fn kinds_are_set_apart_by_an_empty_line() {
         let (_tx, mut s) = stream();
-        let mut screen: Screen<tui::Printed> = Screen::Boxed(Box::default(), None, false);
-        screen.item(Kind::You, PROMPT, "What does a.txt say?");
-        print_piece(&mut screen, &mut s, Pipe::Reasoning, "I should read it.");
+        let mut view = Boxed::new(tui::Printed::default());
+        view.item(Kind::You, PROMPT, "What does a.txt say?");
+        print_piece(&mut view, &mut s, Pipe::Reasoning, "I should read it.");
         let fold = tui::Fold {
             head: "1 tool call".into(),
             rows: vec![("fs read".into(), "a.txt".into())],
         };
-        screen.count_calls(0, fold);
+        view.count(0, fold);
         print_piece(
-            &mut screen,
+            &mut view,
             &mut s,
             Pipe::Text,
             "It says **hello**.\n\n- one\n- two",
         );
-        end_part(&mut screen, &mut s);
-        screen.say_line(Kind::Doing, "Worked for 2s · done 9:00 AM");
-        screen.say_line(Kind::Error, "error: the model said no more");
-        screen.table("help", &[("Esc", "Stop the turn")]);
-        let rows = printed(screen).rows(60);
+        end_part(&mut view, &mut s);
+        view.say_line(Kind::Doing, "Worked for 2s · done 9:00 AM");
+        view.say_line(Kind::Error, "error: the model said no more");
+        view.frame("help", &[("Esc", "Stop the turn")]);
+        let rows = view.tui.rows(60);
         insta::assert_snapshot!(tui::draw::snapshot(&rows, 60));
     }
 }
