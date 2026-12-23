@@ -62,7 +62,7 @@ const TALL: usize = 3;
     "and Escape goes back, up to the cards; a click on eft control does too. r\n",
     "reads all of it again, and q leaves.\n\n",
     "n starts a conversation: type what eft should do, and Enter opens the\n",
-    "chat with it. Tab picks the folder it works in. c goes on with the\n",
+    "chat with it. Down from the cards goes there too. Tab picks the folder it works in. c goes on with the\n",
     "conversation chosen in Archive. When you leave the chat, you are back.\n\n",
     "A conversation is shown in parts: what you sent, what the agent thought\n",
     "or said before it acted, its tool calls, and its answer. Up and Down go\n",
@@ -404,14 +404,15 @@ impl Control {
     /// A key to the cards.
     fn card(&mut self, key: Key) {
         let at = self.at();
-        // Up and down go to the row above and under, if there are rows.
-        let row = self.across % PAGES.len();
+        let row = self.across;
         match key {
             Key::Enter | Key::Char(' ') => self.go(at),
             Key::Left => self.page = PAGES[at.saturating_sub(1)].0,
             Key::Right => self.page = PAGES[(at + 1).min(PAGES.len() - 1)].0,
             Key::Up if at >= row => self.page = PAGES[at - row].0,
             Key::Down if at + row < PAGES.len() => self.page = PAGES[at + row].0,
+            // Under the last row is the box.
+            Key::Down => self.start.typing = true,
             _ => {}
         }
     }
@@ -995,11 +996,11 @@ impl Control {
                 ("enter", "start"),
                 ("tab", "folder"),
                 ("ctrl-j", "new line"),
-                ("esc", "cards"),
+                ("↑", "cards"),
             ],
             _ if self.home => &[
                 ("n", "new conversation"),
-                ("←→", "choose"),
+                ("←→↑↓", "choose"),
                 ("enter", "open"),
                 ("r", "read again"),
                 ("q", "leave"),
@@ -1604,15 +1605,30 @@ mod tests {
             c.key(key);
         }
         assert!(!c.home && c.at() == 1);
-        // Two by two, up and down go a row, and stop.
+        // Two by two, up and down go a row, and to the box and back.
         c.key(Key::Escape);
         after(&mut c, &[], 80, 13);
         let mut seen = Vec::new();
-        for key in [Key::Down, Key::Down, Key::Left, Key::Up, Key::Up] {
+        for key in [Key::Down, Key::Down, Key::Up, Key::Left, Key::Up, Key::Up] {
             c.key(key);
             seen.push(c.at());
         }
-        assert_eq!(seen, [3, 3, 2, 0, 0]);
+        assert_eq!(seen, [3, 3, 3, 2, 0, 0]);
+        // Under the last row is the box, and up from it the card you left.
+        for (width, height, downs) in [(120, 12, 1), (80, 18, 2), (44, 30, 4)] {
+            let mut c = home();
+            after(&mut c, &[], width, height);
+            for _ in 1..downs {
+                c.key(Key::Down);
+                assert!(!c.start.typing, "{width}");
+            }
+            let last = c.at();
+            c.key(Key::Down);
+            assert!(c.start.typing, "{width}");
+            c.key(Key::Char('q'));
+            c.key(Key::Up);
+            assert!(c.home && !c.start.typing && c.at() == last, "{width}");
+        }
         c.key(Key::Char('2'));
         // The name goes back, from inside too; elsewhere there is nothing.
         after(&mut c, &[Key::Enter], 120, 8);

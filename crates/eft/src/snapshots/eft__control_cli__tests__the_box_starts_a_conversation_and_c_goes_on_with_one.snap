@@ -19,7 +19,7 @@ expression: "all.join(\"\\n\")"
 ╰ /w/app ──────────────────────────────────────────────────────────────────── tab folder ╯┊
                                                                                           ┊
                                                                                           ┊
- enter start   tab folder   ctrl-j new line   esc cards                                   ┊
+ enter start   tab folder   ctrl-j new line   ↑ cards                                     ┊
 0 #98e68c+1|e
 0 #86e094+1|f
 0 #75da9c+1|t
@@ -91,7 +91,7 @@ expression: "all.join(\"\\n\")"
 17 dim| folder   
 17 1|ctrl-j
 17 dim| new line   
-17 1|esc
+17 1|↑
 17 dim| cards   
 
  eft control                                                                              ┊

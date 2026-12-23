@@ -93,7 +93,8 @@ impl Start {
             return Asked::Nothing;
         }
         match key {
-            Key::Escape => self.typing = false,
+            // The cards are above.
+            Key::Escape | Key::Up => self.typing = false,
             Key::Tab => self.open_picker(),
             Key::Enter => {
                 let message = self.message.text().trim();

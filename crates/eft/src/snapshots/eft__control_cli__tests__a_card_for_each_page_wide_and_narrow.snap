@@ -9,7 +9,7 @@ expression: "all.join(\"\\n\")"
 ╭ New conversation ────────────────────────────────────────────────────────────────────────────────────────────────────╮┊
 │ ❯ What should eft do?                                                                                                │┊
 ╰ /w/app ─────────────────────────────────────────────────────────────────────────────────────────────────── n to type ╯┊
- n new conversation   ←→ choose   enter open   r read again   q leave                                                   ┊
+ n new conversation   ←→↑↓ choose   enter open   r read again   q leave                                                 ┊
 0 #98e68c+1|e
 0 #86e094+1|f
 0 #75da9c+1|t
@@ -56,7 +56,7 @@ expression: "all.join(\"\\n\")"
 6 border|╯
 7 1|n
 7 dim| new conversation   
-7 1|←→
+7 1|←→↑↓
 7 dim| choose   
 7 1|enter
 7 dim| open   
@@ -77,7 +77,7 @@ expression: "all.join(\"\\n\")"
 ╭ New conversation ────────────────────────────────────────────────────────────╮┊
 │ ❯ What should eft do?                                                        │┊
 ╰ /w/app ─────────────────────────────────────────────────────────── n to type ╯┊
- n new conversation   ←→ choose   enter open   r read again   q leave           ┊
+ n new conversation   ←→↑↓ choose   enter open   r read again   q leave         ┊
 
  eft control                                ┊
 ╭ Archive ─────────────────────────────────╮┊
@@ -100,7 +100,7 @@ expression: "all.join(\"\\n\")"
 ╭ New conversation ────────────────────────╮┊
 │ ❯ What should eft do?                    │┊
 ╰ /w/app ─────────────────────── n to type ╯┊
- n new conversation   ←→ choose   enter open┊
+ n new conversation   ←→↑↓ choose   enter op┊
 
  eft control                                ┊
 ╭ Archive ─────────────────────────────────╮┊
@@ -113,7 +113,7 @@ expression: "all.join(\"\\n\")"
 ╭ New conversation ────────────────────────╮┊
 │ ❯ What should eft do?                    │┊
 ╰ /w/app ─────────────────────── n to type ╯┊
- n new conversation   ←→ choose   enter open┊
+ n new conversation   ←→↑↓ choose   enter op┊
 
  eft control                                                                                                            ┊
 ╭ Archive ───────────────────╮╭ Envs ──────────────────────╮╭ Versions ──────────────────╮╭ Plugins ───────────────────╮┊
@@ -122,7 +122,7 @@ expression: "all.join(\"\\n\")"
 ╭ New conversation ────────────────────────────────────────────────────────────────────────────────────────────────────╮┊
 │ ❯ What should eft do?                                                                                                │┊
 ╰ /w/app ─────────────────────────────────────────────────────────────────────────────────────────────────── n to type ╯┊
- n new conversation   ←→ choose   enter open   r read again   q leave                                                   ┊
+ n new conversation   ←→↑↓ choose   enter open   r read again   q leave                                                 ┊
 
  eft control                                                                                                            ┊
 ╭ Archive ───────────────────╮╭ Envs ──────────────────────╮╭ Versions ──────────────────╮╭ Plugins ───────────────────╮┊
@@ -131,4 +131,4 @@ expression: "all.join(\"\\n\")"
 ╭ New conversation ────────────────────────────────────────────────────────────────────────────────────────────────────╮┊
 │ ❯ What should eft do?                                                                                                │┊
 ╰ /w/app ─────────────────────────────────────────────────────────────────────────────────────────────────── n to type ╯┊
- n new conversation   ←→ choose   enter open   r read again   q leave                                                   ┊
+ n new conversation   ←→↑↓ choose   enter open   r read again   q leave                                                 ┊
