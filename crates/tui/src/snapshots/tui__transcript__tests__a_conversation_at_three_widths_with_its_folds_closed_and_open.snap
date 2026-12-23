@@ -5,7 +5,7 @@ expression: "format!(\"folds closed:\\n\\n{closed}\\n\\nfolds open:\\n\\n{open}\
 folds closed:
 
 width 30:
- [#98e68c|e][#40c8b4|f][#5a96f5|t]                          ┊
+ [#d65480|e][#e288a4|f][#fab2c8|t]                          ┊
  [d|model: anthropic/claude ·]                              ┊
  [d|/help for help]                                         ┊
                                                             ┊
@@ -31,7 +31,7 @@ width 30:
  [error|more: rate limited]                                 ┊
 
 width 60:
- [#98e68c|e][#40c8b4|f][#5a96f5|t]                                                        ┊
+ [#d65480|e][#e288a4|f][#fab2c8|t]                                                        ┊
  [d|model: anthropic/claude · /help for help]                                             ┊
                                                                                           ┊
  [you|❯ Read a.txt and then tell me what it says.]                                        ┊
@@ -50,7 +50,7 @@ width 60:
  [error|error: the model said no more: rate limited]                                      ┊
 
 width 100:
- [#98e68c|e][#40c8b4|f][#5a96f5|t]                                                                                                ┊
+ [#d65480|e][#e288a4|f][#fab2c8|t]                                                                                                ┊
  [d|model: anthropic/claude · /help for help]                                                                                     ┊
                                                                                                                                   ┊
  [you|❯ Read a.txt and then tell me what it says.]                                                                                ┊
@@ -72,7 +72,7 @@ width 100:
 folds open:
 
 width 30:
- [#98e68c|e][#40c8b4|f][#5a96f5|t]                          ┊
+ [#d65480|e][#e288a4|f][#fab2c8|t]                          ┊
  [d|model: anthropic/claude ·]                              ┊
  [d|/help for help]                                         ┊
                                                             ┊
@@ -106,7 +106,7 @@ width 30:
  [error|more: rate limited]                                 ┊
 
 width 60:
- [#98e68c|e][#40c8b4|f][#5a96f5|t]                                                        ┊
+ [#d65480|e][#e288a4|f][#fab2c8|t]                                                        ┊
  [d|model: anthropic/claude · /help for help]                                             ┊
                                                                                           ┊
  [you|❯ Read a.txt and then tell me what it says.]                                        ┊
@@ -131,7 +131,7 @@ width 60:
  [error|error: the model said no more: rate limited]                                      ┊
 
 width 100:
- [#98e68c|e][#40c8b4|f][#5a96f5|t]                                                                                                ┊
+ [#d65480|e][#e288a4|f][#fab2c8|t]                                                                                                ┊
  [d|model: anthropic/claude · /help for help]                                                                                     ┊
                                                                                                                                   ┊
  [you|❯ Read a.txt and then tell me what it says.]                                                                                ┊

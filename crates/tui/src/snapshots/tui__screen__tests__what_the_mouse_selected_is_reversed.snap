@@ -3,7 +3,7 @@ source: crates/tui/src/screen.rs
 expression: "screens(&conversation(1), |_| None, selection)"
 ---
 24×80, rows 0..10 of 10, following the end:
- [#98e68c|e][#40c8b4|f][#5a96f5|t]                                                                            ┊
+ [#d65480|e][#e288a4|f][#fab2c8|t]                                                                            ┊
  [d|model: anthropic/claude · /help for help]                                                                 ┊
                                                                                                               ┊
  [you|❯ Question 0: what does a.txt say?]                                                                     ┊

@@ -131,9 +131,9 @@ expression: "all.join(\"\\n\")"
 │                                ││ check           none: there is no way to name one yet          │┊
 ╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────╯┊
                      ↑↓ choose   enter open   esc home   r read again   q leave                     ┊
-0 #98e68c+1|e
-0 #40c8b4+1|f
-0 #5a96f5+1|t
+0 #d65480+1|e
+0 #e288a4+1|f
+0 #fab2c8+1|t
 0 dim| › 
 0 1|Envs
 1 you|╭
