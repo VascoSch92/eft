@@ -4227,7 +4227,7 @@ fn without_a_terminal_on_stdout_it_is_lines() {
     assert_eq!(server.join().unwrap().len(), 1);
 }
 
-/// `eft control` in a terminal, on one conversation with its files and an
+/// `eft` alone in a terminal, on one conversation with its files and an
 /// agent's source of one version.
 fn control() -> (Home, Session) {
     use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
@@ -4267,8 +4267,7 @@ fn control() -> (Home, Session) {
     fs::set_permissions(&pbcopy, fs::Permissions::from_mode(0o755)).unwrap();
     let path = std::env::var("PATH").unwrap_or_default();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
-    cmd.arg("control")
-        .env("HOME", &h.home)
+    cmd.env("HOME", &h.home)
         .env("PATH", format!("{}:{path}", h.home.display()))
         .env_remove("SSH_CONNECTION");
     let s = Session::spawn(cmd, Some((20, 90)), false);
@@ -4342,28 +4341,46 @@ fn ctrl_c_leaves_control_and_gives_the_terminal_back() {
 }
 
 #[test]
-fn control_without_a_terminal_says_so() {
+fn eft_alone_without_a_terminal_shows_its_help() {
     let h = home();
+    let eft = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
+        cmd.args(args).env("HOME", &h.home);
+        let out = piped(cmd, "");
+        let err = String::from_utf8(out.stderr).unwrap();
+        (out.status.code(), err)
+    };
+    let (code, help) = eft(&[]);
+    assert_eq!(code, Some(2));
+    assert!(help.contains("eft opens its screen"), "{help}");
+    // The name it had before is gone.
+    assert_eq!(eft(&["control"]).0, Some(2));
+    // With a store to show there is no doubt what was meant.
     fs::create_dir_all(h.home.join(".eft/store")).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
-    cmd.arg("control").env("HOME", &h.home);
-    let out = piped(cmd, "");
-    assert_eq!(out.status.code(), Some(1));
-    let err = String::from_utf8(out.stderr).unwrap();
-    assert_eq!(
-        err,
-        "eft: eft control needs a terminal; `eft list` does not\n"
-    );
+    let store = h.home.join(".eft/store");
+    let (code, err) = eft(&["--store", store.to_str().unwrap()]);
+    assert_eq!(code, Some(1));
+    assert_eq!(err, "eft: this needs a terminal; `eft list` does not\n");
 }
 
-/// `eft control`, on an agent whose model is at `port`, with one
+#[test]
+fn eft_alone_says_how_to_make_an_agent_if_there_is_none() {
+    let h = home();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
+    cmd.env("HOME", &h.home);
+    let mut s = Session::spawn(cmd, Some((20, 90)), false);
+    let (code, shown) = s.end();
+    assert_eq!(code, 1);
+    assert!(shown.contains("run `eft init` to make one"), "{shown}");
+}
+
+/// `eft` alone, on an agent whose model is at `port`, with one
 /// conversation there already.
 fn control_of(h: &Home, port: u16) -> Session {
     source(h, port, 60_000);
     fs::create_dir_all(h.home.join(".eft/store")).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
-    cmd.arg("control")
-        .env("HOME", &h.home)
+    cmd.env("HOME", &h.home)
         .env("TERM", "xterm-256color")
         .current_dir(&h.work);
     Session::spawn(cmd, Some((24, 100)), false)

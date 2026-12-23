@@ -2,7 +2,7 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
- eft control › Envs                                                             ┊
+ eft › Envs                                                                     ┊
 ╭ Write a parser for dates, with tests for leap years ─────────────────────────╮┊
 │ conversation    conv_full                                                    │┊
 │ workspace       /w/app                                                       │┊
@@ -23,7 +23,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
  ↑↓ scroll   esc list   q leave                                                 ┊
 
- eft control › Envs                                                             ┊
+ eft › Envs                                                                     ┊
 ╭ Fix the \u{1b}[2J build ─────────────────────────────────────────────────────╮┊
 │ conversation    conv_old                                                     │┊
 │ workspace       /w/app                                                       │┊
@@ -44,7 +44,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
  ↑↓ scroll   esc list   q leave                                                 ┊
 
- eft control › Versions                                                         ┊
+ eft › Versions                                                                 ┊
 ╭ cand/3f9a1c2e ───────────────────────────────────────────────────────────────╮┊
 │ candidate       3f9a1c2e                                                     │┊
 │ commit          cccccccccccccccccccccccccccccccccccccccc                     │┊
@@ -65,7 +65,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
  ↑↓ scroll   esc list   q leave                                                 ┊
 
- eft control › Versions                                                         ┊
+ eft › Versions                                                                 ┊
 ╭ Add policy-no-rm ────────────────────────────────────────────────────────────╮┊
 │ version         bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb                     │┊
 │ tags            h/2026-12-02.1                                               │┊
@@ -86,7 +86,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
  ↑↓ scroll   esc list   q leave                                                 ┊
 
- eft control › Plugins                                                          ┊
+ eft › Plugins                                                                  ┊
 ╭ policy-base ─────────────────────────────────────────────────────────────────╮┊
 │ Allows reads in the workspace.                                               │┊
 │                                                                              │┊
@@ -107,7 +107,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
  ↑↓ scroll   esc list   q leave                                                 ┊
 
- eft control › Plugins                                                          ┊
+ eft › Plugins                                                                  ┊
 ╭ tool-typo ───────────────────────────────────────────────────────────────────╮┊
 │ eft.toml names it, but it is not in plugins/: eft can't start.               │┊
 │                                                                              │┊
@@ -128,7 +128,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
  ↑↓ scroll   esc list   q leave                                                 ┊
 
- eft control › Plugins                                                          ┊
+ eft › Plugins                                                                  ┊
 ╭ model-http ──────────────────────────────────────────────────────────────────╮┊
 │ state           on · model, context                                          │┊
 │ version         aaaaaaaa                                                     │┊
@@ -149,7 +149,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
  ↑↓ scroll   esc list   q leave                                                 ┊
 
- eft control › Plugins                                                          ┊
+ eft › Plugins                                                                  ┊
 ╭ tool-old ────────────────────────────────────────────────────────────────────╮┊
 │ An old \u{1b}[2J tool.                                                       │┊
 │                                                                              │┊

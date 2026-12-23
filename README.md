@@ -16,9 +16,9 @@ The design lives in the architecture repo:
 - `plugins/` — the default plugins, each a crate of its own, built for
   `wasm32-unknown-unknown`. `eft init` writes them into the agent's source.
 
-## Control
+## The screen
 
-`eft control` opens on a card for each of its pages: Archive has the
+`eft` with no command opens on a card for each of its pages: Archive has the
 conversations, Envs those whose task could be done again, Versions the
 versions of the agent, and Plugins those of the version that runs, on or
 off. `n` starts a conversation from there and `c` goes on with one: each
