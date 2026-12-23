@@ -8,7 +8,8 @@
 
 use std::num::NonZeroU32;
 
-use serde::Deserialize;
+use kernel::{Lists, Param};
+use serde::{Deserialize, Deserializer};
 
 use crate::Error;
 
@@ -18,6 +19,8 @@ pub struct Recipe {
     pub objective: Objective,
     pub windows: WindowSizes,
     pub gate: GateLimits,
+    #[serde(default)]
+    pub params: Params,
 }
 
 /// `[objective]`: what a conversation is scored by.
@@ -48,6 +51,54 @@ pub struct GateLimits {
     pub cap: NonZeroU32,
     /// How many candidates it may be asked about.
     pub queries: NonZeroU32,
+}
+
+/// `[params]`: which plugins a candidate may change (T1). A name is a kind,
+/// a dot, and a plugin's name or `*` for every plugin of the kind, as
+/// `policy.*` and `tool.mine`.
+///
+/// The lists only freeze more: a plugin of the kernel tier is no
+/// candidate's to change, whatever is here, and neither is what the gate
+/// keeps for you.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Params {
+    /// What a candidate may change. Without the key, every plugin.
+    #[serde(default, deserialize_with = "some_names")]
+    pub trainable: Option<Vec<Param>>,
+    /// What no candidate changes, of what `trainable` names.
+    #[serde(default, deserialize_with = "names")]
+    pub frozen: Vec<Param>,
+}
+
+impl Params {
+    /// The two lists, as the gate reads them.
+    pub fn lists(&self) -> Lists<'_> {
+        Lists {
+            trainable: self.trainable.as_deref(),
+            frozen: &self.frozen,
+        }
+    }
+}
+
+fn names<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Param>, D::Error> {
+    let name = |text: String| {
+        Param::parse(&text).ok_or_else(|| {
+            let kinds = types::PluginKind::ALL.map(|kind| kind.name()).join(", ");
+            serde::de::Error::custom(format!(
+                "`{text}` names no plugin: a name is a kind, a dot, and a plugin's name or \
+                 `*`, as `policy.*`; the kinds are {kinds}"
+            ))
+        })
+    };
+    Vec::<String>::deserialize(from)?
+        .into_iter()
+        .map(name)
+        .collect()
+}
+
+fn some_names<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Vec<Param>>, D::Error> {
+    names(from).map(Some)
 }
 
 impl Recipe {

@@ -13,10 +13,12 @@ use std::sync::Arc;
 
 use event_log::{EventDraft, Integrity, JsonlStore, LEDGER, LocalBlobStore, Log, LogStore};
 use host::{Host, Limits};
-use kernel::{CandStep, cand_next};
+use kernel::{CandStep, Lists, cand_next};
 use types::CandState::{self, *};
 use types::{Body, By, CandId, CandStateChange, Commit, ConversationId, Timestamp};
-use versions::{Candidate, Error, Ledger, Rejected, SUPERSEDED, Shipped, Upstream, Versions};
+use versions::{
+    Candidate, Error, Frozen, Ledger, Rejected, SUPERSEDED, Shipped, Upstream, Versions,
+};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -185,8 +187,18 @@ impl World {
     }
 
     fn gate(&self, id: &CandId) -> Result<versions::Passed, Error> {
+        self.gate_with(id, Lists::default())
+    }
+
+    /// The gate, with these lists for `[params]` of the recipe.
+    fn gate_with(&self, id: &CandId, params: Lists<'_>) -> Result<versions::Passed, Error> {
+        let frozen = Frozen {
+            upstream: UPSTREAM,
+            params,
+        };
+        let (ledger, host) = (&self.ledger, &self.host);
         self.versions
-            .gate(id, &self.ledger, &self.host, &self.kept, &[], UPSTREAM)
+            .gate(id, ledger, host, &self.kept, &[], frozen)
     }
 
     /// Why the gate does not pass `id`.
@@ -255,6 +267,13 @@ fn krate(dir: &Path, name: &str, body: &str) {
     fs::write(dir.join("Cargo.lock"), lock).unwrap();
     let lib = format!("#[unsafe(no_mangle)]\npub extern \"C\" fn f() {{{body}}}\n");
     fs::write(dir.join("src/lib.rs"), lib).unwrap();
+}
+
+/// Writes the `plugin.toml` of the crate `plugins/<name>/` in `dir`: its
+/// kind, its tier, and whatever more `rest` has.
+fn says(dir: &Path, name: &str, kind: &str, tier: &str, rest: &str) {
+    let text = format!("kind = \"{kind}\"\ntier = \"{tier}\"\n{rest}");
+    fs::write(dir.join("plugins").join(name).join("plugin.toml"), text).unwrap();
 }
 
 /// Commits a file named `path` in `dir` without writing it there: the
@@ -747,6 +766,7 @@ fn a_crate_of_a_candidate_builds_into_one_file() {
     let bound = BARE.replace("[\"p\"]", "[\"p\", \"mine\"]");
     fs::write(dir.join("eft.toml"), &bound).unwrap();
     krate(&dir, "mine", "nothing");
+    says(&dir, "mine", "policy", "free", "");
     commit(&dir);
     assert!(matches!(w.refused(&id), Rejected::Build(name, _) if name == "mine"));
     assert_eq!(kept(&w.kept), base);

@@ -12,7 +12,7 @@ use gateway::{ModelKey, SandboxBackend, Secrets, UnconfinedBackend};
 use host::Host;
 use kernel::Budget;
 use types::{Body, By, CandId, Commit, ConversationId, ConversationStarted, Decision, Timestamp};
-use versions::{Bumped, Ledger, Upstream, Versions};
+use versions::{Bumped, Frozen, Ledger, Upstream, Versions};
 
 use crate::{Conversation, Error, shipped, snapshot};
 
@@ -73,11 +73,21 @@ pub fn ledger(source: &Path) -> Result<Ledger, Error> {
 /// the gate, lands it on `main`. Returns the tag that it got.
 pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
     let versions = Versions::open(source)?;
-    // A candidate may not change any plugin that eft ships.
+    // A candidate may not change any plugin that eft ships, nor what the
+    // recipe freezes (T1). Without a recipe, a plugin's tier says alone
+    // whether a candidate changes it.
     let upstream: Vec<&str> = own()?.iter().map(|plugin| plugin.0).collect();
+    let params = match versions.recipe_text()? {
+        Some(text) => train::Recipe::parse(&text)?.params,
+        None => train::Params::default(),
+    };
+    let frozen = Frozen {
+        upstream: &upstream,
+        params: params.lists(),
+    };
     let (host, kept) = loader(source, &versions)?;
     let ledger = ledger(source)?;
-    let passed = versions.gate(id, &ledger, &host, &kept, &shipped::built(), &upstream)?;
+    let passed = versions.gate(id, &ledger, &host, &kept, &shipped::built(), frozen)?;
     Ok(versions.promote(passed, &ledger)?)
 }
 

@@ -43,7 +43,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use host::Host;
-use kernel::{CandStep, cand_next, tells_why};
+use kernel::{CandStep, Lists, cand_next, tells_why};
 use types::{CandId, CandState, CandStateChange, Commit, Seq};
 
 use crate::ledger::{At, over};
@@ -104,6 +104,17 @@ impl Passed {
     }
 }
 
+/// What no candidate changes of the plugins, besides what the gate keeps
+/// for you whatever is here: a policy that `main` binds, and the model's
+/// adapter.
+#[derive(Clone, Copy, Default)]
+pub struct Frozen<'a> {
+    /// The plugins that eft ships, by name.
+    pub upstream: &'a [&'a str],
+    /// `[params]` of the recipe of `main` (T1).
+    pub params: Lists<'a>,
+}
+
 /// Why a candidate did not pass.
 #[derive(Debug, PartialEq)]
 pub enum Rejected {
@@ -119,6 +130,9 @@ pub enum Rejected {
     Name(String, String),
     /// It changes this, which only you change.
     Frozen(String),
+    /// This plugin has no `plugin.toml`, or one that is not valid, or one
+    /// that says another kind or tier than its slot takes.
+    PluginFile(String, String),
     /// It changes this crate, which no slot is bound to.
     Unbound(String),
     /// This crate did not build.
@@ -155,6 +169,7 @@ impl fmt::Display for Rejected {
                  file systems hold the two as one"
             ),
             Rejected::Frozen(what) => write!(f, "it changes {what}, which only you change"),
+            Rejected::PluginFile(name, why) => write!(f, "plugin `{name}`: {}", plain(why)),
             Rejected::Unbound(name) => write!(
                 f,
                 "it changes the crate plugins/{name}/, which eft.toml binds to no slot"
@@ -394,8 +409,7 @@ impl Versions {
 
     /// Checks the candidate `id` against the last commit of `main`. What
     /// passes may be promoted. Each step is a line of the ledger, and so is
-    /// why it was rejected. `upstream` names the plugins that eft ships,
-    /// which no candidate changes.
+    /// why it was rejected. `frozen` is what no candidate changes.
     pub fn gate(
         &self,
         id: &CandId,
@@ -403,7 +417,7 @@ impl Versions {
         host: &Host,
         kept: &Path,
         shipped: &[Shipped<'_>],
-        upstream: &[&str],
+        frozen: Frozen<'_>,
     ) -> Result<Passed, Error> {
         let all = self.candidates(ledger)?;
         let Some(cand) = all.iter().find(|c| &c.id == id) else {
@@ -471,7 +485,7 @@ impl Versions {
             _ => CandStep::Build,
         };
         take(Some(build), None)?;
-        let why = match self.check(cand, &base, host, kept, shipped, upstream)? {
+        let why = match self.check(cand, &base, host, kept, shipped, frozen)? {
             // It builds, and what was built loads. There is no validator
             // and no gate of training yet: it passes both, to the gate.
             Ok(()) => {
@@ -514,7 +528,7 @@ impl Versions {
         host: &Host,
         kept: &Path,
         shipped: &[Shipped<'_>],
-        upstream: &[&str],
+        frozen: Frozen<'_>,
     ) -> Result<Result<(), Rejected>, Error> {
         let tip = &cand.commit;
 
@@ -544,7 +558,7 @@ impl Versions {
                 .strip_prefix("plugins/")
                 .and_then(|p| p.split_once('/'));
             match krate {
-                Some((name, _)) if upstream.contains(&name) || !plain_name(name) => {
+                Some((name, _)) if frozen.upstream.contains(&name) || !plain_name(name) => {
                     return Ok(Err(Rejected::Path(shown)));
                 }
                 // A file of a crate has a name that a file system holds.
@@ -596,10 +610,16 @@ impl Versions {
             let what = "eft.toml outside [plugins]";
             return Ok(Err(Rejected::Frozen(what.into())));
         }
-        let old = old.plugins.policies;
-        if let Some(gone) = old.iter().find(|p| !new.policies.contains(p)) {
+        let policies = &old.plugins.policies;
+        if let Some(gone) = policies.iter().find(|p| !new.policies.contains(p)) {
             let what = format!("the policies: it takes `{gone}` out");
             return Ok(Err(Rejected::Frozen(what)));
+        }
+        // What each plugin says it is, and whose it is to change (T1).
+        // Nothing is built for a crate that is refused.
+        let (was, now) = ((base, &old.plugins), (tip, &new));
+        if let Err(why) = self.plugin_files(was, now, &crates, frozen)? {
+            return Ok(Err(why));
         }
 
         let bound = [&new.messages].into_iter().chain(&new.context);

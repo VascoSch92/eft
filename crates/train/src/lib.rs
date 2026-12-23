@@ -33,7 +33,7 @@ use types::{
     ConversationState, Decision, Event, Seq,
 };
 
-pub use recipe::{GateLimits, Objective, Recipe, WindowSizes};
+pub use recipe::{GateLimits, Objective, Params, Recipe, WindowSizes};
 pub use windows::{Placed, windows};
 
 #[derive(Debug)]

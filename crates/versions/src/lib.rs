@@ -31,11 +31,13 @@ mod build;
 mod bump;
 mod gate;
 mod ledger;
+mod plugin;
 
 pub use build::{Files, Shipped, component};
 pub use bump::{Bumped, Upstream};
-pub use gate::{Candidate, Passed, Rejected, SUPERSEDED, brief};
+pub use gate::{Candidate, Frozen, Passed, Rejected, SUPERSEDED, brief};
 pub use ledger::{Entry, Ledger};
+pub use plugin::PluginFile;
 
 /// What to do with an `eft.toml` made before eft built messages.
 const UPGRADE: &str = "[plugins] has no `messages`, the plugin that builds what the model sees. \
@@ -315,6 +317,17 @@ impl Versions {
         let changed = self.recipe_changes(&main)?;
         let changed = changed.lines().map(time).collect::<Result<_, _>>()?;
         Ok(RecipeFile { text, changed })
+    }
+
+    /// What the recipe says, or `None` if `main` has no recipe.
+    pub fn recipe_text(&self) -> Result<Option<String>, Error> {
+        let main = self.resolve(gate::MAIN)?;
+        if self.at(&main, RECIPE)?.is_none() {
+            return Ok(None);
+        }
+        let text = self.read(&main, RECIPE)?;
+        let text = String::from_utf8(text).map_err(|e| Error::Source(format!("{RECIPE}: {e}")))?;
+        Ok(Some(text))
     }
 
     /// The commits that changed the recipe on the way to `tip`, oldest
