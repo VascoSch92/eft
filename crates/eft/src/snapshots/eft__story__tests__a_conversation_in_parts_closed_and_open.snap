@@ -2,9 +2,9 @@
 source: crates/eft/src/story.rs
 expression: "shown.join(\"\\n\")"
 ---
- /w/app · version aaaaaaaa                                                      ┊
- 3 turns · 5 tool calls · 360 tokens · ✓ you allowed 1 · ✗ you denied 1         ┊
- eft run --resume conv_1                                                        ┊
+ Workspace  /w/app                                                              ┊
+ Model      m                                                                   ┊
+ Tokens     200 in, 40 out                                                      ┊
                                                                                 ┊
  ── Turn 1 · 2026-12-03 10:15 · 4s · 240 tokens ────────────────────────────────┊
 ▌▸ User  Why does the build fail? …                                             ┊
@@ -38,13 +38,9 @@ expression: "shown.join(\"\\n\")"
                                                                                 ┊
                                                                                 ┊
                                                                                 ┊
-0 1|/w/app
-0 dim| · version aaaaaaaa
-1 dim|3 turns · 5 tool calls · 360 tokens · 
-1 math|✓ you allowed 1
-1 dim| · 
-1 error|✗ you denied 1
-2 code|eft run --resume conv_1
+0 dim|Workspace  
+1 dim|Model      
+2 dim|Tokens     
 4 border| ── 
 4 1|Turn 1 · 2026-12-03 10:15 · 4s · 240 tokens
 4 border| ────────────────────────────────
@@ -75,9 +71,9 @@ expression: "shown.join(\"\\n\")"
 17 error+1| ▸ Ended  
 17 dim|The turn failed: HTTP 500
 
- /w/app · version aaaaaaaa            ┊
- 3 turns · 5 tool calls · 360 tokens …┊
- eft run --resume conv_1              ┊
+ Workspace  /w/app                    ┊
+ Model      m                         ┊
+ Tokens     200 in, 40 out            ┊
                                       ┊
  ── Turn 1 · 2026-12-03 10:15 · 4s · …┊
 ▌▸ User  Why does the build fail? …   ┊
@@ -122,9 +118,9 @@ expression: "shown.join(\"\\n\")"
                                       ┊
                                       ┊
 
- /w/app · version aaaaaaaa                                                      ┊
- 3 turns · 5 tool calls · 360 tokens · ✓ you allowed 1 · ✗ you denied 1         ┊
- eft run --resume conv_1                                                        ┊
+ Workspace  /w/app                                                              ┊
+ Model      m                                                                   ┊
+ Tokens     200 in, 40 out                                                      ┊
                                                                                 ┊
  ── Turn 1 · 2026-12-03 10:15 · 4s · 240 tokens ────────────────────────────────┊
 ┏━ ▾ User ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓┊

@@ -2982,6 +2982,81 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
     assert_eq!(server.join().unwrap().len(), 3);
 }
 
+/// /clear starts a new conversation in the workspace on a clear screen,
+/// between turns only; what runs without asking goes on, and the way out
+/// names the new conversation.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn clear_starts_a_new_conversation_on_a_clear_screen() {
+    let h = home();
+    let (slow, release) = held(reply("Hello.", &[]));
+    let (port, _, server) = serve(vec![slow, now(reply("Again.", &[]))]);
+    source(&h, port, 60_000);
+    let ids = || -> Vec<String> {
+        let store = h.home.join(".eft/store/conversations");
+        let mut ids: Vec<String> = fs::read_dir(store)
+            .into_iter()
+            .flatten()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((30, 100)), false);
+    s.shows("· idle");
+    let [first] = &ids()[..] else {
+        panic!("{:?}", ids())
+    };
+    let first = first.clone();
+    s.send("/permissions edits\r");
+    s.shows(" · idle · permissions: edits");
+    s.send("Hi.\r");
+    s.shows("❯ Hi.");
+    // Not while a turn runs.
+    s.send("/clear\r");
+    s.shows(" /clear: a turn runs; Ctrl-C stops it, and /clear works after");
+    drop(release);
+    s.shows(" Hello.");
+    s.shows(" · idle");
+    s.send("/clear\r");
+    let said = format!(" a new conversation; the last one goes on with eft run --resume {first}");
+    let shown = s.shows(&said);
+    println!("{}", shown.join("\n"));
+    assert!(
+        !shown
+            .iter()
+            .any(|r| r.contains("Hello.") || r.contains("Hi."))
+    );
+    assert_eq!(shown[0], " eft");
+    assert_eq!(shown[1], " model: scripted · /help for help");
+    let all = ids();
+    assert_eq!(all.len(), 2, "{all:?}");
+    let second = all.iter().find(|id| **id != first).unwrap().clone();
+    s.shows(&format!(" · {second} · idle · permissions: edits"));
+
+    s.send("Once more.\r");
+    s.shows(" Again.");
+    s.send("/exit\r");
+    let (code, out) = s.end();
+    assert_eq!(code, 0);
+    given_back(&s);
+    assert!(
+        out.contains(&format!("to go on: eft run --resume {second}")),
+        "{out}"
+    );
+    assert_eq!(server.join().unwrap().len(), 2);
+    // Each conversation has its own message, and the new one what it allows.
+    let log = |id: &str| h.log(&["show", id, "--kind", "input.allow,input.user", "--json"]);
+    let (old, new) = (log(&first), log(&second));
+    assert_eq!(old.lines().count(), 2, "{old}");
+    assert_eq!(new.lines().count(), 2, "{new}");
+    assert!(
+        new.lines().next().unwrap().contains(r#""allow":"edits""#),
+        "{new}"
+    );
+}
+
 /// /permissions says what runs without asking and offers the choices in a
 /// menu; a choice is set between turns with the next message, and during
 /// a turn from the next step.
@@ -3678,11 +3753,12 @@ fn a_slash_shows_the_commands_and_enter_runs_the_chosen_one() {
     println!("{}", shown.join("\n"));
     let at = shown.iter().position(|r| r.contains(" · idle")).unwrap();
     assert_eq!(
-        shown[at + 1..at + 5],
+        shown[at + 1..at + 6],
         [
+            " /clear        ·  Start a new conversation in this workspace",
+            " /exit         ·  Leave",
             " /help         ·  Show the keys",
             " /permissions  ·  What runs without asking you",
-            " /quit         ·  Leave",
             " ↑↓ to select  ·  tab to complete  ·  enter to run",
         ]
     );
@@ -3697,8 +3773,8 @@ fn a_slash_shows_the_commands_and_enter_runs_the_chosen_one() {
     s.send("\r");
     let shown = s.shows("Is one message, and never answers an ask");
     assert!(!shown.iter().any(|r| r.contains("enter to run")));
-    // Down twice, then Enter: the third command, which leaves.
-    s.send("/\x1b[B\x1b[B\r");
+    // Down, then Enter: the second command, which leaves.
+    s.send("/\x1b[B\r");
     assert_eq!(s.end().0, 0);
     given_back(&s);
     assert!(server.join().unwrap().is_empty());
@@ -3711,7 +3787,7 @@ fn help_shows_the_keys_in_a_frame_and_other_commands_are_not_sent() {
     let (port, _, server) = serve(vec![now(reply("Hello.", &[]))]);
     source(&h, port, 60_000);
 
-    let mut s = Session::spawn(boxed(&h, &[]), Some((52, 80)), false);
+    let mut s = Session::spawn(boxed(&h, &[]), Some((54, 80)), false);
     s.shows("· idle");
     s.send("Hi.\r");
     s.shows("Hello.");
@@ -3737,17 +3813,21 @@ fn help_shows_the_keys_in_a_frame_and_other_commands_are_not_sent() {
     );
     assert_eq!(
         shown[at + 13],
-        " │ /quit, Ctrl-D      Leave (Ctrl-D only when the box is empty)           │"
+        " │ /clear             Start a new conversation in this workspace          │"
     );
     assert_eq!(
-        shown[at + 16],
+        shown[at + 14],
+        " │ /exit, Ctrl-D      Leave (Ctrl-D only when the box is empty)           │"
+    );
+    assert_eq!(
+        shown[at + 17],
         " │ A drag             Selects text and copies it                          │"
     );
-    assert!(shown[at + 23].starts_with(" ╰─") && shown[at + 23].ends_with("─╯"));
-    assert_eq!([&shown[at + 24], &shown[at + 25]], ["", &top(80)]);
+    assert!(shown[at + 24].starts_with(" ╰─") && shown[at + 24].ends_with("─╯"));
+    assert_eq!([&shown[at + 25], &shown[at + 26]], ["", &top(80)]);
     let wide = |r: &String| r.chars().count();
     assert!(
-        shown[at + 2..at + 24]
+        shown[at + 2..at + 25]
             .iter()
             .all(|r| wide(r) == wide(&shown[at + 2]))
     );
@@ -3761,7 +3841,7 @@ fn help_shows_the_keys_in_a_frame_and_other_commands_are_not_sent() {
         rows(screen).iter().filter(frames).count() == 2
     };
     s.until("the help again", twice);
-    s.send("/quit\r");
+    s.send("/exit\r");
     let (code, _) = s.end();
     assert_eq!(code, 0);
     given_back(&s);
@@ -4200,7 +4280,7 @@ fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
     let (h, mut s) = control();
     // The list, and beside it the conversation.
     s.shows("1 conversation");
-    s.shows("eft run --resume conv_1");
+    s.shows("Workspace");
     // A row is erased before it is drawn, never after: that would take the
     // frame off the last column, where a terminal's cursor stays.
     for (k, _) in s.shown().match_indices("\x1b[K") {
@@ -4225,10 +4305,10 @@ fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
     s.shows("1 conversation");
     s.send("\x1b[<0;5;3M");
     s.shows("▸ User");
-    s.send("\x1b[<0;5;8M\x1b[<0;5;8m");
+    s.send("\x1b[<0;5;6M\x1b[<0;5;6m");
     s.shows("▾ User");
     // A drag over what it opened on: the text in the box is copied.
-    s.send("\x1b[<0;4;9M\x1b[<32;50;9M\x1b[<0;50;9m");
+    s.send("\x1b[<0;4;7M\x1b[<32;50;7M\x1b[<0;50;7m");
     s.shows("Copied");
     // "What does a.txt say?", in base64.
     let copied = "\x1b]52;c;V2hhdCBkb2VzIGEudHh0IHNheT8=\x07";
