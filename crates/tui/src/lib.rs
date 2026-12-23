@@ -53,6 +53,8 @@ pub enum Event {
     Line(String),
     /// Ctrl-D on an empty box, or the end of input.
     Leave,
+    /// Left on an empty box.
+    Back,
     /// The window changed size; the box is drawn again at the new size.
     Resize,
     /// A paste was dropped: the box takes only what is typed, as

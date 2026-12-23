@@ -4280,6 +4280,9 @@ fn control_goes_through_its_pages_and_gives_the_terminal_back() {
     let (h, mut s) = control();
     // The cards, then the list, and beside it the conversation.
     s.shows("None has a check yet.");
+    s.shows("enter start");
+    s.send("\x1b[A");
+    s.shows("enter open");
     s.send("\r");
     s.shows("Workspace");
     // A row is erased before it is drawn, never after: that would take the
@@ -4407,5 +4410,173 @@ fn an_ask_is_shown_when_the_draft_it_sets_aside_was_longer_than_the_scroll() {
     s.shows("· idle");
     s.signal(libc::SIGTERM);
     s.end();
+    server.join().unwrap();
+}
+
+/// `eft control`, on an agent whose model is at `port`, with one
+/// conversation there already.
+fn control_of(h: &Home, port: u16) -> Session {
+    source(h, port, 60_000);
+    fs::create_dir_all(h.home.join(".eft/store")).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
+    cmd.arg("control")
+        .env("HOME", &h.home)
+        .env("TERM", "xterm-256color")
+        .current_dir(&h.work);
+    Session::spawn(cmd, Some((24, 100)), false)
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn control_starts_a_conversation_and_goes_on_with_it() {
+    let h = home();
+    let (port, _, server) = serve(vec![
+        now(reply("Hello from the chat.", &[])),
+        now(reply("Hello again.", &[])),
+    ]);
+    let mut s = control_of(&h, port);
+    s.shows("0 conversations");
+    s.shows("enter start");
+    s.send("--say hello\r");
+    // The chat, with the message sent.
+    s.shows("Hello from the chat.");
+    s.shows("· idle");
+    // A Ctrl-C there leaves the chat, and not the control.
+    s.send("\x03");
+    s.shows("1 conversation");
+    s.shows("What should eft do?");
+    assert_eq!(mouse(&s), vt100::MouseProtocolMode::ButtonMotion);
+    // In the box again, with the cards above it.
+    s.shows("enter start");
+    s.send("\x1b[A");
+    s.shows("enter open");
+    s.send("1");
+    s.shows("▸ User  --say hello");
+    s.send("c");
+    s.shows("· idle");
+    s.send("And now?\r");
+    s.shows("Hello again.");
+    s.shows("· idle");
+    // Left moves in what is typed, and goes back from an empty box.
+    s.send("ab\x1b[D\x1b[D\x1b[D");
+    s.send("\x15\x0b\x1b[C\x1b[C\x7f\x7f");
+    s.shows("← goes back");
+    s.send("\x1b[D");
+    s.shows("▸ User  And now?");
+    // One screen all along: it was neither left nor cleared on the way.
+    for gone in ["\x1b[?1049l", "\x1b[J"] {
+        let times = s.shown().matches(gone).count();
+        assert_eq!(times, usize::from(gone == "\x1b[J"), "{gone:?}");
+    }
+    s.send("q");
+    let (code, _) = s.end();
+    assert_eq!(code, 0);
+    // And nothing is left on the one before.
+    assert!(s.history().is_empty(), "{:?}", s.history());
+    assert_eq!(s.mode(), s.before);
+    let asked = server.join().unwrap();
+    assert_eq!(asked.len(), 2);
+}
+
+#[test]
+fn control_says_why_a_chat_could_not_start_and_keeps_the_message() {
+    // Its `eft.toml` has nothing in it.
+    let (_h, mut s) = control();
+    s.shows("0 of 1 kept their files");
+    s.send("Fix it\r");
+    s.shows("eft.toml");
+    s.shows("❯ Fix it");
+    s.send("\x15/exit\r");
+    let (code, _) = s.end();
+    assert_eq!(code, 0);
+    assert_eq!(s.mode(), s.before);
+}
+
+/// Without the box too: the message first, then the lines of stdin.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_first_message_is_sent_before_the_lines_of_stdin() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("First.", &[])), now(reply("Second.", &[]))]);
+    source(&h, port, 60_000);
+    let out = piped(eft(&h, &["--", "-1?"]), "Two?\n");
+    assert_eq!(out.status.code(), Some(0));
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert!(said.find("First.").unwrap() < said.find("Second.").unwrap());
+    let asked = server.join().unwrap();
+    assert!(asked[0].contains("-1?") && !asked[0].contains("Two?"));
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_first_message_is_sent_and_the_chat_goes_on() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("First.", &[])), now(reply("Second.", &[]))]);
+    source(&h, port, 60_000);
+    let mut s = Session::spawn(boxed(&h, &["One?"]), Some((20, 60)), false);
+    s.shows("First.");
+    s.shows("· idle");
+    s.send("Two?\r");
+    s.shows("Second.");
+    s.shows("· idle");
+    s.send("/exit\r");
+    assert_eq!(s.end().0, 0);
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn exit_in_a_chat_leaves_control_too() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("Hello.", &[]))]);
+    let mut s = control_of(&h, port);
+    s.shows("0 conversations");
+    s.send("Hi\r");
+    s.shows("Hello.");
+    s.shows("· idle");
+    s.send("/exit\r");
+    let (code, _) = s.end();
+    assert_eq!(code, 0);
+    assert_eq!(s.mode(), s.before);
+    assert!(s.history().is_empty(), "{:?}", s.history());
+    server.join().unwrap();
+}
+
+/// Left during a turn waits for its end, with the asks still answered; a
+/// second one stays.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn left_during_a_turn_goes_back_after_it_and_you_can_still_answer() {
+    let h = home();
+    let (first, release) = held(reply("", &[shell(&h.work, "echo made > out.txt")]));
+    let (port, arrivals, server) = serve(vec![first, now(reply("All done.", &[]))]);
+    let mut s = control_of(&h, port);
+    s.shows("0 conversations");
+    s.send("Make it\r");
+    arrivals.recv_timeout(WAIT).unwrap();
+    let waits = "goes back after this turn";
+    s.send("\x1b[D");
+    s.shows(waits);
+    s.send("\x1b[D");
+    s.until("the status without it", |screen| {
+        let shown = rows(screen).join("\n");
+        shown.contains("running") && !shown.contains(waits)
+    });
+    s.send("\x1b[D");
+    s.shows(waits);
+    drop(release);
+    // The turn asks before it is over, and Left is no answer.
+    s.shows("allow, deny or edit");
+    s.send("\x1b[D");
+    s.send("allow\r");
+    // Back by itself, once the turn is over.
+    s.shows("1 conversation");
+    s.shows("What should eft do?");
+    let made = fs::read_to_string(h.work.join("out.txt")).unwrap();
+    assert_eq!(made, "made\n");
+    // Ready for the next one.
+    s.shows("enter start");
+    s.send("/exit\r");
+    assert_eq!(s.end().0, 0);
     server.join().unwrap();
 }

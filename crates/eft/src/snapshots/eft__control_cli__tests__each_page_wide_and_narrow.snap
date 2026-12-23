@@ -17,7 +17,7 @@ expression: "all.join(\"\\n\")"
 │  2026-12-01 10:15 · 9 calls · /… ││                                                                        │┊
 │                                  ││                                                                        │┊
 ╰──────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────╯┊
- ↑↓ choose   enter open   esc home   r read again   q leave                                                   ┊
+ ↑↓ choose   enter open   c continue   n new   esc home   q leave                                             ┊
 
  eft control › Archive                      ┊
 ╭ 4 conversations ─────────────────────────╮┊
@@ -30,7 +30,7 @@ expression: "all.join(\"\\n\")"
 │  (nothing sent)                          │┊
 │  2026-12-02 10:15 · 9 calls · /w/app     │┊
 ╰──────────────────────────────────────────╯┊
- ↑↓ choose   enter open   esc home   r read ┊
+ ↑↓ choose   enter open   c continue   n new┊
 
  eft control › Envs                                                                                           ┊
 ╭ 2 of 4 kept their files ─────────╮╭ Write a parser for dates, with tests for leap years ───────────────────╮┊

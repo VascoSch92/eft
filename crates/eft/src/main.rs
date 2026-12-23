@@ -27,6 +27,8 @@ mod run_cli;
 #[cfg(unix)]
 mod secret_cli;
 #[cfg(unix)]
+mod start;
+#[cfg(unix)]
 mod story;
 #[cfg(unix)]
 mod text;
