@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use event_log::{EventDraft, Integrity, JsonlStore, LEDGER, LocalBlobStore, Log, LogStore};
 use host::{Host, Limits};
-use kernel::{CandStep, cand_next};
+use kernel::{CandStep, Verdict, cand_next};
 use types::CandState::{self, *};
 use types::{Body, By, CandId, CandStateChange, Commit, ConversationId, Timestamp};
 use versions::{Candidate, Error, Ledger, Rejected, SUPERSEDED, Shipped, Upstream, Versions};
@@ -80,6 +80,8 @@ impl Drop for World {
             S::Supersede,
             S::Rebase,
             S::Stop,
+            S::Defer,
+            S::Resume,
         ];
         let lines = self.ledger.entries().unwrap();
         let head = lines.len() as u64;
@@ -866,8 +868,7 @@ fn what_passes_lands_on_main_as_it_was_checked() {
     let passed = w.gate(&id).unwrap();
     assert_eq!(passed.commit(), &tip);
     assert_eq!(w.found(&id).rejected, None);
-    // It built and loads. No validator and no gate of training holds it
-    // yet: it is at the gate.
+    // It built and loads: it is at the gate of training.
     let run = [Draft, Submitted, Building, Mechanical, Validating, Gating];
     assert_eq!((w.found(&id).state, w.states(&id)), (Gating, run.to_vec()));
     // Passing moves nothing.
@@ -1335,4 +1336,79 @@ fn a_bump_is_one_commit_and_a_plugin_that_no_longer_works_is_unbound() {
     );
     assert_eq!(w.main(), three);
     assert_eq!(said(&["status", "--porcelain"]), "");
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn only_an_accept_of_the_gate_of_training_lands_where_there_is_a_recipe() {
+    let w = World::built();
+    fs::write(w.source.join("train.toml"), "").unwrap();
+    let base = commit(&w.source);
+    let run = [Draft, Submitted, Building, Mechanical, Validating, Gating];
+    let (id, tip) = w.binds_tools();
+    let promote = |verdict| {
+        let passed = w.gate(&id).unwrap();
+        assert_eq!(passed.main(), &w.main());
+        w.versions.promote(passed, verdict, &w.ledger)
+    };
+    let why = |verdict| match promote(Some(verdict)) {
+        Err(Error::Rejected(of, why)) if of == id => why,
+        other => panic!("{other:?}"),
+    };
+
+    // With no verdict nothing lands.
+    let e = promote(None).err().unwrap().to_string();
+    assert!(e.contains("was not at the gate of training"), "{e}");
+    assert_eq!(w.states(&id), run);
+
+    // One bit: no reason, neither in the error nor in the ledger. The
+    // run that was left at the gate is cancelled first.
+    assert_eq!(why(Verdict::Reject), Rejected::Gate);
+    assert_eq!(Rejected::Gate.to_string(), "rejected");
+    let mut states = [&run[..], &[Cancelled], &run[..], &[Rejected]].concat();
+    assert_eq!(w.states(&id), states);
+    let end = w.ledger.history(&id).unwrap().pop().unwrap().change;
+    assert_eq!(end.reason, None);
+    assert_eq!(w.found(&id).rejected, None);
+
+    // Deferred, it waits as it is: once more takes no step.
+    assert_eq!(why(Verdict::Defer), Rejected::Deferred);
+    states.extend([&run[..], &[Deferred]].concat());
+    assert_eq!(w.states(&id), states);
+    assert_eq!(why(Verdict::Defer), Rejected::Deferred);
+    assert_eq!(w.states(&id), states);
+    // The next window rejects it, and that is a run that ended.
+    assert_eq!(why(Verdict::Reject), Rejected::Gate);
+    states.extend([Gating, Rejected]);
+    assert_eq!(w.states(&id), states);
+    assert_eq!(w.main(), base);
+
+    // Deferred, and `main` moves: superseded, in the same run, and the
+    // count of W5 goes on. Rebased, it is built and checked again.
+    assert_eq!(why(Verdict::Defer), Rejected::Deferred);
+    w.you_commit(7);
+    assert_eq!(w.refused(&id), Rejected::Superseded);
+    states.extend([&run[..], &[Deferred, Superseded]].concat());
+    assert_eq!(
+        (w.states(&id), w.found(&id).superseded),
+        (states.clone(), 1)
+    );
+    git(&w.found(&id).dir.unwrap(), &["rebase", "-q", "main"]);
+    assert_eq!(why(Verdict::Defer), Rejected::Deferred);
+    states.extend([Building, Mechanical, Validating, Gating, Deferred]);
+    assert_eq!(w.states(&id), states);
+
+    // Changed while it was deferred, it is decided again from the start.
+    let dir = w.found(&id).dir.unwrap();
+    git(&dir, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    let more = w.found(&id).commit;
+    assert_ne!(more, tip);
+    assert_eq!(why(Verdict::Defer), Rejected::Deferred);
+    states.extend([&[Cancelled], &run[..], &[Deferred]].concat());
+    assert_eq!(w.states(&id), states);
+
+    // Accepted from where it waited.
+    promote(Some(Verdict::Accept)).unwrap();
+    states.extend([Gating, Accepted]);
+    assert_eq!((w.main(), w.states(&id)), (more, states));
 }

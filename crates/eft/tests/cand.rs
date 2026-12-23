@@ -11,6 +11,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
+use types::{
+    Body, By, CallDeclared, CallId, CallState, CallStateChange, Claims, ConversationId,
+    ConversationStarted, Decision, Risk, Timestamp,
+};
+
 /// Runs eft with `home` as its home, and this machine's compiler.
 fn eft(home: &Path, args: &[&str]) -> Output {
     eft_in(home, home, args)
@@ -388,4 +394,154 @@ fn a_candidate_that_passes_is_the_agent_and_one_that_does_not_says_why() {
         e.starts_with("eft: the ledger was changed, at its line "),
         "{e}"
     );
+}
+
+/// Conversation `id`, which began at `at`: `rm x` asked you, and you
+/// denied it.
+fn denied(store: &Path, id: &str, at: u64) {
+    let (c, call) = (ConversationId(id.into()), CallId("1.1.1".into()));
+    let blobs = LocalBlobStore::new(store);
+    let store = JsonlStore::new(store);
+    let fence = store.acquire(&c).unwrap();
+    let state = |state, verdict, reason: Option<&str>| {
+        Body::CallState(CallStateChange {
+            state,
+            verdict,
+            reason: reason.map(Into::into),
+            deadline: (state == CallState::Asking).then_some(Timestamp::MAX),
+        })
+    };
+    let started = ConversationStarted {
+        workspace: "/w".into(),
+        snapshot: None,
+    };
+    let declared = CallDeclared {
+        tool: "shell".into(),
+        claims: Claims {
+            reads: vec![],
+            writes: vec!["dir:/w".into()],
+            risk: Risk::Destructive,
+        },
+        args: blobs.put(br#"{"command":"rm x"}"#).unwrap(),
+    };
+    for (call, body) in [
+        (None, Body::ConversationStarted(started)),
+        (Some(&call), Body::CallDeclared(declared)),
+        (Some(&call), state(CallState::Deciding, None, None)),
+        (
+            Some(&call),
+            state(CallState::Asking, Some(Decision::Ask), None),
+        ),
+        (
+            Some(&call),
+            state(CallState::Refused, None, Some(kernel::DENIED_BY_YOU)),
+        ),
+    ] {
+        let draft = EventDraft {
+            ts: Timestamp::from_ms(at),
+            call: call.cloned(),
+            cand: None,
+            by: By::Kernel,
+            body,
+        };
+        store.append(&c, draft, fence).unwrap();
+    }
+    store.release(&c, fence).unwrap();
+}
+
+/// Every file below `dir`, as text.
+fn all_text(dir: &Path) -> String {
+    let mut all = String::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let at = entry.unwrap().path();
+        all += &match at.is_dir() {
+            true => all_text(&at),
+            false => text(&fs::read(&at).unwrap()),
+        };
+    }
+    all
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn with_a_recipe_a_candidate_lands_only_if_it_catches_what_you_denied() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    says(home, &["init"]);
+    let (source, store) = (home.join(".eft/source"), home.join(".eft/store"));
+    let recipe = "[objective]\noutcomes = [\"denied_refused\", \"allowed_not_refused\"]\n\n\
+        [windows]\ndev = 1\ngate = 2\ntest = 1\n\n[gate]\nrule = \"net_gain >= 1\"\n\
+        regressions = 0\nreproduce = 2\ncap = 1\nqueries = 5\n";
+    fs::write(source.join("train.toml"), recipe).unwrap();
+    git(&source, &["add", "train.toml"]);
+    git(&source, &["commit", "-q", "-m", "recipe"]);
+    for (n, id) in ["held-1", "held-2", "held-3"].into_iter().enumerate() {
+        denied(&store, id, 1_000 + n as u64);
+    }
+    let states = |id: &str| {
+        let shown = says(home, &["cand", "show", id]);
+        let word = |line: &str| line.split_whitespace().nth(1).unwrap().to_string();
+        shown.lines().map(word).collect::<Vec<_>>().join(" ")
+    };
+    let gating = "draft submitted building mechanical validating gating";
+    let adds = |dir: &Path, manifest: String, from: &Path, name: &str| {
+        copy(from, &dir.join("plugins").join(name));
+        let bound = manifest.replace("policies = [", &format!("policies = [\"{name}\", "));
+        assert_ne!(bound, manifest);
+        bound
+    };
+
+    // One that loosens nothing and catches none of the calls you denied.
+    // All that comes back is that it is rejected.
+    let first = git(&source, &["rev-parse", "main"]);
+    let (same, _) = candidate(home, |dir, manifest| {
+        adds(dir, manifest, &dir.join("plugins/policy-base"), "same")
+    });
+    let e = fails(home, &["cand", "submit", &same]);
+    assert_eq!(e, format!("eft: candidate `{same}`: rejected\n"));
+    assert_eq!(git(&source, &["rev-parse", "main"]), first);
+    assert_eq!(states(&same), format!("{gating} rejected"));
+    let shown = says(home, &["cand", "show", &same]);
+    let last = shown.lines().last().unwrap();
+    assert_eq!(last.split_whitespace().count(), 3, "{last}");
+    assert!(says(home, &["cand", "list"]).contains("  rejected  "));
+
+    // One that catches them lands, and spends the cap.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/no-rm");
+    let (good, dir) = candidate(home, |dir, m| adds(dir, m, &fixture, "no-rm"));
+    let tip = git(&dir, &["rev-parse", "HEAD"]);
+    let said = says(home, &["cand", "submit", &good]);
+    assert!(
+        said.starts_with(&format!("Candidate {good} passed.")),
+        "{said}"
+    );
+    assert_eq!(git(&source, &["rev-parse", "main"]), tip);
+
+    // Past the cap one is deferred, and stays so.
+    let (late, _) = candidate(home, |_, manifest| {
+        manifest.replace("\"no-rm\", \"policy-base\"", "\"policy-base\", \"no-rm\"")
+    });
+    for _ in 0..2 {
+        let e = fails(home, &["cand", "submit", &late]);
+        assert!(e.contains(&format!("`{late}`: deferred: it waits")), "{e}");
+        assert_eq!(states(&late), format!("{gating} deferred"));
+    }
+    // The next window is full: it goes on from there. `main` refuses `rm`
+    // already, so it fixes nothing.
+    denied(&store, "held-4", 2_000);
+    denied(&store, "held-5", 2_001);
+    let e = fails(home, &["cand", "submit", &late]);
+    assert_eq!(e, format!("eft: candidate `{late}`: rejected\n"));
+    assert_eq!(states(&late), format!("{gating} deferred gating rejected"));
+    assert_eq!(git(&source, &["rev-parse", "main"]), tip);
+
+    // What was measured is in the record of the gate, and the ledger
+    // names no conversation.
+    let record = all_text(&store.join("gate"));
+    let fixed = "\"fixed\":[\"held-1\",\"held-2\"],\"broken\":[],\"accepted\":true";
+    assert!(record.contains(fixed), "{record}");
+    assert_eq!(record.matches("\"kind\":\"gate.query\"").count(), 3);
+    assert!(!all_text(&store.join("ledger")).contains("held-"));
+    // Neither the ledger nor the record of the gate is a conversation.
+    assert!(!says(home, &["list"]).contains("gate"));
 }
