@@ -161,7 +161,8 @@ pub trait View: Show {
     /// Starts what you type with `text`.
     fn offer(&mut self, _text: &str) {}
 
-    /// Whether you may type at any time, and not only when asked to.
+    /// Whether you may type at any time, and not only when asked to. Then
+    /// there is a status line too, which moves while a turn runs.
     fn always_reads(&self) -> bool {
         false
     }

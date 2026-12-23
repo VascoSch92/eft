@@ -216,7 +216,8 @@ impl Terminal {
 }
 
 /// The box, on stdin and stdout, which are a terminal: the whole screen,
-/// with the conversation above the box, from the top down.
+/// with the conversation above the box, from the top down. What is printed
+/// or set is seen once it is drawn: see [`Tui::draw`].
 pub struct Tui {
     term: Terminal,
     input: Input,
