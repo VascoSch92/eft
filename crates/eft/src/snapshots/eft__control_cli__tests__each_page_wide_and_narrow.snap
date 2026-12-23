@@ -2,7 +2,7 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
- eft control   1 Conversations   2 Envs   3 Versions                                                          ┊
+ eft control › Archive                                                                                        ┊
 ╭ 4 conversations ─────────────────╮╭ Sort the photos ───────────────────────────────────────────────────────╮┊
 │▌ Sort the photos                 ││ Workspace  /w/app                                                      │┊
 │▌ 2026-12-04 10:15 · 9 calls · /… ││                                                                        │┊
@@ -17,9 +17,9 @@ expression: "all.join(\"\\n\")"
 │  2026-12-01 10:15 · 9 calls · /… ││                                                                        │┊
 │                                  ││                                                                        │┊
 ╰──────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────╯┊
- ↑↓ choose   enter open   tab next tab   r read again   q leave                                               ┊
+ ↑↓ choose   enter open   esc home   r read again   q leave                                                   ┊
 
- eft control   1 Conversations   2 Envs   3 ┊
+ eft control › Archive                      ┊
 ╭ 4 conversations ─────────────────────────╮┊
 │▌ Sort the photos                         ┃┊
 │▌ 2026-12-04 10:15 · 9 calls · /w/app     ┃┊
@@ -30,9 +30,9 @@ expression: "all.join(\"\\n\")"
 │  (nothing sent)                          │┊
 │  2026-12-02 10:15 · 9 calls · /w/app     │┊
 ╰──────────────────────────────────────────╯┊
- ↑↓ choose   enter open   tab next tab   r r┊
+ ↑↓ choose   enter open   esc home   r read ┊
 
- eft control   1 Conversations   2 Envs   3 Versions                                                          ┊
+ eft control › Envs                                                                                           ┊
 ╭ 2 of 4 kept their files ─────────╮╭ Write a parser for dates, with tests for leap years ───────────────────╮┊
 │ None has a check yet.            ┃│ conversation    conv_full                                              ┃┊
 │                                  ┃│ workspace       /w/app                                                 ┃┊
@@ -47,9 +47,9 @@ expression: "all.join(\"\\n\")"
 │                                  ││ Use no crate.                                                          │┊
 │                                  ││                                                                        │┊
 ╰──────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────╯┊
- ↑↓ choose   enter open   tab next tab   r read again   q leave                                               ┊
+ ↑↓ choose   enter open   esc home   r read again   q leave                                                   ┊
 
- eft control   1 Conversations   2 Envs   3 ┊
+ eft control › Envs                         ┊
 ╭ 2 of 4 kept their files ─────────────────╮┊
 │ None has a check yet.                    ┃┊
 │                                          ┃┊
@@ -60,9 +60,9 @@ expression: "all.join(\"\\n\")"
 │  ✓ files  ✗ task  ✗ check  /w/app        │┊
 │                                          │┊
 ╰──────────────────────────────────────────╯┊
- ↑↓ choose   enter open   tab next tab   r r┊
+ ↑↓ choose   enter open   esc home   r read ┊
 
- eft control   1 Conversations   2 Envs   3 Versions                                                          ┊
+ eft control › Versions                                                                                       ┊
 ╭ 2 versions, 1 candidate ─────────╮╭ cand/3f9a1c2e ─────────────────────────────────────────────────────────╮┊
 │▌ cand/3f9a1c2e                   ││ candidate       3f9a1c2e                                               │┊
 │▌ ✗ rejected · cccccccc           ││ commit          cccccccccccccccccccccccccccccccccccccccc               │┊
@@ -77,9 +77,9 @@ expression: "all.join(\"\\n\")"
 │                                  ││                                                                        │┊
 │                                  ││                                                                        │┊
 ╰──────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────╯┊
- ↑↓ choose   enter open   tab next tab   r read again   q leave                                               ┊
+ ↑↓ choose   enter open   esc home   r read again   q leave                                                   ┊
 
- eft control   1 Conversations   2 Envs   3 ┊
+ eft control › Versions                     ┊
 ╭ 2 versions, 1 candidate ─────────────────╮┊
 │▌ cand/3f9a1c2e                           │┊
 │▌ ✗ rejected · cccccccc                   │┊
@@ -90,9 +90,39 @@ expression: "all.join(\"\\n\")"
 │  eft init                                │┊
 │  ● live · aaaaaaaa · 2026-12-01 · ran 1… │┊
 ╰──────────────────────────────────────────╯┊
- ↑↓ choose   enter open   tab next tab   r r┊
+ ↑↓ choose   enter open   esc home   r read ┊
 
- eft control   1 Conversations   2 Envs   3 Versions                                                ┊
+ eft control › Plugins                                                                                        ┊
+╭ 4 plugins ───────────────────────╮╭ policy-base ───────────────────────────────────────────────────────────╮┊
+│▌ policy-base                     ││ Allows reads in the workspace.                                         │┊
+│▌ on · policy                     ││                                                                        │┊
+│                                  ││ state           on · policy                                            │┊
+│  model-http                      ││ version         aaaaaaaa                                               │┊
+│  on · model, context             ││ source          /no/source/plugins/policy-base                         │┊
+│                                  ││                                                                        │┊
+│  tool-typo                       ││                                                                        │┊
+│  missing · tool                  ││                                                                        │┊
+│                                  ││                                                                        │┊
+│  tool-old                        ││                                                                        │┊
+│  off                             ││                                                                        │┊
+│                                  ││                                                                        │┊
+╰──────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────╯┊
+ ↑↓ choose   enter open   esc home   r read again   q leave                                                   ┊
+
+ eft control › Plugins                      ┊
+╭ 4 plugins ───────────────────────────────╮┊
+│▌ policy-base                             ┃┊
+│▌ on · policy                             ┃┊
+│                                          ┃┊
+│  model-http                              ┃┊
+│  on · model, context                     ┃┊
+│                                          ┃┊
+│  tool-typo                               │┊
+│  missing · tool                          │┊
+╰──────────────────────────────────────────╯┊
+ ↑↓ choose   enter open   esc home   r read ┊
+
+ eft control › Envs                                                                                 ┊
 ╭ 2 of 4 kept their files ───────╮╭ Write a parser for dates, with tests for leap years ───────────╮┊
 │ None has a check yet.          ┃│ conversation    conv_full                                      ┃┊
 │                                ││ workspace       /w/app                                         ┃┊
@@ -100,7 +130,7 @@ expression: "all.join(\"\\n\")"
 │▌ ✓ files  ✓ task  ✗ check  /w… ││                 2 left out                                     │┊
 │                                ││ check           none: there is no way to name one yet          │┊
 ╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────╯┊
- ↑↓ choose   enter open   tab next tab   r read again   q leave                                     ┊
+ ↑↓ choose   enter open   esc home   r read again   q leave                                         ┊
 0 #98e68c+1|e
 0 #86e094+1|f
 0 #75da9c+1|t
@@ -111,9 +141,8 @@ expression: "all.join(\"\\n\")"
 0 #50aadb+1|r
 0 #55a0e8+1|o
 0 #5a96f5+1|l
-0 dim| 1 Conversations 
-0 you+1;7| 2 Envs 
-0 dim| 3 Versions 
+0 dim| › 
+0 1|Envs
 1 you|╭
 1 you+1| 2 of 4 kept their files 
 1 you|───────╮
@@ -157,8 +186,8 @@ expression: "all.join(\"\\n\")"
 8 dim| choose   
 8 1|enter
 8 dim| open   
-8 1|tab
-8 dim| next tab   
+8 1|esc
+8 dim| home   
 8 1|r
 8 dim| read again   
 8 1|q
