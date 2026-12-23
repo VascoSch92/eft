@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 
 use clap::{Args, Subcommand};
-use eft::FileSecrets;
+use harness::FileSecrets;
 
 use crate::exit_codes;
 
@@ -44,7 +44,7 @@ enum SecretCommand {
 }
 
 pub fn run(args: SecretArgs) -> ExitCode {
-    let Some(path) = eft::default_secrets() else {
+    let Some(path) = harness::default_secrets() else {
         eprintln!("eft: HOME is not set");
         return ExitCode::FAILURE;
     };

@@ -305,7 +305,7 @@ model_calls = 10
     git(&source, &["commit", "-q", "-m", "source"]);
     // Only you may enter it, or the secrets in it are not read.
     fs::set_permissions(&eft, fs::Permissions::from_mode(0o700)).unwrap();
-    eft::FileSecrets::set(&eft.join("secrets.toml"), "model", "test-key").unwrap();
+    harness::FileSecrets::set(&eft.join("secrets.toml"), "model", "test-key").unwrap();
 }
 
 /// The same, with the adapter for OpenAI's Responses API and an effort.
@@ -2604,7 +2604,7 @@ fn a_turn_goes_on_after_a_crash() {
 fn a_missing_key_says_how_to_set_it() {
     let h = home();
     source(&h, 9, 60_000);
-    eft::FileSecrets::remove(&h.home.join(".eft/secrets.toml"), "model").unwrap();
+    harness::FileSecrets::remove(&h.home.join(".eft/secrets.toml"), "model").unwrap();
     let out = piped(eft(&h, &[]), "");
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.status.code(), Some(1), "{stderr}");

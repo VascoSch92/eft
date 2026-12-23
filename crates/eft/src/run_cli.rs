@@ -40,9 +40,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Args;
-use eft::{Conversation, ConversationSpec, FileSecrets, Harness, UserAnswer};
 use event_log::{Subscription, SubscriptionItem};
 use gateway::Secrets;
+use harness::{Conversation, ConversationSpec, FileSecrets, Harness, UserAnswer};
 use serde_json::Value;
 use tui::signal::{drain, pipe, ring};
 use tui::{Colors, Tui};
@@ -173,14 +173,14 @@ pub fn run(args: RunArgs) -> ExitCode {
 }
 
 fn chat(args: RunArgs) -> Result<ExitCode, String> {
-    let source = eft::default_source().ok_or("HOME is not set")?;
+    let source = harness::default_source().ok_or("HOME is not set")?;
     if !source.exists() {
         return Err(format!(
             "there is no agent at {}; run `eft init` to make one",
             source.display()
         ));
     }
-    let path = eft::default_secrets().ok_or("HOME is not set")?;
+    let path = harness::default_secrets().ok_or("HOME is not set")?;
     let secrets = Arc::new(FileSecrets::open(&path).map_err(|e| e.to_string())?);
     let version = args.version.map(Commit);
     let harness =
@@ -216,21 +216,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
         )
     });
     if !args.plain && args.prompt.is_none() && chat.tty && (args.within || boxable()) {
-        let start = match args.within {
-            true => Tui::start_within,
-            false => Tui::start,
-        };
-        let tui = start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
-        ctrl_c::wakes(chat.wake);
-        let mut view = Boxed::new(tui);
-        view.tui.set_commands(&MENU);
-        chat.view = Box::new(view);
-        chat.header();
-        chat.show_past(past);
-        if let Some(warning) = warning {
-            chat.view.say_line(Kind::Error, warning.trim_end());
-        }
-        chat.status();
+        chat.open_box(past, warning)?;
     } else {
         say(&format!(
             "conversation  {id} ({how})\nworkspace     {}\nmodel         {}\n",
@@ -253,31 +239,9 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
             EndReason::BudgetExhausted | EndReason::Failed => ExitCode::FAILURE,
         });
     }
-    let mut first = args.message;
-    loop {
-        if first.is_none() {
-            chat.view.waits();
-        }
-        let line = match first.take() {
-            Some(message) => {
-                // The box is seen before a new version loads.
-                chat.view.draw();
-                message
-            }
-            None => match chat.read_line()? {
-                Some(line) => line,
-                None if chat.within && chat.exit => return Ok(ExitCode::from(LEAVE_ALL)),
-                None => return Ok(ExitCode::SUCCESS),
-            },
-        };
-        if !line.trim().is_empty() {
-            // A version you named is the one that runs, whatever comes.
-            if version.is_none() {
-                chat.renew(&source, &secrets)?;
-            }
-            chat.turn(&line)?;
-        }
-    }
+    // A version you named is the one that runs, whatever comes.
+    let latest = version.is_none().then_some((&*source, &secrets));
+    chat.messages(args.message, latest)
 }
 
 /// Fails if the key of the model of `harness` is not among `secrets`.
@@ -317,10 +281,8 @@ struct Log {
     seen: Seq,
     calls: Calls,
     /// The tool calls since eft run started, or since the last /clear, in
-    /// the groups that a line counts, the first first, and the group of
-    /// each.
+    /// the groups that a line counts, the first first.
     groups: Vec<Vec<CallId>>,
-    group_of: HashMap<CallId, usize>,
     streams: HashMap<CallId, Stream>,
     /// What --allow or /permissions said between two turns, until the next
     /// message: sent with it, as sending takes the lease, and with it a
@@ -335,6 +297,8 @@ struct Log {
     streamed: (bool, bool),
     /// Lines you sent in the box while an ask waited.
     answers: VecDeque<String>,
+    /// What the conversation does.
+    state: ConversationState,
 }
 
 impl Log {
@@ -345,14 +309,19 @@ impl Log {
             seen: 0,
             calls: Calls::new(),
             groups: Vec::new(),
-            group_of: HashMap::new(),
             streams: HashMap::new(),
             allow: None,
             allowed: Allow::Ask,
             failure: None,
             streamed: (false, false),
             answers: VecDeque::new(),
+            state: ConversationState::Idle,
         }
+    }
+
+    /// Whether a turn runs and does not wait for you.
+    fn working(&self) -> bool {
+        matches!(self.state, ConversationState::Running { .. })
     }
 }
 
@@ -376,8 +345,9 @@ struct Chat {
     tty: bool,
     /// Stdin has ended.
     eof: bool,
-    /// On the screen of `eft` alone, and `/exit` was sent.
+    /// On the screen of `eft` alone.
     within: bool,
+    /// `/exit` was sent.
     exit: bool,
     /// Left was pressed: back to `eft` alone once nothing runs or waits.
     back: bool,
@@ -390,10 +360,6 @@ struct Chat {
     place: String,
     /// The workspace, for the header and /clear.
     workspace: String,
-    /// What the conversation does, for the status line.
-    state: String,
-    /// A turn runs and does not wait for you.
-    working: bool,
     /// When the last turn started.
     since: Instant,
 }
@@ -424,10 +390,61 @@ impl Chat {
             queued: VecDeque::new(),
             place: String::new(),
             workspace: String::new(),
-            state: "idle".into(),
-            working: false,
             since: Instant::now(),
         })
+    }
+
+    /// Draws the box, with the turns of `past` above it, then `warning`.
+    fn open_box(&mut self, past: Vec<Event>, warning: Option<String>) -> Result<(), String> {
+        let start = match self.within {
+            true => Tui::start_within,
+            false => Tui::start,
+        };
+        let tui = start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
+        ctrl_c::wakes(self.wake);
+        let mut view = Boxed::new(tui);
+        view.tui.set_commands(&MENU);
+        self.view = Box::new(view);
+        self.header();
+        self.show_past(past);
+        if let Some(warning) = warning {
+            self.view.say_line(Kind::Error, warning.trim_end());
+        }
+        self.status();
+        Ok(())
+    }
+
+    /// Runs a turn for `first` and for each message after it, until you
+    /// leave. Each runs on the version that `latest`, the agent's source,
+    /// has then, if it is given.
+    fn messages(
+        &mut self,
+        mut first: Option<String>,
+        latest: Option<(&Path, &Arc<FileSecrets>)>,
+    ) -> Result<ExitCode, String> {
+        loop {
+            if first.is_none() {
+                self.view.waits();
+            }
+            let line = match first.take() {
+                Some(message) => {
+                    // The box is seen before a new version loads.
+                    self.view.draw();
+                    message
+                }
+                None => match self.read_line()? {
+                    Some(line) => line,
+                    None if self.within && self.exit => return Ok(ExitCode::from(LEAVE_ALL)),
+                    None => return Ok(ExitCode::SUCCESS),
+                },
+            };
+            if !line.trim().is_empty() {
+                if let Some((source, secrets)) = latest {
+                    self.renew(source, secrets)?;
+                }
+                self.turn(&line)?;
+            }
+        }
     }
 
     /// Reads what the log has already: the workspace, and every event.
@@ -538,7 +555,7 @@ impl Chat {
             return Ok(());
         }
         let id = self.conv.id().clone();
-        let said = |e: eft::Error| e.to_string();
+        let said = |e: harness::Error| e.to_string();
         let load = || -> Result<(Harness, Conversation, Subscription), String> {
             let harness = Harness::load(source, Some(&now), secrets.clone()).map_err(said)?;
             keyed(&harness, secrets)?;
@@ -648,24 +665,7 @@ impl Chat {
                     self.sync(&id);
                 }
                 if ours && let Some(reason) = ended {
-                    ctrl_c::turn_ended();
-                    // The tool calls open after the turn too.
-                    self.log
-                        .calls
-                        .retain(|_, c| c.tool != agent_loop::MODEL_TOOL);
-                    let mut stopped = Vec::new();
-                    for (id, call) in self.log.calls.iter_mut() {
-                        if std::mem::take(&mut call.running) {
-                            stopped.push(id.clone());
-                        }
-                    }
-                    for id in &stopped {
-                        self.sync(id);
-                    }
-                    self.log.streams.clear();
-                    self.end_ask();
-                    self.state = "idle".into();
-                    self.status();
+                    self.end_turn();
                     return Ok(reason);
                 }
             }
@@ -675,7 +675,7 @@ impl Chat {
                 return Err(e.to_string());
             }
             self.print_streams();
-            if self.working {
+            if self.log.working() {
                 self.status();
             }
             if self.asking.is_some()
@@ -686,6 +686,27 @@ impl Chat {
             }
             self.wait()?;
         }
+    }
+
+    /// A turn is over: nothing runs or waits any more.
+    fn end_turn(&mut self) {
+        ctrl_c::turn_ended();
+        // The tool calls open after the turn too.
+        self.log
+            .calls
+            .retain(|_, c| c.tool != agent_loop::MODEL_TOOL);
+        let mut stopped = Vec::new();
+        for (id, call) in self.log.calls.iter_mut() {
+            if std::mem::take(&mut call.running) {
+                stopped.push(id.clone());
+            }
+        }
+        for id in &stopped {
+            self.sync(id);
+        }
+        self.log.streams.clear();
+        self.end_ask();
+        self.status();
     }
 
     /// Waits for an event, for what you type while an ask waits, or for the
@@ -706,7 +727,7 @@ impl Chat {
         let mut fds = [pollfd(self.woken), pollfd(stdin), pollfd(signals)];
         let timeout = if self.log.calls.values().any(|c| c.running) {
             REFRESH_MS
-        } else if self.working && self.view.always_reads() {
+        } else if self.log.working() && self.view.always_reads() {
             MARK_MS
         } else if ctrl_c::in_turn() {
             ALIVE_MS
@@ -786,7 +807,8 @@ impl Chat {
 
     /// Shows anew what the line of `id`'s group opens on.
     fn sync(&mut self, id: &CallId) {
-        let Some(&k) = self.log.group_of.get(id) else {
+        // Most often one of the last.
+        let Some(k) = self.log.groups.iter().rposition(|g| g.contains(id)) else {
             return;
         };
         let fold = self.fold(k);
@@ -861,7 +883,7 @@ impl Chat {
             return Err("a turn runs; Ctrl-C stops it, and /clear works after".into());
         }
         self.view.draw();
-        let said = |e: eft::Error| e.to_string();
+        let said = |e: harness::Error| e.to_string();
         let conv = self
             .harness
             .start(ConversationSpec::new(&self.workspace))
@@ -938,7 +960,7 @@ impl Chat {
     /// Shows in the status line what the conversation does, and what waits.
     fn status(&mut self) {
         let mut status = self.place.clone();
-        if self.working {
+        if self.log.working() {
             let ms = self.since.elapsed().as_millis();
             let mark = MARKS[(ms / MARK_MS as u128) as usize % MARKS.len()];
             let secs = ms / 1000;
@@ -947,7 +969,13 @@ impl Chat {
                 mins => status.push_str(&format!(" · {mark} {mins}m{:02}s", secs % 60)),
             }
         }
-        status.push_str(&format!(" · {}", self.state));
+        match self.log.state {
+            ConversationState::Running { step } => {
+                status.push_str(&format!(" · running, step {step} · Ctrl-C stops"))
+            }
+            ConversationState::AwaitingAnswer => status.push_str(" · waiting for your answer"),
+            _ => status.push_str(" · idle"),
+        }
         let allow = self.log.allow.unwrap_or(self.log.allowed);
         if allow != Allow::Ask {
             status.push_str(&format!(" · permissions: {}", allow.name()));
@@ -1010,14 +1038,7 @@ impl Chat {
                     }
                 }
                 Body::ConversationState(state) => {
-                    self.working = matches!(state, ConversationState::Running { .. });
-                    self.state = match state {
-                        ConversationState::Running { step } => {
-                            format!("running, step {step} · Ctrl-C stops")
-                        }
-                        ConversationState::AwaitingAnswer => "waiting for your answer".into(),
-                        _ => "idle".into(),
-                    };
+                    self.log.state = state;
                     self.status();
                 }
                 _ => {}
@@ -1035,7 +1056,6 @@ impl Chat {
                             self.log.groups.push(Vec::new());
                         }
                         let k = self.log.groups.len() - 1;
-                        self.log.group_of.insert(id.clone(), k);
                         self.log.groups[k].push(id);
                         let fold = self.fold(k);
                         self.view.count_calls(k, fold);
@@ -1234,7 +1254,7 @@ impl Chat {
         self.view.draw();
         match self.conv.answer(&call, reply) {
             Ok(()) => {}
-            Err(eft::Error::NotAsking(_)) => self.view.say(Kind::Ask, "the ask is over\n"),
+            Err(harness::Error::NotAsking(_)) => self.view.say(Kind::Ask, "the ask is over\n"),
             Err(e) => self.view.say(Kind::Error, &format!("eft: {e}\n")),
         }
     }

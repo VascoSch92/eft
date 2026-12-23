@@ -11,8 +11,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use eft::FileSecrets;
 use gateway::{Gateway, GatewayError, Secrets, UnconfinedBackend};
+use harness::FileSecrets;
 use kernel::{Action, Grant, Proposal, Turn, TurnInput};
 use tempfile::TempDir;
 use types::{BlobRef, CallId, Claims, ConversationId, Decision, Digest, Risk};

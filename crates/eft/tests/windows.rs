@@ -6,8 +6,8 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use eft::{Error, windows};
 use event_log::{EventDraft, JsonlStore, LogStore};
+use harness::{Error, windows};
 use kernel::Window::{self, Dev, Gate, Test, Train};
 use types::{
     BlobRef, Body, By, CallDeclared, CallId, CallState, CallStateChange, Claims, ConversationId,

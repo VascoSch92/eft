@@ -7,7 +7,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tui::buffer::{look, spans};
 use tui::draw::one_row;
@@ -24,6 +24,7 @@ use tui::{Colors, Panel, Print, Printed, Selection, Spans, Style};
 use types::{Commit, Timestamp};
 use versions::Version;
 
+use crate::axolotl::{self, Pose};
 use crate::copy;
 use crate::graph::{self, Node};
 use crate::list_cli::words;
@@ -49,7 +50,7 @@ const CARD: u16 = 5;
 /// The most rows each of the lists under the box has, and how often they are
 /// read again.
 const LISTED: usize = 5;
-const FOLLOW_MS: i32 = 2_000;
+const FOLLOW_MS: u64 = 2_000;
 
 /// The rows of one in the list: its name, what it says of it, and an empty
 /// one.
@@ -67,7 +68,7 @@ pub fn run(store: Option<PathBuf>) -> ExitCode {
 }
 
 fn control(store: Option<PathBuf>) -> Result<(), String> {
-    if let Some(source) = eft::default_source()
+    if let Some(source) = harness::default_source()
         && !source.exists()
         && store.is_none()
     {
@@ -84,20 +85,25 @@ fn control(store: Option<PathBuf>) -> Result<(), String> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("this needs a terminal; `eft list` does not".into());
     }
-    let source = eft::default_source();
+    let source = harness::default_source();
     let read = || Overview::read(&store, source.as_deref());
     let here = std::env::current_dir().map_err(|e| format!("the current directory: {e}"))?;
     let mut control = Control::new(read()?, store.clone(), source.clone(), here, now_ms());
     let mut panel = Panel::start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
+    let ms = |since: Instant| since.elapsed().as_millis() as u64;
+    let (came, mut followed) = (Instant::now(), Instant::now());
     loop {
+        let (pose, left) = axolotl::pose(ms(came));
+        control.pose = pose;
         panel.draw(|buffer| control.draw(buffer));
         // Another terminal may go on with a conversation meanwhile.
-        let every = control.home.then_some(FOLLOW_MS);
+        let left = left.min(FOLLOW_MS.saturating_sub(ms(followed)));
         let keys = panel
-            .wait(every)
+            .wait(control.home.then_some(left as i32))
             .map_err(|e| format!("the terminal: {e}"))?;
-        if keys.is_empty() && control.home {
+        if keys.is_empty() && control.home && ms(followed) >= FOLLOW_MS {
             control.follow(now_ms());
+            followed = Instant::now();
         }
         for key in keys {
             match control.key(key) {
@@ -141,7 +147,7 @@ enum Chat {
 /// one shown: a chat would not be in it.
 fn other_store(shown: &Path, source: Option<&Path>) -> Result<(), String> {
     // If it can't be told, the chat says why it can't start.
-    let agents = source.and_then(|source| eft::agent_store(source).ok());
+    let agents = source.and_then(|source| harness::agent_store(source).ok());
     let same = |a: &Path| a.canonicalize().ok() == shown.canonicalize().ok();
     match agents {
         Some(agents) if agents.exists() && !same(&agents) => Err(format!(
@@ -286,6 +292,8 @@ struct Control {
     /// one it shows.
     listed: Option<String>,
     lists: [(Rect, usize); 3],
+    /// What the axolotl beside the cards does.
+    pose: Pose,
     /// A chat is about to open.
     opening: bool,
     /// Why the last chat could not run.
@@ -369,6 +377,7 @@ impl Control {
             listed: None,
             lists: [(Rect::ZERO, 0); 3],
             start,
+            pose: Pose::default(),
             opening: false,
             failed: None,
             now,
@@ -1199,6 +1208,8 @@ impl Control {
                 buffer.set_line(inner.x + 1, y, &line, width as u16);
             }
         }
+        let cards = self.cards[0].union(self.cards[PAGES.len() - 1]);
+        axolotl::draw(cards, self.pose, buffer);
         // Under the cards, with an empty row if there is one.
         let cards = (CARD * count as u16 + 1).min(area.height);
         let place = Rect::new(area.x, area.y + cards, area.width, high);
@@ -2354,7 +2365,8 @@ mod tests {
         let shown = drawn(&mut c, &[], 200, 60);
         let cells = shown.content.iter().enumerate();
         let used: Vec<(usize, usize)> = cells
-            .filter(|(_, cell)| cell.symbol() != " ")
+            // Without the axolotl, which is beside the cards.
+            .filter(|(_, cell)| !" ▀▄█".contains(cell.symbol()))
             .map(|(k, _)| (k % 200, k / 200))
             // Without the keys.
             .filter(|(_, y)| *y < 59)
@@ -2381,6 +2393,27 @@ mod tests {
         c.key(Key::Paste("one\ntwo\nthree\nfour".into()));
         assert!(after(&mut c, &[], 200, 60).contains("four"));
         assert_eq!(c.cards, before);
+    }
+
+    #[test]
+    fn the_axolotl_is_beside_the_cards_if_there_is_room() {
+        let screens = [
+            (120, 30, Pose::Looks),
+            (120, 30, Pose::Blinks),
+            (120, 30, Pose::Folds),
+            (96, 30, Pose::Looks),
+            (95, 30, Pose::Looks),
+            (120, 12, Pose::Looks),
+        ];
+        let all = screens.map(|(width, height, pose)| {
+            let mut c = home();
+            c.pose = pose;
+            let shown = snapshot(&drawn(&mut c, &[], width, height), false);
+            let rows = shown.lines().filter(|row| row.contains(['▀', '▄', '█']));
+            rows.map(|row| row.chars().take(30).collect::<String>() + "\n")
+                .collect::<String>()
+        });
+        insta::assert_snapshot!(all.join("\n"));
     }
 
     /// As it opens, over a store where pins can be kept.
