@@ -2,6 +2,7 @@
 //! on one screen. It only reads.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -119,8 +120,7 @@ fn control(args: ControlArgs) -> Result<(), String> {
                         let ran = panel.aside(|| talk_in(&chat));
                         ran.map_err(|e| format!("the terminal: {e}"))?
                     });
-                    control.renew(read()?, now_ms());
-                    control.came_back(&chat, ran);
+                    control.came_back(&chat, ran, read()?, now_ms());
                     // What was typed after was for the chat.
                     break;
                 }
@@ -349,15 +349,28 @@ impl Control {
         self.open = None;
     }
 
-    /// `chat` was left, or could not run.
-    fn came_back(&mut self, chat: &Chat, ran: Result<(), String>) {
-        match (chat, &ran) {
-            (Chat::New { .. }, Ok(())) => self.start.sent(),
+    /// `chat` was left, or could not run. `seen` is what there is now.
+    fn came_back(&mut self, chat: &Chat, ran: Result<(), String>, seen: Overview, now: u64) {
+        let had: HashSet<String> = self.ids().collect();
+        self.renew(seen, now);
+        match chat {
+            // However it ended, the message was sent if a conversation has
+            // it: not after a Ctrl-C before the chat was there.
+            Chat::New { .. } => {
+                let new = |t: &Talk| !had.contains(&t.id) && !t.said.is_empty();
+                if self.seen.conversations.iter().any(new) {
+                    self.start.sent();
+                }
+            }
             // It is the last one that did something now.
-            (Chat::Resume(_), Ok(())) => self.chosen[Page::Archive as usize] = 0,
-            _ => {}
+            Chat::Resume(_) if ran.is_ok() => self.chosen[Page::Archive as usize] = 0,
+            Chat::Resume(_) => {}
         }
         self.failed = ran.err();
+    }
+
+    fn ids(&self) -> impl Iterator<Item = String> {
+        self.seen.conversations.iter().map(|t| t.id.clone())
     }
 
     fn at(&self) -> usize {
@@ -1789,23 +1802,38 @@ mod tests {
             unreachable!()
         };
         // It could not run: why, and the message is still there.
-        c.came_back(&chat, Err("no \u{1b}[2J key".into()));
+        let now = c.now;
+        let why = Err("no \u{1b}[2J key".into());
+        c.came_back(&chat, why, home().seen, now);
         all.push(after(&mut c, &[], 90, 18));
         insta::assert_snapshot!(all.join("\n"));
         assert!(!after(&mut c, &[Key::Left], 90, 18).contains("[2J key"));
-        // It ran: the box is empty, and the keys are keys again.
-        c.came_back(&chat, Ok(()));
-        assert!(after(&mut c, &[], 90, 18).contains("What should eft do?"));
+        // A Ctrl-C before it was sent: it is there too, though a
+        // conversation started.
+        let with = |id: &str, said: &[&str]| {
+            let mut seen = home().seen;
+            seen.conversations.insert(0, talk(id, 5, 'b', said));
+            seen
+        };
+        c.came_back(&chat, Ok(()), with("conv_none", &[]), now);
+        assert!(after(&mut c, &[], 90, 18).contains("❯ q1 rn"));
+        // It was sent, and then the chat broke: not to send twice.
+        let sent = with("conv_sent", &["q1 rn"]);
+        c.came_back(&chat, Err("disk full".into()), sent, now);
+        let shown = after(&mut c, &[], 90, 18);
+        assert!(shown.contains("What should eft do?") && shown.contains("disk full"));
         assert_eq!(c.key(Key::Char('q')), Then::Leave);
 
         // In Archive, from the list and from inside, and nowhere else.
+        c.renew(home().seen, now);
         c.key(Key::Char('1'));
         c.key(Key::Down);
         let on = || Then::Chat(Chat::Resume("conv_full".into()));
         assert_eq!(c.key(Key::Char('c')), on());
         after(&mut c, &[Key::Enter], 90, 18);
         assert_eq!(c.key(Key::Char('c')), on());
-        c.came_back(&Chat::Resume("conv_full".into()), Ok(()));
+        let chat = Chat::Resume("conv_full".into());
+        c.came_back(&chat, Ok(()), home().seen, now);
         assert_eq!(c.chosen[0], 0);
         assert_eq!(c.key(Key::Char('2')), Then::Stay);
         assert_eq!(c.key(Key::Char('c')), Then::Stay);

@@ -4427,6 +4427,21 @@ fn control_says_why_a_chat_could_not_start_and_keeps_the_message() {
     assert_eq!(s.mode(), s.before);
 }
 
+/// Without the box too: the message first, then the lines of stdin.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_first_message_is_sent_before_the_lines_of_stdin() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("First.", &[])), now(reply("Second.", &[]))]);
+    source(&h, port, 60_000);
+    let out = piped(eft(&h, &["--", "-1?"]), "Two?\n");
+    assert_eq!(out.status.code(), Some(0));
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert!(said.find("First.").unwrap() < said.find("Second.").unwrap());
+    let asked = server.join().unwrap();
+    assert!(asked[0].contains("-1?") && !asked[0].contains("Two?"));
+}
+
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_first_message_is_sent_and_the_chat_goes_on() {

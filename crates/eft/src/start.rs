@@ -190,7 +190,7 @@ impl Start {
                 let found = self.found();
                 if let Some(picker) = &mut self.picker {
                     let row = usize::from(at.y - self.list.y);
-                    picker.chosen = first(picker.chosen) + row;
+                    picker.chosen = first(picker.chosen, self.list.height) + row;
                     if picker.chosen < found.len() {
                         self.pick(Key::Enter);
                     }
@@ -330,7 +330,7 @@ impl Start {
             let none = Span::styled("no such folder", look(Style::Dim));
             buffer.set_span(self.list.x + 3, self.list.y, &none, width as u16);
         }
-        let top = first(picker.chosen);
+        let top = first(picker.chosen, self.list.height);
         let shown = found.iter().enumerate().skip(top);
         for ((k, folder), y) in shown.zip(self.list.top()..self.list.bottom()) {
             let ago = folder.last.map_or(String::new(), |at| ago(at, now));
@@ -356,9 +356,9 @@ impl Start {
     }
 }
 
-/// The first folder shown, so that the one `chosen` is.
-fn first(chosen: usize) -> usize {
-    (chosen + 1).saturating_sub(FOLDERS)
+/// The first folder shown in `rows` rows, so that the one `chosen` is.
+fn first(chosen: usize, rows: u16) -> usize {
+    (chosen + 1).saturating_sub(rows.into())
 }
 
 /// The folders `talks` worked in and that are still there, those used most
@@ -532,6 +532,27 @@ mod tests {
         s.key(Key::Enter);
         assert_eq!(s.folder, root.join("app/src"));
         assert!(!s.picking() && s.typing);
+    }
+
+    #[test]
+    fn the_folder_chosen_is_in_sight_and_a_click_takes_the_one_under_it() {
+        let used = (0..20).map(|n| used(&format!("/w/f{n}"))).collect();
+        let mut s = Start::new("/w".into(), used);
+        s.typing = true;
+        s.key(Key::Tab);
+        for _ in 0..12 {
+            s.key(Key::Down);
+        }
+        for height in [6, 30] {
+            let mut buffer = Buffer::empty(Rect::new(0, 0, 60, height));
+            s.draw(Rect::new(0, 0, 60, 3), &mut buffer);
+            s.draw_picker(buffer.area, 1, &mut buffer);
+            let shown = tui::buffer::snapshot(&buffer, false);
+            assert!(shown.contains("▌ /w/f12"), "{shown}");
+        }
+        let y = s.list.bottom() - 2;
+        assert!(s.click(Position::new(5, y)));
+        assert_eq!(s.folder, Path::new("/w/f11"));
     }
 
     #[test]
