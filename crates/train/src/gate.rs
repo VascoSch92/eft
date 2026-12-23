@@ -182,6 +182,10 @@ pub struct Gate<'a> {
     pub closed: &'a [Timestamp],
 }
 
+/// Measures the candidate once on a conversation, up to an event of it.
+/// `None` is for one that is not scored.
+pub type Measure<'a> = &'a dyn Fn(&ConversationId, Seq) -> Result<Option<Measured>, Error>;
+
 /// A candidate at the gate: its last commit, and the last of `main`.
 pub struct Asked<'a> {
     pub id: &'a CandId,
@@ -190,19 +194,13 @@ pub struct Asked<'a> {
 }
 
 impl Gate<'_> {
-    /// Whether `cand` lands. `measure` measures it once on a conversation,
-    /// up to an event of it, and gives `None` for one that is not scored.
-    /// Each conversation of the window is measured as often as the recipe
+    /// Whether `cand` lands. Each conversation of the window is measured as often as the recipe
     /// says, and all of that is one query: the answer is one bit.
     ///
     /// The window is read only if it is full: the recipe's size is what
     /// the bound of docs/11, 11.9, is worked out with. Until then a
     /// candidate is deferred, and nothing is measured or spent.
-    pub fn judge(
-        &self,
-        cand: Asked,
-        measure: &dyn Fn(&ConversationId, Seq) -> Result<Option<Measured>, Error>,
-    ) -> Result<Verdict, Error> {
+    pub fn judge(&self, cand: Asked, measure: Measure) -> Result<Verdict, Error> {
         let held = self.record.hold()?;
         let mut now = self.record.now(self.recipe, self.at)?;
         if let Some(closed) = now.unsaid.take() {

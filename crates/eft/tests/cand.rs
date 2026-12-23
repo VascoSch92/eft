@@ -517,6 +517,12 @@ fn with_a_recipe_a_candidate_lands_only_if_it_catches_what_you_denied() {
     );
     assert_eq!(git(&source, &["rev-parse", "main"]), tip);
 
+    // What the window held is shown now.
+    let placed = eft::windows(&source).unwrap();
+    let placed: Vec<_> = placed.iter().map(|p| p.window).collect();
+    use kernel::Window::{Dev, Test, Train};
+    assert_eq!(placed, [Train, Dev, Test]);
+
     // Past the cap one is deferred, and stays so.
     let (late, _) = candidate(home, |_, manifest| {
         manifest.replace("\"no-rm\", \"policy-base\"", "\"policy-base\", \"no-rm\"")

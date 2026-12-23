@@ -36,7 +36,7 @@ use types::{
     ConversationState, Decision, Event, Seq,
 };
 
-pub use gate::{Asked, Gate, Record, Recorded};
+pub use gate::{Asked, Gate, Measure, Record, Recorded};
 pub use recipe::{GateLimits, NetGain, Objective, Recipe, WindowSizes};
 pub use windows::{Placed, windows};
 

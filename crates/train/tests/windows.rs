@@ -477,6 +477,18 @@ fn a_window_answers_as_often_as_its_queries_and_a_candidate_is_one_query() {
 }
 
 #[test]
+fn a_window_accepts_as_often_as_its_cap() {
+    let mut r = recipe(1, 2, 1, &["denied_refused"]);
+    (r.gate.cap, r.gate.queries) = (2.try_into().unwrap(), 9.try_into().unwrap());
+    let s = store_of(3);
+    for (said, verdict) in [(FIX, Accept), (SAME, Reject), (FIX, Accept)] {
+        assert_eq!(s.judge(&r, 1, &|_, _| Some(said)), verdict);
+    }
+    s.defers(&r, 1);
+    assert_eq!(s.record()[4..], ["closed Cap c1,c2"]);
+}
+
+#[test]
 fn a_fix_that_does_not_come_again_is_none_and_one_break_is_enough() {
     let r = recipe(1, 2, 1, &["denied_refused"]);
     // What each measurement of `c1` gives. `c2` is as it was.
