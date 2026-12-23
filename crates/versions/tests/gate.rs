@@ -1475,6 +1475,15 @@ fn a_crate_with_no_plugin_toml_stays_and_is_not_changed_without_one() {
         says(dir, "spare", "tool", "free", "")
     });
     assert!(loads(&why), "{why}");
+    // A policy that says no tier is the kernel's, as a built file is one.
+    fs::write(w.source.join("plugins/old.wasm"), "").unwrap();
+    commit(&w.source);
+    let why = gate("\"bound\"", &|dir| {
+        let more = yours.replace("[\"p\"]", "[\"p\", \"old\"]");
+        fs::write(dir.join("eft.toml"), more).unwrap();
+    });
+    let what = "the policy `old` of the kernel tier";
+    assert_eq!(why, Rejected::Frozen(what.into()));
     // It may take one out.
     let why = gate("", &|_| {});
     assert!(loads(&why), "{why}");
