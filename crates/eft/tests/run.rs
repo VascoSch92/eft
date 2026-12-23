@@ -4294,7 +4294,7 @@ fn control_goes_through_its_pages_and_gives_the_terminal_back() {
     s.send("\x1b");
     s.shows("home");
     s.send("\t");
-    s.shows("0 of 1 kept their files");
+    s.shows("0 envs");
     s.send("3");
     s.shows("The first version");
     // It draws again at another size, with no room for both.
@@ -4305,7 +4305,7 @@ fn control_goes_through_its_pages_and_gives_the_terminal_back() {
     // A click on the name, on the first card, on the conversation, and on its first part.
     assert_eq!(mouse(&s), vt100::MouseProtocolMode::ButtonMotion);
     s.send("\x1b[<0;5;1M");
-    s.shows("0 of 1 kept their files");
+    s.shows("0 envs");
     s.send("\x1b[<0;5;3M");
     s.until("the list", |screen| rows(screen)[0].ends_with("› Archive"));
     s.send("\x1b[<0;5;3M");
@@ -4502,7 +4502,7 @@ fn control_starts_a_conversation_and_goes_on_with_it() {
 fn control_says_why_a_chat_could_not_start_and_keeps_the_message() {
     // Its `eft.toml` has nothing in it.
     let (_h, mut s) = control();
-    s.shows("0 of 1 kept their files");
+    s.shows("0 envs");
     s.send("Fix it\r");
     s.shows("eft.toml");
     s.shows("❯ Fix it");
