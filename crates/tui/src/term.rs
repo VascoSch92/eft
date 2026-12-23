@@ -17,6 +17,7 @@ use crate::input::{Command, Done, Input};
 use crate::keys::{Decoder, Key, Mouse, MouseDid};
 use crate::screen::screen;
 use crate::select::{self, Selection};
+use crate::signal::{drain, install, pipe, ring};
 use crate::transcript::{Fold, Layout, Logged, Print, Transcript};
 
 const IN: RawFd = libc::STDIN_FILENO;
@@ -156,12 +157,69 @@ fn own() -> io::Result<RawFd> {
     Ok(signals)
 }
 
+/// The terminal, once taken: what was typed on it, and what it shows.
+struct Terminal {
+    colors: Colors,
+    keys: Decoder,
+    /// Each row of the screen, as the bytes that drew it.
+    drawn: Vec<String>,
+    /// Readable when a signal came: a resize, or a return from Ctrl-Z.
+    signals: RawFd,
+}
+
+impl Terminal {
+    fn take(colors: Colors) -> io::Result<Terminal> {
+        Ok(Terminal {
+            colors,
+            keys: Decoder::default(),
+            drawn: Vec::new(),
+            signals: own()?,
+        })
+    }
+
+    /// Reads what stdin has, and returns the keys it makes, or `None` at
+    /// the end of input.
+    fn read(&mut self) -> io::Result<Option<Vec<Key>>> {
+        let mut buf = [0u8; 4096];
+        // SAFETY: reads into a valid buffer.
+        let n = unsafe { libc::read(IN, buf.as_mut_ptr().cast(), buf.len()) };
+        match n {
+            0 => Ok(None),
+            n if n > 0 => Ok(Some(self.keys.feed(&buf[..n as usize]))),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    /// After a signal: all of the screen is drawn again.
+    fn signaled(&mut self) {
+        drain(self.signals);
+        self.drawn.clear();
+    }
+
+    /// Draws `screen`, each row as the bytes that draw it. Only those that
+    /// changed are written.
+    fn paint(&mut self, screen: Vec<String>) {
+        let mut out = String::new();
+        for (y, row) in screen.iter().enumerate() {
+            if self.drawn.get(y) != Some(row) {
+                // Erased first: after a row as wide as the screen the cursor
+                // is still on its last column, which would be erased.
+                let _ = write!(out, "\x1b[{};1H\x1b[K{row}", y + 1);
+            }
+        }
+        self.drawn = screen;
+        if !out.is_empty() {
+            // Drawn at once where the terminal can, so it never shows half.
+            guarded(format!("\x1b[?2026h{out}\x1b[?2026l").as_bytes());
+        }
+    }
+}
+
 /// The box, on stdin and stdout, which are a terminal: the whole screen,
 /// with the conversation above the box, from the top down.
 pub struct Tui {
-    colors: Colors,
+    term: Terminal,
     input: Input,
-    keys: Decoder,
     prompt: String,
     prompt_style: Style,
     status: String,
@@ -178,13 +236,10 @@ pub struct Tui {
     /// What the mouse selected, shown until the mouse goes down again, a
     /// key is pressed or the screen changes size.
     selection: Option<Selection>,
-    drawn: Vec<String>,
     /// Something may look other than as last drawn.
     changed: bool,
     width: usize,
     height: usize,
-    /// Readable when a signal came: a resize, or a return from Ctrl-Z.
-    signals: RawFd,
 }
 
 impl Tui {
@@ -192,13 +247,12 @@ impl Tui {
     /// marked, and the box is drawn. Ctrl-C, Ctrl-Z and Ctrl-\ still send
     /// their signals. Once in a process.
     pub fn start(colors: Colors) -> io::Result<Tui> {
-        let signals = own()?;
+        let term = Terminal::take(colors)?;
         *conversation() = Transcript::with(colors);
         let (width, height) = size();
         let mut tui = Tui {
-            colors,
+            term,
             input: Input::default(),
-            keys: Decoder::default(),
             prompt: "❯ ".into(),
             prompt_style: Style::Plain,
             status: String::new(),
@@ -207,11 +261,9 @@ impl Tui {
             shown: (0, 0),
             pressed: None,
             selection: None,
-            drawn: Vec::new(),
             changed: true,
             width,
             height,
-            signals,
         };
         tui.draw();
         Ok(tui)
@@ -254,7 +306,7 @@ impl Tui {
     /// Empties the conversation above the box, its folds too, and
     /// shows its end again.
     pub fn clear(&mut self) {
-        *conversation() = Transcript::with(self.colors);
+        *conversation() = Transcript::with(self.term.colors);
         self.layout = Layout::default();
         self.top = None;
         self.pressed = None;
@@ -309,27 +361,23 @@ impl Tui {
                 break;
             }
             // The keys these make are dropped.
-            self.keys.feed(&buf[..n as usize]);
+            self.term.keys.feed(&buf[..n as usize]);
         }
-        self.keys.clear();
+        self.term.keys.clear();
     }
 
     /// Reads what stdin has, once it is readable, and returns what you did.
     pub fn read(&mut self) -> io::Result<Vec<Event>> {
-        let mut buf = [0u8; 4096];
-        // SAFETY: reads into a valid buffer.
-        let n = unsafe { libc::read(IN, buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            return match e.kind() {
-                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => Ok(Vec::new()),
-                _ => Err(e),
-            };
-        }
-        if n == 0 {
-            return Ok(vec![Event::Leave]);
-        }
-        let keys = self.keys.feed(&buf[..n as usize]);
+        let keys = match self.term.read() {
+            Ok(Some(keys)) => keys,
+            Ok(None) => return Ok(vec![Event::Leave]),
+            Err(e) => {
+                return match e.kind() {
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => Ok(Vec::new()),
+                    _ => Err(e),
+                };
+            }
+        };
         let pasted = self.input.pasted(&keys);
         let mut events = Vec::new();
         for key in keys.into_iter().skip(pasted) {
@@ -376,21 +424,18 @@ impl Tui {
 
     /// Readable when a signal came that [`Tui::signaled`] handles.
     pub fn signal_fd(&self) -> RawFd {
-        self.signals
+        self.term.signals
     }
 
     /// After a resize or a return from Ctrl-Z: draws all of it again.
     pub fn signaled(&mut self) -> Vec<Event> {
-        let mut buf = [0u8; 64];
-        // SAFETY: reads into a valid buffer; the pipe doesn't block.
-        while unsafe { libc::read(self.signals, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+        self.term.signaled();
         let size = size();
         let resized = size != (self.width, self.height);
         if resized {
             (self.pressed, self.selection) = (None, None);
         }
         (self.width, self.height) = size;
-        self.drawn.clear();
         self.changed = true;
         self.draw();
         if resized {
@@ -517,8 +562,10 @@ impl Tui {
         );
         (self.top, self.shown) = (shown.top, shown.shown);
         let rows = shown.rows.iter();
-        let rows = rows.map(|row| draw::render(row, self.colors)).collect();
-        paint(&mut self.drawn, rows);
+        let rows = rows
+            .map(|row| draw::render(row, self.term.colors))
+            .collect();
+        self.term.paint(rows);
     }
 }
 
@@ -558,43 +605,18 @@ impl Print for Tui {
     }
 }
 
-/// Draws `screen`, each row as the bytes that draw it. Only those that are not as
-/// `drawn` has them are written.
-fn paint(drawn: &mut Vec<String>, screen: Vec<String>) {
-    let mut out = String::new();
-    for (y, row) in screen.iter().enumerate() {
-        if drawn.get(y) != Some(row) {
-            // Erased first: after a row as wide as the screen the cursor
-            // is still on its last column, which would be erased.
-            let _ = write!(out, "\x1b[{};1H\x1b[K{row}", y + 1);
-        }
-    }
-    *drawn = screen;
-    if !out.is_empty() {
-        // Drawn at once where the terminal can, so it never shows half.
-        guarded(format!("\x1b[?2026h{out}\x1b[?2026l").as_bytes());
-    }
-}
-
 /// The whole screen, for a program that draws all of it and has no box.
 /// When it ends, the terminal is as it was, with nothing printed on it.
 pub struct Panel {
-    colors: Colors,
-    keys: Decoder,
-    drawn: Vec<String>,
-    signals: RawFd,
+    term: Terminal,
 }
 
 impl Panel {
     /// Takes the terminal, as [`Tui::start`] does. Ctrl-C ends the
     /// program. Once in a process.
     pub fn start(colors: Colors) -> io::Result<Panel> {
-        let signals = own()?;
         let panel = Panel {
-            colors,
-            keys: Decoder::default(),
-            drawn: Vec::new(),
-            signals,
+            term: Terminal::take(colors)?,
         };
         install(libc::SIGINT, on_exit)?;
         Ok(panel)
@@ -606,7 +628,7 @@ impl Panel {
         let side = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
         let mut buffer = Buffer::empty(Rect::new(0, 0, side(width), side(height)));
         render(&mut buffer);
-        paint(&mut self.drawn, buffer::render(&buffer, self.colors));
+        self.term.paint(buffer::render(&buffer, self.term.colors));
     }
 
     /// Tells the terminal to put `text` on the clipboard.
@@ -623,7 +645,7 @@ impl Panel {
             events: libc::POLLIN,
             revents: 0,
         };
-        let mut fds = [poll(IN), poll(self.signals)];
+        let mut fds = [poll(IN), poll(self.term.signals)];
         // SAFETY: valid pollfds, as many as it is told.
         if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
             let e = io::Error::last_os_error();
@@ -632,23 +654,14 @@ impl Panel {
                 _ => Err(e),
             };
         }
-        let mut buf = [0u8; 4096];
         if fds[1].revents != 0 {
-            // SAFETY: reads into a valid buffer; the pipe doesn't block.
-            while unsafe { libc::read(self.signals, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
-            self.drawn.clear();
+            self.term.signaled();
             return Ok(Vec::new());
         }
-        // SAFETY: reads into a valid buffer.
-        let n = unsafe { libc::read(IN, buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if n == 0 {
+        let Some(mut keys) = self.term.read()? else {
             return Ok(vec![Key::CtrlD]);
-        }
-        let mut keys = self.keys.feed(&buf[..n as usize]);
-        if self.keys.escape() {
+        };
+        if self.term.keys.escape() {
             keys.push(Key::Escape);
         }
         Ok(keys)
@@ -716,10 +729,7 @@ fn write_all(mut bytes: &[u8]) {
 
 /// Says a signal came, to whoever reads the pipe.
 fn poke() {
-    let fd = POKE.load(SeqCst);
-    // SAFETY: writes one byte; the pipe doesn't block, and a full one is
-    // already readable.
-    unsafe { libc::write(fd, [1u8].as_ptr().cast(), 1) };
+    ring(POKE.load(SeqCst));
 }
 
 /// SIGTERM, SIGHUP, SIGQUIT: gives the terminal back, then dies of the
@@ -784,39 +794,6 @@ fn take() {
         write_all(TAKE);
         poke();
     }
-}
-
-/// Sets `handler` for `signal`. Interrupted reads and writes go on.
-fn install(signal: libc::c_int, handler: extern "C" fn(libc::c_int)) -> io::Result<()> {
-    // SAFETY: a zeroed sigaction is valid; the handlers only call
-    // async-signal-safe functions.
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = handler as *const () as libc::sighandler_t;
-        action.sa_flags = libc::SA_RESTART;
-        libc::sigemptyset(&mut action.sa_mask);
-        if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
-/// A pipe whose ends don't block and are closed in the commands run.
-fn pipe() -> io::Result<(RawFd, RawFd)> {
-    let mut fds = [0; 2];
-    // SAFETY: pipe fills two fds; fcntl only sets their flags.
-    unsafe {
-        if libc::pipe(fds.as_mut_ptr()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        for fd in fds {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-    }
-    Ok((fds[0], fds[1]))
 }
 
 /// The `errno` a signal handler found, given back as it returns, so the

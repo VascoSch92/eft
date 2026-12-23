@@ -34,9 +34,8 @@ use std::io;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::SeqCst};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,6 +45,7 @@ use eft::{Chunk, Conversation, ConversationSpec, FileSecrets, Harness, UserAnswe
 use event_log::{Subscription, SubscriptionItem};
 use gateway::{Pipe, Secrets};
 use serde_json::Value;
+use tui::signal::{drain, pipe, ring};
 use tui::{Colors, Tui};
 use types::{
     Allow, BlobRef, Body, CallId, CallState, Claims, Commit, ConversationId, ConversationState,
@@ -54,14 +54,12 @@ use types::{
 use versions::Versions;
 
 use crate::call::{self, Call, Calls, SUMMARY_CHARS, summary};
+use crate::ctrl_c;
 use crate::exit_codes;
-use crate::lines::{self, Lines, raw_say, say};
+use crate::lines::{self, Lines, say};
 use crate::markdown::Markdown;
 use crate::text::{self, clean, cut, home_short, took};
 use crate::view::{Boxed, Kind, Show, View};
-
-/// The exit code when you leave with Ctrl-C.
-const STOPPED: i32 = 3;
 
 /// How often a running command's output is shown, in milliseconds.
 const REFRESH_MS: i32 = 50;
@@ -274,7 +272,7 @@ fn not_empty(prompt: &str) -> Result<String, String> {
 }
 
 pub fn run(args: RunArgs) -> ExitCode {
-    if let Err(e) = on_ctrl_c() {
+    if let Err(e) = ctrl_c::catch() {
         say(&format!("eft: Ctrl-C can't be caught: {e}\n"));
         return ExitCode::FAILURE;
     }
@@ -285,10 +283,7 @@ pub fn run(args: RunArgs) -> ExitCode {
     if let Err(e) = &result {
         say(&format!("eft: {}\n", clean(e)));
     }
-    let hint = hint().clone();
-    if !hint.is_empty() {
-        say(&hint);
-    }
+    say(&ctrl_c::hint());
     result.unwrap_or(ExitCode::FAILURE)
 }
 
@@ -320,8 +315,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     };
     let conv = Arc::new(conv.map_err(|e| e.to_string())?);
     let id = conv.id().0.clone();
-    go_on(conv.id());
-    *stopped() = Some(conv.clone());
+    ctrl_c::stops(conv.clone());
 
     let mut chat = Chat::new(harness, conv)?;
     chat.log.allow = args.allow;
@@ -335,7 +329,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     });
     if !args.plain && args.prompt.is_none() && chat.tty && boxable() {
         let tui = Tui::start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
-        BOXED.store(true, SeqCst);
+        ctrl_c::wakes(chat.wake);
         let mut view = Boxed::new(tui);
         view.tui.set_commands(&MENU);
         chat.view = Box::new(view);
@@ -362,7 +356,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
         lines::only_prompt(args.json);
         return Ok(match chat.turn(prompt)? {
             EndReason::Completed => ExitCode::SUCCESS,
-            EndReason::StoppedByYou => ExitCode::from(STOPPED as u8),
+            EndReason::StoppedByYou => ExitCode::from(ctrl_c::STOPPED as u8),
             EndReason::BudgetExhausted | EndReason::Failed => ExitCode::FAILURE,
         });
     }
@@ -490,6 +484,7 @@ struct Chat {
     /// Wakes `wait` when `events` has more.
     waker: Waker,
     woken: RawFd,
+    wake: RawFd,
     /// Stdin is a terminal, so an ask can be answered.
     tty: bool,
     /// Stdin has ended.
@@ -514,7 +509,6 @@ struct Chat {
 impl Chat {
     fn new(harness: Harness, conv: Arc<Conversation>) -> Result<Chat, String> {
         let (woken, wake) = pipe().map_err(|e| format!("a pipe: {e}"))?;
-        WAKE.store(wake, SeqCst);
         // Subscribed before the first send, so no event is missed.
         let events = conv.subscribe(1).map_err(|e| e.to_string())?;
         // SAFETY: isatty only reads its argument.
@@ -527,6 +521,7 @@ impl Chat {
             log: Log::new(events),
             waker: Waker::from(Arc::new(Wakeup(wake))),
             woken,
+            wake,
             tty,
             eof: false,
             asking: None,
@@ -650,7 +645,7 @@ impl Chat {
     /// gives up the lease.
     fn hand(&mut self, conv: Conversation) {
         let conv = Arc::new(conv);
-        *stopped() = Some(conv.clone());
+        ctrl_c::stops(conv.clone());
         let mut old = std::mem::replace(&mut self.conv, conv);
         loop {
             // Ctrl-C's thread may hold it for a moment.
@@ -667,8 +662,7 @@ impl Chat {
     fn turn(&mut self, text: &str) -> Result<EndReason, String> {
         self.view.sent(&clean(text));
         self.view.draw();
-        INTERRUPTS.store(0, SeqCst);
-        TURN.store(true, SeqCst);
+        ctrl_c::turn_starts();
         self.since = Instant::now();
         if let Some(allow) = self.log.allow.take() {
             self.conv.allow(allow).map_err(|e| e.to_string())?;
@@ -705,7 +699,7 @@ impl Chat {
                     self.sync(&id);
                 }
                 if ours && let Some(reason) = ended {
-                    TURN.store(false, SeqCst);
+                    ctrl_c::turn_ended();
                     // The tool calls open after the turn too.
                     self.log
                         .calls
@@ -728,7 +722,7 @@ impl Chat {
             }
             // A turn that can't go on logs no end: its error is all there is.
             if let Some(e) = self.conv.failure() {
-                TURN.store(false, SeqCst);
+                ctrl_c::turn_ended();
                 return Err(e.to_string());
             }
             self.print_streams();
@@ -765,7 +759,7 @@ impl Chat {
             REFRESH_MS
         } else if self.working && self.view.always_reads() {
             MARK_MS
-        } else if TURN.load(SeqCst) {
+        } else if ctrl_c::in_turn() {
             ALIVE_MS
         } else {
             -1
@@ -779,10 +773,8 @@ impl Chat {
             }
             return Err(format!("poll: {e}"));
         }
-        let mut byte = [0u8; 64];
-        // SAFETY: reads into a valid buffer; the pipe doesn't block.
-        while unsafe { libc::read(self.woken, byte.as_mut_ptr().cast(), byte.len()) } > 0 {}
-        if STOPPING.swap(false, SeqCst) {
+        drain(self.woken);
+        if ctrl_c::stopping() {
             let text = "stopping... (Ctrl-C again leaves at once)";
             self.view.say_line(Kind::Doing, text);
         }
@@ -908,7 +900,7 @@ impl Chat {
     /// screen, between turns. What runs without asking goes on as it was.
     /// The last conversation can be resumed, and eft says how.
     fn clear(&mut self) -> Result<(), String> {
-        if TURN.load(SeqCst) {
+        if ctrl_c::in_turn() {
             return Err("a turn runs; Ctrl-C stops it, and /clear works after".into());
         }
         let said = |e: eft::Error| e.to_string();
@@ -925,7 +917,6 @@ impl Chat {
             ..Log::new(events)
         };
         self.hand(conv);
-        go_on(self.conv.id());
         self.view.clear();
         self.header();
         let text = format!("a new conversation; the last one goes on with eft run --resume {old}");
@@ -966,7 +957,7 @@ impl Chat {
             self.view.say_line(Kind::Error, &text);
             return;
         };
-        let when = if TURN.load(SeqCst) {
+        let when = if ctrl_c::in_turn() {
             self.log.allow = None;
             if let Err(e) = self.conv.allow(allow) {
                 self.view
@@ -1005,7 +996,7 @@ impl Chat {
             1 => status.push_str(" · 1 message waits"),
             n => status.push_str(&format!(" · {n} messages wait")),
         }
-        if self.eof && TURN.load(SeqCst) {
+        if self.eof && ctrl_c::in_turn() {
             status.push_str(" · eft leaves after this turn");
         }
         self.view.status(&status);
@@ -1615,114 +1606,6 @@ fn now_ms() -> u64 {
     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }
 
-// What Ctrl-C needs to know. A signal handler can only write to a pipe;
-// a thread reads it and acts.
-
-/// A turn runs: Ctrl-C stops it instead of leaving.
-static TURN: AtomicBool = AtomicBool::new(false);
-/// The box is drawn: the main thread says that a turn stops, not the
-/// thread Ctrl-C wakes, which would draw over the box.
-static BOXED: AtomicBool = AtomicBool::new(false);
-/// A Ctrl-C stops the turn, and the main thread has not said so yet.
-static STOPPING: AtomicBool = AtomicBool::new(false);
-/// The write end of the pipe that wakes [`Chat::wait`].
-static WAKE: AtomicI32 = AtomicI32::new(-1);
-/// How many times Ctrl-C was pressed during this turn.
-static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
-/// The write end of the pipe the handler writes to.
-static SIGNALS: AtomicI32 = AtomicI32::new(-1);
-/// How to go on with the conversation, said on the way out.
-static HINT: Mutex<String> = Mutex::new(String::new());
-/// The conversation Ctrl-C stops.
-static CONVERSATION: Mutex<Option<Arc<Conversation>>> = Mutex::new(None);
-
-/// Says on the way out how to go on with the conversation `id`.
-fn go_on(id: &ConversationId) {
-    *hint() = format!("to go on: eft run --resume {}\n", id.0);
-}
-
-/// How to go on with the conversation, to read or to set.
-fn hint() -> std::sync::MutexGuard<'static, String> {
-    HINT.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The conversation Ctrl-C stops, to read or to set.
-fn stopped() -> std::sync::MutexGuard<'static, Option<Arc<Conversation>>> {
-    CONVERSATION.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-extern "C" fn on_sigint(_: libc::c_int) {
-    let fd = SIGNALS.load(SeqCst);
-    // SAFETY: write is async-signal-safe, and the pipe doesn't block.
-    unsafe { libc::write(fd, [1u8].as_ptr().cast(), 1) };
-}
-
-/// Catches Ctrl-C. The first one in a turn stops the turn; the next one,
-/// or one between turns, leaves at once.
-fn on_ctrl_c() -> io::Result<()> {
-    let (read, write) = pipe()?;
-    // The reading thread waits for a byte.
-    // SAFETY: fcntl on a pipe this process owns.
-    unsafe {
-        let flags = libc::fcntl(read, libc::F_GETFL);
-        libc::fcntl(read, libc::F_SETFL, flags & !libc::O_NONBLOCK);
-    }
-    SIGNALS.store(write, SeqCst);
-    // SAFETY: a zeroed sigaction is valid, and the handler only writes to
-    // the pipe.
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = on_sigint as *const () as libc::sighandler_t;
-        action.sa_flags = libc::SA_RESTART;
-        libc::sigemptyset(&mut action.sa_mask);
-        if libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    thread::spawn(move || {
-        let mut byte = [0u8; 1];
-        loop {
-            // SAFETY: reads into a valid one-byte buffer.
-            let n = unsafe { libc::read(read, byte.as_mut_ptr().cast(), 1) };
-            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            if n <= 0 || !TURN.load(SeqCst) || INTERRUPTS.fetch_add(1, SeqCst) > 0 {
-                leave();
-            }
-            if BOXED.load(SeqCst) {
-                STOPPING.store(true, SeqCst);
-                // SAFETY: writes one byte; the pipe doesn't block.
-                unsafe { libc::write(WAKE.load(SeqCst), [1u8].as_ptr().cast(), 1) };
-            } else {
-                raw_say("\nstopping... (Ctrl-C again leaves at once)\n");
-            }
-            // Stopping takes a lock the turn's start may hold: not here,
-            // so a second Ctrl-C is never kept waiting.
-            if let Some(conv) = stopped().clone() {
-                thread::spawn(move || conv.stop());
-            }
-        }
-    });
-    Ok(())
-}
-
-/// Leaves at once, with the exit code for Ctrl-C: no turn is waited for.
-/// Not for a signal handler: it takes the conversation's lock to print it.
-fn leave() -> ! {
-    // The box, if it is there, gives the screen back with the
-    // conversation on it; else a fresh line.
-    if !tui::restore_and_print() {
-        raw_say("\n");
-    }
-    let hint = hint().clone();
-    if !hint.is_empty() {
-        raw_say(&hint);
-    }
-    // SAFETY: ends the process; nothing runs after it.
-    unsafe { libc::_exit(STOPPED) }
-}
-
 /// Wakes [`Chat::wait`] by writing to its pipe.
 struct Wakeup(RawFd);
 
@@ -1732,27 +1615,8 @@ impl Wake for Wakeup {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        // SAFETY: writes one byte; the pipe doesn't block, and a full one
-        // already wakes the reader.
-        unsafe { libc::write(self.0, [1u8].as_ptr().cast(), 1) };
+        ring(self.0);
     }
-}
-
-/// A pipe whose ends don't block and are closed in the commands eft runs.
-fn pipe() -> io::Result<(RawFd, RawFd)> {
-    let mut fds = [0; 2];
-    // SAFETY: pipe fills two fds; fcntl only sets their flags.
-    unsafe {
-        if libc::pipe(fds.as_mut_ptr()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        for fd in fds {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-    }
-    Ok((fds[0], fds[1]))
 }
 
 #[cfg(test)]
