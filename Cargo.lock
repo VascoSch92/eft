@@ -698,6 +698,7 @@ dependencies = [
  "clap",
  "event-log",
  "gateway",
+ "harness",
  "host",
  "insta",
  "kernel",
@@ -1013,6 +1014,23 @@ dependencies = [
  "log",
  "regex-automata",
  "regex-syntax",
+]
+
+[[package]]
+name = "harness"
+version = "0.1.0"
+dependencies = [
+ "agent-loop",
+ "event-log",
+ "gateway",
+ "host",
+ "kernel",
+ "libc",
+ "tempfile",
+ "toml",
+ "train",
+ "types",
+ "versions",
 ]
 
 [[package]]

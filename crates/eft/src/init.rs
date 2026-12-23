@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use clap::Args;
-use eft::shipped::{PLUGINS, Plugin, TOOLCHAIN, WIT};
+use harness::shipped::{PLUGINS, Plugin, TOOLCHAIN, WIT};
 
 use crate::exit_codes;
 
@@ -83,7 +83,7 @@ fn init(args: &InitArgs) -> Result<(), String> {
         "this eft was built without its plugins, or before a change to them was built: \
          run plugins/build.sh, then build eft again",
     )?;
-    let source = eft::default_source().ok_or("HOME is not set")?;
+    let source = harness::default_source().ok_or("HOME is not set")?;
     let dir = source.parent().unwrap();
     if fs::symlink_metadata(&source).is_ok() {
         return Err(format!(

@@ -1,4 +1,4 @@
-//! Host API (Harness, Conversation) and the CLI.
+//! The agent, without a UI: [`Harness`] and [`Conversation`].
 //!
 //! A [`Harness`] is one version of the agent: the plugins and settings that
 //! its source, a git repo, holds at one commit. [`Harness::start`] and

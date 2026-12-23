@@ -1,0 +1,24 @@
+[package]
+name = "harness"
+description = "The agent, without a UI: Harness and Conversation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+agent-loop = { path = "../agent-loop" }
+event-log = { path = "../event-log" }
+gateway = { path = "../gateway" }
+host = { path = "../host" }
+kernel = { path = "../kernel" }
+toml = "1.2.3"
+train = { path = "../train" }
+types = { path = "../types" }
+versions = { path = "../versions" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[dev-dependencies]
+tempfile = "3.27.0"

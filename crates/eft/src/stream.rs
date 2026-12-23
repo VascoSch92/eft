@@ -2,8 +2,8 @@
 
 use std::sync::mpsc::Receiver;
 
-use eft::Chunk;
 use gateway::Pipe;
+use harness::Chunk;
 
 use crate::markdown::Markdown;
 use crate::text::clean;

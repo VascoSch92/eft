@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use eft::Conversation;
+use harness::Conversation;
 use tui::signal::{install, pipe, ring};
 use types::ConversationId;
 
