@@ -3,8 +3,6 @@ source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
                                                                                                                         ┊
-                                                                                                                        ┊
-                                                                                                                        ┊
                  eft                                                                                                    ┊
                                                                                                                         ┊
                 ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮                ┊
@@ -22,71 +20,83 @@ expression: "all.join(\"\\n\")"
                 │ ❯ What should eft do?                                                                │                ┊
                 ╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯                ┊
                                                                                                                         ┊
-                                                                                                                        ┊
-                                                                                                                        ┊
+                  Pinned                        Needs you                     Recent                                    ┊
+                  none                          none                          Sort the photos         3h                ┊
+                                                                              Write a parser for da…  1d                ┊
+                                                                              Fix the \u{1b}[2J bui…  3d                ┊
                                                                                                                         ┊
                          n new conversation   ←→↑↓ choose   enter open   r read again   q leave                         ┊
-3 #98e68c+1|e
-3 #40c8b4+1|f
-3 #5a96f5+1|t
-5 you|╭
-5 you+1| Archive 
-5 you|─────────────────────────────────╮
-5 border|╭
-5 dim| Envs 
-5 border|────────────────────────────────────╮
+1 #98e68c+1|e
+1 #40c8b4+1|f
+1 #5a96f5+1|t
+3 you|╭
+3 you+1| Archive 
+3 you|─────────────────────────────────╮
+3 border|╭
+3 dim| Envs 
+3 border|────────────────────────────────────╮
+4 you|│
+4 1|4 conversations
+4 you|│
+4 border|│
+4 1|2 of 4 kept their files
+4 border|│
+5 you|│
+5 dim|last 2026-12-04 10:15
+5 you|│
+5 border|│
+5 dim|None has a check yet.
+5 border|│
 6 you|│
-6 1|4 conversations
+6 dim|Sort the photos
 6 you|│
 6 border|│
-6 1|2 of 4 kept their files
 6 border|│
-7 you|│
-7 dim|last 2026-12-04 10:15
-7 you|│
-7 border|│
-7 dim|None has a check yet.
-7 border|│
-8 you|│
-8 dim|Sort the photos
-8 you|│
-8 border|│
-8 border|│
-9 you|╰──────────────────────────────────────────╯
-9 border|╰──────────────────────────────────────────╯
-10 border|╭
-10 dim| Versions 
-10 border|────────────────────────────────╮╭
-10 dim| Plugins 
-10 border|─────────────────────────────────╮
+7 you|╰──────────────────────────────────────────╯
+7 border|╰──────────────────────────────────────────╯
+8 border|╭
+8 dim| Versions 
+8 border|────────────────────────────────╮╭
+8 dim| Plugins 
+8 border|─────────────────────────────────╮
+9 border|│
+9 1|2 versions
+9 ask| · 1 fork · not all committed
+9 border|││
+9 1|3 plugins
+9 border|│
+10 border|│
+10 math|live 
+10 dim|aaaaaaaa
+10 border|││
+10 math|2 on
+10 dim| · 1 off
+10 error| · 1 missing
+10 border|│
 11 border|│
-11 1|2 versions
-11 ask| · 1 fork · not all committed
+11 dim|eft init
 11 border|││
-11 1|3 plugins
+11 dim|policy-base, model-http, tool-typo, too…
 11 border|│
-12 border|│
-12 math|live 
-12 dim|aaaaaaaa
-12 border|││
-12 math|2 on
-12 dim| · 1 off
-12 error| · 1 missing
-12 border|│
-13 border|│
-13 dim|eft init
-13 border|││
-13 dim|policy-base, model-http, tool-typo, too…
-13 border|│
-14 border|╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯
-16 border|╭
-16 dim| New conversation 
-16 border|────────────────────────────────────────────────────────────────────╮
-17 border|│
-17 you|❯ 
-17 dim|What should eft do?
-17 border|│
-18 border|╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯
+12 border|╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯
+14 border|╭
+14 dim| New conversation 
+14 border|────────────────────────────────────────────────────────────────────╮
+15 border|│
+15 you|❯ 
+15 dim|What should eft do?
+15 border|│
+16 border|╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯
+18 dim+1|Pinned
+18 dim+1|Needs you
+18 dim+1|Recent
+19 border|none
+19 border|none
+19 dim|3h
+20 dim|…
+20 dim|1d
+21 dim|…
+21 dim|3d
 23 1|n
 23 dim| new conversation
 23 1|←→↑↓

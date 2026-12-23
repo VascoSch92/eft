@@ -232,6 +232,26 @@ impl JsonlStore {
         Ok(ids)
     }
 
+    /// Whether some store, in this process or another, holds the lease on
+    /// this conversation: a turn of it runs. To ask takes the lock for a
+    /// moment when none does, so ask only of one whose log says that a turn
+    /// runs: nobody else is about to take that.
+    pub fn held(&self, conversation: &ConversationId) -> Result<bool> {
+        let lease = match File::open(self.conversation_dir(conversation)?.join("lease")) {
+            Ok(lease) => lease,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        match lease.try_lock_shared() {
+            Ok(()) => {
+                drop(Lease(lease));
+                Ok(false)
+            }
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
     /// Whether the store has a directory for this conversation, even an empty one.
     pub fn exists(&self, conversation: &ConversationId) -> Result<bool> {
         Ok(self.conversation_dir(conversation)?.is_dir())
@@ -893,6 +913,19 @@ mod tests {
             by: By::Kernel,
             body: Body::ConversationState(ConversationState::Running { step }),
         }
+    }
+
+    #[test]
+    fn it_says_whether_the_lease_is_held_and_leaves_it_free() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (one, two) = (JsonlStore::new(tmp.path()), JsonlStore::new(tmp.path()));
+        let id = ConversationId("conv_1".into());
+        assert!(!two.held(&id).unwrap());
+        let fence = one.acquire(&id).unwrap();
+        assert!(two.held(&id).unwrap());
+        one.release(&id, fence).unwrap();
+        assert!(!two.held(&id).unwrap());
+        two.acquire(&id).unwrap();
     }
 
     #[test]
