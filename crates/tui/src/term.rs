@@ -6,11 +6,13 @@ use std::io;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicI32, AtomicU8, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
 use crate::Event;
+use crate::ask::{Asking, Did, Question};
 use crate::buffer;
 use crate::draw::{self, Colors, Grid, Style, View};
 use crate::input::{Command, Done, Input};
@@ -251,9 +253,14 @@ impl Terminal {
 pub struct Tui {
     term: Terminal,
     input: Input,
-    prompt: String,
-    prompt_style: Style,
     status: String,
+    /// What is asked in place of the box, and on which row of the screen its
+    /// first choice was last drawn.
+    asking: Option<(Asking, usize)>,
+    /// The choice the mouse went down on, while it is down.
+    pressed_choice: Option<usize>,
+    /// When the last key was pressed.
+    last_key: Option<Instant>,
     /// The conversation's rows, as last laid out.
     layout: Layout,
     /// The first of its rows shown, when scrolled back; none when the end
@@ -297,9 +304,10 @@ impl Tui {
         let mut tui = Tui {
             term,
             input: Input::default(),
-            prompt: "❯ ".into(),
-            prompt_style: Style::Plain,
             status: String::new(),
+            asking: None,
+            pressed_choice: None,
+            last_key: None,
             layout: Layout::default(),
             top: None,
             shown: (0, 0),
@@ -322,13 +330,6 @@ impl Tui {
     /// Prints `text` on a line of its own, in the title's colours.
     pub fn title(&mut self, text: &str) {
         conversation().end(Logged::Title(text.to_string()));
-        self.changed = true;
-    }
-
-    /// What the box starts with, `❯ ` at first.
-    pub fn set_prompt(&mut self, prompt: &str, style: Style) {
-        self.prompt = prompt.into();
-        self.prompt_style = style;
         self.changed = true;
     }
 
@@ -374,6 +375,32 @@ impl Tui {
         self.changed = true;
     }
 
+    /// Asks `question` in place of the box, until [`Event::Chose`] says the
+    /// answer or [`Tui::unask`] takes it back. What is in the box waits, and
+    /// nothing typed before answers.
+    pub fn ask(&mut self, question: Question) {
+        self.flush_input();
+        // With something in the box, you may be typing it.
+        let typing = self.last_key.filter(|_| !self.input.text().is_empty());
+        self.only_typed(true);
+        self.asking = Some((Asking::new(question, typing), 0));
+        self.pressed_choice = None;
+    }
+
+    /// The box is there again, as it was, if something was asked.
+    pub fn unask(&mut self) {
+        if self.asking.take().is_some() {
+            self.only_typed(false);
+        }
+    }
+
+    /// Sets the note in the border of what is asked.
+    pub fn set_note(&mut self, note: &str) {
+        if let Some((asking, _)) = &mut self.asking {
+            self.changed |= asking.set_note(note);
+        }
+    }
+
     /// Drops what was typed and not read yet, and a key or paste half
     /// read, with its rest when that comes. What is in the box stays.
     pub fn flush_input(&mut self) {
@@ -412,7 +439,7 @@ impl Tui {
 
     /// Reads what stdin has, once it is readable, and returns what you did.
     pub fn read(&mut self) -> io::Result<Vec<Event>> {
-        let keys = match self.term.read() {
+        let mut keys = match self.term.read() {
             Ok(Some(keys)) => keys,
             Ok(None) => return Ok(vec![Event::Leave]),
             Err(e) => {
@@ -424,6 +451,18 @@ impl Tui {
         };
         let pasted = self.input.pasted(&keys);
         let mut events = Vec::new();
+        if self.asking.is_some() {
+            if self.term.keys.escape() {
+                keys.push(Key::Escape);
+            }
+            self.answer(&keys[pasted..], &mut events);
+            self.changed = true;
+            self.draw();
+            return Ok(events);
+        }
+        if keys.iter().any(|key| !matches!(key, Key::Mouse(_))) {
+            self.last_key = Some(Instant::now());
+        }
         for key in keys.into_iter().skip(pasted) {
             // The mouse and the page keys move the conversation.
             let page = self.shown.1.max(1) as isize;
@@ -465,6 +504,78 @@ impl Tui {
         self.changed = true;
         self.draw();
         Ok(events)
+    }
+
+    /// Takes the `keys` of one read while something is asked. Once they
+    /// answer it, the rest of them is dropped.
+    fn answer(&mut self, keys: &[Key], events: &mut Vec<Event>) {
+        let mut rest = Vec::new();
+        for key in keys {
+            let Some((asking, _)) = &mut self.asking else {
+                return;
+            };
+            match key {
+                Key::Paste(_) | Key::PasteEnd => {
+                    events.push(Event::PasteDropped);
+                    // What came with the paste is not typed either.
+                    self.flush_input();
+                    return;
+                }
+                Key::CtrlD => events.push(Event::Leave),
+                Key::CtrlO => {
+                    if !asking.toggle() {
+                        self.open_last();
+                    }
+                }
+                Key::PageUp | Key::PageDown => {
+                    let by = if *key == Key::PageUp { -1 } else { 1 };
+                    if !asking.scroll(by, true) {
+                        self.scroll(by * self.shown.1.max(1) as isize);
+                    }
+                }
+                Key::Mouse(m) => {
+                    if let Some(k) = self.mouse_at_ask(*m) {
+                        events.push(self.answered(k));
+                    }
+                }
+                key => rest.push(key.clone()),
+            }
+        }
+        if let Some((asking, _)) = &mut self.asking
+            && let Did::Chose(k) = asking.keys(&rest, Instant::now())
+        {
+            events.push(self.answered(k));
+        }
+    }
+
+    /// Choice `k` is the answer. What comes of it is shown, at the end.
+    fn answered(&mut self, k: usize) -> Event {
+        self.unask();
+        self.top = None;
+        Event::Chose(k)
+    }
+
+    /// The mouse while something is asked: a click on a choice is the
+    /// answer, the wheel scrolls what is asked about once that is open, and
+    /// the rest is as without it.
+    fn mouse_at_ask(&mut self, m: Mouse) -> Option<usize> {
+        let (asking, first) = self.asking.as_mut()?;
+        let row = usize::from(m.row).checked_sub(*first);
+        let on = row.and_then(|k| asking.choice(k));
+        match m.what {
+            MouseDid::WheelUp if asking.scroll(-WHEEL, false) => return None,
+            MouseDid::WheelDown if asking.scroll(WHEEL, false) => return None,
+            MouseDid::Press => self.pressed_choice = on,
+            MouseDid::Release => {
+                let pressed = self.pressed_choice.take();
+                if pressed.is_some() {
+                    return on.filter(|_| on == pressed);
+                }
+            }
+            _ => {}
+        }
+        self.mouse(m);
+        None
     }
 
     /// Readable when a signal came that [`Tui::signaled`] handles.
@@ -591,13 +702,18 @@ impl Tui {
             return;
         }
         self.lay_out();
-        let view = View {
-            prompt: &self.prompt,
-            prompt_style: self.prompt_style,
-            input: &self.input,
-            status: &self.status,
+        let (live, first) = match &mut self.asking {
+            Some((asking, _)) => asking.draw(self.width, self.height),
+            None => {
+                let view = View {
+                    prompt: "❯ ",
+                    prompt_style: Style::Plain,
+                    input: &self.input,
+                    status: &self.status,
+                };
+                (draw::frame(&view, self.width, self.height), 0)
+            }
         };
-        let live = draw::frame(&view, self.width, self.height);
         let shown = screen(
             &self.layout.rows,
             self.top,
@@ -606,6 +722,9 @@ impl Tui {
             self.height,
         );
         (self.top, self.shown) = (shown.top, shown.shown);
+        if let Some((_, at)) = &mut self.asking {
+            *at = shown.shown.1 + first;
+        }
         let rows = shown.rows.iter();
         let rows = rows
             .map(|row| draw::render(row, self.term.colors))

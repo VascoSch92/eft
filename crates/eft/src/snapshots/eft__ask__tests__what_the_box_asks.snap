@@ -1,0 +1,145 @@
+---
+source: crates/eft/src/ask.rs
+expression: "all.join(\"\\n\")"
+---
+── shell ──
+Run this command? · in /app
+ls -la    (Some(Plain))
+wc -l a.txt    (Some(Plain))
+It does not say what it touches: it may be anything.    (Some(Error))
+
+── a write of a new file ──
+Create notes.md? · in /app
++ # Notes    (Some(Rgb(152, 195, 121)))
++ first    (Some(Rgb(152, 195, 121)))
+It does not say what it touches: it may be anything.    (Some(Error))
+
+── a write replacing a version ──
+Replace notes.md? · in /app
+All of it becomes:    (Some(Dim))
+new    (Some(Plain))
+It does not say what it touches: it may be anything.    (Some(Error))
+
+── an edit ──
+Edit a.rs? · in /app
+- let a = 1;    (Some(Error))
++ let a = 2;    (Some(Rgb(152, 195, 121)))
++ let b = 3;    (Some(Rgb(152, 195, 121)))
+It does not say what it touches: it may be anything.    (Some(Error))
+
+── an edit with no old text ──
+Edit a.rs? · in /app
++ fn main() {}    (Some(Rgb(152, 195, 121)))
+It does not say what it touches: it may be anything.    (Some(Error))
+
+── an edit with no new text ──
+Edit a.rs? · in /app
+- fn main() {}    (Some(Error))
+It does not say what it touches: it may be anything.    (Some(Error))
+
+── a read ──
+Read src/main.rs? · in /app
+It does not say what it touches: it may be anything.    (Some(Error))
+
+── a list ──
+List src? · in /app
+It does not say what it touches: it may be anything.    (Some(Error))
+
+── a search ──
+Search src for this text? · in /app
+fn main    (Some(Plain))
+It does not say what it touches: it may be anything.    (Some(Error))
+
+── an unknown tool ──
+Run web with these arguments? · in /app
+{    (Some(Plain))
+  "depth": 2,    (Some(Plain))
+  "url": "https://example.com"    (Some(Plain))
+}    (Some(Plain))
+It does not say what it touches: it may be anything.    (Some(Error))
+
+── args that are not JSON ──
+Run fs with these arguments? · in /app
+not json {    (Some(Plain))
+It does not say what it touches: it may be anything.    (Some(Error))
+
+── with claims ──
+Read a.txt? · in /app
+
+── text that tries to take over the terminal ──
+Run this command? · in /app\nask: fs would read x
+printf '\x1b[2J\x1b]0;owned\x07'    (Some(Plain))
+It does not say what it touches: it may be anything.    (Some(Error))
+
+── a tool whose name takes over the terminal ──
+Run web\x1b[2J with these arguments? · in /app
+{}    (Some(Plain))
+It does not say what it touches: it may be anything.    (Some(Error))
+
+── a path with a newline and bidi characters ──
+Read a\nask: fs would read b\u{202e}txt.exe? · in /app
+It does not say what it touches: it may be anything.    (Some(Error))
+
+── text long enough to be cut ──
+Create long.txt? · in /app
++ line 0    (Some(Rgb(152, 195, 121)))
++ line 1    (Some(Rgb(152, 195, 121)))
++ line 2    (Some(Rgb(152, 195, 121)))
++ line 3    (Some(Rgb(152, 195, 121)))
++ line 4    (Some(Rgb(152, 195, 121)))
++ line 5    (Some(Rgb(152, 195, 121)))
++ line 6    (Some(Rgb(152, 195, 121)))
++ line 7    (Some(Rgb(152, 195, 121)))
++ line 8    (Some(Rgb(152, 195, 121)))
++ line 9    (Some(Rgb(152, 195, 121)))
++ line 10    (Some(Rgb(152, 195, 121)))
++ line 11    (Some(Rgb(152, 195, 121)))
++ line 12    (Some(Rgb(152, 195, 121)))
++ line 13    (Some(Rgb(152, 195, 121)))
++ line 14    (Some(Rgb(152, 195, 121)))
++ line 15    (Some(Rgb(152, 195, 121)))
++ line 16    (Some(Rgb(152, 195, 121)))
++ line 17    (Some(Rgb(152, 195, 121)))
++ line 18    (Some(Rgb(152, 195, 121)))
++ line 19    (Some(Rgb(152, 195, 121)))
++ line 20    (Some(Rgb(152, 195, 121)))
++ line 21    (Some(Rgb(152, 195, 121)))
++ line 22    (Some(Rgb(152, 195, 121)))
++ line 23    (Some(Rgb(152, 195, 121)))
++ line 24    (Some(Rgb(152, 195, 121)))
++ line 25    (Some(Rgb(152, 195, 121)))
++ line 26    (Some(Rgb(152, 195, 121)))
++ line 27    (Some(Rgb(152, 195, 121)))
++ line 28    (Some(Rgb(152, 195, 121)))
++ line 29    (Some(Rgb(152, 195, 121)))
++ line 30    (Some(Rgb(152, 195, 121)))
++ line 31    (Some(Rgb(152, 195, 121)))
++ line 32    (Some(Rgb(152, 195, 121)))
++ line 33    (Some(Rgb(152, 195, 121)))
++ line 34    (Some(Rgb(152, 195, 121)))
++ line 35    (Some(Rgb(152, 195, 121)))
++ line 36    (Some(Rgb(152, 195, 121)))
++ line 37    (Some(Rgb(152, 195, 121)))
++ line 38    (Some(Rgb(152, 195, 121)))
++ line 39    (Some(Rgb(152, 195, 121)))
++ line 40    (Some(Rgb(152, 195, 121)))
++ line 41    (Some(Rgb(152, 195, 121)))
++ line 42    (Some(Rgb(152, 195, 121)))
++ line 43    (Some(Rgb(152, 195, 121)))
++ line 44    (Some(Rgb(152, 195, 121)))
++ line 45    (Some(Rgb(152, 195, 121)))
++ line 46    (Some(Rgb(152, 195, 121)))
++ line 47    (Some(Rgb(152, 195, 121)))
++ line 48    (Some(Rgb(152, 195, 121)))
++ line 49    (Some(Rgb(152, 195, 121)))
++ line 50    (Some(Rgb(152, 195, 121)))
++ line 51    (Some(Rgb(152, 195, 121)))
++ line 52    (Some(Rgb(152, 195, 121)))
++ line 53    (Some(Rgb(152, 195, 121)))
++ line 54    (Some(Rgb(152, 195, 121)))
++ line 55    (Some(Rgb(152, 195, 121)))
++ line 56    (Some(Rgb(152, 195, 121)))
++ line 57    (Some(Rgb(152, 195, 121)))
++ line 58    (Some(Rgb(152, 195, 121)))
++ line 59    (Some(Rgb(152, 195, 121)))
+It does not say what it touches: it may be anything.    (Some(Error))

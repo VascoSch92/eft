@@ -13,6 +13,9 @@
 //! and a line too long for the screen is broken between words. The cursor
 //! you see is drawn in the box; the terminal's own is hidden.
 //!
+//! A question takes the place of the box until one of its choices is the
+//! answer ([`Question`]).
+//!
 //! What is printed or set is seen at the next [`Tui::draw`], or once
 //! [`Tui::read`] or [`Tui::signaled`] returns: draw before you wait.
 //!
@@ -28,6 +31,7 @@
 //! width to rows ([`draw`]). [`Tui`] is the thin part that owns the
 //! terminal: it sets its mode, and gives it back however the program ends.
 
+mod ask;
 pub mod buffer;
 pub mod draw;
 pub mod input;
@@ -40,6 +44,7 @@ pub mod signal;
 mod term;
 mod transcript;
 
+pub use ask::Question;
 pub use draw::{Align, Colors, Grid, Spans, Style};
 pub use input::Command;
 pub use ratatui;
@@ -57,9 +62,11 @@ pub enum Event {
     Leave,
     /// Left on an empty box.
     Back,
+    /// This choice is your answer to the [`Question`], which is gone.
+    Chose(usize),
     /// The window changed size; the box is drawn again at the new size.
     Resize,
-    /// A paste was dropped: the box takes only what is typed, as
-    /// [`Tui::only_typed`] said.
+    /// A paste was dropped: it never answers a [`Question`], nor goes in a
+    /// box that takes only what is typed, as [`Tui::only_typed`] said.
     PasteDropped,
 }

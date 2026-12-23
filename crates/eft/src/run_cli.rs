@@ -20,14 +20,15 @@
 //! however eft ends.
 //!
 //! Only a call that is asking takes an answer (V1): nothing typed or pasted
-//! before an ask is shown answers it. And an ask takes only what you type:
-//! the box drops a paste at an ask, with what came in the same read after
-//! it. It knows a paste by the marks the terminal puts around it. A
-//! terminal that lets a paste hold an end mark of its own sends the rest as
-//! typing: the box drops that too when it comes with the paste or with the
-//! terminal's own end mark, and can't tell it from typing when it comes in
-//! a later read without that mark. With lines, a paste comes as the lines
-//! you type do, and can't be told apart.
+//! before an ask is shown answers it. In the box you choose the answer, and
+//! what you were typing when the ask came is none. Nor is a paste: the box
+//! drops it, with what came in the same read after it. It knows a paste by
+//! the marks the terminal puts around it. A terminal that lets a paste hold
+//! an end mark of its own sends the rest as typing: the box drops that too
+//! when it comes with the paste or with the terminal's own end mark, and
+//! can't tell it from typing when it comes in a later read without that
+//! mark. With lines, a paste comes as the lines you type do, and can't be
+//! told apart.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -52,7 +53,7 @@ use types::{
 };
 use versions::Versions;
 
-use crate::ask::describe;
+use crate::ask::{describe, named, question};
 use crate::call::{self, Call, Calls, call_rows, summary};
 use crate::ctrl_c;
 use crate::exit_codes;
@@ -84,7 +85,7 @@ const ALIVE_MS: i32 = 250;
 const CHOOSE: &str = "allow, deny or edit? ";
 const EDIT: &str = "new arguments, as JSON on one line (empty to go back): ";
 /// What the box says when it drops a paste at an ask.
-const NO_PASTE: &str = "a paste never answers an ask, so it was dropped: type your answer";
+const NO_PASTE: &str = "a paste never answers an ask, so it was dropped";
 
 #[derive(Args)]
 #[command(after_help = concat!(
@@ -268,8 +269,11 @@ fn boxable() -> bool {
 /// An ask that waits for your answer.
 struct Ask {
     call: CallId,
-    /// You chose edit, and the new arguments come next.
+    /// With lines: you typed edit, and the new arguments come next.
     editing: bool,
+    /// What a yes to more than this call allows.
+    more: Allow,
+    deadline: Option<Timestamp>,
 }
 
 /// What the chat knows of its conversation, from its log and from you.
@@ -295,8 +299,6 @@ struct Log {
     /// Whether the model call that just ended showed its reasoning, and
     /// its text, while the reply came.
     streamed: (bool, bool),
-    /// Lines you sent in the box while an ask waited.
-    answers: VecDeque<String>,
     /// What the conversation does.
     state: ConversationState,
 }
@@ -314,7 +316,6 @@ impl Log {
             allowed: Allow::Ask,
             failure: None,
             streamed: (false, false),
-            answers: VecDeque::new(),
             state: ConversationState::Idle,
         }
     }
@@ -352,6 +353,9 @@ struct Chat {
     /// Left was pressed: back to `eft` alone once nothing runs or waits.
     back: bool,
     asking: Option<Ask>,
+    /// What you allowed at an ask of this turn. The calls that came with it
+    /// may still ask, as it lands with the next step.
+    ahead: Allow,
     view: Box<dyn View>,
     // What only the box uses.
     /// Messages you sent during a turn, to send after it.
@@ -386,6 +390,7 @@ impl Chat {
             exit: false,
             back: false,
             asking: None,
+            ahead: Allow::Ask,
             view: Box::new(Lines::new(tty)),
             queued: VecDeque::new(),
             place: String::new(),
@@ -705,6 +710,7 @@ impl Chat {
             self.sync(id);
         }
         self.log.streams.clear();
+        self.ahead = Allow::Ask;
         self.end_ask();
         self.status();
     }
@@ -713,6 +719,7 @@ impl Chat {
     /// next refresh of a running command's output. In the box, you may type
     /// at any time, and a resize or a return from Ctrl-Z draws it again.
     fn wait(&mut self) -> Result<(), String> {
+        self.time_left();
         self.view.draw();
         let answers = self.asking.is_some() && self.tty;
         let typing = !self.eof && (self.view.always_reads() || answers);
@@ -782,8 +789,7 @@ impl Chat {
 
     /// The next line you typed at an ask.
     fn take_line(&mut self) -> Option<String> {
-        let answer = self.log.answers.pop_front();
-        answer.or_else(|| self.view.line(self.eof))
+        self.view.line(self.eof)
     }
 
     /// Reads what stdin has, waiting for it.
@@ -795,6 +801,7 @@ impl Chat {
                 // Pressed again while a turn runs, it stays. The input stays
                 // open: the turn may ask you something.
                 tui::Event::Back => self.back = self.within && !self.back,
+                tui::Event::Chose(k) => self.chose(k),
                 tui::Event::Resize => {}
                 tui::Event::PasteDropped => self.view.say_line(Kind::Ask, NO_PASTE),
             }
@@ -840,11 +847,10 @@ impl Chat {
         tui::Fold { head, rows }
     }
 
-    /// Takes a line you sent in the box: a command, an answer, or a
-    /// message to send.
+    /// Takes a line you sent in the box: a command, or a message to send.
     fn entered(&mut self, line: String) {
         // With more to say, you stay.
-        self.back &= self.asking.is_some();
+        self.back = false;
         let typed = line.trim();
         if let Some((command, what)) = command(typed) {
             (command.run)(self, what);
@@ -856,9 +862,7 @@ impl Chat {
             self.view.say_line(Kind::Error, &text);
             return;
         }
-        if self.asking.is_some() {
-            self.log.answers.push_back(line);
-        } else if !typed.is_empty() {
+        if !typed.is_empty() {
             self.queued.push_back(line);
         }
     }
@@ -926,12 +930,7 @@ impl Chat {
             if let Some(next) = self.log.allow.filter(|&a| a != now) {
                 text.push_str(&format!("; {} from your next message", next.name()));
             }
-            if self.asking.is_some() {
-                // The box takes your answer: no menu, but what to type.
-                text.push_str("; /permissions ask, edits or all changes it");
-            } else {
-                self.view.offer("/permissions ");
-            }
+            self.view.offer("/permissions ");
             self.view.say_line(Kind::Header, &text);
             return;
         }
@@ -942,6 +941,7 @@ impl Chat {
         };
         let when = if ctrl_c::in_turn() {
             self.log.allow = None;
+            self.ahead = Allow::Ask;
             if let Err(e) = self.conv.allow(allow) {
                 self.view
                     .say_line(Kind::Error, &format!("/permissions: {e}"));
@@ -998,7 +998,6 @@ impl Chat {
     /// were typing when it came.
     fn end_ask(&mut self) {
         self.asking = None;
-        self.log.answers.clear();
         self.view.after_ask();
     }
 
@@ -1116,13 +1115,19 @@ impl Chat {
         if state != CallState::Cancelled {
             self.log.failure.clone_from(&reason);
         }
-        // In the box, its group's line opens on it, but the end of a call you were
-        // asked about is shown with the ask.
+        // In the box, its group's line opens on it, but the end of a call you
+        // were asked about is shown.
         if !model && (asked || !self.view.folds()) {
             let why = reason
                 .map(|r| format!(": {}", clean(&r)))
                 .unwrap_or_default();
-            self.view.say_line(Kind::Doing, &format!("  {word}{why}"));
+            // The question is gone from the box, so this says of what.
+            let what = match self.view.folds() {
+                true => call.map(|c| format!(" · {}", named(c))),
+                false => None,
+            };
+            let text = format!("  {word}{why}{}", what.unwrap_or_default());
+            self.view.say_line(Kind::Doing, &text);
         }
     }
 
@@ -1159,9 +1164,33 @@ impl Chat {
 
     /// Shows an ask, and waits for your answer if there is a terminal.
     fn ask(&mut self, id: CallId, deadline: Option<Timestamp>) {
+        let claims = self.log.calls.get(&id).and_then(|c| c.claims.as_ref());
+        let covers =
+            |allow| claims.is_some_and(|claims| kernel::covers(allow, claims, &self.workspace));
+        if covers(self.ahead) {
+            self.reply(&id, UserAnswer::Allow);
+            return;
+        }
+        let more = match covers(Allow::Edits) {
+            true => Allow::Edits,
+            false => Allow::All,
+        };
+        let ask = Ask {
+            call: id.clone(),
+            editing: false,
+            more,
+            deadline,
+        };
+        if self.view.always_reads() && self.tty && !self.eof {
+            // The call is known: it was proposed before it asked.
+            let call = self.log.calls.entry(id).or_default();
+            self.view.choose(question(call, &self.workspace, more));
+            self.asking = Some(ask);
+            self.view.draw();
+            return;
+        }
         if self.tty {
             // Nothing typed before the ask was shown may answer it.
-            self.log.answers.clear();
             self.view.before_ask();
         }
         let mut text = match self.log.calls.get(&id) {
@@ -1187,10 +1216,7 @@ impl Chat {
         } else if self.eof {
             text.push_str("  no more input: the ask will expire, and the call be refused\n");
         } else {
-            self.asking = Some(Ask {
-                call: id,
-                editing: false,
-            });
+            self.asking = Some(ask);
         }
         self.view.end_line(Kind::Ask);
         self.view.say(Kind::Ask, &text);
@@ -1201,13 +1227,44 @@ impl Chat {
         self.view.draw();
     }
 
+    /// Takes the choice you made in the box: yes, yes to this and more from
+    /// now on, or no.
+    fn chose(&mut self, k: usize) {
+        let Some(ask) = self.asking.take() else {
+            return;
+        };
+        self.end_ask();
+        let answer = match k {
+            0 | 1 => UserAnswer::Allow,
+            _ => UserAnswer::Deny,
+        };
+        self.reply(&ask.call, answer);
+        if k == 1 {
+            self.log.allow = None;
+            match self.conv.allow(ask.more) {
+                Ok(()) => self.ahead = ask.more,
+                Err(e) => self.view.say(Kind::Error, &format!("eft: {e}\n")),
+            }
+        }
+    }
+
+    /// Says how long you have left to answer, once that is not long.
+    fn time_left(&mut self) {
+        let Some(deadline) = self.asking.as_ref().and_then(|a| a.deadline) else {
+            return;
+        };
+        let left = deadline.as_ms().saturating_sub(now_ms()) / 1000;
+        if left < 60 {
+            self.view.time_left(&format!("{left} s left"));
+        }
+    }
+
     /// Takes a line you typed at an ask. Only an explicit allow allows.
     fn answer(&mut self, line: &str) {
         let Some(ask) = &mut self.asking else {
             return;
         };
         let view = &mut self.view;
-        view.answered(if ask.editing { EDIT } else { CHOOSE }, &clean(line));
         let line = line.trim();
         let reply = if ask.editing {
             if line.is_empty() {
@@ -1250,9 +1307,14 @@ impl Chat {
         };
         let call = ask.call.clone();
         self.end_ask();
-        // Your answer is seen before it is sent, which may take a while.
+        self.reply(&call, reply);
+    }
+
+    /// Sends your answer to `call`.
+    fn reply(&mut self, call: &CallId, answer: UserAnswer) {
+        // It is seen before it is sent, which may take a while.
         self.view.draw();
-        match self.conv.answer(&call, reply) {
+        match self.conv.answer(call, answer) {
             Ok(()) => {}
             Err(harness::Error::NotAsking(_)) => self.view.say(Kind::Ask, "the ask is over\n"),
             Err(e) => self.view.say(Kind::Error, &format!("eft: {e}\n")),

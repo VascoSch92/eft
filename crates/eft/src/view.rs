@@ -4,7 +4,7 @@
 use std::io;
 use std::os::fd::RawFd;
 
-use tui::{Fold, Print, Style, Tui};
+use tui::{Fold, Print, Question, Style, Tui};
 
 use crate::markdown::{Markdown, Piece};
 
@@ -143,14 +143,19 @@ pub trait View: Show {
     /// Says what goes on, under the box.
     fn status(&mut self, _text: &str) {}
 
-    /// An ask is about to be shown: nothing typed before may answer it.
-    fn before_ask(&mut self);
+    /// An ask is about to be shown as lines: nothing typed before may
+    /// answer it.
+    fn before_ask(&mut self) {}
 
-    /// Asks for an answer.
-    fn prompt(&mut self, text: &str);
+    /// Asks for an answer, to type.
+    fn prompt(&mut self, _text: &str) {}
 
-    /// You answered `question` with `answer`.
-    fn answered(&mut self, _question: &str, _answer: &str) {}
+    /// Asks for one of the answers of `question`, which
+    /// [`tui::Event::Chose`] gives. Nothing typed before may answer it.
+    fn choose(&mut self, _question: Question) {}
+
+    /// Says how long you have left to answer.
+    fn time_left(&mut self, _text: &str) {}
 
     /// The ask is over: messages are typed again.
     fn after_ask(&mut self) {}
@@ -345,31 +350,17 @@ impl View for Boxed {
         self.tui.set_status(text);
     }
 
-    /// What is in the box waits for the ask to be over. Until then the box
-    /// takes only what you type: not a paste, nor a message you sent
-    /// before.
-    fn before_ask(&mut self) {
-        self.tui.flush_input();
-        self.tui.only_typed(true);
-        // The box may be shorter now: if you had scrolled up less than that,
-        // the end is shown again, and so is the ask.
-        self.tui.draw();
+    /// In place of the box, where what you were typing waits.
+    fn choose(&mut self, question: Question) {
+        self.tui.ask(question);
     }
 
-    /// At the start of the box.
-    fn prompt(&mut self, text: &str) {
-        self.tui.set_prompt(text, Style::Ask);
-    }
-
-    /// Both go above the box.
-    fn answered(&mut self, question: &str, answer: &str) {
-        self.say(Kind::Ask, question);
-        self.say(Kind::You, &format!("{answer}\n"));
+    fn time_left(&mut self, text: &str) {
+        self.tui.set_note(text);
     }
 
     fn after_ask(&mut self) {
-        self.tui.only_typed(false);
-        self.tui.set_prompt(PROMPT, Style::Plain);
+        self.tui.unask();
         self.tui.draw();
     }
 
