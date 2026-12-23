@@ -27,9 +27,10 @@ use crate::copy;
 use crate::list_cli::words;
 use crate::log_cli::clean;
 use crate::overview::{Lacks, Overview, Plugin, Talk, manifest};
-use crate::run_cli::{LEAVE_ALL, home_short};
+use crate::run_cli::LEAVE_ALL;
 use crate::start::{Asked, Start, folders};
 use crate::story::{Story, thousands};
+use crate::text::home_short;
 
 /// From this width on, what is chosen is shown beside the list.
 const WIDE: u16 = 90;
@@ -1070,23 +1071,26 @@ impl Control {
             ],
         };
         if self.opening {
-            let line = Span::styled(" Starting…", look(Style::Ask));
-            return Line::from(line).render(area, buffer);
+            let line = Span::styled("Starting…", look(Style::Ask));
+            return in_the_middle(vec![line], area, buffer);
         }
         if let Some(why) = &self.failed {
-            let why = vec![(Style::Error, format!(" {}", clean(why)))];
+            let why = vec![(Style::Error, clean(why))];
             let row = one_row(&why, usize::from(area.width));
-            return Line::from(spans(&row)).render(area, buffer);
+            return in_the_middle(spans(&row), area, buffer);
         }
-        let mut line = vec![Span::raw(" ")];
+        let mut line = Vec::new();
         if self.copied {
-            line.push(Span::styled("Copied   ", look(Style::Math)));
+            line.push(Span::styled("Copied", look(Style::Math)));
         }
         for (key, does) in keys {
+            if !line.is_empty() {
+                line.push(Span::raw("   "));
+            }
             line.push(Span::styled(*key, look(Style::Bold)));
-            line.push(Span::styled(format!(" {does}   "), look(Style::Dim)));
+            line.push(Span::styled(format!(" {does}"), look(Style::Dim)));
         }
-        Line::from(line).render(area, buffer);
+        in_the_middle(line, area, buffer);
     }
 
     /// The list, with the chosen one in sight.
@@ -1177,6 +1181,13 @@ impl Control {
         }
         scrollbar(area, all, top, height, buffer);
     }
+}
+
+/// Draws `line` in the middle of `area`, or from its start if it is wider.
+fn in_the_middle(line: Vec<Span>, area: Rect, buffer: &mut Buffer) {
+    let line = Line::from(line);
+    let before = area.width.saturating_sub(line.width() as u16) / 2;
+    buffer.set_line(area.x + before, area.y, &line, area.width - before);
 }
 
 /// Draws a frame in `area`, lit if the keys go to what is in it, and
@@ -1901,6 +1912,16 @@ mod tests {
         let (top, bottom) = (used[0].1, used[used.len() - 1].1);
         assert_eq!((left, 199 - right), (56, 56));
         assert!(top.abs_diff(58 - bottom) <= 1, "{top} {bottom}");
+        // The keys too, whatever they are.
+        for keys in [&[][..], &[Key::Up], &[Key::Char('1')], &[Key::Enter]] {
+            let shown = after(&mut c, keys, 200, 60);
+            let keys = shown.lines().last().unwrap().trim_end_matches('┊');
+            let left = keys.len() - keys.trim_start().len();
+            let right = keys.len() - keys.trim_end().len();
+            assert!(left.abs_diff(right) <= 1 && left > 40, "{keys:?}");
+        }
+        let mut c = opened();
+        after(&mut c, &[], 200, 60);
         let before = c.cards;
         c.key(Key::Char('n'));
         c.key(Key::Paste("one\ntwo\nthree\nfour".into()));

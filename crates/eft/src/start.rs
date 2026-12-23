@@ -16,7 +16,7 @@ use tui::{Spans, Style};
 
 use crate::log_cli::clean;
 use crate::overview::Talk;
-use crate::run_cli::home_short;
+use crate::text::home_short;
 
 /// The most rows of the message, and of folders, that are shown at once.
 const MESSAGE_ROWS: usize = 6;

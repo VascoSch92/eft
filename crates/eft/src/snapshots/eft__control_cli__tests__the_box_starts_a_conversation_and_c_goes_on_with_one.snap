@@ -19,7 +19,7 @@ expression: "all.join(\"\\n\")"
  │ ❯  What should eft do?                                                               │ ┊
  ╰ /w/app ────────────────────────────────────────────────────────────────── tab folder ╯ ┊
                                                                                           ┊
-  enter start   tab folder   ↑ cards   /exit leave                                        ┊
+                     enter start   tab folder   ↑ cards   /exit leave                     ┊
 
   eft                                                                                     ┊
                                                                                           ┊
@@ -38,7 +38,7 @@ expression: "all.join(\"\\n\")"
  │ ❯ q1 rn                                                                              │ ┊
  ╰ /w/app ────────────────────────────────────────────────────────────────── tab folder ╯ ┊
                                                                                           ┊
-  enter start   tab folder   ↑ cards   /exit leave                                        ┊
+                     enter start   tab folder   ↑ cards   /exit leave                     ┊
 0 #98e68c+1|e
 0 #40c8b4+1|f
 0 #5a96f5+1|t
@@ -98,13 +98,13 @@ expression: "all.join(\"\\n\")"
 15 dim| folder 
 15 you|╯
 17 1|enter
-17 dim| start   
+17 dim| start
 17 1|tab
-17 dim| folder   
+17 dim| folder
 17 1|↑
-17 dim| cards   
+17 dim| cards
 17 1|/exit
-17 dim| leave   
+17 dim| leave
 
   eft                                                                                     ┊
                                                                                           ┊
@@ -123,7 +123,7 @@ expression: "all.join(\"\\n\")"
  │  /w/app                                                                 1 minute ago │ ┊
  │▌ /w/web                                                                              │ ┊
  ╰──────────────────────────────────────────────────────────────────────────────────────╯ ┊
-  ↑↓ choose   enter take   tab go in   esc back                                           ┊
+                      ↑↓ choose   enter take   tab go in   esc back                       ┊
 
   eft                                                                                     ┊
                                                                                           ┊
@@ -142,4 +142,4 @@ expression: "all.join(\"\\n\")"
  │ ❯ q1 rn                                                                              │ ┊
  ╰ /w/web ────────────────────────────────────────────────────────────────── tab folder ╯ ┊
                                                                                           ┊
-  no \u{1b}[2J key                                                                        ┊
+                                     no \u{1b}[2J key                                     ┊

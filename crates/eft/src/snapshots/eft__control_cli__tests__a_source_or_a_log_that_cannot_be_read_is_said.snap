@@ -10,7 +10,7 @@ expression: "all.join(\"\\n\")"
 │▌ 2026-12-04 10:15 · 9 calls · /w/app                     │┊
 │                                                          │┊
 ╰──────────────────────────────────────────────────────────╯┊
- ↑↓ choose   enter open   c continue   n new   esc home   q ┊
+↑↓ choose   enter open   c continue   n new   esc home   q l┊
 
  eft › Versions                                             ┊
 ╭ versions ────────────────────────────────────────────────╮┊
