@@ -8,7 +8,7 @@
 
 use std::num::NonZeroU32;
 
-use kernel::{Lists, Param};
+use kernel::{Lists, Param, Rule, WindowBudget};
 use serde::{Deserialize, Deserializer};
 
 use crate::Error;
@@ -42,15 +42,57 @@ pub struct WindowSizes {
     pub test: NonZeroU32,
 }
 
-/// `[gate]`: what one gate window may spend (T4). The gate of training
-/// reads them. Until it is built, nothing does.
+/// `[gate]`: when the gate of training accepts a candidate, and what one
+/// gate window may spend (T4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GateLimits {
+    /// `net_gain >= 3`: how many more conversations of the window it must
+    /// fix than it breaks.
+    pub rule: NetGain,
+    /// How many conversations it may break.
+    pub regressions: u32,
+    /// How often each conversation is measured. A fix counts only if every
+    /// measurement has it (T6).
+    pub reproduce: NonZeroU32,
     /// How many candidates it may accept.
     pub cap: NonZeroU32,
     /// How many candidates it may be asked about.
     pub queries: NonZeroU32,
+}
+
+/// The `N` of a rule `net_gain >= N`, the one rule there is so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct NetGain(pub u32);
+
+impl TryFrom<String> for NetGain {
+    type Error = String;
+
+    fn try_from(rule: String) -> Result<NetGain, String> {
+        let n = rule.trim().strip_prefix("net_gain").and_then(|rest| {
+            let n = rest.trim_start().strip_prefix(">=")?;
+            n.trim_start().parse().ok()
+        });
+        n.map(NetGain)
+            .ok_or_else(|| format!("`{rule}` is no rule; there is `net_gain >= N`"))
+    }
+}
+
+impl GateLimits {
+    pub(crate) fn rule(&self) -> Rule {
+        Rule {
+            net_gain: self.rule.0,
+            regressions: self.regressions,
+        }
+    }
+
+    pub(crate) fn budget(&self) -> WindowBudget {
+        WindowBudget {
+            cap: self.cap.get(),
+            queries: self.queries.get(),
+        }
+    }
 }
 
 /// `[params]`: which plugins a candidate may change (T1). A name is a kind,
@@ -101,10 +143,34 @@ fn some_names<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Vec<Param>>, 
     names(from).map(Some)
 }
 
+/// The keys that every recipe has.
+const KEYS: [(&str, &str); 9] = [
+    ("objective", "outcomes"),
+    ("windows", "dev"),
+    ("windows", "gate"),
+    ("windows", "test"),
+    ("gate", "rule"),
+    ("gate", "regressions"),
+    ("gate", "reproduce"),
+    ("gate", "cap"),
+    ("gate", "queries"),
+];
+
 impl Recipe {
     /// The recipe that `text` is, the content of a `train.toml`.
     pub fn parse(text: &str) -> Result<Recipe, Error> {
-        let recipe: Recipe = toml::from_str(text).map_err(|e| Error::Recipe(e.to_string()))?;
+        let wrong = |e: toml::de::Error| Error::Recipe(e.to_string());
+        // What it lacks is said at once: a recipe of an older eft may lack
+        // several keys.
+        let has: toml::Table = toml::from_str(text).map_err(wrong)?;
+        let lacks =
+            |(table, key): &(&str, &str)| has.get(*table).and_then(|t| t.get(key)).is_none();
+        let lacks: Vec<_> = KEYS.iter().filter(|key| lacks(key)).collect();
+        if !lacks.is_empty() {
+            let keys: Vec<_> = lacks.iter().map(|(t, key)| format!("{t}.{key}")).collect();
+            return Err(Error::Recipe(format!("it lacks {}", keys.join(", "))));
+        }
+        let recipe: Recipe = toml::from_str(text).map_err(wrong)?;
         let outcomes = &recipe.objective.outcomes;
         let known = kernel::CHECKS.join(", ");
         if outcomes.is_empty() {

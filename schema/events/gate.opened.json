@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gate.opened",
+  "description": "The gate of training reads a gate window for the first time, in the gate's record. The window is these conversations, each up to head, until it closes. recipe is the last commit that changed train.toml.",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "gate.opened" },
+    "body": {
+      "type": "object",
+      "required": ["recipe", "conversations"],
+      "properties": {
+        "recipe": { "$ref": "envelope.json#/$defs/commit" },
+        "conversations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["conversation", "head"],
+            "properties": {
+              "conversation": { "type": "string", "minLength": 1 },
+              "head": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

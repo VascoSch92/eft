@@ -22,7 +22,8 @@ const MANIFEST: &str = "store = \"../store\"\n\n[plugins]\nmessages = \"context-
 fn recipe(queries: u32) -> String {
     format!(
         "[objective]\noutcomes = [\"allowed_not_refused\"]\n\n[windows]\ndev = 1\ngate = 2\n\
-         test = 1\n\n[gate]\ncap = 1\nqueries = {queries}\n"
+         test = 1\n\n[gate]\nrule = \"net_gain >= 1\"\nregressions = 0\nreproduce = 2\ncap = 1\n\
+         queries = {queries}\n"
     )
 }
 
@@ -170,7 +171,7 @@ fn a_commit_that_changes_the_recipe_opens_a_new_gate_window() {
     git(&source, 0, &["checkout", "-q", "main"]);
 
     // A recipe that is not valid gives no windows.
-    let unknown = recipe(20).replace("cap = 1", "cap = 1\nrule = \"net_gain >= 3\"");
+    let unknown = recipe(20).replace("net_gain >= 1", "net_gain > 1");
     fs::write(source.join("train.toml"), unknown).unwrap();
     commit(&source, 4_000);
     let e = windows(&source).err().unwrap();

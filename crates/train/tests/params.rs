@@ -14,6 +14,9 @@ gate = 1
 test = 1
 
 [gate]
+rule = "net_gain >= 3"
+regressions = 1
+reproduce = 2
 cap = 1
 queries = 1
 "#;

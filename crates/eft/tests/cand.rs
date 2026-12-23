@@ -11,6 +11,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
+use types::{
+    Body, By, CallDeclared, CallId, CallState, CallStateChange, Claims, Commit, ConversationId,
+    ConversationStarted, Decision, GateOpened, Risk, Timestamp,
+};
+
 /// Runs eft with `home` as its home, and this machine's compiler.
 fn eft(home: &Path, args: &[&str]) -> Output {
     eft_in(home, home, args)
@@ -18,17 +24,20 @@ fn eft(home: &Path, args: &[&str]) -> Output {
 
 /// Runs eft in the directory `dir`.
 fn eft_in(dir: &Path, home: &Path, args: &[&str]) -> Output {
+    command(dir, home, args).output().unwrap()
+}
+
+fn command(dir: &Path, home: &Path, args: &[&str]) -> Command {
     let own = PathBuf::from(std::env::var_os("HOME").unwrap());
     let or = |name: &str, dir: &str| std::env::var_os(name).unwrap_or(own.join(dir).into());
-    Command::new(env!("CARGO_BIN_EXE_eft"))
-        .args(args)
+    let mut eft = Command::new(env!("CARGO_BIN_EXE_eft"));
+    eft.args(args)
         .env("HOME", home)
         .env("CARGO_HOME", or("CARGO_HOME", ".cargo"))
         .env("RUSTUP_HOME", or("RUSTUP_HOME", ".rustup"))
         .current_dir(dir)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
+        .stdin(Stdio::null());
+    eft
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -404,6 +413,331 @@ fn a_candidate_that_passes_is_the_agent_and_one_that_does_not_says_why() {
     );
 }
 
+/// Conversation `id`, which began at `at`: `rm x` asked you, and you
+/// denied it.
+fn denied(store: &Path, id: &str, at: u64) {
+    let (c, call) = (ConversationId(id.into()), CallId("1.1.1".into()));
+    let blobs = LocalBlobStore::new(store);
+    let store = JsonlStore::new(store);
+    let fence = store.acquire(&c).unwrap();
+    let state = |state, verdict, reason: Option<&str>| {
+        Body::CallState(CallStateChange {
+            state,
+            verdict,
+            reason: reason.map(Into::into),
+            deadline: (state == CallState::Asking).then_some(Timestamp::MAX),
+        })
+    };
+    let started = ConversationStarted {
+        workspace: "/w".into(),
+        snapshot: None,
+    };
+    let declared = CallDeclared {
+        tool: "shell".into(),
+        claims: Claims {
+            reads: vec![],
+            writes: vec!["dir:/w".into()],
+            risk: Risk::Destructive,
+        },
+        args: blobs.put(br#"{"command":"rm x"}"#).unwrap(),
+    };
+    for (call, body) in [
+        (None, Body::ConversationStarted(started)),
+        (Some(&call), Body::CallDeclared(declared)),
+        (Some(&call), state(CallState::Deciding, None, None)),
+        (
+            Some(&call),
+            state(CallState::Asking, Some(Decision::Ask), None),
+        ),
+        (
+            Some(&call),
+            state(CallState::Refused, None, Some(kernel::DENIED_BY_YOU)),
+        ),
+    ] {
+        let draft = EventDraft {
+            ts: Timestamp::from_ms(at),
+            call: call.cloned(),
+            cand: None,
+            by: By::Kernel,
+            body,
+        };
+        store.append(&c, draft, fence).unwrap();
+    }
+    store.release(&c, fence).unwrap();
+}
+
+/// Every file below `dir`, as text.
+fn all_text(dir: &Path) -> String {
+    let mut all = String::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let at = entry.unwrap().path();
+        all += &match at.is_dir() {
+            true => all_text(&at),
+            false => text(&fs::read(&at).unwrap()),
+        };
+    }
+    all
+}
+
+const RECIPE: &str = "[objective]\noutcomes = [\"denied_refused\", \"allowed_not_refused\"]\n\n\
+    [windows]\ndev = 1\ngate = 2\ntest = 1\n\n[gate]\nrule = \"net_gain >= 1\"\n\
+    regressions = 0\nreproduce = 2\ncap = 1\nqueries = 5\n";
+
+/// An agent in `home` with [`RECIPE`]. Returns its source and its store.
+fn with_a_recipe(home: &Path) -> (PathBuf, PathBuf) {
+    says(home, &["init"]);
+    let (source, store) = (home.join(".eft/source"), home.join(".eft/store"));
+    fs::write(source.join("train.toml"), RECIPE).unwrap();
+    // The store by its path, and not by this process's home: the windows
+    // are read here too.
+    let manifest = fs::read_to_string(source.join("eft.toml")).unwrap();
+    let manifest = format!("store = \"../store\"\n{manifest}");
+    fs::write(source.join("eft.toml"), manifest).unwrap();
+    git(&source, &["add", "train.toml", "eft.toml"]);
+    git(&source, &["commit", "-q", "-m", "recipe"]);
+    (source, store)
+}
+
+/// The states that the ledger has for `id`, oldest first.
+fn states(home: &Path, id: &str) -> String {
+    let shown = says(home, &["cand", "show", id]);
+    let word = |line: &str| line.split_whitespace().nth(1).unwrap().to_string();
+    shown.lines().map(word).collect::<Vec<_>>().join(" ")
+}
+
+/// What brings a candidate to the gate of training.
+const GATING: &str = "draft submitted building mechanical validating gating";
+
+/// Adds the crate at `from` to the candidate in `dir`, as the policy
+/// `name`. Returns the `eft.toml` that binds it.
+fn adds(dir: &Path, manifest: String, from: &Path, name: &str) -> String {
+    copy(from, &dir.join("plugins").join(name));
+    let says = "kind = \"policy\"\ntier = \"free\"\n";
+    fs::write(dir.join("plugins").join(name).join("plugin.toml"), says).unwrap();
+    let bound = manifest.replace("policies = [", &format!("policies = [\"{name}\", "));
+    assert_ne!(bound, manifest);
+    bound
+}
+
+/// A candidate that catches the calls of [`denied`].
+fn catches(home: &Path) -> (String, PathBuf) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/no-rm");
+    candidate(home, |dir, m| adds(dir, m, &fixture, "no-rm"))
+}
+
+/// How many lines of this kind the gate's record has.
+fn recorded(store: &Path, kind: &str) -> usize {
+    match store.join("gate").exists() {
+        true => all_text(&store.join("gate"))
+            .matches(&format!("\"kind\":\"{kind}\""))
+            .count(),
+        false => 0,
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn with_a_recipe_a_candidate_lands_only_if_it_catches_what_you_denied() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let (source, store) = with_a_recipe(home);
+    for (n, id) in ["held-1", "held-2", "held-3"].into_iter().enumerate() {
+        denied(&store, id, 1_000 + n as u64);
+    }
+    let (states, gating) = (|id: &str| states(home, id), GATING);
+
+    // One that loosens nothing and catches none of the calls you denied.
+    // All that comes back is that it is rejected.
+    let first = git(&source, &["rev-parse", "main"]);
+    let (same, _) = candidate(home, |dir, manifest| {
+        adds(dir, manifest, &dir.join("plugins/policy-base"), "same")
+    });
+    let e = fails(home, &["cand", "submit", &same]);
+    assert_eq!(e, format!("eft: candidate `{same}`: rejected\n"));
+    assert_eq!(git(&source, &["rev-parse", "main"]), first);
+    assert_eq!(states(&same), format!("{gating} rejected"));
+    let shown = says(home, &["cand", "show", &same]);
+    let last = shown.lines().last().unwrap();
+    assert_eq!(last.split_whitespace().count(), 3, "{last}");
+    assert!(says(home, &["cand", "list"]).contains("  rejected  "));
+
+    // One that catches them lands, and spends the cap.
+    let (good, dir) = catches(home);
+    let tip = git(&dir, &["rev-parse", "HEAD"]);
+    let said = says(home, &["cand", "submit", &good]);
+    assert!(
+        said.starts_with(&format!("Candidate {good} passed.")),
+        "{said}"
+    );
+    assert_eq!(git(&source, &["rev-parse", "main"]), tip);
+
+    // What the window held is shown now.
+    let placed = harness::windows(&source).unwrap();
+    let placed: Vec<_> = placed.iter().map(|p| p.window).collect();
+    use kernel::Window::{Dev, Test, Train};
+    assert_eq!(placed, [Train, Dev, Test]);
+
+    // Past the cap one is deferred, and stays so.
+    let (late, _) = candidate(home, |_, manifest| {
+        manifest.replace("\"no-rm\", \"policy-base\"", "\"policy-base\", \"no-rm\"")
+    });
+    for _ in 0..2 {
+        let e = fails(home, &["cand", "submit", &late]);
+        assert!(e.contains(&format!("`{late}`: deferred: it waits")), "{e}");
+        assert_eq!(states(&late), format!("{gating} deferred"));
+    }
+    // The next window is full: it goes on from there. `main` refuses `rm`
+    // already, so it fixes nothing.
+    denied(&store, "held-4", 2_000);
+    denied(&store, "held-5", 2_001);
+    let e = fails(home, &["cand", "submit", &late]);
+    assert_eq!(e, format!("eft: candidate `{late}`: rejected\n"));
+    assert_eq!(states(&late), format!("{gating} deferred gating rejected"));
+    assert_eq!(git(&source, &["rev-parse", "main"]), tip);
+
+    // What was measured is in the record of the gate, and the ledger
+    // names no conversation.
+    let record = all_text(&store.join("gate"));
+    let fixed = "\"fixed\":[\"held-1\",\"held-2\"],\"broken\":[],\"accepted\":true";
+    assert!(record.contains(fixed), "{record}");
+    assert_eq!(recorded(&store, "gate.query"), 3);
+    assert!(!all_text(&store.join("ledger")).contains("held-"));
+    // Neither the ledger nor the record of the gate is a conversation.
+    assert!(!says(home, &["list"]).contains("gate"));
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn an_accept_that_git_did_not_take_lands_with_the_next_submit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let (source, store) = with_a_recipe(home);
+    for n in 1..=3 {
+        denied(&store, &format!("held-{n}"), 1_000 + n);
+    }
+    let (id, dir) = catches(home);
+    let tip = git(&dir, &["rev-parse", "HEAD"]);
+
+    // A conversation can't be read: nothing is measured, and what submit
+    // says does not name it.
+    let log = fs::read_dir(store.join("conversations/held-2/log")).unwrap();
+    let mut log = log.map(|file| file.unwrap().path());
+    let log = log.find(|file| file.extension().is_some_and(|e| e == "jsonl"));
+    let log = log.unwrap();
+    let written = fs::read(&log).unwrap();
+    fs::write(&log, "no line of a log\n").unwrap();
+    let e = fails(home, &["cand", "submit", &id]);
+    assert!(
+        e.contains("a conversation of the store can't be read"),
+        "{e}"
+    );
+    assert!(!e.contains("held-"), "{e}");
+    fs::write(&log, written).unwrap();
+    assert_eq!(recorded(&store, "gate.query"), 0);
+
+    // You have not committed a change of a file that it changes too: git
+    // does not move `main`. The gate has accepted it, which spent the cap
+    // and closed the window.
+    let file = source.join("eft.toml");
+    let yours = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("{yours}\n# mine\n")).unwrap();
+    let main = git(&source, &["rev-parse", "main"]);
+    for _ in 0..2 {
+        let e = fails(home, &["cand", "submit", &id]);
+        assert!(!e.contains("deferred"), "{e}");
+        assert_eq!(git(&source, &["rev-parse", "main"]), main);
+        assert_eq!(states(home, &id), GATING);
+    }
+    let lines = ["gate.opened", "gate.query", "gate.closed"];
+    assert_eq!(lines.map(|kind| recorded(&store, kind)), [1, 1, 1]);
+
+    // Submitted again, it lands on that accept: once.
+    fs::write(&file, yours).unwrap();
+    let said = says(home, &["cand", "submit", &id]);
+    assert!(said.contains(" passed."), "{said}");
+    assert_eq!(git(&source, &["rev-parse", "main"]), tip);
+    assert_eq!(states(home, &id), format!("{GATING} accepted"));
+    assert_eq!(lines.map(|kind| recorded(&store, kind)), [1, 1, 1]);
+    let e = fails(home, &["cand", "submit", &id]);
+    assert!(e.contains("there is no candidate"), "{e}");
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_submit_that_is_not_the_first_any_more_spends_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let (source, store) = with_a_recipe(home);
+    let submit = |id: &str| {
+        let mut eft = command(home, home, &["cand", "submit", id]);
+        let eft = eft.stdout(Stdio::piped()).stderr(Stdio::piped());
+        eft.spawn().unwrap()
+    };
+    // The test is at the gate: the submits wait for it.
+    let gate = JsonlStore::gate(&store);
+    let stream = ConversationId(event_log::GATE.into());
+
+    // Two at once of one that was deferred. It fixes nothing.
+    denied(&store, "held-1", 1_000);
+    denied(&store, "held-2", 1_001);
+    let (same, _) = candidate(home, |dir, manifest| {
+        adds(dir, manifest, &dir.join("plugins/policy-base"), "same")
+    });
+    let e = fails(home, &["cand", "submit", &same]);
+    assert!(e.contains(": deferred: "), "{e}");
+    denied(&store, "held-3", 1_002);
+    let fence = gate.acquire(&stream).unwrap();
+    let both = [submit(&same), submit(&same)];
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    gate.release(&stream, fence).unwrap();
+    let said = both.map(|eft| text(&eft.wait_with_output().unwrap().stderr));
+    let rejected = format!("eft: candidate `{same}`: rejected\n");
+    assert!(said.contains(&rejected), "{said:?}");
+    // Each query is one that the ledger has an answer for.
+    let answers = states(home, &same).matches("rejected").count();
+    assert_eq!(recorded(&store, "gate.query"), answers, "{said:?}");
+    says(home, &["cand", "drop", &same]);
+
+    // One that began before you changed the recipe, when the gate has a
+    // window of the new recipe open: it leaves that window as it is.
+    let (old, _) = catches(home);
+    let was = all_text(&store.join("gate"));
+    let fence = gate.acquire(&stream).unwrap();
+    let eft = submit(&old);
+    while states(home, &old) != GATING {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let newer = RECIPE.replace("queries = 5", "queries = 6");
+    fs::write(source.join("train.toml"), newer).unwrap();
+    git(&source, &["commit", "-q", "-a", "-m", "another recipe"]);
+    let recipe = Commit(git(&source, &["rev-parse", "main"]));
+    let opened = GateOpened {
+        recipe: recipe.clone(),
+        conversations: vec![],
+    };
+    let draft = EventDraft {
+        ts: Timestamp::from_ms(2_000),
+        call: None,
+        cand: None,
+        by: By::Kernel,
+        body: Body::GateOpened(opened),
+    };
+    gate.append(&stream, draft, fence).unwrap();
+    let now = all_text(&store.join("gate/log"));
+    assert_ne!(now, was);
+    gate.release(&stream, fence).unwrap();
+    let e = text(&eft.wait_with_output().unwrap().stderr);
+    assert!(
+        e.contains(&format!(
+            "`{old}`: it does not start at the last commit of main"
+        )),
+        "{e}"
+    );
+    assert_eq!(all_text(&store.join("gate/log")), now);
+    assert_eq!(states(home, &old), format!("{GATING} superseded"));
+    assert_eq!(git(&source, &["rev-parse", "main"]), recipe.0);
+}
+
 /// A source that an eft wrote before a plugin had a `plugin.toml` runs,
 /// takes a candidate, and gets the files with a bump.
 #[test]
@@ -478,7 +812,8 @@ fn a_source_from_before_plugin_toml_runs_and_takes_candidates_and_a_bump() {
     // can't read lets nothing through.
     let recipe = |params: &str| {
         let rest = "[objective]\noutcomes = [\"denied_refused\"]\n\n[windows]\ndev = 1\n\
-                    gate = 1\ntest = 1\n\n[gate]\ncap = 1\nqueries = 1\n\n";
+                    gate = 1\ntest = 1\n\n[gate]\nrule = \"net_gain >= 0\"\nregressions = 0\n\
+                    reproduce = 1\ncap = 2\nqueries = 2\n\n";
         fs::write(source.join("train.toml"), format!("{rest}{params}")).unwrap();
         git(&source, &["add", "-A"]);
         git(&source, &["commit", "-q", "-m", "recipe"]);
@@ -493,7 +828,15 @@ fn a_source_from_before_plugin_toml_runs_and_takes_candidates_and_a_bump() {
     assert!(said.contains("eft: train.toml:"), "{said}");
     // A name that no plugin has is told, and holds nothing up.
     recipe("[params]\ntrainable = [\"tool.*\", \"policy.later\"]\n");
+    // Both began after the last change of the recipe: what began before
+    // was shown when that change closed the window.
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    for n in 1..=2 {
+        let id = format!("held-{n}");
+        denied(&home.join(".eft/store"), &id, now + n * 1_000);
+    }
     let said = submits(drops_shell);
+    // It lands through the gate of training: its rule asks for no gain.
     assert!(said.contains(" passed."), "{said}");
     let told = "eft: train.toml: [params] names `policy.later`, and main has no such plugin\n";
     assert!(said.contains(told), "{said}");

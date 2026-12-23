@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gate.query",
+  "description": "What the gate of training measured of a candidate on the gate window, and what it said, in the gate's record. fixed and broken name conversations. The search gets accepted, and nothing else (T3).",
+  "$ref": "envelope.json",
+  "required": ["kind", "cand", "body"],
+  "properties": {
+    "kind": { "const": "gate.query" },
+    "body": {
+      "type": "object",
+      "required": ["commit", "main", "fixed", "broken", "accepted"],
+      "properties": {
+        "commit": { "$ref": "envelope.json#/$defs/commit" },
+        "main": { "$ref": "envelope.json#/$defs/commit" },
+        "fixed": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "broken": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "accepted": { "type": "boolean" }
+      }
+    }
+  }
+}
