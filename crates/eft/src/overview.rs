@@ -1,4 +1,4 @@
-//! What `eft control` shows, read from the logs and the agent's source.
+//! What `eft` alone shows, read from the logs and the agent's source.
 
 use std::path::{Path, PathBuf};
 
