@@ -486,6 +486,8 @@ struct Chat {
     /// Wakes `wait` when `events` has more.
     waker: Waker,
     woken: RawFd,
+    /// The write end of the pipe that `woken` reads, for Ctrl-C once the box
+    /// is drawn.
     wake: RawFd,
     /// Stdin is a terminal, so an ask can be answered.
     tty: bool,

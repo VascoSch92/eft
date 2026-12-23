@@ -5,6 +5,7 @@ use std::io;
 use std::os::fd::RawFd;
 
 /// Sets `handler` for `signal`. Interrupted reads and writes go on.
+/// `handler` may only call what is async-signal-safe.
 pub fn install(signal: libc::c_int, handler: extern "C" fn(libc::c_int)) -> io::Result<()> {
     // SAFETY: a zeroed sigaction is valid; the handlers only call
     // async-signal-safe functions.
@@ -38,7 +39,7 @@ pub fn pipe() -> io::Result<(RawFd, RawFd)> {
 }
 
 /// Writes a byte to `fd`, the write end of a [`pipe`]: its read end is
-/// readable until [`drain`]. Async-signal-safe.
+/// readable until [`drain`]. Async-signal-safe, but it may change `errno`.
 pub fn ring(fd: RawFd) {
     // SAFETY: writes one byte; the pipe doesn't block, and a full one is
     // already readable.
