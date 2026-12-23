@@ -587,14 +587,8 @@ impl Control {
                     items: all
                         .iter()
                         .map(|p| Item {
-                            name: clean(&p.is.name),
-                            about: match p.on.is_empty() {
-                                true => vec![dim("off".into())],
-                                false => vec![
-                                    (Style::Math, "on".into()),
-                                    dim(format!(" · {}", p.on.join(", "))),
-                                ],
-                            },
+                            name: clean(&p.name),
+                            about: state(p),
                         })
                         .collect(),
                 },
@@ -683,10 +677,10 @@ impl Control {
                 }
             }
             Page::Plugins => {
-                let source = self.source.as_deref()?.join("plugins");
+                let source = self.source.as_deref()?;
                 let live = &self.seen.agent.as_ref().ok()?.live;
                 let plugin = self.plugins().ok()?.get(k)?;
-                Some(Open::Lines(about_plugin(plugin, live, &source), 0))
+                Some(Open::Lines(about_plugin(plugin, live, source), 0))
             }
         }
     }
@@ -823,14 +817,19 @@ impl Control {
             }
             Page::Plugins => match self.plugins() {
                 Ok(all) => {
-                    let on: Vec<&Plugin> = all.iter().filter(|p| !p.on.is_empty()).collect();
-                    let names: Vec<String> = on.iter().map(|p| clean(&p.is.name)).collect();
-                    let mut state = vec![(Style::Math, format!("{} on", on.len()))];
-                    if on.len() < all.len() {
-                        state.push((Style::Dim, format!(" · {} off", all.len() - on.len())));
+                    let names: Vec<String> = all.iter().map(|p| clean(&p.name)).collect();
+                    let missing = all.iter().filter(|p| p.is.is_none()).count();
+                    let off = all.iter().filter(|p| p.on.is_empty()).count();
+                    let on = all.len() - missing - off;
+                    let mut state = vec![(Style::Math, format!("{on} on"))];
+                    if off > 0 {
+                        state.push((Style::Dim, format!(" · {off} off")));
+                    }
+                    if missing > 0 {
+                        state.push((Style::Error, format!(" · {missing} missing")));
                     }
                     vec![
-                        bold(count(all.len(), "plugin")),
+                        bold(count(all.len() - missing, "plugin")),
                         state,
                         dim(names.join(", ")),
                     ]
@@ -1008,23 +1007,40 @@ fn scrollbar(area: Rect, all: usize, top: usize, shown: usize, buffer: &mut Buff
         .render(edge, buffer, &mut state);
 }
 
-/// What a plugin of the version `live` opens on: what it is, whether it is
-/// on, and where it is.
-fn about_plugin(p: &Plugin, live: &Commit, source: &Path) -> Vec<Spans> {
-    let mut state = field("state", "");
-    state[1] = match p.on.is_empty() {
-        true => (Style::Dim, "off: eft.toml does not name it".into()),
-        false => (Style::Math, format!("on · {}", p.on.join(", "))),
+/// Whether a plugin is on, and as what.
+fn state(p: &Plugin) -> Spans {
+    let (style, says) = match (&p.is, p.on.is_empty()) {
+        (None, _) => (Style::Error, "missing"),
+        (_, true) => return vec![(Style::Dim, "off".into())],
+        (_, false) => (Style::Math, "on"),
     };
-    let source = source.join(&p.is.name).display().to_string();
+    let uses = (Style::Dim, format!(" · {}", p.on.join(", ")));
+    vec![(style, says.into()), uses]
+}
+
+/// What a plugin of the version `live` opens on: what it is, whether it is
+/// on, and where it is in `source`.
+fn about_plugin(p: &Plugin, live: &Commit, source: &Path) -> Vec<Spans> {
     let mut out = Vec::new();
-    if !p.is.description.is_empty() {
-        out.push(vec![(Style::Plain, clean(&p.is.description))]);
-        out.push(Vec::new());
+    let says = match &p.is {
+        Some(is) => (Style::Plain, clean(&is.description)),
+        None => (
+            Style::Error,
+            "eft.toml names it, but it is not in plugins/: eft can't start.".into(),
+        ),
+    };
+    if !says.1.is_empty() {
+        out.extend([vec![says], Vec::new()]);
     }
-    out.push(state);
+    let mut row = field("state", "");
+    row.pop();
+    row.extend(state(p));
+    out.push(row);
     out.push(field("version", &short(live)));
-    out.push(field("source", &home_short(&source)));
+    if let Some(is) = &p.is {
+        let source = source.join(&is.path).display().to_string();
+        out.push(field("source", &home_short(&source)));
+    }
     out
 }
 
@@ -1144,10 +1160,12 @@ mod tests {
 
     fn plugin(name: &str, description: &str, on: &[&'static str]) -> Plugin {
         Plugin {
-            is: versions::Installed {
+            name: name.into(),
+            is: Some(versions::Installed {
                 name: name.into(),
+                path: format!("plugins/{name}"),
                 description: description.into(),
-            },
+            }),
             on: on.to_vec(),
         }
     }
@@ -1215,6 +1233,11 @@ mod tests {
                 plugins: Ok(vec![
                     plugin("policy-base", "Allows reads in the workspace.", &["policy"]),
                     plugin("model-http", "", &["model", "context"]),
+                    Plugin {
+                        name: "tool-typo".into(),
+                        is: None,
+                        on: vec!["tool"],
+                    },
                     plugin("tool-old", "An old \x1b[2J tool.", &[]),
                 ]),
             }),
@@ -1281,8 +1304,10 @@ mod tests {
             vec![Key::Char('2'), Key::End, Key::Enter],
             vec![Key::Char('3'), Key::Enter],
             vec![Key::Char('3'), Key::Down, Key::Enter],
-            // A plugin, one that says nothing, and one that is off.
+            // A plugin, one that says nothing, one that is missing, and one
+            // that is off.
             vec![Key::Char('4'), Key::Enter],
+            vec![Key::Char('4'), Key::Down, Key::Down, Key::Enter],
             vec![Key::Char('4'), Key::Down, Key::Enter],
             vec![Key::Char('4'), Key::End, Key::Enter],
         ];

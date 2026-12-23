@@ -5,8 +5,8 @@ expression: "all.join(\"\\n\")"
  eft control                                                                                                            ┊
 ╭ Archive ───────────────────╮╭ Envs ──────────────────────╮╭ Versions ──────────────────╮╭ Plugins ───────────────────╮┊
 │ 4 conversations            ││ 2 of 4 kept their files    ││ 2 versions · 1 candidate   ││ 3 plugins                  │┊
-│ last 2026-12-04 10:15      ││ None has a check yet.      ││ live aaaaaaaa              ││ 2 on · 1 off               │┊
-│ Sort the photos            ││                            ││ eft init                   ││ policy-base, model-http    │┊
+│ last 2026-12-04 10:15      ││ None has a check yet.      ││ live aaaaaaaa              ││ 2 on · 1 off · 1 missing   │┊
+│ Sort the photos            ││                            ││ eft init                   ││ policy-base, model-http, … │┊
 ╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯┊
                                                                                                                         ┊
  ←→ choose   enter open   r read again   q leave                                                                        ┊
@@ -52,6 +52,7 @@ expression: "all.join(\"\\n\")"
 3 border|││
 3 math|2 on
 3 dim| · 1 off
+3 error| · 1 missing
 3 border|│
 4 you|│
 4 dim|Sort the photos
@@ -60,7 +61,7 @@ expression: "all.join(\"\\n\")"
 4 border|││
 4 dim|eft init
 4 border|││
-4 dim|policy-base, model-http
+4 dim|policy-base, model-http, …
 4 border|│
 5 you|╰────────────────────────────╯
 5 border|╰────────────────────────────╯╰────────────────────────────╯╰────────────────────────────╯
@@ -81,8 +82,8 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────╯╰──────────────────────────────────────╯┊
 ╭ Versions ────────────────────────────╮╭ Plugins ─────────────────────────────╮┊
 │ 2 versions · 1 candidate             ││ 3 plugins                            │┊
-│ live aaaaaaaa                        ││ 2 on · 1 off                         │┊
-│ eft init                             ││ policy-base, model-http              │┊
+│ live aaaaaaaa                        ││ 2 on · 1 off · 1 missing             │┊
+│ eft init                             ││ policy-base, model-http, tool-typo,… │┊
 ╰──────────────────────────────────────╯╰──────────────────────────────────────╯┊
                                                                                 ┊
  ←→ choose   enter open   r read again   q leave                                ┊
@@ -105,8 +106,8 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────╯┊
 ╭ Plugins ─────────────────────────────────╮┊
 │ 3 plugins                                │┊
-│ 2 on · 1 off                             │┊
-│ policy-base, model-http                  │┊
+│ 2 on · 1 off · 1 missing                 │┊
+│ policy-base, model-http, tool-typo, too… │┊
 ╰──────────────────────────────────────────╯┊
  ←→ choose   enter open   r read again   q l┊
 

@@ -32,7 +32,9 @@ pub struct Agent {
 
 /// A plugin, and what its version uses it for: nothing if it is off.
 pub struct Plugin {
-    pub is: Installed,
+    pub name: String,
+    /// `None` if `eft.toml` names it and it is not there.
+    pub is: Option<Installed>,
     pub on: Vec<&'static str>,
 }
 
@@ -155,24 +157,32 @@ fn plugins(versions: &Versions, version: &Commit) -> Result<Vec<Plugin>, version
         ("tool", &slots.tools),
         ("model", &slots.models),
     ];
-    let uses: Vec<(&str, &String)> = named
+    let uses: Vec<(&'static str, &String)> = named
         .iter()
         .flat_map(|(what, names)| names.iter().map(move |name| (*what, name)))
         .collect();
-    let plugin = |is: Installed| {
-        let on = uses.iter().filter(|(_, name)| **name == is.name);
-        let on = on.map(|(what, _)| *what).collect();
-        Plugin { is, on }
+    let on = |plugin: &str| -> Vec<&'static str> {
+        let uses = uses.iter().filter(|(_, name)| *name == plugin);
+        uses.map(|(what, _)| *what).collect()
     };
-    let mut all: Vec<Plugin> = versions
-        .installed(version)?
-        .into_iter()
-        .map(plugin)
-        .collect();
-    all.sort_by_key(|p| {
-        let at = uses.iter().position(|(_, name)| **name == p.is.name);
-        at.unwrap_or(uses.len())
-    });
+    let mut installed = versions.installed(version)?;
+    let mut all: Vec<Plugin> = Vec::new();
+    for (_, name) in &uses {
+        if all.iter().any(|p| p.name == **name) {
+            continue;
+        }
+        let at = installed.iter().position(|is| is.name == **name);
+        all.push(Plugin {
+            name: name.to_string(),
+            is: at.map(|k| installed.remove(k)),
+            on: on(name),
+        });
+    }
+    all.extend(installed.into_iter().map(|is| Plugin {
+        name: is.name.clone(),
+        is: Some(is),
+        on: Vec::new(),
+    }));
     Ok(all)
 }
 
@@ -286,5 +296,41 @@ mod tests {
         let seen = Overview::read(&shown, Some(&source)).unwrap();
         let why = seen.agent.unwrap().candidates.remove(0).rejected;
         assert!(why.is_some_and(|why| why.contains("eft.toml")));
+    }
+
+    #[test]
+    fn the_plugins_are_in_the_order_of_eft_toml_with_what_is_off_or_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path();
+        git(source, &["init", "-q", "-b", "main"]);
+        fs::create_dir(source.join("plugins")).unwrap();
+        for name in ["both", "chat", "extra", "http"] {
+            fs::write(source.join(format!("plugins/{name}.wasm")), "x").unwrap();
+        }
+        let toml = "[plugins]\nmessages = \"chat\"\npolicies = [\"typo\", \"both\"]\n\
+                    tools = [\"both\"]\nmodels = [\"http\"]\n[model]\nadapter = \"http\"\n\
+                    name = \"m\"\nmax_tokens = 1\ncontext_tokens = 1000\n\
+                    [budget]\nmodel_calls = 1\n";
+        fs::write(source.join("eft.toml"), toml).unwrap();
+        git(source, &["add", "."]);
+        git(source, &["commit", "-q", "-m", "one"]);
+        let versions = Versions::open(source).unwrap();
+        let live = versions.head().unwrap();
+        let all = plugins(&versions, &live).unwrap();
+        let seen: Vec<_> = all
+            .iter()
+            .map(|p| (p.name.as_str(), p.is.is_some(), p.on.join(" ")))
+            .collect();
+        let row = |name, is, on: &str| (name, is, on.to_string());
+        assert_eq!(
+            seen,
+            [
+                row("chat", true, "messages"),
+                row("typo", false, "policy"),
+                row("both", true, "policy tool"),
+                row("http", true, "model"),
+                row("extra", true, ""),
+            ]
+        );
     }
 }

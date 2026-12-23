@@ -174,6 +174,8 @@ const NO_COMMIT: &str = "fatal: Needed a single revision";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Installed {
     pub name: String,
+    /// Where it is in the source: a crate's directory, or a built file.
+    pub path: String,
     /// What its `Cargo.toml` says it is. Empty for a built file.
     pub description: String,
 }
@@ -329,7 +331,8 @@ impl Versions {
     /// Every plugin that is in `commit`, by name, whether its `eft.toml`
     /// names it or not.
     pub fn installed(&self, commit: &Commit) -> Result<Vec<Installed>, Error> {
-        let Some(dir) = self.at(commit, "plugins")? else {
+        let dir = self.at(commit, "plugins")?;
+        let Some(dir) = dir.filter(|dir| dir.kind == "tree") else {
             return Ok(Vec::new());
         };
         // A row of a tree is `<mode> <name>`, a zero byte, and a hash of
@@ -339,23 +342,31 @@ impl Versions {
         while let Some(end) = rest.iter().position(|&b| b == 0) {
             let row = String::from_utf8_lossy(&rest[..end]).into_owned();
             rest = rest.get(end + 1 + commit.0.len() / 2..).unwrap_or(&[]);
-            let (mode, name) = row.split_once(' ').unwrap_or(("", &row));
-            if let Some(name) = name.strip_suffix(".wasm") {
-                all.push(Installed {
-                    name: name.into(),
-                    description: String::new(),
-                });
-            } else if mode == "40000" {
-                let file = self.at(commit, &format!("plugins/{name}/Cargo.toml"))?;
-                let text = file.map(|f| f.bytes).unwrap_or_default();
-                let text = String::from_utf8_lossy(&text);
-                let krate: toml::Table = toml::from_str(&text).unwrap_or_default();
-                let says = krate.get("package").and_then(|p| p.get("description"));
-                all.push(Installed {
-                    name: name.into(),
-                    description: says.and_then(|d| d.as_str()).unwrap_or("").into(),
-                });
+            let (mode, file) = row.split_once(' ').unwrap_or(("", &row));
+            let name = file.strip_suffix(".wasm").unwrap_or(file);
+            if !is_name(name) {
+                continue;
             }
+            let path = format!("plugins/{file}");
+            let description = if mode == "40000" {
+                // Without one it is no crate.
+                let Some(krate) = self.at(commit, &format!("{path}/Cargo.toml"))? else {
+                    continue;
+                };
+                let krate = String::from_utf8_lossy(&krate.bytes);
+                let krate: toml::Table = toml::from_str(&krate).unwrap_or_default();
+                let says = krate.get("package").and_then(|p| p.get("description"));
+                says.and_then(|d| d.as_str()).unwrap_or("").into()
+            } else if name != file {
+                String::new()
+            } else {
+                continue;
+            };
+            all.push(Installed {
+                name: name.into(),
+                path,
+                description,
+            });
         }
         Ok(all)
     }
@@ -421,8 +432,7 @@ impl Versions {
         kept: &Path,
         shipped: &[Shipped<'_>],
     ) -> Result<(Digest, Vec<u8>), Error> {
-        let odd = |c: char| c == '/' || c == '\\' || c.is_control();
-        if name.is_empty() || name.starts_with('.') || name.contains(odd) {
+        if !is_name(name) {
             return Err(Error::Manifest(format!("`{name}` is not a plugin name")));
         }
         let file = format!("plugins/{name}.wasm");
@@ -492,6 +502,13 @@ impl Versions {
         }
         Err(Error::Source("git cat-file --batch stopped".into()))
     }
+}
+
+/// Whether `eft.toml` can name a plugin so. With a line's end in it, what
+/// git is asked would be two things.
+fn is_name(name: &str) -> bool {
+    let odd = |c: char| c == '/' || c == '\\' || c.is_control();
+    !name.is_empty() && !name.starts_with('.') && !name.contains(odd)
 }
 
 /// `git` on the repo at `git_dir`. It gets no `GIT_*` variable: in a git

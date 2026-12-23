@@ -108,6 +108,27 @@ expression: "all.join(\"\\n\")"
  ↑↓ scroll   esc list   q leave                                                 ┊
 
  eft control › Plugins                                                          ┊
+╭ tool-typo ───────────────────────────────────────────────────────────────────╮┊
+│ eft.toml names it, but it is not in plugins/: eft can't start.               │┊
+│                                                                              │┊
+│ state           missing · tool                                               │┊
+│ version         aaaaaaaa                                                     │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+ ↑↓ scroll   esc list   q leave                                                 ┊
+
+ eft control › Plugins                                                          ┊
 ╭ model-http ──────────────────────────────────────────────────────────────────╮┊
 │ state           on · model, context                                          │┊
 │ version         aaaaaaaa                                                     │┊
@@ -132,7 +153,7 @@ expression: "all.join(\"\\n\")"
 ╭ tool-old ────────────────────────────────────────────────────────────────────╮┊
 │ An old \u{1b}[2J tool.                                                       │┊
 │                                                                              │┊
-│ state           off: eft.toml does not name it                               │┊
+│ state           off                                                          │┊
 │ version         aaaaaaaa                                                     │┊
 │ source          /no/source/plugins/tool-old                                  │┊
 │                                                                              │┊
