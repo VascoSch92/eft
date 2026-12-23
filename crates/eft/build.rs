@@ -43,7 +43,9 @@ fn main() {
     let mut whole = began.is_some();
     for name in NAMES {
         let krate = plugins.join(name);
-        let mut files = vec![krate.join("Cargo.toml"), krate.join("Cargo.lock")];
+        let mut files: Vec<PathBuf> = ["Cargo.toml", "Cargo.lock", "plugin.toml"]
+            .map(|file| krate.join(file))
+            .into();
         below(&krate.join("src"), &mut files);
         files.sort();
         let component = built.join(format!("{}.wasm", name.replace('-', "_")));
