@@ -28,7 +28,7 @@ jobs:
         run: rustup toolchain install && rustc --version
       - name: cargo test
         run: cargo test --workspace --locked
-      # The plugins job in ci.yml runs these on Linux. Terminals, signals and
+      # The tests job in ci.yml runs these on Linux. Terminals, signals and
       # process groups behave differently on macOS.
       - name: Build the plugins
         if: runner.os == 'macOS'

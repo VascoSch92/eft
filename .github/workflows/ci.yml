@@ -37,10 +37,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install && rustc --version
-      # What eft depends on, compiled. Its own crates and the plugins are
-      # built in each run.
+      # The cache that the tests below keep.
       - name: Cache the dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: tests
+          save-if: false
       - name: Install wasm-tools
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
@@ -69,14 +71,53 @@ jobs:
           (cd "$again/plugins/$built" && sha256sum *.wasm) > "$RUNNER_TEMP/second"
           cat "$RUNNER_TEMP/first"
           diff "$RUNNER_TEMP/first" "$RUNNER_TEMP/second"
+
+  # All tests, with those that need the plugins, in three parts that take
+  # about as long as each other.
+  tests:
+    name: tests (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [candidates, sources, the rest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install && rustc --version
+      # What eft depends on, compiled. Its own crates and the plugins are
+      # built in each run. One part keeps it for all.
+      - name: Cache the dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: tests
+          save-if: ${{ matrix.part == 'the rest' }}
+      - name: Build the plugins
+        run: plugins/build.sh
       - name: Install cargo-insta
+        if: matrix.part == 'the rest'
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-insta@1.49.0
-      # All tests, with those that need the plugins, in one run. A missing or
-      # changed snapshot fails, and so does a .snap file that no test uses.
-      # Here, where the plugins are built, since some snapshots are of tests
-      # that need them.
-      - name: Tests, with those that need the plugins
-        working-directory: .
-        run: cargo insta test --workspace --check --unreferenced=reject -- --include-ignored
+      # The rest is every test file that no other part names, so a new one is
+      # run without a change here. A missing or changed snapshot fails, and so
+      # does a .snap file that no test uses: a test with snapshots has to be
+      # in the rest.
+      - name: Tests
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          candidates="cand"
+          sources="init conversation"
+          files() { printf -- '--test %s ' "$@"; }
+          case "$PART" in
+            candidates) cargo test --workspace --locked $(files $candidates) -- --include-ignored ;;
+            sources) cargo test --workspace --locked $(files $sources) -- --include-ignored ;;
+            "the rest")
+              rest="$(cargo metadata --no-deps --locked --format-version 1 |
+                jq -r '.packages[].targets[] | select(.kind == ["test"]).name' | sort -u |
+                grep -vxF "$(printf '%s\n' $candidates $sources)")"
+              cargo insta test --workspace --lib --bins $(files $rest) \
+                --check --unreferenced=reject -- --include-ignored ;;
+          esac
