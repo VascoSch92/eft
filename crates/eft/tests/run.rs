@@ -4396,9 +4396,16 @@ fn control_starts_a_conversation_and_goes_on_with_it() {
     s.shows("· idle");
     s.send("/exit\r");
     s.shows("▸ User  And now?");
+    // One screen all along: it was neither left nor cleared on the way.
+    for gone in ["\x1b[?1049l", "\x1b[J"] {
+        let times = s.shown().matches(gone).count();
+        assert_eq!(times, usize::from(gone == "\x1b[J"), "{gone:?}");
+    }
     s.send("q");
     let (code, _) = s.end();
     assert_eq!(code, 0);
+    // And nothing is left on the one before.
+    assert!(s.history().is_empty(), "{:?}", s.history());
     assert_eq!(s.mode(), s.before);
     let asked = server.join().unwrap();
     assert_eq!(asked.len(), 2);

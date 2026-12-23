@@ -199,6 +199,9 @@ pub struct RunArgs {
     /// What the agent may do without asking you: ask (nothing), edits or all.
     #[arg(long, value_name = "WHAT", value_parser = allowed)]
     allow: Option<Allow>,
+    /// On the screen of `eft control`, which has it back after.
+    #[arg(long, hide = true)]
+    within: bool,
 }
 
 fn allowed(what: &str) -> Result<Allow, String> {
@@ -277,8 +280,12 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
             source.display()
         )
     });
-    if !args.plain && args.prompt.is_none() && chat.tty && boxable() {
-        let tui = Tui::start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
+    if !args.plain && args.prompt.is_none() && chat.tty && (args.within || boxable()) {
+        let start = match args.within {
+            true => Tui::start_within,
+            false => Tui::start,
+        };
+        let tui = start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
         BOXED.store(true, SeqCst);
         chat.screen = Screen::Boxed(Box::new(tui), None, false);
         if let Screen::Boxed(tui, ..) = &mut chat.screen {

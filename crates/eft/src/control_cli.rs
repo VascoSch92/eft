@@ -111,6 +111,10 @@ fn control(args: ControlArgs) -> Result<(), String> {
                 Then::Stay => {}
                 Then::Read => control.renew(read()?, now_ms()),
                 Then::Chat(chat) => {
+                    // Until the chat is drawn over it.
+                    control.opening = true;
+                    panel.draw(|buffer| control.draw(buffer));
+                    control.opening = false;
                     let ran = other_store(&store, source.as_deref()).and_then(|()| {
                         let ran = panel.aside(|| talk_in(&chat));
                         ran.map_err(|e| format!("the terminal: {e}"))?
@@ -157,7 +161,7 @@ fn other_store(shown: &Path, source: Option<&Path>) -> Result<(), String> {
 fn talk_in(chat: &Chat) -> Result<(), String> {
     let eft = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut run = Command::new(eft);
-    run.arg("run");
+    run.args(["run", "--within"]);
     match chat {
         Chat::New { folder, message } => run.arg("--workspace").arg(folder).arg("--").arg(message),
         Chat::Resume(id) => run.arg("--resume").arg(id),
@@ -270,6 +274,8 @@ struct Control {
     copied: bool,
     /// The box that starts a conversation.
     start: Start,
+    /// A chat is about to open.
+    opening: bool,
     /// Why the last chat could not run.
     failed: Option<String>,
     /// When all of it was read.
@@ -330,6 +336,7 @@ impl Control {
             selection: None,
             copied: false,
             start,
+            opening: false,
             failed: None,
             now,
         }
@@ -1055,6 +1062,10 @@ impl Control {
                 ("q", "leave"),
             ],
         };
+        if self.opening {
+            let line = Span::styled(" Starting…", look(Style::Ask));
+            return Line::from(line).render(area, buffer);
+        }
         if let Some(why) = &self.failed {
             let why = vec![(Style::Error, format!(" {}", clean(why)))];
             let row = one_row(&why, usize::from(area.width));
@@ -1769,6 +1780,11 @@ mod tests {
             message: "q1 rn".into(),
         };
         assert_eq!(started, Then::Chat(chat));
+        // Said until the chat is there.
+        c.opening = true;
+        let shown = after(&mut c, &[], 90, 18);
+        assert!(shown.contains("Starting…") && !shown.contains("ctrl-j"));
+        c.opening = false;
         let Then::Chat(chat) = started else {
             unreachable!()
         };
