@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore};
 use kernel::Said;
 use types::{Body, Commit, ConversationId, ConversationState, Event, Snapshot, Timestamp};
-use versions::{Installed, Manifest, Version, Versions};
+use versions::{Installed, Ledger, Manifest, Version, Versions};
 
 /// Bytes read of one message.
 const MESSAGE_BYTES: usize = 4000;
@@ -102,7 +102,7 @@ impl Overview {
         }
         conversations.sort_by(|a, b| (b.last, &a.id).cmp(&(a.last, &b.id)));
         let agent = match source {
-            Some(source) => agent(source).map_err(|e| e.to_string()),
+            Some(source) => agent(source, store).map_err(|e| e.to_string()),
             None => Err("HOME is not set".into()),
         };
         Ok(Overview {
@@ -120,14 +120,20 @@ impl Overview {
     }
 }
 
-fn agent(source: &Path) -> Result<Agent, versions::Error> {
+fn agent(source: &Path, shown: &Path) -> Result<Agent, versions::Error> {
     let versions = Versions::open(source)?;
-    let candidates = versions.candidates()?.into_iter().map(|c| Candidate {
-        id: c.id.0,
-        commit: c.commit,
-        dir: c.dir,
-        rejected: c.rejected,
-    });
+    // Of the agent's store, whichever store is shown. With an `eft.toml`
+    // that does not say which that is, of the one that is shown.
+    let ledger = eft::ledger(source).unwrap_or_else(|_| Ledger::open(shown));
+    let candidates = versions
+        .candidates(&ledger)?
+        .into_iter()
+        .map(|c| Candidate {
+            id: c.id.0,
+            commit: c.commit,
+            dir: c.dir,
+            rejected: c.rejected,
+        });
     let live = versions.head()?;
     Ok(Agent {
         plugins: plugins(&versions, &live).map_err(|e| e.to_string()),
@@ -219,4 +225,66 @@ fn talk(id: &ConversationId, events: &[Event], blobs: &LocalBlobStore) -> Option
     (t.allowed, t.denied) = (count(Said::Allow), count(Said::Deny));
     t.calls = decided.len();
     Some(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::fs;
+    use std::process::Command;
+    use std::sync::Arc;
+
+    use event_log::Log;
+    use host::{Host, Limits};
+
+    fn git(dir: &Path, args: &[&str]) {
+        let mut git = Command::new("git");
+        git.arg("-C").arg(dir);
+        git.args(["-c", "user.name=t", "-c", "user.email=t@t", "-c"]);
+        let out = git.arg("commit.gpgsign=false").args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    #[test]
+    fn a_candidate_is_as_the_ledger_of_the_agents_store_has_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, shown) = (tmp.path().join("source"), tmp.path().join("shown"));
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&shown).unwrap();
+        git(&source, &["init", "-q", "-b", "main"]);
+        let manifest = "store = \"mine\"\n\n[plugins]\nmessages = \"bare\"\n\
+            policies = [\"p\"]\nmodels = [\"m\"]\n\n[model]\nadapter = \"m\"\nname = \"x\"\n\
+            max_tokens = 1\ncontext_tokens = 1000\n\n[budget]\nmodel_calls = 1\n";
+        fs::write(source.join("eft.toml"), manifest).unwrap();
+        git(&source, &["add", "eft.toml"]);
+        git(&source, &["commit", "-q", "-m", "first"]);
+
+        // A candidate that changes what is yours: the gate says so, in
+        // the ledger of the store that `eft.toml` names.
+        let versions = Versions::open(&source).unwrap();
+        let ledger = eft::ledger(&source).unwrap();
+        let cands = tmp.path().join("candidates");
+        let cand = versions.new_candidate(&cands, &ledger).unwrap();
+        let dir = cand.dir.unwrap();
+        let more = manifest.replace("model_calls = 1", "model_calls = 2");
+        fs::write(dir.join("eft.toml"), more).unwrap();
+        git(&dir, &["commit", "-q", "-a", "-m", "change"]);
+        let store = source.join("mine");
+        let log = Arc::new(Log::new(Arc::new(JsonlStore::new(&store))));
+        let limits = Limits {
+            fuel: 1_000_000,
+            time_ms: 1_000,
+            memory_bytes: 1 << 20,
+        };
+        let host = Host::new(log, Arc::new(LocalBlobStore::new(&store)), limits).unwrap();
+        let kept = tmp.path().join("kept");
+        let gate = versions.gate(&cand.id, &ledger, &host, &kept, &[], &[]);
+        assert!(gate.is_err());
+
+        // Another store is shown than the agent's.
+        let seen = Overview::read(&shown, Some(&source)).unwrap();
+        let why = seen.agent.unwrap().candidates.remove(0).rejected;
+        assert!(why.is_some_and(|why| why.contains("eft.toml")));
+    }
 }

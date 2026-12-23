@@ -30,10 +30,12 @@ use types::{CandId, Commit, Digest, Timestamp};
 mod build;
 mod bump;
 mod gate;
+mod ledger;
 
 pub use build::{Files, Shipped, component};
 pub use bump::{Bumped, Upstream};
 pub use gate::{Candidate, Passed, Rejected, SUPERSEDED, brief};
+pub use ledger::{Entry, Ledger};
 
 /// What to do with an `eft.toml` made before eft built messages.
 const UPGRADE: &str = "[plugins] has no `messages`, the plugin that builds what the model sees. \
@@ -57,6 +59,8 @@ pub enum Error {
     Build(String, String),
     /// The gate did not pass this candidate.
     Rejected(CandId, Rejected),
+    /// The ledger can't be read or written, or it refused a step.
+    Ledger(String),
 }
 
 impl fmt::Display for Error {
@@ -67,6 +71,7 @@ impl fmt::Display for Error {
             Error::Plugin(name, e) => write!(f, "plugin `{name}`: {e}"),
             Error::Build(name, why) => write!(f, "plugin `{name}` was not built: {why}"),
             Error::Rejected(id, why) => write!(f, "candidate `{}`: {why}", id.0),
+            Error::Ledger(why) => write!(f, "the ledger: {why}"),
         }
     }
 }

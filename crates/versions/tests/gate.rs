@@ -11,10 +11,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use event_log::{JsonlStore, LocalBlobStore, Log};
+use event_log::{EventDraft, Integrity, JsonlStore, LEDGER, LocalBlobStore, Log, LogStore};
 use host::{Host, Limits};
-use types::{CandId, Commit};
-use versions::{Candidate, Error, Rejected, SUPERSEDED, Shipped, Upstream, Versions};
+use kernel::{CandStep, cand_next};
+use types::CandState::{self, *};
+use types::{Body, By, CandId, CandStateChange, Commit, ConversationId, Timestamp};
+use versions::{Candidate, Error, Ledger, Rejected, SUPERSEDED, Shipped, Upstream, Versions};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -56,7 +58,50 @@ struct World {
     cands: PathBuf,
     kept: PathBuf,
     host: Host,
+    /// In the store of `host`.
+    ledger: Ledger,
     versions: Versions,
+}
+
+/// Whatever a test did, its ledger is as it was written, and each run of
+/// each candidate is steps of the state machine: from a draft, and with
+/// nothing after its end (V4).
+impl Drop for World {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        use CandStep as S;
+        let steps = [
+            S::Submit,
+            S::Build,
+            S::Pass,
+            S::Fail,
+            S::Supersede,
+            S::Rebase,
+            S::Stop,
+        ];
+        let lines = self.ledger.entries().unwrap();
+        let head = lines.len() as u64;
+        let intact = Integrity::Intact {
+            head,
+            anchored: head,
+        };
+        assert_eq!(self.ledger.verify().unwrap(), intact);
+        let mut at = std::collections::HashMap::new();
+        for line in lines {
+            let now = line.change.state;
+            let over = |was: CandState| was.is_final() || was == Accepted;
+            let step = match at.insert(line.id.clone(), now) {
+                // A run starts as a draft, once the one before is over.
+                None => now == Draft,
+                Some(was) if now == Draft => over(was),
+                Some(was) => steps.iter().any(|step| cand_next(was, *step) == Some(now)),
+            };
+            assert!(step, "{}: a step to {now:?} that there is not", line.id.0);
+            assert!(line.change.commit.is_some() && line.change.main.is_some());
+        }
+    }
 }
 
 /// The plugins that the tests take for eft's own.
@@ -85,6 +130,7 @@ impl World {
             cands: tmp.path().join("candidates"),
             kept: tmp.path().join("kept"),
             host: host(&tmp.path().join("store")),
+            ledger: Ledger::open(&tmp.path().join("store")),
             versions: Versions::open(&source).unwrap(),
             source,
             _tmp: tmp,
@@ -122,7 +168,8 @@ impl World {
 
     /// A new candidate, and the directory its files are in.
     fn candidate(&self) -> (CandId, PathBuf) {
-        let cand = self.versions.new_candidate(&self.cands).unwrap();
+        let cand = self.versions.new_candidate(&self.cands, &self.ledger);
+        let cand = cand.unwrap();
         (cand.id, cand.dir.unwrap())
     }
 
@@ -139,7 +186,7 @@ impl World {
 
     fn gate(&self, id: &CandId) -> Result<versions::Passed, Error> {
         self.versions
-            .gate(id, &self.host, &self.kept, &[], UPSTREAM)
+            .gate(id, &self.ledger, &self.host, &self.kept, &[], UPSTREAM)
     }
 
     /// Why the gate does not pass `id`.
@@ -151,12 +198,23 @@ impl World {
     }
 
     fn found(&self, id: &CandId) -> Candidate {
-        let all = self.versions.candidates().unwrap();
+        let all = self.versions.candidates(&self.ledger).unwrap();
         all.into_iter().find(|c| &c.id == id).unwrap()
     }
 
     fn main(&self) -> Commit {
         self.versions.resolve("main").unwrap()
+    }
+
+    /// The ledger once more, as another eft has it.
+    fn ledger(&self) -> Ledger {
+        Ledger::open(&self._tmp.path().join("store"))
+    }
+
+    /// The states that the ledger has for `id`, oldest first.
+    fn states(&self, id: &CandId) -> Vec<CandState> {
+        let lines = self.ledger.history(id).unwrap();
+        lines.into_iter().map(|line| line.change.state).collect()
     }
 
     /// A commit of yours on `main`: another budget.
@@ -266,7 +324,7 @@ fn kept(kept: &Path) -> Vec<String> {
 fn a_candidate_is_a_branch_at_main_with_a_directory_of_its_own() {
     let w = World::bare();
     let main = w.main();
-    assert!(w.versions.candidates().unwrap().is_empty());
+    assert!(w.versions.candidates(&w.ledger).unwrap().is_empty());
     let (id, dir) = w.candidate();
 
     // Its branch starts at main, and its files are main's, elsewhere.
@@ -276,12 +334,14 @@ fn a_candidate_is_a_branch_at_main_with_a_directory_of_its_own() {
     assert_eq!(fs::read_to_string(dir.join("eft.toml")).unwrap(), BARE);
     let found = w.found(&id);
     assert_eq!((&found.commit, found.superseded), (&main, 0));
+    assert_eq!((found.state, w.states(&id)), (Draft, vec![Draft]));
     assert_eq!(
         found.dir.unwrap().canonicalize().unwrap(),
         dir.canonicalize().unwrap()
     );
-    // With nothing on it, there is nothing to gate.
+    // With nothing on it, there is nothing to gate: it is not taken up.
     assert_eq!(w.refused(&id), Rejected::Empty);
+    assert_eq!(w.states(&id), [Draft]);
 
     // A commit on it moves neither main nor what runs.
     fs::write(dir.join("eft.toml"), BARE.replace("\"p\"", "\"p\", \"q\"")).unwrap();
@@ -294,20 +354,211 @@ fn a_candidate_is_a_branch_at_main_with_a_directory_of_its_own() {
 
     // It is not dropped with a change that is not committed.
     fs::write(dir.join("eft.toml"), "changed").unwrap();
-    let e = w.versions.drop_candidate(&id).err().unwrap().to_string();
+    let e = w
+        .versions
+        .drop_candidate(&id, &w.ledger)
+        .err()
+        .unwrap()
+        .to_string();
     assert!(e.contains("worktree remove"), "{e}");
     assert!(dir.exists());
+    assert_eq!(w.states(&id), [Draft]);
     git(&dir, &["checkout", "-q", "."]);
-    w.versions.drop_candidate(&id).unwrap();
+    // Removed, it is cancelled, and the ledger still has it.
+    w.versions.drop_candidate(&id, &w.ledger).unwrap();
     assert!(!dir.exists());
-    assert!(w.versions.candidates().unwrap().is_empty());
+    assert_eq!(w.states(&id), [Draft, Cancelled]);
+    assert!(w.versions.candidates(&w.ledger).unwrap().is_empty());
     assert!(w.versions.resolve(&branch).is_err());
     let none = CandId("none".into());
     assert!(matches!(w.gate(&none), Err(Error::Source(_))));
     assert!(matches!(
-        w.versions.drop_candidate(&none),
+        w.versions.drop_candidate(&none, &w.ledger),
         Err(Error::Source(_))
     ));
+    assert!(w.states(&none).is_empty());
+}
+
+#[test]
+fn the_ledger_has_each_step_of_a_candidate_and_the_one_end_of_each_run() {
+    let w = World::bare();
+    let main = w.main();
+    // One more policy, which is no plugin: it is built, and does not load.
+    let binds = |dir: &Path| {
+        let now = fs::read_to_string(dir.join("eft.toml")).unwrap();
+        let more = now.replace("[\"p\"]", "[\"p\", \"q\"]");
+        fs::write(dir.join("eft.toml"), more).unwrap();
+        commit(dir)
+    };
+    let last = |id: &CandId| w.ledger.history(id).unwrap().pop().unwrap().change;
+
+    // Made at main, it is a draft.
+    let (id, dir) = w.candidate();
+    let made = last(&id);
+    assert_eq!((made.commit, made.main), (Some(main.clone()), Some(main)));
+    // Refused before anything is built: rejected, and the ledger says why.
+    krate(&dir, "mine", "");
+    let tip = commit(&dir);
+    assert_eq!(w.refused(&id), Rejected::Unbound("mine".into()));
+    let run = [Draft, Submitted, Building, Rejected];
+    assert_eq!(w.states(&id), run);
+    let (end, found) = (last(&id), w.found(&id));
+    assert_eq!(end.commit, Some(tip));
+    assert!(
+        end.reason.as_ref().unwrap().contains("plugins/mine/"),
+        "{end:?}"
+    );
+    assert_eq!((found.state, found.rejected), (Rejected, end.reason));
+    // Submitted again as it is, it is checked again: a run more, with an
+    // end of its own.
+    assert_eq!(w.refused(&id), Rejected::Unbound("mine".into()));
+    assert_eq!(w.states(&id), [run, run].concat());
+    // Changed since, it is a draft again (V3). The ledger has that once
+    // the gate takes it up.
+    let tip = binds(&dir);
+    assert_eq!((w.found(&id).state, w.found(&id).rejected), (Draft, None));
+    assert_eq!(w.states(&id).len(), 8);
+    assert_eq!(w.refused(&id), Rejected::Unbound("mine".into()));
+    assert_eq!(w.states(&id), [run, run, run].concat());
+    assert_eq!(last(&id).commit, Some(tip));
+    // Removed after its end, it has no other end.
+    w.versions.drop_candidate(&id, &w.ledger).unwrap();
+    assert_eq!(w.states(&id), [run, run, run].concat());
+
+    // One whose plugins do not load was built: it fails the check of
+    // what was built.
+    let (loads, dir) = w.candidate();
+    binds(&dir);
+    assert!(matches!(w.refused(&loads), Rejected::Load(_)));
+    let run = [Draft, Submitted, Building, Mechanical, Rejected];
+    assert_eq!(w.states(&loads), run);
+    assert!(last(&loads).reason.is_some());
+
+    // `main` moves under one: superseded, once for each commit of main.
+    let (old, dir) = w.candidate();
+    binds(&dir);
+    w.you_commit(2);
+    for _ in 0..2 {
+        assert_eq!(w.refused(&old), Rejected::Superseded);
+        assert_eq!(w.states(&old), [Draft, Submitted, Superseded]);
+    }
+    let moved = w.you_commit(3);
+    assert_eq!(w.refused(&old), Rejected::Superseded);
+    assert_eq!(w.states(&old), [Draft, Submitted, Superseded, Superseded]);
+    assert_eq!(last(&old).main, Some(moved));
+    let found = w.found(&old);
+    assert_eq!((found.state, found.superseded), (Superseded, 2));
+    // Rebased, it is built again: the same run goes on.
+    git(&dir, &["rebase", "-q", "-X", "theirs", "main"]);
+    assert!(matches!(w.refused(&old), Rejected::Load(_)));
+    assert_eq!(w.states(&old)[4..], [Building, Mechanical, Rejected]);
+
+    // A stop ends one that waits for a rebase, and no line follows.
+    let (gone, dir) = w.candidate();
+    binds(&dir);
+    w.you_commit(4);
+    assert_eq!(w.refused(&gone), Rejected::Superseded);
+    w.versions.drop_candidate(&gone, &w.ledger).unwrap();
+    assert_eq!(w.states(&gone), [Draft, Submitted, Superseded, Cancelled]);
+
+    // One that was made before there was a ledger has no line. It is a
+    // draft, and has its lines from when it is submitted.
+    let at = w.cands.join("before");
+    let branch = ["worktree", "add", "-q", "-b", "cand/before"];
+    git(
+        &w.source,
+        &[&branch[..], &[at.to_str().unwrap(), "main"]].concat(),
+    );
+    let before = CandId("before".into());
+    binds(&at);
+    assert_eq!((w.found(&before).state, w.states(&before)), (Draft, vec![]));
+    assert!(matches!(w.refused(&before), Rejected::Load(_)));
+    assert_eq!(w.states(&before), run);
+
+    // Each run of each of them came to one end, as its last line.
+    for id in [&id, &loads, &old, &gone, &before] {
+        let states = w.states(id);
+        for run in states.split_inclusive(|state| state.is_final()) {
+            let ends = run.iter().filter(|state| state.is_final()).count();
+            assert_eq!((run[0], ends), (Draft, 1), "{}: {run:?}", id.0);
+        }
+        assert!(states.last().unwrap().is_final());
+    }
+}
+
+#[test]
+fn a_stop_is_of_where_a_submit_that_runs_has_the_candidate() {
+    let w = World::bare();
+    let (id, dir) = w.candidate();
+    fs::write(dir.join("eft.toml"), BARE.replace("= 1000", "= 2000")).unwrap();
+    let tip = commit(&dir);
+    // A submit that runs: it has the ledger for its next step when the
+    // stop comes, which has read where the candidate was before.
+    let store = JsonlStore::ledger(w._tmp.path().join("store"));
+    let stream = ConversationId(LEDGER.into());
+    let fence = store.acquire(&stream).unwrap();
+    let step = |state| {
+        let change = CandStateChange {
+            state,
+            commit: Some(tip.clone()),
+            main: Some(w.main()),
+            reason: None,
+        };
+        let draft = EventDraft {
+            ts: Timestamp::from_ms(0),
+            call: None,
+            cand: Some(id.clone()),
+            by: By::Kernel,
+            body: Body::CandidateState(change),
+        };
+        store.append(&stream, draft, fence).unwrap();
+    };
+    step(Submitted);
+    step(Building);
+    let (versions, ledger) = (Versions::open(&w.source).unwrap(), w.ledger());
+    let stopped = id.clone();
+    let stop = std::thread::spawn(move || versions.drop_candidate(&stopped, &ledger));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    step(Mechanical);
+    store.release(&stream, fence).unwrap();
+    stop.join().unwrap().unwrap();
+    // It is stopped where it was, and the submit takes no step more.
+    let run = [Draft, Submitted, Building, Mechanical, Cancelled];
+    assert_eq!(w.states(&id), run);
+    assert!(!dir.exists() && w.versions.candidates(&w.ledger).unwrap().is_empty());
+}
+
+#[test]
+fn a_ledger_that_takes_no_line_leaves_the_candidates_as_they_are() {
+    let w = World::bare();
+    let (id, dir) = w.candidate();
+    let branches = || git(&w.source, &["branch", "--list", "cand/*"]);
+    let had = branches();
+    // The last line is not as it was written: the ledger takes no line.
+    let log = w._tmp.path().join("store/ledger/log");
+    let file = fs::read_dir(&log).unwrap().map(|f| f.unwrap().path());
+    let file = file
+        .into_iter()
+        .find(|f| f.extension().is_some_and(|e| e == "jsonl"));
+    let file = file.unwrap();
+    let written = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("{} \n", written.trim_end())).unwrap();
+
+    // No candidate is made that the ledger does not have.
+    let e = w.versions.new_candidate(&w.cands, &w.ledger).err().unwrap();
+    assert!(matches!(e, Error::Ledger(_)), "{e}");
+    assert_eq!(branches(), had);
+    assert_eq!(fs::read_dir(&w.cands).unwrap().count(), 1);
+    // And none is removed that it does not have as stopped.
+    let e = w.versions.drop_candidate(&id, &w.ledger).err().unwrap();
+    assert!(matches!(e, Error::Ledger(_)), "{e}");
+    assert_eq!(branches(), had);
+    assert!(dir.join("eft.toml").is_file());
+
+    fs::write(&file, written).unwrap();
+    w.versions.drop_candidate(&id, &w.ledger).unwrap();
+    assert_eq!(w.states(&id), [Draft, Cancelled]);
+    assert!(branches().is_empty() && !dir.exists());
 }
 
 #[test]
@@ -331,7 +582,7 @@ fn no_commit_of_a_candidate_changes_the_recipe() {
         fs::write(dir.join(recipe), "yours\n").unwrap();
         commit(&dir);
         assert_eq!(w.refused(&id), Rejected::Path(recipe.into()));
-        w.versions.drop_candidate(&id).unwrap();
+        w.versions.drop_candidate(&id, &w.ledger).unwrap();
     }
     // One that leaves the recipe alone gets as far as its crate.
     let (id, dir) = w.candidate();
@@ -378,7 +629,7 @@ fn a_candidate_changes_only_what_is_the_loops() {
         fs::write(dir.join(path), "again").unwrap();
         commit(&dir);
         assert_eq!(w.found(&id).rejected, None);
-        w.versions.drop_candidate(&id).unwrap();
+        w.versions.drop_candidate(&id, &w.ledger).unwrap();
     }
 
     // In eft.toml, only [plugins], and no policy out of it.
@@ -406,7 +657,7 @@ fn a_candidate_changes_only_what_is_the_loops() {
         fs::write(dir.join("eft.toml"), manifest).unwrap();
         commit(&dir);
         assert_eq!(w.refused(&id), Rejected::Frozen(what.into()));
-        w.versions.drop_candidate(&id).unwrap();
+        w.versions.drop_candidate(&id, &w.ledger).unwrap();
     }
     // Nor the crate of a policy that main binds, which may then refuse
     // less, nor the one that says where the model's key goes.
@@ -416,7 +667,7 @@ fn a_candidate_changes_only_what_is_the_loops() {
         krate(&dir, name, "");
         commit(&dir);
         assert_eq!(w.refused(&id), Rejected::Frozen(what.into()));
-        w.versions.drop_candidate(&id).unwrap();
+        w.versions.drop_candidate(&id, &w.ledger).unwrap();
     }
     // An eft.toml that is none.
     let (id, dir) = w.candidate();
@@ -572,7 +823,7 @@ fn the_candidate_that_main_moved_under_often_goes_first() {
         assert_eq!(w.refused(&off), Rejected::Superseded);
     }
     assert_eq!(w.found(&off).superseded, 0);
-    w.versions.drop_candidate(&off).unwrap();
+    w.versions.drop_candidate(&off, &w.ledger).unwrap();
 
     let (old, dir) = binds(&w);
     // You commit on main: the candidate was made for another main.
@@ -581,7 +832,7 @@ fn the_candidate_that_main_moved_under_often_goes_first() {
         // One made now is not held up, as long as the old one may wait.
         let (new, _) = binds(&w);
         assert!(matches!(w.refused(&new), Rejected::Load(_)), "{n}");
-        w.versions.drop_candidate(&new).unwrap();
+        w.versions.drop_candidate(&new, &w.ledger).unwrap();
         assert_eq!(w.refused(&old), Rejected::Superseded);
         let found = w.found(&old);
         assert_eq!((found.superseded, found.rejected), (n, None));
@@ -600,7 +851,7 @@ fn the_candidate_that_main_moved_under_often_goes_first() {
     assert!(matches!(w.refused(&old), Rejected::Load(_)));
     assert!(waits(&w, &new));
     // Once it is gone, the others go on.
-    w.versions.drop_candidate(&old).unwrap();
+    w.versions.drop_candidate(&old, &w.ledger).unwrap();
     let why = w.refused(&new);
     assert!(matches!(why, Rejected::Load(_)), "{why:?}");
 }
@@ -615,12 +866,16 @@ fn what_passes_lands_on_main_as_it_was_checked() {
     let passed = w.gate(&id).unwrap();
     assert_eq!(passed.commit(), &tip);
     assert_eq!(w.found(&id).rejected, None);
+    // It built and loads. No validator and no gate of training holds it
+    // yet: it is at the gate.
+    let run = [Draft, Submitted, Building, Mechanical, Validating, Gating];
+    assert_eq!((w.found(&id).state, w.states(&id)), (Gating, run.to_vec()));
     // Passing moves nothing.
     assert_eq!((w.main(), w.versions.head().unwrap()), (base.clone(), base));
 
     // Promoted, main is that commit, and so is what runs. It has a tag,
     // the files of the source are its files, and the candidate is gone.
-    let tag = w.versions.promote(passed).unwrap();
+    let tag = w.versions.promote(passed, &w.ledger).unwrap();
     let (day, n) = tag.strip_prefix("h/").unwrap().split_once('.').unwrap();
     assert!(
         day.len() == 10 && day.bytes().filter(|b| *b == b'-').count() == 2,
@@ -637,7 +892,14 @@ fn what_passes_lands_on_main_as_it_was_checked() {
     assert_eq!(git(&w.source, &["status", "--porcelain"]), "");
     let bound = fs::read_to_string(w.source.join("eft.toml")).unwrap();
     assert_eq!(bound, manifest("\"tool-fs\""));
-    assert!(w.versions.candidates().unwrap().is_empty() && !dir.exists());
+    assert!(w.versions.candidates(&w.ledger).unwrap().is_empty() && !dir.exists());
+    // It is accepted, at that commit, and the ledger keeps it.
+    assert_eq!(w.states(&id), [&run[..], &[Accepted]].concat());
+    let end = w.ledger.history(&id).unwrap().pop().unwrap().change;
+    assert_eq!(
+        (end.commit, end.main),
+        (Some(tip.clone()), Some(tip.clone()))
+    );
     let plugins = w.versions.plugins(&tip, &w.host, &w.kept, &[]).unwrap();
     assert_eq!(plugins.tools.len(), 1);
 
@@ -649,15 +911,25 @@ fn what_passes_lands_on_main_as_it_was_checked() {
     let passed = w.gate(&id).unwrap();
     fs::write(dir.join("eft.toml"), manifest("\"tool-fs\"")).unwrap();
     let later = commit(&dir);
-    assert_eq!(w.versions.promote(passed).unwrap(), format!("h/{day}.2"));
+    assert_eq!(
+        w.versions.promote(passed, &w.ledger).unwrap(),
+        format!("h/{day}.2")
+    );
     assert_eq!(w.main(), second);
     assert_eq!(w.found(&id).commit, later);
+    // What it has more is a draft, of a run of its own.
+    assert_eq!(w.states(&id), [&run[..], &[Accepted]].concat());
+    assert_eq!(w.found(&id).state, Draft);
 
     // A tag that can't be made does not undo what landed, and the error
     // says that it landed.
     let lock = w.source.join(format!(".git/refs/tags/h/{day}.3.lock"));
     fs::write(&lock, "").unwrap();
-    let e = w.versions.promote(w.gate(&id).unwrap()).err().unwrap();
+    let e = w
+        .versions
+        .promote(w.gate(&id).unwrap(), &w.ledger)
+        .err()
+        .unwrap();
     let e = e.to_string();
     assert!(
         e.contains("is on main") && e.contains("without a tag"),
@@ -667,7 +939,86 @@ fn what_passes_lands_on_main_as_it_was_checked() {
         (w.main(), w.versions.head().unwrap()),
         (later.clone(), later)
     );
-    assert!(w.versions.candidates().unwrap().is_empty());
+    assert!(w.versions.candidates(&w.ledger).unwrap().is_empty());
+    let twice = [&run[..], &[Accepted], &run[..], &[Accepted]].concat();
+    assert_eq!(w.states(&id), twice);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_stop_ends_a_candidate_that_is_at_the_gate() {
+    let w = World::built();
+    let base = w.main();
+    let run = [Draft, Submitted, Building, Mechanical, Validating, Gating];
+    let (id, _) = w.binds_tools();
+    let passed = w.gate(&id).unwrap();
+    assert_eq!(w.states(&id), run);
+    // Stopped there, it is cancelled, and what passed does not land.
+    w.versions.drop_candidate(&id, &w.ledger).unwrap();
+    assert_eq!(w.states(&id), [&run[..], &[Cancelled]].concat());
+    let e = w.versions.promote(passed, &w.ledger).err().unwrap();
+    assert!(matches!(e, Error::Ledger(_)), "{e}");
+    assert_eq!(w.main(), base);
+    assert!(git(&w.source, &["tag", "-l"]).is_empty());
+    assert_eq!(w.states(&id), [&run[..], &[Cancelled]].concat());
+
+    // Submitted again while it is at the gate, the run that was left
+    // there is cancelled: what it passed does not land, and the new one
+    // does.
+    let (id, tip) = w.binds_tools();
+    let left = w.gate(&id).unwrap();
+    let passed = w.gate(&id).unwrap();
+    let both = [&run[..], &[Cancelled], &run[..]].concat();
+    assert_eq!(w.states(&id), both);
+    let e = w.versions.promote(left, &w.ledger).err().unwrap();
+    assert!(matches!(e, Error::Ledger(_)), "{e}");
+    assert_eq!((w.main(), w.states(&id)), (base, both.clone()));
+    w.versions.promote(passed, &w.ledger).unwrap();
+    assert_eq!(w.main(), tip);
+    assert_eq!(w.states(&id), [&both[..], &[Accepted]].concat());
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_candidate_that_landed_without_its_line_is_accepted_and_never_cancelled() {
+    let run = [Draft, Submitted, Building, Mechanical, Validating, Gating];
+    let landed = [&run[..], &[Accepted]].concat();
+    // An eft that is stopped between `main` and the ledger: `main` has
+    // the candidate, and the ledger has it at the gate.
+    let left = || {
+        let w = World::built();
+        let (id, tip) = w.binds_tools();
+        w.gate(&id).unwrap();
+        git(&w.source, &["merge", "-q", "--ff-only", &tip.0]);
+        assert_eq!((w.main(), w.states(&id)), (tip.clone(), run.to_vec()));
+        (w, id, tip)
+    };
+    let line = |w: &World, id: &CandId, n: usize| {
+        let line = w.ledger.history(id).unwrap().swap_remove(n).change;
+        (line.state, line.commit.unwrap(), line.main.unwrap())
+    };
+
+    // Removed, it is not cancelled: it landed.
+    let (w, id, tip) = left();
+    w.versions.drop_candidate(&id, &w.ledger).unwrap();
+    assert_eq!(w.states(&id), landed);
+    assert_eq!(line(&w, &id, 6), (Accepted, tip.clone(), tip));
+
+    // Submitted again, it has nothing more to land.
+    let (w, id, tip) = left();
+    assert!(matches!(w.refused(&id), Rejected::Empty));
+    assert_eq!(w.states(&id), landed);
+
+    // With a commit more, that is another run, and the first is no run
+    // that an eft left on the way.
+    let (w, id, tip) = (w, id, tip);
+    let dir = w.found(&id).dir.unwrap();
+    fs::write(dir.join("eft.toml"), manifest("")).unwrap();
+    let more = commit(&dir);
+    w.gate(&id).unwrap();
+    assert_eq!(w.states(&id), [&landed[..], &run[..]].concat());
+    assert_eq!(line(&w, &id, 6), (Accepted, tip.clone(), tip));
+    assert_eq!(line(&w, &id, 12).1, more);
 }
 
 #[test]
@@ -677,40 +1028,46 @@ fn nothing_lands_on_a_main_that_moved_since_the_gate() {
     let (id, _) = w.binds_tools();
     let passed = w.gate(&id).unwrap();
     let yours = w.you_commit(2);
-    let e = w.versions.promote(passed).err().unwrap();
+    let e = w.versions.promote(passed, &w.ledger).err().unwrap();
     assert!(
         matches!(&e, Error::Rejected(of, Rejected::Superseded) if of == &id),
         "{e}"
     );
     assert_eq!(w.main(), yours);
     assert_eq!(w.found(&id).superseded, 1);
+    assert_eq!(w.states(&id)[5..], [Gating, Superseded]);
     assert!(git(&w.source, &["tag", "-l"]).is_empty());
     // And nothing passes on it before it is rebased. That main moved
     // under it is counted once.
     assert_eq!(w.refused(&id), Rejected::Superseded);
     assert_eq!(w.found(&id).superseded, 1);
 
-    // One that passed does not land before the one the others wait for.
+    // One that passed does not land before the one the others wait for:
+    // main moves under that one twice more.
     let dir = w.found(&id).dir.unwrap();
-    git(&dir, &["rebase", "-q", "-X", "theirs", "main"]);
     let (other, _) = w.binds_tools();
     let passed = w.gate(&other).unwrap();
-    git(
-        &w.source,
-        &["config", &format!("branch.cand/{}.superseded", id.0), "3"],
-    );
-    let e = w.versions.promote(passed).err().unwrap();
+    let mut yours = yours;
+    for calls in [3, 4] {
+        yours = w.you_commit(calls);
+        assert_eq!(w.refused(&id), Rejected::Superseded);
+    }
+    assert_eq!(w.found(&id).superseded, SUPERSEDED);
+    let e = w.versions.promote(passed, &w.ledger).err().unwrap();
     assert!(
         matches!(&e, Error::Rejected(_, Rejected::Waits(first)) if first == &id),
         "{e}"
     );
     assert_eq!(w.main(), yours);
+    // It may land later as it is: it is at the gate still.
+    assert_eq!(w.found(&other).state, Gating);
+    git(&dir, &["rebase", "-q", "-X", "theirs", "main"]);
     // With a file that is not committed, its directory stays when it
-    // lands. Then nobody waits for it: it has nothing left to land.
+    // lands. Then nobody waits for it: it landed (W5).
     fs::write(dir.join("note"), "").unwrap();
-    let tag = w.versions.promote(w.gate(&id).unwrap()).unwrap();
+    let tag = w.versions.promote(w.gate(&id).unwrap(), &w.ledger).unwrap();
     assert_eq!(w.main(), w.versions.resolve(&tag).unwrap());
-    assert!(w.found(&id).superseded >= SUPERSEDED && dir.join("note").exists());
+    assert!(w.found(&id).superseded == 0 && dir.join("note").exists());
     assert_eq!(w.refused(&id), Rejected::Empty);
     // The other was made for the main before that.
     assert_eq!(w.refused(&other), Rejected::Superseded);
@@ -738,7 +1095,7 @@ fn a_rollback_runs_an_earlier_commit_and_main_keeps_the_later_ones() {
     let w = World::built();
     let zero = w.main();
     let (id, one) = w.binds_tools();
-    let first = w.versions.promote(w.gate(&id).unwrap()).unwrap();
+    let first = w.versions.promote(w.gate(&id).unwrap(), &w.ledger).unwrap();
     let two = w.you_commit(2);
 
     // Back to the tag: that commit runs, its files are in the source, and
@@ -758,7 +1115,7 @@ fn a_rollback_runs_an_earlier_commit_and_main_keeps_the_later_ones() {
     let unbound = manifest("").replace("model_calls = 1", "model_calls = 2");
     fs::write(dir.join("eft.toml"), unbound).unwrap();
     let three = commit(&dir);
-    w.versions.promote(w.gate(&id).unwrap()).unwrap();
+    w.versions.promote(w.gate(&id).unwrap(), &w.ledger).unwrap();
     assert_eq!(
         (w.main(), w.versions.head().unwrap()),
         (three.clone(), zero)
