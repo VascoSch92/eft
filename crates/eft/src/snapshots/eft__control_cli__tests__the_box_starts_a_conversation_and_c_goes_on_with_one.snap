@@ -16,10 +16,29 @@ expression: "all.join(\"\\n\")"
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
                                                                                           ┊
  ╭ New conversation ────────────────────────────────────────────────────────────────────╮ ┊
+ │ ❯  What should eft do?                                                               │ ┊
+ ╰ /w/app ────────────────────────────────────────────────────────────────── tab folder ╯ ┊
+                                                                                          ┊
+  enter start   tab folder   ↑ cards   /exit leave                                        ┊
+
+  eft control                                                                             ┊
+                                                                                          ┊
+ ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
+ │ 4 conversations                          ││ 2 of 4 kept their files                  │ ┊
+ │ last 2026-12-04 10:15                    ││ None has a check yet.                    │ ┊
+ │ Sort the photos                          ││                                          │ ┊
+ ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
+ ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
+ │ 2 versions · 1 candidate                 ││ 3 plugins                                │ ┊
+ │ live aaaaaaaa                            ││ 2 on · 1 off · 1 missing                 │ ┊
+ │ eft init                                 ││ policy-base, model-http, tool-typo, too… │ ┊
+ ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
+                                                                                          ┊
+ ╭ New conversation ────────────────────────────────────────────────────────────────────╮ ┊
  │ ❯ q1 rn                                                                              │ ┊
  ╰ /w/app ────────────────────────────────────────────────────────────────── tab folder ╯ ┊
                                                                                           ┊
-  enter start   tab folder   ctrl-j new line   ↑ cards                                    ┊
+  enter start   tab folder   ↑ cards   /exit leave                                        ┊
 0 #98e68c+1|e
 0 #86e094+1|f
 0 #75da9c+1|t
@@ -89,10 +108,10 @@ expression: "all.join(\"\\n\")"
 17 dim| start   
 17 1|tab
 17 dim| folder   
-17 1|ctrl-j
-17 dim| new line   
 17 1|↑
 17 dim| cards   
+17 1|/exit
+17 dim| leave   
 
   eft control                                                                             ┊
                                                                                           ┊

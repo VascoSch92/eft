@@ -60,6 +60,10 @@ pub enum Asked {
     Nothing,
     /// To send this in a new conversation.
     Start(String),
+    /// To leave: with `/exit`, or Ctrl-D in the empty box.
+    Leave,
+    /// This is no command, and a chat would not send it.
+    NoCommand(String),
 }
 
 impl Start {
@@ -70,7 +74,7 @@ impl Start {
             folder,
             folders,
             home: Vec::new(),
-            typing: false,
+            typing: true,
             picker: None,
             area: Rect::ZERO,
             list: Rect::ZERO,
@@ -84,7 +88,6 @@ impl Start {
     /// The message was sent: the box is empty again.
     pub fn sent(&mut self) {
         self.message.take();
-        self.typing = false;
     }
 
     pub fn key(&mut self, key: Key) -> Asked {
@@ -97,14 +100,22 @@ impl Start {
             Key::Escape | Key::Up => self.typing = false,
             Key::Tab => self.open_picker(),
             Key::Enter => {
+                // As in a chat.
                 let message = self.message.text().trim();
+                if message == "/exit" {
+                    return Asked::Leave;
+                }
+                if message.starts_with('/') {
+                    let name = message.split_whitespace().next();
+                    return Asked::NoCommand(name.unwrap_or_default().into());
+                }
                 if !message.is_empty() {
                     return Asked::Start(message.into());
                 }
             }
             key => {
                 if self.message.key(key) == Some(Done::Leave) {
-                    self.typing = false;
+                    return Asked::Leave;
                 }
             }
         }
@@ -491,6 +502,15 @@ mod tests {
         assert!(!s.typing && s.message.text() == " q1 \ntwo");
         s.sent();
         assert_eq!(s.message.text(), "");
+        s.typing = true;
+        // The commands of a chat: one works here too, and none is sent.
+        typed(&mut s, "/clear now");
+        assert_eq!(s.key(Key::Enter), Asked::NoCommand("/clear".into()));
+        assert_eq!(s.key(Key::CtrlD), Asked::Nothing);
+        s.key(Key::DeleteToStart);
+        assert_eq!(s.key(Key::CtrlD), Asked::Leave);
+        typed(&mut s, "/exit ");
+        assert_eq!(s.key(Key::Enter), Asked::Leave);
     }
 
     #[test]

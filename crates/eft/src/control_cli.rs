@@ -29,7 +29,7 @@ use crate::exit_codes;
 use crate::list_cli::words;
 use crate::log_cli::clean;
 use crate::overview::{Lacks, Overview, Plugin, Talk, manifest};
-use crate::run_cli::home_short;
+use crate::run_cli::{LEAVE_ALL, home_short};
 use crate::start::{Asked, Start, folders};
 use crate::story::{Story, thousands};
 
@@ -52,7 +52,7 @@ const TALL: usize = 3;
 #[command(after_help = concat!(
     "Examples:\n",
     "  eft control\n\n",
-    "It opens on a card for each of its pages. Archive has the conversations;\n",
+    "Under a card for each of its pages is a box. Archive has the conversations;\n",
     "Envs those whose task could be done again; Versions the versions of the\n",
     "agent, with the candidates; and Plugins those of the version that runs,\n",
     "on or off. It changes nothing.\n\n",
@@ -64,10 +64,11 @@ const TALL: usize = 3;
     "chosen in it on the right. Up and Down choose, Enter goes to the right,\n",
     "and Escape goes back, up to the cards; a click on eft control does too. r\n",
     "reads all of it again, and q leaves.\n\n",
-    "n, or Down from the cards, starts a conversation: type what eft should\n",
-    "do, and Enter opens the chat with it. Tab picks the folder it works in.\n",
-    "c goes on with the conversation chosen in Archive. When you leave the\n",
-    "chat, you are back.\n\n",
+    "It opens in the box that starts a conversation: type what eft should do,\n",
+    "and Enter opens the chat with it. Tab picks the folder it works in, Up\n",
+    "goes to the cards, and /exit leaves. n goes to the box from anywhere. c\n",
+    "goes on with the conversation chosen in Archive. In a chat, Left on an\n",
+    "empty box comes back here, and /exit leaves eft control too.\n\n",
     "A conversation is shown in parts: what you sent, what the agent thought\n",
     "or said before it acted, its tool calls, and its answer. Up and Down go\n",
     "from part to part, and Enter opens one or closes it; so does a click. a\n",
@@ -120,6 +121,10 @@ fn control(args: ControlArgs) -> Result<(), String> {
                         let ran = panel.aside(|| talk_in(&chat));
                         ran.map_err(|e| format!("the terminal: {e}"))?
                     });
+                    if ran == Ok(Ended::Exit) {
+                        return Ok(());
+                    }
+                    let ran = ran.map(|_| ());
                     control.came_back(&chat, ran, read()?, now_ms());
                     // What was typed after was for the chat.
                     break;
@@ -156,9 +161,17 @@ fn other_store(shown: &Path, source: Option<&Path>) -> Result<(), String> {
     }
 }
 
+/// How you left a chat.
+#[derive(Debug, PartialEq, Eq)]
+enum Ended {
+    Back,
+    /// With `/exit`, which leaves all of it.
+    Exit,
+}
+
 /// Runs `eft run` in this terminal until you leave it. Fails with what it
 /// said if it could not run.
-fn talk_in(chat: &Chat) -> Result<(), String> {
+fn talk_in(chat: &Chat) -> Result<Ended, String> {
     let eft = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut run = Command::new(eft);
     run.args(["run", "--within"]);
@@ -171,8 +184,10 @@ fn talk_in(chat: &Chat) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("eft run: {e}"))?;
     let ended = child.wait().map_err(|e| format!("eft run: {e}"))?;
-    if ended.success() {
-        return Ok(());
+    match ended.code() {
+        Some(0) => return Ok(Ended::Back),
+        Some(code) if code == i32::from(LEAVE_ALL) => return Ok(Ended::Exit),
+        _ => {}
     }
     // What is there now: a command it left running may hold the other end.
     let mut said = Vec::new();
@@ -185,7 +200,7 @@ fn talk_in(chat: &Chat) -> Result<(), String> {
     // Without a word it was a Ctrl-C.
     match said.lines().find_map(|line| line.strip_prefix("eft: ")) {
         Some(why) => Err(why.into()),
-        None => Ok(()),
+        None => Ok(Ended::Back),
     }
 }
 
@@ -389,6 +404,12 @@ impl Control {
                     folder: self.start.folder.clone(),
                     message,
                 }),
+                Asked::Leave => Then::Leave,
+                Asked::NoCommand(name) => {
+                    let why = "is not a command here, so it was not sent";
+                    self.failed = Some(format!("{name} {why}"));
+                    Then::Stay
+                }
             };
         }
         match key {
@@ -398,10 +419,7 @@ impl Control {
                     return Then::Chat(Chat::Resume(talk.id.clone()));
                 }
             }
-            Key::Char('n') if !self.inside => {
-                self.home = true;
-                self.start.typing = true;
-            }
+            Key::Char('n') if !self.inside => self.go_home(),
             Key::Char('q') | Key::CtrlD => return Then::Leave,
             Key::Char('r') => return Then::Read,
             Key::Char(c @ '1'..='4') => self.go(c as usize - '1' as usize),
@@ -410,7 +428,7 @@ impl Control {
             Key::Mouse(m) => return self.mouse(m),
             key if self.home => self.card(key),
             Key::Escape | Key::Backspace | Key::Left if self.inside => self.inside = false,
-            Key::Escape | Key::Backspace | Key::Left => self.home = true,
+            Key::Escape | Key::Backspace | Key::Left => self.go_home(),
             key if self.inside => self.inside(key),
             Key::Enter | Key::Right => self.enter(),
             Key::Up => self.choose(|n| n.saturating_sub(1)),
@@ -523,8 +541,7 @@ impl Control {
                 } else if let Some(page) = self.cards.iter().position(|c| c.contains(at)) {
                     self.go(page);
                 } else if self.name.contains(at) {
-                    self.home = true;
-                    self.inside = false;
+                    self.go_home();
                 } else if self.list.contains(at) {
                     let k = self.top + usize::from(m.row - self.list.y) / TALL;
                     if k < self.items().items.len() {
@@ -585,6 +602,13 @@ impl Control {
             }
         }
         Then::Stay
+    }
+
+    /// Goes to the home page, in the box.
+    fn go_home(&mut self) {
+        self.home = true;
+        self.inside = false;
+        self.start.typing = true;
     }
 
     /// Goes to a page, on its list.
@@ -1039,8 +1063,8 @@ impl Control {
             _ if self.home && self.start.typing => &[
                 ("enter", "start"),
                 ("tab", "folder"),
-                ("ctrl-j", "new line"),
                 ("↑", "cards"),
+                ("/exit", "leave"),
             ],
             _ if self.home => &[
                 ("n", "new conversation"),
@@ -1410,8 +1434,8 @@ mod tests {
     }
 
     /// Four conversations, one for each thing an env can lack, and two
-    /// versions with a candidate. It shows the cards.
-    fn home() -> Control {
+    /// versions with a candidate. As it opens.
+    fn opened() -> Control {
         let old = Talk {
             snapshot: None,
             ..talk("conv_old", 1, 'a', &["Fix the \x1b[2J build"])
@@ -1470,6 +1494,13 @@ mod tests {
             "/w/app".into(),
             now,
         )
+    }
+
+    /// The same, on the cards.
+    fn home() -> Control {
+        let mut control = opened();
+        control.key(Key::Up);
+        control
     }
 
     /// The same, on the first page.
@@ -1643,7 +1674,9 @@ mod tests {
                 after(&mut c, &[Key::Escape], 88, 18).lines().nth(1),
                 shown.lines().nth(1)
             );
-            assert!(c.home && c.at() == k);
+            // In the box, with the cards above it.
+            assert!(c.home && c.at() == k && c.start.typing);
+            c.key(Key::Up);
         }
         // With the keys, which stop at the ends.
         for key in [
@@ -1659,6 +1692,7 @@ mod tests {
         assert!(!c.home && c.at() == 1);
         // Two by two, up and down go a row, and to the box and back.
         c.key(Key::Escape);
+        c.key(Key::Up);
         after(&mut c, &[], 80, 13);
         let mut seen = Vec::new();
         for key in [Key::Down, Key::Down, Key::Up, Key::Left, Key::Up, Key::Up] {
@@ -1784,7 +1818,8 @@ mod tests {
         // The keys are text now, those of the pages too.
         let text = "q1 r\u{1b}n".chars().map(Key::Char);
         let keys: Vec<Key> = [Key::Char('n')].into_iter().chain(text).collect();
-        let mut all = vec![snapshot(&drawn(&mut c, &keys, 90, 18), true)];
+        let mut all = vec![after(&mut opened(), &[], 90, 18)];
+        all.push(snapshot(&drawn(&mut c, &keys, 90, 18), true));
         all.push(after(&mut c, &[Key::Tab, Key::Down], 90, 18));
         c.key(Key::Enter);
         let started = c.key(Key::Enter);
@@ -1808,6 +1843,7 @@ mod tests {
         all.push(after(&mut c, &[], 90, 18));
         insta::assert_snapshot!(all.join("\n"));
         assert!(!after(&mut c, &[Key::Left], 90, 18).contains("[2J key"));
+        assert!(c.start.typing);
         // A Ctrl-C before it was sent: it is there too, though a
         // conversation started.
         let with = |id: &str, said: &[&str]| {
@@ -1822,6 +1858,12 @@ mod tests {
         c.came_back(&chat, Err("disk full".into()), sent, now);
         let shown = after(&mut c, &[], 90, 18);
         assert!(shown.contains("What should eft do?") && shown.contains("disk full"));
+        // And ready for the next one.
+        assert!(c.home && c.start.typing);
+        let slash: Vec<Key> = "/clear".chars().map(Key::Char).collect();
+        let said = after(&mut c, &[&slash[..], &[Key::Enter]].concat(), 90, 18);
+        assert!(said.contains("/clear is not a command here"), "{said}");
+        c.key(Key::Up);
         assert_eq!(c.key(Key::Char('q')), Then::Leave);
 
         // In Archive, from the list and from inside, and nowhere else.

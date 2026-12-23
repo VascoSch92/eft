@@ -4280,6 +4280,9 @@ fn control_goes_through_its_pages_and_gives_the_terminal_back() {
     let (h, mut s) = control();
     // The cards, then the list, and beside it the conversation.
     s.shows("None has a check yet.");
+    s.shows("enter start");
+    s.send("\x1b[A");
+    s.shows("enter open");
     s.send("\r");
     s.shows("Workspace");
     // A row is erased before it is drawn, never after: that would take the
@@ -4376,7 +4379,6 @@ fn control_starts_a_conversation_and_goes_on_with_it() {
     ]);
     let mut s = control_of(&h, port);
     s.shows("0 conversations");
-    s.send("n");
     s.shows("enter start");
     s.send("--say hello\r");
     // The chat, with the message sent.
@@ -4387,6 +4389,10 @@ fn control_starts_a_conversation_and_goes_on_with_it() {
     s.shows("1 conversation");
     s.shows("What should eft do?");
     assert_eq!(mouse(&s), vt100::MouseProtocolMode::ButtonMotion);
+    // In the box again, with the cards above it.
+    s.shows("enter start");
+    s.send("\x1b[A");
+    s.shows("enter open");
     s.send("1");
     s.shows("▸ User  --say hello");
     s.send("c");
@@ -4394,7 +4400,11 @@ fn control_starts_a_conversation_and_goes_on_with_it() {
     s.send("And now?\r");
     s.shows("Hello again.");
     s.shows("· idle");
-    s.send("/exit\r");
+    // Left moves in what is typed, and goes back from an empty box.
+    s.send("ab\x1b[D\x1b[D\x1b[D");
+    s.send("\x15\x0b\x1b[C\x1b[C\x7f\x7f");
+    s.shows("← goes back");
+    s.send("\x1b[D");
     s.shows("▸ User  And now?");
     // One screen all along: it was neither left nor cleared on the way.
     for gone in ["\x1b[?1049l", "\x1b[J"] {
@@ -4416,12 +4426,10 @@ fn control_says_why_a_chat_could_not_start_and_keeps_the_message() {
     // Its `eft.toml` has nothing in it.
     let (_h, mut s) = control();
     s.shows("0 of 1 kept their files");
-    s.send("nFix it\r");
+    s.send("Fix it\r");
     s.shows("eft.toml");
     s.shows("❯ Fix it");
-    s.send("\x1b");
-    s.shows("n new conversation");
-    s.send("q");
+    s.send("\x15/exit\r");
     let (code, _) = s.end();
     assert_eq!(code, 0);
     assert_eq!(s.mode(), s.before);
@@ -4457,4 +4465,61 @@ fn a_first_message_is_sent_and_the_chat_goes_on() {
     s.send("/exit\r");
     assert_eq!(s.end().0, 0);
     assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn exit_in_a_chat_leaves_control_too() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("Hello.", &[]))]);
+    let mut s = control_of(&h, port);
+    s.shows("0 conversations");
+    s.send("Hi\r");
+    s.shows("Hello.");
+    s.shows("· idle");
+    s.send("/exit\r");
+    let (code, _) = s.end();
+    assert_eq!(code, 0);
+    assert_eq!(s.mode(), s.before);
+    assert!(s.history().is_empty(), "{:?}", s.history());
+    server.join().unwrap();
+}
+
+/// Left during a turn waits for its end, with the asks still answered; a
+/// second one stays.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn left_during_a_turn_goes_back_after_it_and_you_can_still_answer() {
+    let h = home();
+    let (first, release) = held(reply("", &[shell(&h.work, "echo made > out.txt")]));
+    let (port, arrivals, server) = serve(vec![first, now(reply("All done.", &[]))]);
+    let mut s = control_of(&h, port);
+    s.shows("0 conversations");
+    s.send("Make it\r");
+    arrivals.recv_timeout(WAIT).unwrap();
+    let waits = "goes back after this turn";
+    s.send("\x1b[D");
+    s.shows(waits);
+    s.send("\x1b[D");
+    s.until("the status without it", |screen| {
+        let shown = rows(screen).join("\n");
+        shown.contains("running") && !shown.contains(waits)
+    });
+    s.send("\x1b[D");
+    s.shows(waits);
+    drop(release);
+    // The turn asks before it is over, and Left is no answer.
+    s.shows("allow, deny or edit");
+    s.send("\x1b[D");
+    s.send("allow\r");
+    // Back by itself, once the turn is over.
+    s.shows("1 conversation");
+    s.shows("What should eft do?");
+    let made = fs::read_to_string(h.work.join("out.txt")).unwrap();
+    assert_eq!(made, "made\n");
+    // Ready for the next one.
+    s.shows("enter start");
+    s.send("/exit\r");
+    assert_eq!(s.end().0, 0);
+    server.join().unwrap();
 }
