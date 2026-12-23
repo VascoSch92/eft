@@ -44,7 +44,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use host::Host;
 use kernel::{CandStep, cand_next, tells_why};
-use types::{CandId, CandState, Commit, Seq};
+use types::{CandId, CandState, CandStateChange, Commit, Seq};
 
 use crate::ledger::{At, over};
 use crate::{Error, Ledger, Shipped, Versions, git};
@@ -72,15 +72,16 @@ pub struct Candidate {
     /// draft, and so is one with a commit since its last run ended: that
     /// is decided again, never on the old verdict (V3).
     pub state: CandState,
-    /// How often `main` moved under it.
+    /// How often `main` moved under it, since it was made, landed or was
+    /// stopped.
     pub superseded: u32,
     /// The last commit of `main` that was counted for that, or that it
     /// was made at.
     seen: Option<Commit>,
     /// Why the gate refused `commit`, if it did and that may be told.
     pub rejected: Option<String>,
-    /// Its last line in the ledger, and the state that it says.
-    last: Option<(Seq, CandState)>,
+    /// Its last line in the ledger, and what it says.
+    last: Option<(Seq, CandStateChange)>,
 }
 
 /// A candidate that the gate passed. Only [`Versions::gate`] makes one, so
@@ -309,7 +310,25 @@ impl Versions {
             main: &base,
             reason: None,
         };
-        let seq = ledger.begin(&id, None, made)?;
+        let seq = match ledger.begin(&id, None, made) {
+            Ok(seq) => seq,
+            // There is no candidate that the ledger does not have.
+            Err(e) => {
+                let mut remove = self.tree();
+                remove.args(["worktree", "remove", "--force"]).arg(&at);
+                let _ = said(remove, "worktree remove");
+                let mut branch = git(&self.git_dir);
+                branch.args(["branch", "-q", "-D", &format!("{BRANCH}{}", id.0)]);
+                let _ = said(branch, "branch");
+                return Err(e);
+            }
+        };
+        let line = CandStateChange {
+            state: CandState::Draft,
+            commit: Some(base.clone()),
+            main: Some(base.clone()),
+            reason: None,
+        };
         Ok(Candidate {
             id,
             seen: Some(base.clone()),
@@ -318,7 +337,7 @@ impl Versions {
             state: CandState::Draft,
             superseded: 0,
             rejected: None,
-            last: Some((seq, CandState::Draft)),
+            last: Some((seq, line)),
         })
     }
 
@@ -367,7 +386,7 @@ impl Versions {
                 superseded: record.superseded,
                 rejected: why.filter(|_| state == CandState::Rejected),
                 seen: record.seen,
-                last: last.map(|(seq, was)| (seq, was.state)),
+                last,
             });
         }
         Ok(all)
@@ -392,6 +411,18 @@ impl Versions {
         };
         let (base, tip) = (self.resolve(MAIN)?, &cand.commit);
         let refused = |why| Err(Error::Rejected(id.clone(), why));
+        let mut last = cand.last.as_ref().map(|(seq, _)| *seq);
+        let mut was = cand.last.as_ref().map(|(_, was)| was.state);
+        // It landed, and the ledger lacks the line: it has it now.
+        if let Some(landed) = self.landed(cand.last.as_ref().map(|(_, was)| was), &base) {
+            let at = At {
+                commit: landed,
+                main: &base,
+                reason: None,
+            };
+            last = Some(ledger.step(id, last, CandStep::Pass, at)?);
+            was = Some(CandState::Accepted);
+        }
         // One that waits, or has nothing to land, may pass later as it
         // is: no step is taken with it.
         if let Some(first) = self.goes_first(&all, &base)?.filter(|first| first != id) {
@@ -401,7 +432,6 @@ impl Versions {
             return refused(Rejected::Empty);
         }
 
-        let (mut last, was) = (cand.last.map(|(seq, _)| seq), cand.last.map(|(_, was)| was));
         let mut take = |step: Option<CandStep>, reason: Option<String>| {
             let at = At {
                 commit: tip,
@@ -619,7 +649,7 @@ impl Versions {
         }
         let cand = all.iter().find(|c| c.id == id);
         // With the ledger held, a stop comes before it lands or after.
-        let landed = {
+        let (landed, line) = {
             let held = ledger.hold()?;
             held.state(&id, Some(from))?;
             let landed = self.land(&commit, &base)?;
@@ -632,15 +662,10 @@ impl Versions {
                 main: &main,
                 reason: None,
             };
-            // It landed, whatever becomes of its line.
-            held.step(&id, Some(from), step, at).map_err(|e| {
-                let at = &commit.0[..commit.0.len().min(12)];
-                let why = format!("candidate `{}` is on main, at {at}: {e}", id.0);
-                if landed { Error::Source(why) } else { e }
-            })?;
-            landed
+            (landed, held.step(&id, Some(from), step, at))
         };
         if !landed {
+            line?;
             return Err(Error::Rejected(id, Rejected::Superseded));
         }
 
@@ -650,15 +675,33 @@ impl Versions {
         if cand.is_some_and(|c| c.commit == commit) {
             let _ = self.drop_candidate(&id, ledger);
         }
-        // It landed, whatever becomes of its tag.
-        self.tag(&commit).map_err(|e| {
+        // It landed, whatever becomes of its tag and of its line. The
+        // next submit or drop of it writes a line that is not there.
+        let tag = self.tag(&commit).map_err(|e| {
             let at = &commit.0[..commit.0.len().min(12)];
             let why = format!(
                 "candidate `{}` is on main, at {at}, without a tag: {e}",
                 id.0
             );
             Error::Source(why)
-        })
+        })?;
+        match line {
+            Ok(_) => Ok(tag),
+            Err(e) => {
+                let why = format!("candidate `{}` is on main, as {tag}: {e}", id.0);
+                Err(Error::Source(why))
+            }
+        }
+    }
+
+    /// The commit that the ledger has at the gate, if it is on `main`
+    /// now: the candidate landed, and the eft that landed it was stopped
+    /// before the ledger had it. A commit that git no longer has is not
+    /// on `main`.
+    fn landed<'a>(&self, last: Option<&'a CandStateChange>, main: &Commit) -> Option<&'a Commit> {
+        let last = last.filter(|last| last.state == CandState::Gating)?;
+        let commit = last.commit.as_ref()?;
+        self.before(commit, main).unwrap_or(false).then_some(commit)
     }
 
     /// Moves `main` from `base` forward to `commit`, with the files of
@@ -725,19 +768,33 @@ impl Versions {
         let Some(cand) = all.iter().find(|c| &c.id == id) else {
             return Err(Error::Source(format!("there is no candidate `{}`", id.0)));
         };
-        if let Some(dir) = &cand.dir {
-            let mut remove = self.tree();
-            remove.args(["worktree", "remove"]).arg(dir);
-            said(remove, "worktree remove")?;
-        }
-        // Its branch goes once the ledger has it.
-        if let Some((seq, _)) = cand.last.filter(|(_, was)| stops(*was)) {
-            let at = At {
-                commit: &cand.commit,
-                main: &self.resolve(MAIN)?,
-                reason: None,
-            };
-            ledger.step(id, Some(seq), CandStep::Stop, at)?;
+        let main = self.resolve(MAIN)?;
+        {
+            // With the ledger held, the stop is of where the candidate
+            // is now: a submit of it that runs takes no step after it.
+            let held = ledger.hold()?;
+            let last = held.last(id)?;
+            if let Some(dir) = &cand.dir {
+                let mut remove = self.tree();
+                remove.args(["worktree", "remove"]).arg(dir);
+                said(remove, "worktree remove")?;
+            }
+            // Its branch goes once the ledger has it.
+            if let Some(last) = last {
+                let landed = self.landed(Some(&last.change), &main);
+                let step = match landed {
+                    Some(_) => Some(CandStep::Pass),
+                    None => stops(last.change.state).then_some(CandStep::Stop),
+                };
+                if let Some(step) = step {
+                    let at = At {
+                        commit: landed.unwrap_or(&cand.commit),
+                        main: &main,
+                        reason: None,
+                    };
+                    held.step(id, Some(last.seq), step, at)?;
+                }
+            }
         }
         let mut branch = git(&self.git_dir);
         branch.args(["branch", "-q", "-D", &format!("{BRANCH}{}", id.0)]);

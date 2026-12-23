@@ -192,13 +192,12 @@ mod proofs {
         }
     }
 
-    /// V6: a failed check tells why only before the gate.
+    /// V6: a check that rejects tells why before the gate, and only
+    /// there.
     #[kani::proof]
     fn only_a_check_before_the_gate_tells_why() {
         let s = any_state();
-        assert!(!tells_why(CandState::Gating));
-        if tells_why(s) {
-            assert_eq!(cand_next(s, CandStep::Fail), Some(CandState::Rejected));
-        }
+        let rejects = cand_next(s, CandStep::Fail) == Some(CandState::Rejected);
+        assert_eq!(tells_why(s), rejects && s != CandState::Gating);
     }
 }

@@ -45,7 +45,8 @@ pub struct Entry {
 pub(crate) struct Record {
     /// Its last line.
     pub last: Option<Entry>,
-    /// How often `main` moved under it: once for each commit it moved to.
+    /// How often `main` moved under it since it was made, landed or was
+    /// stopped: once for each commit it moved to.
     pub superseded: u32,
     /// The last commit of `main` that was counted for that, or that it
     /// was made at.
@@ -108,12 +109,24 @@ impl Ledger {
         let mut all: HashMap<CandId, Record> = HashMap::new();
         for entry in self.entries()? {
             let record = all.entry(entry.id.clone()).or_default();
-            let moved = entry.change.main != record.seen;
-            if record.last.is_none() {
-                record.seen = entry.change.main.clone();
-            } else if entry.change.state == CandState::Superseded && moved {
-                record.superseded += 1;
-                record.seen = entry.change.main.clone();
+            let change = &entry.change;
+            match change.state {
+                // It was made here, with no commit of its own: `main` has
+                // not moved under it.
+                CandState::Draft if record.last.is_none() && change.commit == change.main => {
+                    record.seen = change.main.clone();
+                }
+                CandState::Superseded if change.main != record.seen => {
+                    record.superseded += 1;
+                    record.seen = change.main.clone();
+                }
+                // The others wait for it until it lands or is stopped
+                // (W5).
+                CandState::Accepted | CandState::Cancelled => {
+                    record.superseded = 0;
+                    record.seen = None;
+                }
+                _ => {}
             }
             record.last = Some(entry);
         }
@@ -182,12 +195,18 @@ impl Drop for Held<'_> {
 }
 
 impl Held<'_> {
+    /// The last line of the candidate `id`: where it is, while the
+    /// ledger is held.
+    pub(crate) fn last(&self, id: &CandId) -> Result<Option<Entry>, Error> {
+        Ok(self.ledger.history(id)?.pop())
+    }
+
     /// The state of the candidate `id`, whose last line must be `last`:
     /// the one that the caller left it at. With another, the candidate
     /// was stopped, or another eft took it up, and the caller's run of it
     /// is over.
     pub(crate) fn state(&self, id: &CandId, last: Option<Seq>) -> Result<Option<CandState>, Error> {
-        let found = self.ledger.history(id)?.pop();
+        let found = self.last(id)?;
         if found.as_ref().map(|e| e.seq) != last {
             let why = format!(
                 "candidate `{}` is not where this eft left it: it was stopped, or \
@@ -421,5 +440,31 @@ mod tests {
         take(S::Submit, 3);
         take(S::Supersede, 3);
         assert_eq!(count(), (3, Some(mains[3].clone())));
+        // Until it is stopped.
+        take(S::Stop, 3);
+        assert_eq!(count(), (0, None));
+
+        // One that the ledger first has with a commit of its own: where
+        // it was made is not known, and `main` moved under it.
+        let id = CandId("b".into());
+        let count = || {
+            let record = ledger.records().unwrap().remove(&id).unwrap();
+            (record.superseded, record.seen)
+        };
+        last.set(ledger.begin(&id, None, at(&mains[1], &mains[2])).unwrap());
+        let take = |step| {
+            let took = ledger.step(&id, Some(last.get()), step, at(&mains[1], &mains[2]));
+            last.set(took.unwrap());
+        };
+        take(S::Submit);
+        take(S::Supersede);
+        assert_eq!(count(), (1, Some(mains[2].clone())));
+        // Until it lands.
+        for step in [S::Rebase, S::Pass, S::Pass, S::Pass] {
+            take(step);
+            assert_eq!(count().0, 1);
+        }
+        take(S::Pass);
+        assert_eq!(count(), (0, None));
     }
 }

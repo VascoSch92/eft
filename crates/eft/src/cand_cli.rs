@@ -146,11 +146,7 @@ fn cand(command: Cand) -> Result<(), String> {
         }
         Cand::List => {
             for cand in versions.candidates(&ledger).map_err(said)? {
-                let state = match (cand.state, &cand.rejected, cand.superseded) {
-                    (CandState::Rejected, Some(why), _) => format!("rejected: {why}"),
-                    (CandState::Superseded, _, n @ 1..) => format!("superseded {n} times"),
-                    (state, ..) => state.name().to_string(),
-                };
+                let state = listed(cand.state, cand.rejected.as_deref(), cand.superseded);
                 let dir = cand.dir.unwrap_or_default();
                 let commit = cand.commit.0.get(..12).unwrap_or(&cand.commit.0);
                 println!("{}  {commit}  {state}  {}", cand.id.0, dir.display());
@@ -199,6 +195,20 @@ fn cand(command: Cand) -> Result<(), String> {
     Ok(())
 }
 
+/// Where a candidate is, as `eft cand list` says it. How often `main`
+/// moved under it is said in any state: the others wait for it (W5).
+fn listed(state: CandState, rejected: Option<&str>, superseded: u32) -> String {
+    let at = match (state, rejected) {
+        (CandState::Rejected, Some(why)) => format!("rejected: {why}"),
+        (state, _) => state.name().to_string(),
+    };
+    match superseded {
+        0 => at,
+        n if state == CandState::Superseded => format!("superseded {n} times"),
+        n => format!("superseded {n} times, {at}"),
+    }
+}
+
 pub fn rollback(args: RollbackArgs) -> ExitCode {
     let roll = || -> Result<(), String> {
         let (_, versions) = open()?;
@@ -214,4 +224,30 @@ pub fn rollback(args: RollbackArgs) -> ExitCode {
         Ok(())
     };
     done(roll())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_list_says_how_often_main_moved_under_a_candidate_in_any_state() {
+        use CandState::*;
+        for (state, why, n, said) in [
+            (Draft, None, 0, "draft"),
+            (Superseded, None, 0, "superseded"),
+            (Superseded, None, 2, "superseded 2 times"),
+            (Draft, None, 3, "superseded 3 times, draft"),
+            (Rejected, Some("it x"), 0, "rejected: it x"),
+            (
+                Rejected,
+                Some("it x"),
+                3,
+                "superseded 3 times, rejected: it x",
+            ),
+            (RolledBack, None, 0, "rolled-back"),
+        ] {
+            assert_eq!(listed(state, why, n), said);
+        }
+    }
 }
