@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::SeqCst};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -87,29 +87,94 @@ const EDIT: &str = "new arguments, as JSON on one line (empty to go back): ";
 /// What the box says when it drops a paste at an ask.
 const NO_PASTE: &str = "a paste never answers an ask, so it was dropped: type your answer";
 
-/// What the box's menu offers when you type `/`. [`Chat::entered`] runs
-/// them.
-const COMMANDS: [tui::Command; 7] = [
-    ("/clear", "Start a new conversation in this workspace"),
-    ("/exit", "Leave"),
-    ("/help", "Show the keys"),
-    ("/permissions", "What runs without asking you"),
-    (
-        "/permissions ask",
-        "Ask before each call that a policy asks about",
-    ),
-    (
-        "/permissions edits",
-        "Read and write files in the workspace without asking",
-    ),
-    (
-        "/permissions all",
-        "Run every call without asking; a deny still refuses",
-    ),
+/// A command you can type in the box.
+struct Slash {
+    /// Its name and what it does, as the menu says it when you type `/`.
+    menu: tui::Command,
+    /// The same, as `/help` says it.
+    help: (&'static str, &'static str),
+    /// What the menu offers after it. A command with none takes nothing.
+    choices: &'static [tui::Command],
+    /// Runs it, with what came after its name.
+    run: fn(&mut Chat, &str),
+}
+
+/// The commands, in the order `/help` has them. The menu has them by name.
+const COMMANDS: [Slash; 4] = [
+    Slash {
+        menu: ("/help", "Show the keys"),
+        help: ("/help", "Show this"),
+        choices: &[],
+        run: |chat, _| chat.screen.table("help", &help()),
+    },
+    Slash {
+        menu: ("/permissions", "What runs without asking you"),
+        help: (
+            "/permissions",
+            "What runs without asking: ask, edits or all",
+        ),
+        choices: &[
+            (
+                "/permissions ask",
+                "Ask before each call that a policy asks about",
+            ),
+            (
+                "/permissions edits",
+                "Read and write files in the workspace without asking",
+            ),
+            (
+                "/permissions all",
+                "Run every call without asking; a deny still refuses",
+            ),
+        ],
+        run: Chat::permissions,
+    },
+    Slash {
+        menu: ("/clear", "Start a new conversation in this workspace"),
+        help: ("/clear", "Start a new conversation in this workspace"),
+        choices: &[],
+        run: |chat, _| {
+            if let Err(e) = chat.clear() {
+                chat.screen.say_line(Kind::Error, &format!("/clear: {e}"));
+            }
+        },
+    },
+    Slash {
+        menu: ("/exit", "Leave"),
+        help: ("/exit, Ctrl-D", "Leave (Ctrl-D only when the box is empty)"),
+        choices: &[],
+        run: |chat, _| chat.eof = true,
+    },
 ];
 
+/// What the box's menu offers when you type `/`: each command, by name,
+/// with its choices after it.
+static MENU: LazyLock<Vec<tui::Command>> = LazyLock::new(|| {
+    let mut commands: Vec<&Slash> = COMMANDS.iter().collect();
+    commands.sort_by_key(|c| c.menu.0);
+    commands
+        .into_iter()
+        .flat_map(|c| std::iter::once(c.menu).chain(c.choices.iter().copied()))
+        .collect()
+});
+
+/// The command `line` is, and what comes after its name.
+fn command(line: &str) -> Option<(&'static Slash, &str)> {
+    const { &COMMANDS }.iter().find_map(|c| {
+        let rest = line.strip_prefix(c.menu.0)?;
+        let takes = !c.choices.is_empty() && rest.starts_with(char::is_whitespace);
+        (rest.is_empty() || takes).then_some((c, rest.trim()))
+    })
+}
+
 /// What `/help` shows, in the box: a key or a word, and what it does.
-const HELP: [(&str, &str); 21] = [
+fn help() -> Vec<(&'static str, &'static str)> {
+    let commands = COMMANDS.iter().map(|c| c.help);
+    KEYS.into_iter().chain(commands).chain(MORE).collect()
+}
+
+/// What `/help` shows before the commands.
+const KEYS: [(&str, &str); 8] = [
     ("Enter", "Send the message"),
     (
         "Ctrl-J, Alt-Enter",
@@ -127,13 +192,10 @@ const HELP: [(&str, &str); 21] = [
         "Delete to the start of the line, or a word",
     ),
     ("/", "List the commands: Up, Down, Tab and Enter pick one"),
-    ("/help", "Show this"),
-    (
-        "/permissions",
-        "What runs without asking: ask, edits or all",
-    ),
-    ("/clear", "Start a new conversation in this workspace"),
-    ("/exit, Ctrl-D", "Leave (Ctrl-D only when the box is empty)"),
+];
+
+/// What `/help` shows after them.
+const MORE: [(&str, &str); 9] = [
     ("Ctrl-C", "Stop a turn; a second one leaves at once"),
     ("A click", "Opens or closes the tool calls on a line"),
     ("A drag", "Selects text and copies it"),
@@ -244,7 +306,6 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     let harness =
         Harness::load(&source, version.as_ref(), secrets.clone()).map_err(|e| e.to_string())?;
     keyed(&harness, &secrets)?;
-    let model = harness.model().name.clone();
     let (conv, how) = match &args.resume {
         Some(id) => (harness.resume(&ConversationId(id.clone())), "resumed"),
         None => {
@@ -259,13 +320,12 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     };
     let conv = Arc::new(conv.map_err(|e| e.to_string())?);
     let id = conv.id().0.clone();
-    *hint() = format!("to go on: eft run --resume {id}\n");
+    go_on(conv.id());
     *stopped() = Some(conv.clone());
 
     let mut chat = Chat::new(harness, conv)?;
-    chat.allow = args.allow;
-    let workspace = chat.catch_up()?;
-    chat.workspace = PathBuf::from(&workspace);
+    chat.log.allow = args.allow;
+    chat.workspace = chat.catch_up()?;
     // A version you named is run as it is, whatever is not committed.
     let warning = (version.is_none() && uncommitted(&source)).then(|| {
         format!(
@@ -278,21 +338,18 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
         BOXED.store(true, SeqCst);
         chat.screen = Screen::Boxed(Box::new(tui), None, false);
         if let Screen::Boxed(tui, ..) = &mut chat.screen {
-            tui.set_commands(&COMMANDS);
-            tui.title("eft");
+            tui.set_commands(&MENU);
         }
-        let about = format!("model: {} · /help for help\n", clean(&model));
-        chat.screen.say(Kind::Header, &about);
+        chat.header();
         if let Some(warning) = warning {
             chat.screen.say(Kind::Error, &warning);
         }
-        chat.place = format!("{} · {id}", clean(&home_short(&workspace)));
         chat.status();
     } else {
         say(&format!(
             "conversation  {id} ({how})\nworkspace     {}\nmodel         {}\n",
-            clean(&workspace),
-            clean(&model)
+            clean(&chat.workspace),
+            clean(&chat.harness.model().name)
         ));
         if let Some(warning) = warning {
             say(&warning);
@@ -568,35 +625,19 @@ struct Ask {
     editing: bool,
 }
 
-struct Chat {
-    conv: Arc<Conversation>,
-    /// The version of the agent that runs its turns.
-    harness: Harness,
-    /// A version that did not load or start: said once, and not tried
-    /// again.
-    refused: Option<Commit>,
-    /// Whether the agent's source could not be read: said once.
-    lost: bool,
+/// What the chat knows of its conversation, from its log and from you.
+/// `/clear` starts it anew.
+struct Log {
     /// Every event of the conversation, from the first.
     events: Subscription,
     /// The last event that was read.
     seen: Seq,
-    /// Wakes `wait` when `events` has more.
-    waker: Waker,
-    woken: RawFd,
-    /// Stdin is a terminal, so an ask can be answered.
-    tty: bool,
-    /// What was read from stdin and not used yet.
-    typed: Vec<u8>,
-    /// Stdin has ended.
-    eof: bool,
     calls: HashMap<CallId, Call>,
     /// The tool calls since eft run started, in the groups that a line
     /// counts, the first first, and the group of each.
     groups: Vec<Vec<CallId>>,
     group_of: HashMap<CallId, usize>,
     streams: HashMap<CallId, Stream>,
-    asking: Option<Ask>,
     /// What --allow or /permissions said between two turns, until the next
     /// message: sent with it, as sending takes the lease, and with it a
     /// turn left open by a crash runs, which is shown only then.
@@ -608,16 +649,57 @@ struct Chat {
     /// Whether the model call that just ended showed its reasoning, and
     /// its text, while the reply came.
     streamed: (bool, bool),
+    /// Lines you sent in the box while an ask waited.
+    answers: VecDeque<String>,
+}
+
+impl Log {
+    /// Nothing of `events`, which start at the first, is read yet.
+    fn new(events: Subscription) -> Log {
+        Log {
+            events,
+            seen: 0,
+            calls: HashMap::new(),
+            groups: Vec::new(),
+            group_of: HashMap::new(),
+            streams: HashMap::new(),
+            allow: None,
+            allowed: Allow::Ask,
+            failure: None,
+            streamed: (false, false),
+            answers: VecDeque::new(),
+        }
+    }
+}
+
+struct Chat {
+    conv: Arc<Conversation>,
+    /// The version of the agent that runs its turns.
+    harness: Harness,
+    /// A version that did not load or start: said once, and not tried
+    /// again.
+    refused: Option<Commit>,
+    /// Whether the agent's source could not be read: said once.
+    lost: bool,
+    log: Log,
+    /// Wakes `wait` when `events` has more.
+    waker: Waker,
+    woken: RawFd,
+    /// Stdin is a terminal, so an ask can be answered.
+    tty: bool,
+    /// What was read from stdin and not used yet.
+    typed: Vec<u8>,
+    /// Stdin has ended.
+    eof: bool,
+    asking: Option<Ask>,
     screen: Screen,
     // What only the box uses.
     /// Messages you sent during a turn, to send after it.
     queued: VecDeque<String>,
-    /// Lines you sent while an ask waited.
-    answers: VecDeque<String>,
     /// The workspace and the conversation, for the status line.
     place: String,
-    /// The workspace, for /clear.
-    workspace: PathBuf,
+    /// The workspace, for the header and /clear.
+    workspace: String,
     /// What the conversation does, for the status line.
     state: String,
     /// A turn runs and does not wait for you.
@@ -637,28 +719,18 @@ impl Chat {
             harness,
             refused: None,
             lost: false,
-            events,
-            seen: 0,
+            log: Log::new(events),
             waker: Waker::from(Arc::new(Wakeup(wake))),
             woken,
             // SAFETY: isatty only reads its argument.
             tty: unsafe { libc::isatty(libc::STDIN_FILENO) } == 1,
             typed: Vec::new(),
             eof: false,
-            calls: HashMap::new(),
-            groups: Vec::new(),
-            group_of: HashMap::new(),
-            streams: HashMap::new(),
             asking: None,
-            allow: None,
-            allowed: Allow::Ask,
-            failure: None,
-            streamed: (false, false),
             screen: Screen::Lines,
             queued: VecDeque::new(),
-            answers: VecDeque::new(),
             place: String::new(),
-            workspace: PathBuf::new(),
+            workspace: String::new(),
             state: "idle".into(),
             working: false,
             since: Instant::now(),
@@ -680,12 +752,12 @@ impl Chat {
     fn poll_event(&mut self) -> Result<Option<Event>, String> {
         let mut cx = Context::from_waker(&self.waker);
         loop {
-            return match self.events.poll_next(&mut cx) {
+            return match self.log.events.poll_next(&mut cx) {
                 Poll::Pending => Ok(None),
                 Poll::Ready(Some(Ok(SubscriptionItem::Event(e)))) => {
-                    self.seen = e.seq;
+                    self.log.seen = e.seq;
                     if let Body::InputAllow(a) = &e.body {
-                        self.allowed = a.allow;
+                        self.log.allowed = a.allow;
                     }
                     Ok(Some(e))
                 }
@@ -726,7 +798,7 @@ impl Chat {
             keyed(&harness, secrets)?;
             let conv = harness.resume(&id).map_err(said)?;
             // It reads on where the old one stopped.
-            let events = conv.subscribe(self.seen + 1).map_err(said)?;
+            let events = conv.subscribe(self.log.seen + 1).map_err(said)?;
             Ok((harness, conv, events))
         };
         let (harness, conv, events) = match load() {
@@ -740,11 +812,13 @@ impl Chat {
         // it. A version that loads may still not start, as with two
         // plugins that have a tool of one name: then the old one takes
         // the conversation again.
-        self.hand(conv, events);
+        self.log.events = events;
+        self.hand(conv);
         if let Err(e) = self.conv.start() {
             let old = self.harness.resume(&id).map_err(said)?;
-            let events = old.subscribe(self.seen + 1).map_err(said)?;
-            self.hand(old, events);
+            let events = old.subscribe(self.log.seen + 1).map_err(said)?;
+            self.log.events = events;
+            self.hand(old);
             self.refuse(now, "start", &e.to_string());
             return Ok(());
         }
@@ -768,12 +842,11 @@ impl Chat {
         self.refused = Some(new);
     }
 
-    /// Makes `conv` the conversation's handle, read from `events`. The
-    /// handle before it is dropped: its worker ends, and gives up the
-    /// lease.
-    fn hand(&mut self, conv: Conversation, events: Subscription) {
+    /// Makes `conv` the conversation's handle, once its events are those
+    /// the log reads. The handle before it is dropped: its worker ends, and
+    /// gives up the lease.
+    fn hand(&mut self, conv: Conversation) {
         let conv = Arc::new(conv);
-        self.events = events;
         *stopped() = Some(conv.clone());
         let mut old = std::mem::replace(&mut self.conv, conv);
         loop {
@@ -797,7 +870,7 @@ impl Chat {
         INTERRUPTS.store(0, SeqCst);
         TURN.store(true, SeqCst);
         self.since = Instant::now();
-        if let Some(allow) = self.allow.take() {
+        if let Some(allow) = self.log.allow.take() {
             self.conv.allow(allow).map_err(|e| e.to_string())?;
         }
         self.conv.send(text).map_err(|e| e.to_string())?;
@@ -840,9 +913,11 @@ impl Chat {
                 if ours && let Some(reason) = ended {
                     TURN.store(false, SeqCst);
                     // The tool calls open after the turn too.
-                    self.calls.retain(|_, c| c.tool != agent_loop::MODEL_TOOL);
+                    self.log
+                        .calls
+                        .retain(|_, c| c.tool != agent_loop::MODEL_TOOL);
                     let mut stopped = Vec::new();
-                    for (id, call) in self.calls.iter_mut() {
+                    for (id, call) in self.log.calls.iter_mut() {
                         if std::mem::take(&mut call.running) {
                             stopped.push(id.clone());
                         }
@@ -850,7 +925,7 @@ impl Chat {
                     for id in &stopped {
                         self.sync(id);
                     }
-                    self.streams.clear();
+                    self.log.streams.clear();
                     self.end_ask();
                     self.state = "idle".into();
                     self.status();
@@ -892,7 +967,7 @@ impl Chat {
         // A negative fd is not polled.
         let stdin = if typing { libc::STDIN_FILENO } else { -1 };
         let mut fds = [pollfd(self.woken), pollfd(stdin), pollfd(signals)];
-        let timeout = if self.calls.values().any(|c| c.running) {
+        let timeout = if self.log.calls.values().any(|c| c.running) {
             REFRESH_MS
         } else if self.working && matches!(self.screen, Screen::Boxed(..)) {
             MARK_MS
@@ -960,7 +1035,7 @@ impl Chat {
 
     fn take_line(&mut self) -> Option<String> {
         if let Screen::Boxed(..) = self.screen {
-            return self.answers.pop_front();
+            return self.log.answers.pop_front();
         }
         let end = match self.typed.iter().position(|&b| b == b'\n') {
             Some(k) => k + 1,
@@ -1008,7 +1083,7 @@ impl Chat {
 
     /// Shows anew what the line of `id`'s group opens on.
     fn sync(&mut self, id: &CallId) {
-        let Some(&k) = self.group_of.get(id) else {
+        let Some(&k) = self.log.group_of.get(id) else {
             return;
         };
         let fold = self.fold(k);
@@ -1019,8 +1094,16 @@ impl Chat {
 
     /// The line of group `k`, and its calls in full, which it opens on.
     fn fold(&self, k: usize) -> tui::Fold {
-        let group = self.groups.get(k).map(Vec::as_slice).unwrap_or_default();
-        let calls: Vec<&Call> = group.iter().filter_map(|id| self.calls.get(id)).collect();
+        let group = self
+            .log
+            .groups
+            .get(k)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let calls: Vec<&Call> = group
+            .iter()
+            .filter_map(|id| self.log.calls.get(id))
+            .collect();
         let n = calls.len();
         let head = format!("{n} tool call{}", if n == 1 { "" } else { "s" });
         let mut rows = Vec::new();
@@ -1037,38 +1120,35 @@ impl Chat {
     /// Takes a line you sent in the box: a command, an answer, or a
     /// message to send.
     fn entered(&mut self, line: String) {
-        let command = line.trim();
-        if command == "/help" {
-            self.screen.table("help", &HELP);
+        let typed = line.trim();
+        if let Some((command, what)) = command(typed) {
+            (command.run)(self, what);
             return;
         }
-        if command == "/exit" {
-            self.eof = true;
-            return;
-        }
-        if command == "/clear" {
-            if let Err(e) = self.clear() {
-                self.screen.say_line(Kind::Error, &format!("/clear: {e}"));
-            }
-            return;
-        }
-        if let Some(what) = command.strip_prefix("/permissions")
-            && (what.is_empty() || what.starts_with(char::is_whitespace))
-        {
-            self.permissions(what.trim());
-            return;
-        }
-        if command.starts_with('/') {
-            let name = clean(command.split_whitespace().next().unwrap_or(command));
+        if typed.starts_with('/') {
+            let name = clean(typed.split_whitespace().next().unwrap_or(typed));
             let text = format!("{name} is not a command, so it was not sent; /help lists them");
             self.screen.say_line(Kind::Error, &text);
             return;
         }
         if self.asking.is_some() {
-            self.answers.push_back(line);
-        } else if !command.is_empty() {
+            self.log.answers.push_back(line);
+        } else if !typed.is_empty() {
             self.queued.push_back(line);
         }
+    }
+
+    /// Says in the box, at the top of a conversation, what it runs on, and
+    /// takes its place for the status line.
+    fn header(&mut self) {
+        if let Screen::Boxed(tui, ..) = &mut self.screen {
+            tui.title("eft");
+        }
+        let model = clean(&self.harness.model().name);
+        let about = format!("model: {model} · /help for help\n");
+        self.screen.say(Kind::Header, &about);
+        let workspace = clean(&home_short(&self.workspace));
+        self.place = format!("{workspace} · {}", self.conv.id().0);
     }
 
     /// `/clear`: a new conversation in the same workspace, on a clear
@@ -1085,31 +1165,19 @@ impl Chat {
             .map_err(said)?;
         let events = conv.subscribe(1).map_err(said)?;
         let old = self.conv.id().0.clone();
-        let id = conv.id().0.clone();
-        self.hand(conv, events);
-        self.seen = 0;
-        self.calls.clear();
-        self.groups.clear();
-        self.group_of.clear();
-        self.streams.clear();
-        self.failure = None;
-        self.streamed = (false, false);
-        self.answers.clear();
         // What runs without asking goes on, with the next message.
-        let allowed = self.allow.unwrap_or(self.allowed);
-        self.allowed = Allow::Ask;
-        self.allow = (allowed != Allow::Ask).then_some(allowed);
-        *hint() = format!("to go on: eft run --resume {id}\n");
-        let workspace = self.workspace.to_string_lossy().into_owned();
-        self.place = format!("{} · {id}", clean(&home_short(&workspace)));
+        let allowed = self.log.allow.unwrap_or(self.log.allowed);
+        self.log = Log {
+            allow: (allowed != Allow::Ask).then_some(allowed),
+            ..Log::new(events)
+        };
+        self.hand(conv);
+        go_on(self.conv.id());
         if let Screen::Boxed(tui, last, counting) = &mut self.screen {
             tui.clear();
-            tui.title("eft");
             (*last, *counting) = (None, false);
         }
-        let model = clean(&self.harness.model().name);
-        let about = format!("model: {model} · /help for help\n");
-        self.screen.say(Kind::Header, &about);
+        self.header();
         let text = format!("a new conversation; the last one goes on with eft run --resume {old}");
         self.screen.say_line(Kind::Header, &text);
         self.status();
@@ -1129,9 +1197,9 @@ impl Chat {
             Allow::All => "every call runs without asking; a policy's deny still refuses",
         };
         if what.is_empty() {
-            let now = self.allowed;
+            let now = self.log.allowed;
             let mut text = format!("permissions: {}, {}", now.name(), means(now));
-            if let Some(next) = self.allow.filter(|&a| a != now) {
+            if let Some(next) = self.log.allow.filter(|&a| a != now) {
                 text.push_str(&format!("; {} from your next message", next.name()));
             }
             if self.asking.is_some() {
@@ -1149,7 +1217,7 @@ impl Chat {
             return;
         };
         let when = if TURN.load(SeqCst) {
-            self.allow = None;
+            self.log.allow = None;
             if let Err(e) = self.conv.allow(allow) {
                 self.screen
                     .say_line(Kind::Error, &format!("/permissions: {e}"));
@@ -1157,7 +1225,7 @@ impl Chat {
             }
             "from the next step"
         } else {
-            self.allow = Some(allow);
+            self.log.allow = Some(allow);
             "from your next message"
         };
         let text = format!("permissions: {}, {when}: {}", allow.name(), means(allow));
@@ -1181,7 +1249,7 @@ impl Chat {
             }
         }
         status.push_str(&format!(" · {}", self.state));
-        let allow = self.allow.unwrap_or(self.allowed);
+        let allow = self.log.allow.unwrap_or(self.log.allowed);
         if allow != Allow::Ask {
             status.push_str(&format!(" · permissions: {}", allow.name()));
         }
@@ -1200,7 +1268,7 @@ impl Chat {
     /// were typing when it came.
     fn end_ask(&mut self) {
         self.asking = None;
-        self.answers.clear();
+        self.log.answers.clear();
         if let Screen::Boxed(tui, ..) = &mut self.screen {
             tui.only_typed(false);
             tui.set_prompt(PROMPT, Style::Plain);
@@ -1211,7 +1279,7 @@ impl Chat {
         let Some(id) = e.call else {
             match e.body {
                 Body::ModelResponse(r) => {
-                    let (thought, said) = std::mem::take(&mut self.streamed);
+                    let (thought, said) = std::mem::take(&mut self.log.streamed);
                     if !thought {
                         self.thinking(&r, said);
                     }
@@ -1220,7 +1288,7 @@ impl Chat {
                     }
                 }
                 Body::TurnEnded(t) => {
-                    let failure = self.failure.take();
+                    let failure = self.log.failure.take();
                     let s = &mut self.screen;
                     match t.reason {
                         EndReason::Completed => {}
@@ -1268,17 +1336,17 @@ impl Chat {
                     reason: None,
                     output: None,
                 };
-                self.calls.insert(id.clone(), call);
+                self.log.calls.insert(id.clone(), call);
                 if shown {
                     if let Screen::Boxed(..) = self.screen {
                         // One line counts the calls that come together;
                         // A click on it opens them.
                         if !self.screen.counting() {
-                            self.groups.push(Vec::new());
+                            self.log.groups.push(Vec::new());
                         }
-                        let k = self.groups.len() - 1;
-                        self.group_of.insert(id.clone(), k);
-                        self.groups[k].push(id);
+                        let k = self.log.groups.len() - 1;
+                        self.log.group_of.insert(id.clone(), k);
+                        self.log.groups[k].push(id);
                         let fold = self.fold(k);
                         self.screen.count_calls(k, fold);
                     } else {
@@ -1288,14 +1356,14 @@ impl Chat {
             }
             Body::CallDeclared(d) => {
                 let args = self.text(&d.args);
-                if let Some(call) = self.calls.get_mut(&id) {
+                if let Some(call) = self.log.calls.get_mut(&id) {
                     call.args = args;
                     call.claims = Some(d.claims);
                 }
                 // It may run already: its stream has what it put out so far.
-                if !self.streams.contains_key(&id) {
+                if !self.log.streams.contains_key(&id) {
                     let rx = self.conv.stream(&id);
-                    self.streams.insert(
+                    self.log.streams.insert(
                         id,
                         Stream {
                             rx,
@@ -1313,7 +1381,7 @@ impl Chat {
             Body::CallState(s) => match s.state {
                 CallState::Asking => self.ask(id, s.deadline),
                 CallState::Enforcing => {
-                    if let Some(call) = self.calls.get_mut(&id) {
+                    if let Some(call) = self.log.calls.get_mut(&id) {
                         call.running = true;
                     }
                 }
@@ -1322,12 +1390,12 @@ impl Chat {
             },
             Body::CallResult(r) => {
                 self.finished(&id, r.state, None);
-                if let Some(call) = self.calls.get_mut(&id) {
+                if let Some(call) = self.log.calls.get_mut(&id) {
                     call.output = Some(r.output.clone());
                 }
                 // A command that failed says how; in the box, its line does.
                 let lines = matches!(self.screen, Screen::Lines);
-                if lines && self.calls.get(&id).is_some_and(|c| c.tool == "shell") {
+                if lines && self.log.calls.get(&id).is_some_and(|c| c.tool == "shell") {
                     let out: Option<Value> = serde_json::from_str(&self.text(&r.output)).ok();
                     let code = out.as_ref().and_then(|v| v["exit_code"].as_i64());
                     if let Some(code) = code.filter(|&c| c != 0) {
@@ -1342,14 +1410,14 @@ impl Chat {
 
     /// A call reached its final state.
     fn finished(&mut self, id: &CallId, state: CallState, reason: Option<String>) {
-        if let Some(mut s) = self.streams.remove(id) {
+        if let Some(mut s) = self.log.streams.remove(id) {
             print_stream(&mut self.screen, &mut s);
             if let Screen::Lines = self.screen {
                 let rest = clean(&String::from_utf8_lossy(&s.cut));
                 self.screen.say(Kind::Doing, &rest);
             }
             end_part(&mut self.screen, &mut s);
-            self.streamed = (s.thought, s.said);
+            self.log.streamed = (s.thought, s.said);
         }
         if self.asking.as_ref().is_some_and(|a| a.call == *id) {
             self.end_ask();
@@ -1358,7 +1426,7 @@ impl Chat {
             }
         }
         let mut asked = false;
-        let model = match self.calls.get_mut(id) {
+        let model = match self.log.calls.get_mut(id) {
             Some(call) => {
                 asked = call.asked;
                 call.running = false;
@@ -1377,7 +1445,7 @@ impl Chat {
             _ => return,
         };
         if state != CallState::Cancelled {
-            self.failure.clone_from(&reason);
+            self.log.failure.clone_from(&reason);
         }
         // In the box, its group's line opens on it, but the end of a call you were
         // asked about is shown with the ask.
@@ -1451,12 +1519,12 @@ impl Chat {
                 // a message you sent before.
                 Screen::Boxed(tui, ..) => {
                     tui.flush_input();
-                    self.answers.clear();
+                    self.log.answers.clear();
                     tui.only_typed(true);
                 }
             }
         }
-        let mut text = match self.calls.get_mut(&id) {
+        let mut text = match self.log.calls.get_mut(&id) {
             Some(call) => {
                 call.asked = true;
                 describe(call)
@@ -1528,7 +1596,11 @@ impl Chat {
                 "deny" => UserAnswer::Deny,
                 "edit" => {
                     ask.editing = true;
-                    let args = self.calls.get(&ask.call).map_or("", |c| c.args.as_str());
+                    let args = self
+                        .log
+                        .calls
+                        .get(&ask.call)
+                        .map_or("", |c| c.args.as_str());
                     // On one line, to copy and change.
                     let args = serde_json::from_str::<Value>(args)
                         .map_or_else(|_| args.to_string(), |v| v.to_string());
@@ -1553,7 +1625,7 @@ impl Chat {
     }
 
     fn print_streams(&mut self) {
-        for s in self.streams.values_mut() {
+        for s in self.log.streams.values_mut() {
             print_stream(&mut self.screen, s);
         }
     }
@@ -1994,12 +2066,17 @@ static HINT: Mutex<String> = Mutex::new(String::new());
 /// The conversation Ctrl-C stops.
 static CONVERSATION: Mutex<Option<Arc<Conversation>>> = Mutex::new(None);
 
-/// The conversation Ctrl-C stops, to read or to set.
-/// How to go on with the conversation, said on the way out.
+/// Says on the way out how to go on with the conversation `id`.
+fn go_on(id: &ConversationId) {
+    *hint() = format!("to go on: eft run --resume {}\n", id.0);
+}
+
+/// How to go on with the conversation, to read or to set.
 fn hint() -> std::sync::MutexGuard<'static, String> {
     HINT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The conversation Ctrl-C stops, to read or to set.
 fn stopped() -> std::sync::MutexGuard<'static, Option<Arc<Conversation>>> {
     CONVERSATION.lock().unwrap_or_else(PoisonError::into_inner)
 }
