@@ -10,9 +10,10 @@ use agent_loop::{Config, Model, Plugins};
 use event_log::{EventDraft, JsonlStore, LocalBlobStore, Log, LogStore};
 use gateway::{ModelKey, SandboxBackend, Secrets, UnconfinedBackend};
 use host::Host;
-use kernel::Budget;
+use kernel::{Budget, Verdict};
+use train::{Asked, Record};
 use types::{Body, By, CandId, Commit, ConversationId, ConversationStarted, Decision, Timestamp};
-use versions::{Bumped, Ledger, Upstream, Versions};
+use versions::{Bumped, Ledger, Passed, Upstream, Versions};
 
 use crate::{Conversation, Error, shipped, snapshot};
 
@@ -22,6 +23,9 @@ const PLUGIN_LIMITS: host::Limits = host::Limits {
     time_ms: 5_000,
     memory_bytes: 64 << 20,
 };
+
+/// The kernel's own decision on a call, before any policy votes.
+const BASE: Decision = Decision::Allow;
 
 /// How long an ask waits for you, unless `eft.toml` says otherwise.
 const ASK_MS: u64 = 5 * 60 * 1000;
@@ -71,6 +75,9 @@ pub fn ledger(source: &Path) -> Result<Ledger, Error> {
 
 /// Checks the candidate `id` of the agent at `source` and, if it passes
 /// the gate, lands it on `main`. Returns the tag that it got.
+///
+/// With a recipe, `train.toml`, on `main`, the candidate goes through the
+/// gate of training too: it lands only if it is better on the gate window.
 pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
     let versions = Versions::open(source)?;
     // A candidate may not change any plugin that eft ships.
@@ -78,7 +85,50 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
     let (host, kept) = loader(source, &versions)?;
     let ledger = ledger(source)?;
     let passed = versions.gate(id, &ledger, &host, &kept, &shipped::built(), &upstream)?;
-    Ok(versions.promote(passed, &ledger)?)
+    let verdict = match versions.has_recipe(passed.main())? {
+        true => Some(judge(source, &versions, id, &passed, &host, &kept)?),
+        false => None,
+    };
+    Ok(versions.promote(passed, verdict, &ledger)?)
+}
+
+/// What the gate of training says of a candidate that the mechanical gate
+/// passed. What it measured is in the gate's record, for you, and in no
+/// error and no line of the ledger (T3).
+fn judge(
+    source: &Path,
+    versions: &Versions,
+    id: &CandId,
+    passed: &Passed,
+    host: &Host,
+    kept: &Path,
+) -> Result<Verdict, Error> {
+    let file = versions.recipe_file()?;
+    let recipe = train::Recipe::parse(&file.text)?;
+    let root = store(source, versions.manifest(passed.main())?.store)?;
+    let (log, blobs) = (JsonlStore::new(&root), LocalBlobStore::new(&root));
+    let policies = |commit| -> Result<_, Error> {
+        let plugins = versions.plugins(commit, host, kept, &shipped::built())?;
+        Ok(plugins.policies)
+    };
+    let (before, after) = (policies(passed.main())?, policies(passed.commit())?);
+    let gate = train::Gate {
+        record: &Record::open(&root),
+        log: &log,
+        ids: &log.conversations()?,
+        recipe: &recipe,
+        at: &file.commit,
+        closed: file.changed.get(1..).unwrap_or_default(),
+    };
+    let cand = Asked {
+        id,
+        commit: passed.commit(),
+        main: passed.main(),
+    };
+    let outcomes = &recipe.objective.outcomes;
+    Ok(gate.judge(cand, &|c, head| {
+        train::measure(&log, &blobs, (c, head), BASE, [&before, &after], outcomes)
+    })?)
 }
 
 /// The conversations of the agent at `source`, each in its window of
@@ -87,19 +137,23 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
 ///
 /// A commit of `main` that changes the recipe closes the gate window: what
 /// it held is shown, in the dev window and in train. The commit that wrote
-/// the recipe closes none.
+/// the recipe closes none. Those that the gate closed, and the window that
+/// it reads, are in its record.
 pub fn windows(source: &Path) -> Result<Vec<train::Placed>, Error> {
     let versions = Versions::open(source)?;
     let main = versions.resolve("refs/heads/main")?;
     let file = versions.recipe_file()?;
     let recipe = train::Recipe::parse(&file.text)?;
-    let store = JsonlStore::new(store(source, versions.manifest(&main)?.store)?);
+    let root = store(source, versions.manifest(&main)?.store)?;
+    let recorded = Record::open(&root).now(&recipe, &file.commit)?;
+    let store = JsonlStore::new(root);
     let closed = file.changed.get(1..).unwrap_or_default();
     Ok(train::windows(
         &store,
         &store.conversations()?,
         &recipe,
         closed,
+        &recorded,
     )?)
 }
 
@@ -199,7 +253,7 @@ impl Harness {
 
         let config = Config {
             gate: kernel::GateSettings {
-                base: Decision::Allow,
+                base: BASE,
                 ask_ms: m.ask_ms.unwrap_or(ASK_MS),
             },
             budget,
@@ -245,7 +299,14 @@ impl Harness {
             return Err(Error::NotFound(id.clone()));
         }
         let (base, policies) = (s.config.gate.base, &s.plugins.policies);
-        Ok(train::replay(&*s.log, &*s.blobs, id, base, policies)?)
+        Ok(train::replay(
+            &*s.log,
+            &*s.blobs,
+            id,
+            u64::MAX,
+            base,
+            policies,
+        )?)
     }
 
     /// The model its conversations call, as `eft.toml` sets it.

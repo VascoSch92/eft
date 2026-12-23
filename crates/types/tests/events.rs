@@ -242,6 +242,7 @@ fn examples() -> Vec<Event> {
             None,
             By::Kernel,
             Body::GateOpened(GateOpened {
+                recipe: Commit("4".repeat(40)),
                 conversations: vec![GateHead {
                     conversation: ConversationId("conv_01JE7Q".into()),
                     head: 41,

@@ -1,6 +1,6 @@
 [package]
 name = "train"
-description = "Training: the recipe, the windows of conversations, and the replay of a policy with its score."
+description = "Training: the recipe, the windows of conversations, the replay of a policy with its score, and the gate."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

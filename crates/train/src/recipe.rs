@@ -8,6 +8,7 @@
 
 use std::num::NonZeroU32;
 
+use kernel::{Rule, WindowBudget};
 use serde::Deserialize;
 
 use crate::Error;
@@ -39,15 +40,57 @@ pub struct WindowSizes {
     pub test: NonZeroU32,
 }
 
-/// `[gate]`: what one gate window may spend (T4). The gate of training
-/// reads them. Until it is built, nothing does.
+/// `[gate]`: when the gate of training accepts a candidate, and what one
+/// gate window may spend (T4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GateLimits {
+    /// `net_gain >= 3`: how many more conversations of the window it must
+    /// fix than it breaks.
+    pub rule: NetGain,
+    /// How many conversations it may break.
+    pub regressions: u32,
+    /// How often each conversation is measured. A fix counts only if every
+    /// measurement has it (T6).
+    pub reproduce: NonZeroU32,
     /// How many candidates it may accept.
     pub cap: NonZeroU32,
     /// How many candidates it may be asked about.
     pub queries: NonZeroU32,
+}
+
+/// The `N` of a rule `net_gain >= N`, the one rule there is so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct NetGain(pub u32);
+
+impl TryFrom<String> for NetGain {
+    type Error = String;
+
+    fn try_from(rule: String) -> Result<NetGain, String> {
+        let n = rule.trim().strip_prefix("net_gain").and_then(|rest| {
+            let n = rest.trim_start().strip_prefix(">=")?;
+            n.trim_start().parse().ok()
+        });
+        n.map(NetGain)
+            .ok_or_else(|| format!("`{rule}` is no rule; there is `net_gain >= N`"))
+    }
+}
+
+impl GateLimits {
+    pub(crate) fn rule(&self) -> Rule {
+        Rule {
+            net_gain: self.rule.0,
+            regressions: self.regressions,
+        }
+    }
+
+    pub(crate) fn budget(&self) -> WindowBudget {
+        WindowBudget {
+            cap: self.cap.get(),
+            queries: self.queries.get(),
+        }
+    }
 }
 
 impl Recipe {

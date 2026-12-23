@@ -875,7 +875,7 @@ fn what_passes_lands_on_main_as_it_was_checked() {
 
     // Promoted, main is that commit, and so is what runs. It has a tag,
     // the files of the source are its files, and the candidate is gone.
-    let tag = w.versions.promote(passed, &w.ledger).unwrap();
+    let tag = w.versions.promote(passed, None, &w.ledger).unwrap();
     let (day, n) = tag.strip_prefix("h/").unwrap().split_once('.').unwrap();
     assert!(
         day.len() == 10 && day.bytes().filter(|b| *b == b'-').count() == 2,
@@ -912,7 +912,7 @@ fn what_passes_lands_on_main_as_it_was_checked() {
     fs::write(dir.join("eft.toml"), manifest("\"tool-fs\"")).unwrap();
     let later = commit(&dir);
     assert_eq!(
-        w.versions.promote(passed, &w.ledger).unwrap(),
+        w.versions.promote(passed, None, &w.ledger).unwrap(),
         format!("h/{day}.2")
     );
     assert_eq!(w.main(), second);
@@ -927,7 +927,7 @@ fn what_passes_lands_on_main_as_it_was_checked() {
     fs::write(&lock, "").unwrap();
     let e = w
         .versions
-        .promote(w.gate(&id).unwrap(), &w.ledger)
+        .promote(w.gate(&id).unwrap(), None, &w.ledger)
         .err()
         .unwrap();
     let e = e.to_string();
@@ -956,7 +956,7 @@ fn a_stop_ends_a_candidate_that_is_at_the_gate() {
     // Stopped there, it is cancelled, and what passed does not land.
     w.versions.drop_candidate(&id, &w.ledger).unwrap();
     assert_eq!(w.states(&id), [&run[..], &[Cancelled]].concat());
-    let e = w.versions.promote(passed, &w.ledger).err().unwrap();
+    let e = w.versions.promote(passed, None, &w.ledger).err().unwrap();
     assert!(matches!(e, Error::Ledger(_)), "{e}");
     assert_eq!(w.main(), base);
     assert!(git(&w.source, &["tag", "-l"]).is_empty());
@@ -970,10 +970,10 @@ fn a_stop_ends_a_candidate_that_is_at_the_gate() {
     let passed = w.gate(&id).unwrap();
     let both = [&run[..], &[Cancelled], &run[..]].concat();
     assert_eq!(w.states(&id), both);
-    let e = w.versions.promote(left, &w.ledger).err().unwrap();
+    let e = w.versions.promote(left, None, &w.ledger).err().unwrap();
     assert!(matches!(e, Error::Ledger(_)), "{e}");
     assert_eq!((w.main(), w.states(&id)), (base, both.clone()));
-    w.versions.promote(passed, &w.ledger).unwrap();
+    w.versions.promote(passed, None, &w.ledger).unwrap();
     assert_eq!(w.main(), tip);
     assert_eq!(w.states(&id), [&both[..], &[Accepted]].concat());
 }
@@ -1028,7 +1028,7 @@ fn nothing_lands_on_a_main_that_moved_since_the_gate() {
     let (id, _) = w.binds_tools();
     let passed = w.gate(&id).unwrap();
     let yours = w.you_commit(2);
-    let e = w.versions.promote(passed, &w.ledger).err().unwrap();
+    let e = w.versions.promote(passed, None, &w.ledger).err().unwrap();
     assert!(
         matches!(&e, Error::Rejected(of, Rejected::Superseded) if of == &id),
         "{e}"
@@ -1053,7 +1053,7 @@ fn nothing_lands_on_a_main_that_moved_since_the_gate() {
         assert_eq!(w.refused(&id), Rejected::Superseded);
     }
     assert_eq!(w.found(&id).superseded, SUPERSEDED);
-    let e = w.versions.promote(passed, &w.ledger).err().unwrap();
+    let e = w.versions.promote(passed, None, &w.ledger).err().unwrap();
     assert!(
         matches!(&e, Error::Rejected(_, Rejected::Waits(first)) if first == &id),
         "{e}"
@@ -1065,7 +1065,10 @@ fn nothing_lands_on_a_main_that_moved_since_the_gate() {
     // With a file that is not committed, its directory stays when it
     // lands. Then nobody waits for it: it landed (W5).
     fs::write(dir.join("note"), "").unwrap();
-    let tag = w.versions.promote(w.gate(&id).unwrap(), &w.ledger).unwrap();
+    let tag = w
+        .versions
+        .promote(w.gate(&id).unwrap(), None, &w.ledger)
+        .unwrap();
     assert_eq!(w.main(), w.versions.resolve(&tag).unwrap());
     assert!(w.found(&id).superseded == 0 && dir.join("note").exists());
     assert_eq!(w.refused(&id), Rejected::Empty);
@@ -1095,7 +1098,10 @@ fn a_rollback_runs_an_earlier_commit_and_main_keeps_the_later_ones() {
     let w = World::built();
     let zero = w.main();
     let (id, one) = w.binds_tools();
-    let first = w.versions.promote(w.gate(&id).unwrap(), &w.ledger).unwrap();
+    let first = w
+        .versions
+        .promote(w.gate(&id).unwrap(), None, &w.ledger)
+        .unwrap();
     let two = w.you_commit(2);
 
     // Back to the tag: that commit runs, its files are in the source, and
@@ -1115,7 +1121,9 @@ fn a_rollback_runs_an_earlier_commit_and_main_keeps_the_later_ones() {
     let unbound = manifest("").replace("model_calls = 1", "model_calls = 2");
     fs::write(dir.join("eft.toml"), unbound).unwrap();
     let three = commit(&dir);
-    w.versions.promote(w.gate(&id).unwrap(), &w.ledger).unwrap();
+    w.versions
+        .promote(w.gate(&id).unwrap(), None, &w.ledger)
+        .unwrap();
     assert_eq!(
         (w.main(), w.versions.head().unwrap()),
         (three.clone(), zero)

@@ -151,6 +151,8 @@ pub struct RecipeFile {
     /// When each commit of `main` changed the file, oldest first. The
     /// first of them wrote it.
     pub changed: Vec<Timestamp>,
+    /// The last of those commits.
+    pub commit: Commit,
 }
 
 /// Where the recipe is in the source.
@@ -313,8 +315,20 @@ impl Versions {
             _ => Err(Error::Source(format!("git rev-list: `{line}` has no time"))),
         };
         let changed = self.recipe_changes(&main)?;
+        let last = changed.lines().last().and_then(|line| line.split_once(' '));
+        let commit = last.map_or(main, |(_, commit)| Commit(commit.into()));
         let changed = changed.lines().map(time).collect::<Result<_, _>>()?;
-        Ok(RecipeFile { text, changed })
+        Ok(RecipeFile {
+            text,
+            changed,
+            commit,
+        })
+    }
+
+    /// Whether `commit` has a recipe: then a candidate goes through the
+    /// gate of training.
+    pub fn has_recipe(&self, commit: &Commit) -> Result<bool, Error> {
+        Ok(self.at(commit, RECIPE)?.is_some())
     }
 
     /// The commits that changed the recipe on the way to `tip`, oldest

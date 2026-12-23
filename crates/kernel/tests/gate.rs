@@ -190,7 +190,8 @@ proptest! {
 fn zero_step_unbounded() {
     let loss = |_: &Params| 0u64;
     // The δ-ladder with δ = 0: no worse is enough.
-    let ladder = |now: &Params, next: &Params| loss(next) + 0 <= loss(now);
+    let delta = 0;
+    let ladder = |now: &Params, next: &Params| loss(next) + delta <= loss(now);
     let propose = |_: &[bool], params: &Params| Proposal {
         name: 0,
         value: params[0] + 1,

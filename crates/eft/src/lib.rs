@@ -94,6 +94,8 @@ pub enum Error {
     Rejected(String),
     /// The ledger can't be read or written, or it refused a step.
     Ledger(String),
+    /// Another eft is at the gate of training.
+    GateBusy,
     Log(event_log::Error),
     Loop(agent_loop::Error),
     Gateway(gateway::GatewayError),
@@ -146,6 +148,7 @@ impl fmt::Display for Error {
             Error::Build(name, why) => write!(f, "plugin `{name}` was not built: {why}"),
             Error::Rejected(why) => f.write_str(why),
             Error::Ledger(why) => write!(f, "the ledger: {why}"),
+            Error::GateBusy => write!(f, "{}", train::Error::Busy),
             Error::Log(e) => write!(f, "log: {e}"),
             Error::Loop(e) => write!(f, "the loop: {e}"),
             Error::Gateway(e) => write!(f, "the gateway: {e}"),
@@ -215,6 +218,7 @@ impl From<train::Error> for Error {
             train::Error::Store(e) => e.into(),
             train::Error::Recipe(why) => Error::Recipe(why),
             train::Error::Args(call) => Error::ArgsGone(call),
+            train::Error::Busy => Error::GateBusy,
         }
     }
 }

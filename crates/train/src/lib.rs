@@ -1,9 +1,11 @@
 //! Training (docs/11). For now: the recipe, the windows that it puts your
-//! conversations in, and the forward pass for a policy, a replay.
+//! conversations in, the forward pass for a policy, a replay, and the gate.
 //!
 //! - [`Recipe`] is `train.toml`, your settings for training.
 //! - [`windows`] says which conversations the search may learn from, and
 //!   which are held back from it (T5).
+//! - [`Gate`] says whether a candidate lands, from what [`measure`] gives
+//!   on the gate window.
 //!
 //! A policy is a pure function of a call and the log before it. So its
 //! vote on a call that is in a log can be taken again, with no model and no
@@ -18,6 +20,7 @@
 //! A vote is taken on the log as it was when the call began to be decided:
 //! the policy reads no event after that.
 
+mod gate;
 mod recipe;
 mod windows;
 
@@ -27,13 +30,14 @@ use std::fmt;
 use agent_loop::{LoadedPlugin, is_model_call};
 use event_log::{BlobStore, Content, LogStore};
 use host::Policy;
-use kernel::{Effect, Said};
+use kernel::{Effect, Measured, Said};
 use types::{
     BlobRef, Body, By, CallDeclared, CallId, CallState, CallVote, Claims, Commit, ConversationId,
     ConversationState, Decision, Event, Seq,
 };
 
-pub use recipe::{GateLimits, Objective, Recipe, WindowSizes};
+pub use gate::{Asked, Gate, Record, Recorded};
+pub use recipe::{GateLimits, NetGain, Objective, Recipe, WindowSizes};
 pub use windows::{Placed, windows};
 
 #[derive(Debug)]
@@ -45,6 +49,8 @@ pub enum Error {
     /// The arguments of this call are no longer kept: they were redacted, or
     /// are missing. Without them no vote on it can be taken again.
     Args(CallId),
+    /// Another eft is at the gate of training.
+    Busy,
 }
 
 impl fmt::Display for Error {
@@ -53,6 +59,7 @@ impl fmt::Display for Error {
             Error::Store(e) => write!(f, "the store: {e}"),
             Error::Recipe(why) => write!(f, "train.toml: {why}"),
             Error::Args(call) => write!(f, "the arguments of call `{}` are gone", call.0),
+            Error::Busy => f.write_str("another eft is at the gate of training: submit it again"),
         }
     }
 }
@@ -246,18 +253,20 @@ impl Replay {
     }
 }
 
-/// Conversation `c` of `log`, decided again by `policies`: the verdict on
-/// each call is the meet of `base`, the kernel's own, with their votes.
+/// Conversation `c` of `log`, up to its event `head`, decided again by
+/// `policies`: the verdict on each call is the meet of `base`, the kernel's
+/// own, with their votes.
 ///
 /// `policies` must be loaded on a host that reads `log`.
 pub fn replay(
     log: &dyn LogStore,
     blobs: &dyn BlobStore,
     c: &ConversationId,
+    head: Seq,
     base: Decision,
     policies: &[LoadedPlugin<Policy>],
 ) -> Result<Replay, Error> {
-    let events = log.read(c, 1, u32::MAX)?;
+    let events = log.read(c, 1, u32::try_from(head).unwrap_or(u32::MAX))?;
     let tokens = |e: &Event| match &e.body {
         Body::ModelResponse(r) => r.tokens.input + r.tokens.output,
         _ => 0,
@@ -277,5 +286,34 @@ pub fn replay(
             .map(again)
             .collect::<Result<_, Error>>()?,
         tokens: events.iter().map(tokens).sum(),
+    })
+}
+
+/// Conversation `c` up to its event `head`, measured once: whether it
+/// passes by `outcomes` with the policies `before`, those of `main`, and
+/// with `after`, the candidate's. `None` if it is not scored: it has none
+/// of these outcomes by then, or it can't be replayed, since the arguments
+/// of a call are gone.
+pub fn measure(
+    log: &dyn LogStore,
+    blobs: &dyn BlobStore,
+    (c, head): (&ConversationId, Seq),
+    base: Decision,
+    [before, after]: [&[LoadedPlugin<Policy>]; 2],
+    outcomes: &[String],
+) -> Result<Option<Measured>, Error> {
+    let passes = |policies| match replay(log, blobs, c, head, base, policies) {
+        Ok(replay) => {
+            let checks = replay.outcome().checks;
+            let checks: Vec<_> = checks.iter().map(|c| (c.0.as_str(), c.1)).collect();
+            Ok(kernel::passes(&checks, outcomes))
+        }
+        Err(Error::Args(_)) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let both = (passes(before)?, passes(after)?);
+    Ok(match both {
+        (Some(before), Some(after)) => Some(Measured { before, after }),
+        _ => None,
     })
 }

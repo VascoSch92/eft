@@ -280,7 +280,7 @@ fn a_replay_is_scored_against_what_you_answered() {
     log.end(commit(1));
 
     // With no policy the verdict is the base, but where the kernel voted.
-    let with = |base| replay(&*log.store, &*log.blobs, &log.c, base, &[]).unwrap();
+    let with = |base| replay(&*log.store, &*log.blobs, &log.c, u64::MAX, base, &[]).unwrap();
     let r = with(Decision::Allow);
     let verdicts: Vec<_> = r.calls.iter().map(|c| c.verdict).collect();
     assert_eq!(verdicts, [Decision::Allow, Decision::Allow, Decision::Deny]);
@@ -336,7 +336,17 @@ fn a_call_whose_arguments_are_gone_gets_no_vote() {
     let redacted = (log.blobs).redact(&*log.store, &log.c, log.fence, ts, &d.args.blob, "secret");
     redacted.unwrap();
     gone(votes(&[], &*log.blobs, &log.c, &d).unwrap_err());
-    gone(replay(&*log.store, &*log.blobs, &log.c, Decision::Allow, &[]).unwrap_err());
+    gone(
+        replay(
+            &*log.store,
+            &*log.blobs,
+            &log.c,
+            u64::MAX,
+            Decision::Allow,
+            &[],
+        )
+        .unwrap_err(),
+    );
 
     // Never there.
     d.args.blob = Digest(format!("sha256:{:064x}", 1));

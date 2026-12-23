@@ -1,14 +1,17 @@
-//! The recipe, and the windows that it puts the conversations of a store
-//! in, on logs written by hand.
+//! The recipe, the windows that it puts the conversations of a store in,
+//! and the gate of training on them, on logs written by hand.
 
-use event_log::{EventDraft, JsonlStore, LogStore};
-use kernel::{DENIED_BY_YOU, Said, Window};
-use train::{Error, Placed, Recipe, windows};
+use event_log::{EventDraft, GATE, JsonlStore, LogStore};
+use kernel::{DENIED_BY_YOU, Measured, Said, Verdict, Window};
+use train::{Asked, Error, NetGain, Placed, Recipe, Record, Recorded, windows};
 use types::{
-    BlobRef, Body, By, CallDeclared, CallId, CallState, CallStateChange, Claims, ConversationId,
-    ConversationStarted, Decision, Digest, Risk, Timestamp,
+    BlobRef, Body, By, CallDeclared, CallId, CallState, CallStateChange, CandId, Claims, Commit,
+    ConversationId, ConversationStarted, Decision, Digest, GateClosing, Risk, Seq, Timestamp,
 };
 
+use std::cell::{Cell, RefCell};
+
+use Verdict::{Accept, Defer, Reject};
 use Window::{Dev, Gate, Test, Train};
 
 const RECIPE: &str = r#"
@@ -21,6 +24,9 @@ gate = 60
 test = 30
 
 [gate]
+rule = "net_gain >= 3"
+regressions = 1
+reproduce = 2
 cap = 1
 queries = 30
 "#;
@@ -32,6 +38,8 @@ fn the_recipe_is_read_whole_or_not_at_all() {
     let sizes = [r.windows.dev, r.windows.gate, r.windows.test].map(|n| n.get());
     assert_eq!(sizes, [40, 60, 30]);
     assert_eq!((r.gate.cap.get(), r.gate.queries.get()), (1, 30));
+    assert_eq!(r.gate.rule, NetGain(3));
+    assert_eq!((r.gate.regressions, r.gate.reproduce.get()), (1, 2));
 
     // What is wrong with a recipe that differs from it by `new` for `old`.
     let why = |old: &str, new: &str| {
@@ -43,7 +51,7 @@ fn the_recipe_is_read_whole_or_not_at_all() {
     // A key that eft does not read is an error, and so is one spelt wrong:
     // no limit is passed over in silence.
     for (old, new) in [
-        ("cap = 1", "cap = 1\nregressions = 1"),
+        ("cap = 1", "cap = 1\nquorum = 1"),
         ("cap = 1", "cpa = 1"),
         ("[gate]", "[schedule]\ntrigger = \"x\"\n\n[gate]"),
         ("dev = 40", "dev = 40\ntrain = 100"),
@@ -73,6 +81,20 @@ fn the_recipe_is_read_whole_or_not_at_all() {
         assert!(why("test = 30", new).contains("test"), "{new}");
     }
     assert!(why("cap = 1", "cap = 0").contains("cap"));
+    assert!(why("reproduce = 2", "reproduce = 0").contains("reproduce"));
+    // There is one rule.
+    for rule in [
+        "net gain >= 3",
+        "net_gain > 3",
+        "net_gain >= -1",
+        "net_gain >= 3 x",
+        "",
+    ] {
+        let e = why("net_gain >= 3", rule);
+        assert!(e.contains(&format!("`{rule}` is no rule")), "{e}");
+    }
+    let tight = RECIPE.replace("net_gain >= 3", "net_gain>=12");
+    assert_eq!(Recipe::parse(&tight).unwrap().gate.rule, NetGain(12));
     // An outcome is a check that eft can make.
     let e = why("\"denied_refused\"", "\"tests_pass\"");
     assert!(e.contains("no check is named `tests_pass`"), "{e}");
@@ -85,14 +107,15 @@ fn the_recipe_is_read_whole_or_not_at_all() {
 fn recipe(dev: u32, gate: u32, test: u32, outcomes: &[&str]) -> Recipe {
     let text = format!(
         "[objective]\noutcomes = {outcomes:?}\n\n[windows]\ndev = {dev}\ngate = {gate}\n\
-         test = {test}\n\n[gate]\ncap = 1\nqueries = 1\n"
+         test = {test}\n\n[gate]\nrule = \"net_gain >= 1\"\nregressions = 0\n\
+         reproduce = 2\ncap = 1\nqueries = 3\n"
     );
     Recipe::parse(&text).unwrap()
 }
 
 /// A store that a test writes conversations in.
 struct Store {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     store: JsonlStore,
 }
 
@@ -101,7 +124,7 @@ impl Store {
         let dir = tempfile::tempdir().unwrap();
         Store {
             store: JsonlStore::new(dir.path()),
-            _dir: dir,
+            dir,
         }
     }
 
@@ -204,7 +227,7 @@ fn every_conversation_is_in_one_window_by_the_time_it_began() {
     ids.extend([empty, ConversationId("none".into())]);
 
     let r = recipe(1, 2, 1, &kernel::CHECKS);
-    let placed = windows(&s.store, &ids, &r, &[]).unwrap();
+    let placed = windows(&s.store, &ids, &r, &[], &Recorded::default()).unwrap();
     let want = [
         ("m", true, Train),
         ("c", true, Dev),
@@ -218,12 +241,15 @@ fn every_conversation_is_in_one_window_by_the_time_it_began() {
 
     // The same store gives the same windows, in whatever order it is read.
     ids.reverse();
-    assert_eq!(windows(&s.store, &ids, &r, &[]).unwrap(), placed);
+    assert_eq!(
+        windows(&s.store, &ids, &r, &[], &Recorded::default()).unwrap(),
+        placed
+    );
 
     // Only the outcomes that the recipe names count. You denied a call in
     // three of them.
     let denied = recipe(1, 1, 1, &["denied_refused"]);
-    let placed = windows(&s.store, &ids, &denied, &[]).unwrap();
+    let placed = windows(&s.store, &ids, &denied, &[], &Recorded::default()).unwrap();
     let want = [
         ("m", false, Train),
         ("c", true, Dev),
@@ -241,7 +267,7 @@ fn every_conversation_is_in_one_window_by_the_time_it_began() {
         s.conversation("b", 100, &[yes]),
         s.conversation("a", 100, &[yes]),
     ];
-    let placed = windows(&s.store, &twins, &denied, &[]).unwrap();
+    let placed = windows(&s.store, &twins, &denied, &[], &Recorded::default()).unwrap();
     assert_eq!(brief(&placed), [("a", false, Test), ("b", false, Test)]);
 }
 
@@ -253,7 +279,7 @@ fn a_gate_window_that_closed_is_shown_and_the_next_holds_what_came_after() {
     let r = recipe(1, 2, 1, &kernel::CHECKS);
     let of = |ids: &[ConversationId], closed: &[u64]| {
         let closed: Vec<_> = closed.iter().map(|ms| Timestamp::from_ms(*ms)).collect();
-        let placed = windows(&s.store, ids, &r, &closed).unwrap();
+        let placed = windows(&s.store, ids, &r, &closed, &Recorded::default()).unwrap();
         placed.iter().map(|p| p.window).collect::<Vec<_>>()
     };
     assert_eq!(of(&ids, &[]), [Train, Dev, Gate, Gate, Test]);
@@ -291,7 +317,7 @@ fn a_conversation_that_you_take_up_again_stays_where_it_began() {
         .collect();
     let r = recipe(1, 1, 1, &kernel::CHECKS);
     let brief = |ids: &[ConversationId]| {
-        let placed = windows(&s.store, ids, &r, &[]).unwrap();
+        let placed = windows(&s.store, ids, &r, &[], &Recorded::default()).unwrap();
         let brief = |p: &Placed| (p.id.0.clone(), p.counts, p.window);
         placed.iter().map(brief).collect::<Vec<_>>()
     };
@@ -303,4 +329,219 @@ fn a_conversation_that_you_take_up_again_stays_where_it_began() {
     let after = brief(&ids);
     assert_eq!(after[0], ("old".to_string(), true, Train));
     assert_eq!(after[1..], before[1..]);
+}
+
+/// Every conversation of the window is fixed, or broken, or neither.
+const FIX: Measured = Measured {
+    before: false,
+    after: true,
+};
+const BREAK: Measured = Measured {
+    before: true,
+    after: false,
+};
+const SAME: Measured = Measured {
+    before: true,
+    after: true,
+};
+
+fn commit(n: u8) -> Commit {
+    Commit(format!("{n:040x}"))
+}
+
+impl Store {
+    fn windows(&self, r: &Recipe, at: u8) -> Vec<Window> {
+        let now = Record::open(self.dir.path()).now(r, &commit(at)).unwrap();
+        let ids = self.store.conversations().unwrap();
+        let placed = windows(&self.store, &ids, r, &[], &now).unwrap();
+        placed.iter().map(|p| p.window).collect()
+    }
+
+    /// What the gate says of a candidate, with the recipe that the commit
+    /// `at` wrote, and `measure` for its measurements.
+    fn judge(
+        &self,
+        r: &Recipe,
+        at: u8,
+        measure: &dyn Fn(&ConversationId, Seq) -> Option<Measured>,
+    ) -> Verdict {
+        let gate = train::Gate {
+            record: &Record::open(self.dir.path()),
+            log: &self.store,
+            ids: &self.store.conversations().unwrap(),
+            recipe: r,
+            at: &commit(at),
+            closed: &[],
+        };
+        let cand = Asked {
+            id: &CandId("one".into()),
+            commit: &commit(8),
+            main: &commit(9),
+        };
+        gate.judge(cand, &|c, head| Ok(measure(c, head))).unwrap()
+    }
+
+    /// A gate that measures nothing says this.
+    fn defers(&self, r: &Recipe, at: u8) {
+        let unread = |_: &ConversationId, _| panic!("the window is read");
+        assert_eq!(self.judge(r, at, &unread), Defer);
+    }
+
+    /// The record of the gate, one word or two for each line.
+    fn record(&self) -> Vec<String> {
+        let gate = JsonlStore::gate(self.dir.path());
+        let events = gate.read(&ConversationId(GATE.into()), 1, u32::MAX);
+        let names = |ids: Vec<ConversationId>| {
+            let ids: Vec<String> = ids.into_iter().map(|c| c.0).collect();
+            ids.join(",")
+        };
+        let line = |e: types::Event| match e.body {
+            Body::GateOpened(o) => {
+                let ids = o.conversations.into_iter().map(|c| c.conversation);
+                format!("opened {}", names(ids.collect()))
+            }
+            Body::GateQuery(q) => {
+                assert_eq!((q.commit, q.main), (commit(8), commit(9)));
+                assert_eq!(e.cand, Some(CandId("one".into())));
+                let (fixed, broken) = (names(q.fixed), names(q.broken));
+                format!("query +{fixed} -{broken} {}", q.accepted)
+            }
+            Body::GateClosed(c) => format!("closed {:?} {}", c.reason, names(c.shown)),
+            other => panic!("{other:?}"),
+        };
+        events.unwrap().into_iter().map(line).collect()
+    }
+}
+
+/// A store with conversations `c1` to `c<n>`, in each of which you denied
+/// a call.
+fn store_of(n: u64) -> Store {
+    let s = Store::new();
+    for i in 1..=n {
+        s.conversation(&format!("c{i}"), i * 100, &[Said::Deny]);
+    }
+    s
+}
+
+#[test]
+fn past_the_cap_a_candidate_is_deferred_until_a_new_window_is_full() {
+    let r = recipe(1, 2, 1, &["denied_refused"]);
+    // One too few: the gate window has one of its two.
+    let s = store_of(2);
+    s.defers(&r, 1);
+    assert!(s.record().is_empty());
+    s.conversation("c3", 300, &[Said::Deny]);
+    assert_eq!(s.judge(&r, 1, &|_, _| Some(FIX)), Accept);
+    // The cap is spent. What the window held is shown, and nothing more
+    // is asked of it.
+    let lines = ["opened c1,c2", "query +c1,c2 - true", "closed Cap c1,c2"];
+    assert_eq!(s.record(), lines);
+    assert_eq!(s.windows(&r, 1), [Train, Dev, Test]);
+    s.defers(&r, 1);
+    s.conversation("c4", 400, &[Said::Deny]);
+    s.defers(&r, 1);
+    assert_eq!(s.record(), lines);
+    // The next window is full, with what the gate has not read.
+    s.conversation("c5", 500, &[Said::Deny]);
+    assert_eq!(s.judge(&r, 1, &|_, _| Some(SAME)), Reject);
+    assert_eq!(s.record()[3..], ["opened c3,c4", "query + - false"]);
+
+    // A recipe with a larger test window takes nothing back that a window
+    // showed, and closes the one that the gate reads.
+    let larger = recipe(1, 1, 4, &["denied_refused"]);
+    assert_eq!(s.windows(&larger, 2), [Train, Train, Train, Dev, Test]);
+    s.defers(&larger, 2);
+    assert_eq!(s.record()[5..], ["closed Recipe c3,c4"]);
+    assert_eq!(s.windows(&larger, 2), [Train, Train, Train, Dev, Test]);
+}
+
+#[test]
+fn a_window_answers_as_often_as_its_queries_and_a_candidate_is_one_query() {
+    let r = recipe(1, 2, 1, &["denied_refused"]);
+    let s = store_of(3);
+    let asked = Cell::new(0);
+    let same = |_: &ConversationId, _| {
+        asked.set(asked.get() + 1);
+        Some(SAME)
+    };
+    // Three queries, of two conversations measured twice each. The same
+    // candidate again is another query.
+    for n in 1..=3 {
+        assert_eq!(s.judge(&r, 1, &same), Reject);
+        assert_eq!(asked.get(), n * 4);
+    }
+    s.defers(&r, 1);
+    let record = s.record();
+    assert_eq!(record[1..4], ["query + - false"; 3]);
+    assert_eq!(record[4..], ["closed Queries c1,c2"]);
+}
+
+#[test]
+fn a_fix_that_does_not_come_again_is_none_and_one_break_is_enough() {
+    let r = recipe(1, 2, 1, &["denied_refused"]);
+    // What each measurement of `c1` gives. `c2` is as it was.
+    let said = |first: [Measured; 2]| {
+        let s = store_of(3);
+        let left = RefCell::new(first.to_vec());
+        let verdict = s.judge(&r, 1, &|c, _| match &c.0[..] {
+            "c1" => Some(left.borrow_mut().remove(0)),
+            _ => Some(SAME),
+        });
+        (verdict, s.record().remove(1))
+    };
+    assert_eq!(said([FIX, FIX]), (Accept, "query +c1 - true".into()));
+    for flaky in [[FIX, SAME], [SAME, FIX]] {
+        assert_eq!(said(flaky), (Reject, "query + - false".into()));
+    }
+    assert_eq!(said([SAME, BREAK]), (Reject, "query + -c1 false".into()));
+
+    // A fix does not pay for a break past `regressions`, and a
+    // conversation that is not scored is neither.
+    let s = store_of(3);
+    let one = |c1, c2| s.judge(&r, 1, &|c, _| if c.0 == "c1" { c1 } else { c2 });
+    assert_eq!(one(Some(FIX), Some(BREAK)), Reject);
+    assert_eq!(one(None, None), Reject);
+    assert_eq!(one(None, Some(FIX)), Accept);
+    let queries = ["query +c1 -c2 false", "query + - false", "query +c2 - true"];
+    assert_eq!(s.record()[1..4], queries);
+}
+
+#[test]
+fn a_window_stays_as_it_was_first_read_and_so_does_each_conversation_in_it() {
+    let r = recipe(1, 2, 1, &["denied_refused"]);
+    let s = store_of(3);
+    let c1 = ConversationId("c1".into());
+    let head = s.store.head(&c1).unwrap();
+    let read = RefCell::new(Vec::new());
+    let note = |c: &ConversationId, head| {
+        read.borrow_mut().push((c.0.clone(), head));
+        Some(SAME)
+    };
+    assert_eq!(s.judge(&r, 1, &note), Reject);
+    // You take one up again, and others begin.
+    s.answer(&c1, 900, Said::Allow);
+    s.conversation("c4", 1_000, &[Said::Deny]);
+    s.conversation("c5", 1_100, &[Said::Deny]);
+    let first = read.take();
+    assert_eq!(s.judge(&r, 1, &note), Reject);
+    assert_eq!(read.take(), first);
+    assert!(first.contains(&("c1".into(), head)), "{first:?}");
+    // What left the test window waits behind it, unread.
+    assert_eq!(s.windows(&r, 1), [Gate, Gate, Gate, Gate, Test]);
+}
+
+#[test]
+fn a_window_that_is_spent_is_closed_also_if_its_line_is_not_there() {
+    let r = recipe(1, 2, 1, &["denied_refused"]);
+    let s = store_of(3);
+    assert_eq!(s.judge(&r, 1, &|_, _| Some(SAME)), Reject);
+    assert_eq!(s.windows(&r, 1), [Gate, Gate, Test]);
+    // As if eft was stopped after the last query and before the line: a
+    // window that may be asked once was.
+    let mut one = r.clone();
+    one.gate.queries = 1.try_into().unwrap();
+    assert_eq!(s.windows(&one, 1), [Train, Dev, Test]);
+    s.defers(&one, 1);
+    let closed = format!("closed {:?} c1,c2", GateClosing::Queries);
+    assert_eq!(s.record()[2..], [closed]);
 }

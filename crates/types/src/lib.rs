@@ -447,6 +447,9 @@ pub struct GateHead {
 /// it closes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateOpened {
+    /// The last commit that changed the recipe: with another, the window
+    /// is closed.
+    pub recipe: Commit,
     pub conversations: Vec<GateHead>,
 }
 

@@ -16,7 +16,8 @@
 //! says which steps there are (docs/15, level 2).
 //!
 //! The gate here is the mechanical one. It asks whether a candidate may
-//! land, not whether it is better:
+//! land, not whether it is better. With a recipe, `train.toml`, that is
+//! the gate of training's to say, and `promote` takes its verdict:
 //!
 //! - It changes only what is the loop's: `eft.toml` and the crates of
 //!   plugins that eft does not ship (U1), each with a plain name.
@@ -43,10 +44,10 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use host::Host;
-use kernel::{CandStep, cand_next, tells_why};
+use kernel::{CandStep, Verdict, cand_next, tells_why};
 use types::{CandId, CandState, CandStateChange, Commit, Seq};
 
-use crate::ledger::{At, over};
+use crate::ledger::{At, Held, over};
 use crate::{Error, Ledger, Shipped, Versions, git};
 
 /// The agent's history.
@@ -84,8 +85,9 @@ pub struct Candidate {
     last: Option<(Seq, CandStateChange)>,
 }
 
-/// A candidate that the gate passed. Only [`Versions::gate`] makes one, so
-/// nothing is promoted without it.
+/// A candidate that the mechanical gate passed: it is at the gate of
+/// training. Only [`Versions::gate`] makes one, so nothing is promoted
+/// without it.
 #[derive(Debug)]
 pub struct Passed {
     id: CandId,
@@ -101,6 +103,11 @@ impl Passed {
     /// The commit that passed.
     pub fn commit(&self) -> &Commit {
         &self.commit
+    }
+
+    /// The last commit of `main` that it was checked against.
+    pub fn main(&self) -> &Commit {
+        &self.base
     }
 }
 
@@ -127,6 +134,11 @@ pub enum Rejected {
     Hash(String),
     /// Its plugins do not load.
     Load(String),
+    /// The gate of training rejected it. That is all it says (T3).
+    Gate,
+    /// The gate of training has no window for it: the last one is spent,
+    /// and the next is not full yet (T4).
+    Deferred,
 }
 
 impl fmt::Display for Rejected {
@@ -168,6 +180,11 @@ impl fmt::Display for Rejected {
                  a build differs from what is kept for it"
             ),
             Rejected::Load(why) => f.write_str(&plain(why)),
+            Rejected::Gate => f.write_str("rejected"),
+            Rejected::Deferred => f.write_str(
+                "deferred: it waits for the next gate window, which opens when enough \
+                 new conversations have an outcome. Submit it again then",
+            ),
         }
     }
 }
@@ -445,10 +462,27 @@ impl Versions {
             last = Some(seq);
             Ok::<Seq, Error>(seq)
         };
+        // One that waits for a gate window was checked, and goes on from
+        // there while neither it nor `main` changed.
+        let starts = self.before(&base, tip)?;
+        let deferred = cand.last.as_ref().filter(|(_, was)| {
+            was.state == CandState::Deferred && was.commit.as_ref() == Some(tip)
+        });
+        if let Some((at, was)) = deferred
+            && was.main.as_ref() == Some(&base)
+        {
+            return Ok(Passed {
+                id: id.clone(),
+                commit: tip.clone(),
+                base,
+                at: *at,
+            });
+        }
         // The gate takes it up. A run that ended is over (V4), and one
         // that an eft left on its way to the gate is cancelled: this is
-        // another, of a draft.
-        if was != Some(CandState::Superseded) {
+        // another, of a draft. One that `main` moved under while it was
+        // deferred is superseded, in the same run.
+        if was != Some(CandState::Superseded) && (deferred.is_none() || starts) {
             if was.is_some_and(|was| was != CandState::Draft && stops(was)) {
                 take(Some(CandStep::Stop), None)?;
             }
@@ -457,7 +491,7 @@ impl Versions {
             }
             take(Some(CandStep::Submit), None)?;
         }
-        if !self.before(&base, tip)? {
+        if !starts {
             // `main` moved under it, or it never started there: said once
             // for each commit that `main` is at.
             let said = was == Some(CandState::Superseded) && cand.seen.as_ref() == Some(&base);
@@ -473,7 +507,7 @@ impl Versions {
         take(Some(build), None)?;
         let why = match self.check(cand, &base, host, kept, shipped, upstream)? {
             // It builds, and what was built loads. There is no validator
-            // and no gate of training yet: it passes both, to the gate.
+            // yet, so it is at the gate of training.
             Ok(()) => {
                 take(Some(CandStep::Pass), None)?;
                 take(Some(CandStep::Pass), None)?;
@@ -636,13 +670,70 @@ impl Versions {
     /// `h/2026-12-21.1`. If `main` moved since it passed, it is
     /// superseded: nothing lands that was not checked as it is. Nor does
     /// one that was stopped since (V5). Returns the tag.
-    pub fn promote(&self, passed: Passed, ledger: &Ledger) -> Result<String, Error> {
+    ///
+    /// `verdict` is what the gate of training said of it. It lands only
+    /// on an accept: a reject ends its run, with no reason in the ledger
+    /// (V6), and a defer lets it wait. `None` is only for a `main` with
+    /// no recipe, which has no such gate.
+    pub fn promote(
+        &self,
+        passed: Passed,
+        verdict: Option<Verdict>,
+        ledger: &Ledger,
+    ) -> Result<String, Error> {
         let Passed {
             id,
             commit,
             base,
             at: from,
         } = passed;
+        let verdict = match verdict {
+            Some(verdict) => verdict,
+            None if self.has_recipe(&base)? => {
+                let why = format!(
+                    "candidate `{}` was not at the gate of training, and main has a {}",
+                    id.0,
+                    crate::RECIPE
+                );
+                return Err(Error::Source(why));
+            }
+            None => Verdict::Accept,
+        };
+        // One that waited for a gate window has it now.
+        let resume = |held: &Held| -> Result<Seq, Error> {
+            if held.state(&id, Some(from))? != Some(CandState::Deferred) {
+                return Ok(from);
+            }
+            let at = At {
+                commit: &commit,
+                main: &base,
+                reason: None,
+            };
+            held.step(&id, Some(from), CandStep::Resume, at)
+        };
+        if verdict != Verdict::Accept {
+            let held = ledger.hold()?;
+            let at = At {
+                commit: &commit,
+                main: &base,
+                reason: None,
+            };
+            let why = match verdict {
+                Verdict::Reject => {
+                    held.step(&id, Some(resume(&held)?), CandStep::Fail, at)?;
+                    Rejected::Gate
+                }
+                _ => {
+                    // One that waits already goes on waiting.
+                    if held.state(&id, Some(from))? != Some(CandState::Deferred) {
+                        held.step(&id, Some(from), CandStep::Defer, at)?;
+                    }
+                    Rejected::Deferred
+                }
+            };
+            drop(held);
+            return Err(Error::Rejected(id, why));
+        }
         let all = self.candidates(ledger)?;
         if let Some(first) = self.goes_first(&all, &base)?.filter(|first| *first != id) {
             return Err(Error::Rejected(id, Rejected::Waits(first)));
@@ -651,7 +742,7 @@ impl Versions {
         // With the ledger held, a stop comes before it lands or after.
         let (landed, line) = {
             let held = ledger.hold()?;
-            held.state(&id, Some(from))?;
+            let from = resume(&held)?;
             let landed = self.land(&commit, &base)?;
             let (step, main) = match landed {
                 true => (CandStep::Pass, commit.clone()),
