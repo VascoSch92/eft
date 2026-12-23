@@ -21,6 +21,10 @@ pub use blobs::{BlobStore, Content, LocalBlobStore, redactions};
 pub use jsonl::{Break, Integrity, JsonlStore, Problem, default_store};
 pub use subscribe::{Log, Subscription, SubscriptionItem};
 
+/// The name of the ledger's stream, in its events: what happened to each
+/// candidate (docs/19). See [`JsonlStore::ledger`].
+pub const LEDGER: &str = "ledger";
+
 /// Storage for conversation logs: append-only, durable, read by seq.
 ///
 /// Sequence numbers start at 1 and have no gaps (O2). `head` is 0 for a
