@@ -32,6 +32,11 @@ const TAKE: &[u8] = b"\x1b[?1049h\x1b[?7l\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?
 const GIVE: &[u8] =
     b"\x1b[?2026l\x1b[0m\x1b[?1006l\x1b[?1002l\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[?2004l";
 
+/// The same between two programs that show one screen, one after the other:
+/// what is on it stays until the next draws over it.
+const TAKE_ON: &[u8] = b"\x1b[?7l\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?25l";
+const GIVE_ON: &[u8] = b"\x1b[?2026l\x1b[0m";
+
 /// How many rows the wheel scrolls.
 const WHEEL: isize = 3;
 
@@ -51,6 +56,9 @@ const OFF: u8 = 0;
 const ON: u8 = 1;
 /// On, and a frame is being written.
 const DRAWING: u8 = 2;
+/// The program that started this one, if it is on the screen that program
+/// had, which takes it back after; or 0.
+static WITHIN: AtomicI32 = AtomicI32::new(0);
 /// The write end of the pipe that says a signal came.
 static POKE: AtomicI32 = AtomicI32::new(-1);
 
@@ -63,8 +71,20 @@ pub fn restore() -> bool {
     if !hold() {
         return false;
     }
-    give();
+    if within() {
+        write_all(GIVE_ON);
+        mode_before();
+    } else {
+        give();
+    }
     true
+}
+
+/// Whether the program that had the screen is there to take it back.
+fn within() -> bool {
+    let by = WITHIN.load(SeqCst);
+    // SAFETY: getppid takes nothing, and is async-signal-safe.
+    by != 0 && by == unsafe { libc::getppid() }
 }
 
 /// Turns the box off, and returns whether it was on. A frame being
@@ -90,6 +110,11 @@ fn hold() -> bool {
 
 fn give() {
     write_all(GIVE);
+    mode_before();
+}
+
+/// Sets the mode the terminal had.
+fn mode_before() {
     if let Some((saved, _)) = MODES.get() {
         // SAFETY: tcsetattr reads a valid termios.
         unsafe { libc::tcsetattr(IN, libc::TCSANOW, saved) };
@@ -100,7 +125,12 @@ fn give() {
 /// conversation on the screen the terminal had, so that it stays in its
 /// history. Returns whether the box was there. Not for a signal handler:
 /// it waits a little for the conversation, which a thread may hold.
+///
+/// On the screen of another program there is nothing to print it on.
 pub fn restore_and_print() -> bool {
+    if within() {
+        return restore();
+    }
     if !hold() {
         return false;
     }
@@ -152,7 +182,7 @@ fn own() -> io::Result<RawFd> {
         restore();
         return Err(e);
     }
-    write_all(TAKE);
+    write_all(if within() { TAKE_ON } else { TAKE });
     Ok(signals)
 }
 
@@ -190,6 +220,19 @@ impl Tui {
     /// marked, and the box is drawn. Ctrl-C, Ctrl-Z and Ctrl-\ still send
     /// their signals. Once in a process.
     pub fn start(colors: Colors) -> io::Result<Tui> {
+        Tui::take(colors)
+    }
+
+    /// The same on the screen of the program that started this one, which
+    /// is in [`Panel::aside`]: it is drawn over, and stays until that
+    /// program draws again.
+    pub fn start_within(colors: Colors) -> io::Result<Tui> {
+        // SAFETY: getppid takes nothing.
+        WITHIN.store(unsafe { libc::getppid() }, SeqCst);
+        Tui::take(colors)
+    }
+
+    fn take(colors: Colors) -> io::Result<Tui> {
         let signals = own()?;
         *conversation() = Transcript::with(colors);
         let (width, height) = size();
@@ -354,6 +397,7 @@ impl Tui {
                     events.push(Event::Line(line));
                 }
                 Some(Done::Leave) => events.push(Event::Leave),
+                Some(Done::Back) => events.push(Event::Back),
                 Some(Done::CtrlO) => self.open_last(),
                 Some(Done::PasteDropped) => {
                     events.push(Event::PasteDropped);
@@ -597,6 +641,29 @@ impl Panel {
         paint(&mut self.drawn, buffer::render(&buffer, self.colors));
     }
 
+    /// Leaves the screen as it is while `run` runs a program that draws on
+    /// it with [`Tui::start_within`], and has it again after. A Ctrl-C
+    /// meanwhile is for that program: it does not end this one.
+    pub fn aside<T>(&mut self, run: impl FnOnce() -> T) -> io::Result<T> {
+        // Handled, and not ignored: the program would ignore them too.
+        for signal in [libc::SIGINT, libc::SIGQUIT] {
+            install(signal, on_nothing)?;
+        }
+        hold();
+        let done = run();
+        for signal in [libc::SIGINT, libc::SIGQUIT] {
+            install(signal, on_exit)?;
+        }
+        STATE.store(ON, SeqCst);
+        if let Some((_, raw)) = MODES.get() {
+            // SAFETY: tcsetattr reads a valid termios.
+            unsafe { libc::tcsetattr(IN, libc::TCSANOW, raw) };
+        }
+        write_all(TAKE_ON);
+        self.drawn.clear();
+        Ok(done)
+    }
+
     /// Tells the terminal to put `text` on the clipboard.
     pub fn copy(&self, text: &str) {
         guarded(select::clipboard(text).as_bytes());
@@ -720,6 +787,8 @@ extern "C" fn on_exit(signal: libc::c_int) {
         libc::raise(signal);
     }
 }
+
+extern "C" fn on_nothing(_: libc::c_int) {}
 
 extern "C" fn on_resize(_: libc::c_int) {
     let errno = Errno::save();
