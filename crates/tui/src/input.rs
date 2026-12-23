@@ -15,6 +15,8 @@ pub enum Done {
     PasteDropped,
     /// Ctrl-O, which changes nothing in the box.
     CtrlO,
+    /// Left on an empty box, where there is nothing to move over.
+    Back,
 }
 
 /// A command you can type, with its `/`, and what it does. One with a
@@ -177,6 +179,7 @@ impl Input {
             Key::Newline => self.insert("\n"),
             Key::Backspace => self.delete(self.before(self.cursor), self.cursor),
             Key::Delete => self.delete(self.cursor, self.after(self.cursor)),
+            Key::Left if self.text.is_empty() && !self.typed_only => return Some(Done::Back),
             Key::Left => self.cursor = self.before(self.cursor),
             Key::Right => self.cursor = self.after(self.cursor),
             Key::Up | Key::Down if self.typed_only => {}
@@ -344,6 +347,20 @@ mod tests {
         };
         let names: Vec<String> = items.iter().enumerate().map(name).collect();
         names.join(" ")
+    }
+
+    #[test]
+    fn left_goes_back_only_from_an_empty_box() {
+        let mut input = Input::default();
+        assert_eq!(input.key(Key::Left), Some(Done::Back));
+        typed(&mut input, "a");
+        for _ in 0..3 {
+            assert_eq!(input.key(Key::Left), None);
+        }
+        assert_eq!(shown(&input), "|a");
+        // An answer has to be typed, and nothing else ends it.
+        input.only_typed(true);
+        assert_eq!(input.key(Key::Left), None);
     }
 
     #[test]

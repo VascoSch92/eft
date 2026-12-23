@@ -328,7 +328,7 @@ pub fn frame(view: &View, width: usize, height: usize) -> Vec<Row> {
 /// The prompt and the text you type, with the cursor, in rows `width`
 /// wide. Rows after the first line up under the text, if the prompt is
 /// short enough.
-fn text_rows(view: &View, width: usize) -> Vec<Row> {
+pub fn text_rows(view: &View, width: usize) -> Vec<Row> {
     let mut items = cells(view.prompt, view.prompt_style, false);
     let prompt: usize = items
         .iter()
