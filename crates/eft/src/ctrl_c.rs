@@ -8,6 +8,7 @@ use std::thread;
 
 use eft::Conversation;
 use tui::signal::{install, pipe, ring};
+use types::ConversationId;
 
 use crate::lines::raw_say;
 
@@ -28,6 +29,8 @@ static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
 static SIGNALS: AtomicI32 = AtomicI32::new(-1);
 /// The conversation Ctrl-C stops.
 static CONVERSATION: Mutex<Option<Arc<Conversation>>> = Mutex::new(None);
+/// How to go on with the conversation, said on the way out.
+static HINT: Mutex<String> = Mutex::new(String::new());
 
 fn conversation() -> MutexGuard<'static, Option<Arc<Conversation>>> {
     CONVERSATION.lock().unwrap_or_else(PoisonError::into_inner)
@@ -62,13 +65,16 @@ pub fn in_turn() -> bool {
     TURN.load(SeqCst)
 }
 
-/// How to go on with the conversation, said on the way out: nothing if
-/// there is none.
+/// Says on the way out how to go on with the conversation `id`.
+pub fn go_on(id: &ConversationId) {
+    *HINT.lock().unwrap_or_else(PoisonError::into_inner) =
+        format!("to go on: eft run --resume {}\n", id.0);
+}
+
+/// How to go on with the conversation: nothing if there is none yet.
 pub fn hint() -> String {
-    match &*conversation() {
-        Some(conv) => format!("to go on: eft run --resume {}\n", conv.id().0),
-        None => String::new(),
-    }
+    let hint = HINT.lock().unwrap_or_else(PoisonError::into_inner);
+    hint.clone()
 }
 
 extern "C" fn on_sigint(_: libc::c_int) {

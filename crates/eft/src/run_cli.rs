@@ -315,6 +315,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     };
     let conv = Arc::new(conv.map_err(|e| e.to_string())?);
     let id = conv.id().0.clone();
+    ctrl_c::go_on(conv.id());
     ctrl_c::stops(conv.clone());
 
     let mut chat = Chat::new(harness, conv)?;
@@ -920,6 +921,9 @@ impl Chat {
             ..Log::new(events)
         };
         self.hand(conv);
+        // Only now: until the last one is given up, that is the one to go on
+        // with.
+        ctrl_c::go_on(self.conv.id());
         self.view.clear();
         self.header();
         let text = format!("a new conversation; the last one goes on with eft run --resume {old}");
