@@ -24,6 +24,7 @@ use tui::{Colors, Panel, Print, Printed, Selection, Spans, Style};
 use types::{Commit, Timestamp};
 use versions::Version;
 
+use crate::axolotl;
 use crate::copy;
 use crate::graph::{self, Node};
 use crate::list_cli::words;
@@ -1199,6 +1200,7 @@ impl Control {
                 buffer.set_line(inner.x + 1, y, &line, width as u16);
             }
         }
+        axolotl::draw(self.cards[0].union(self.cards[PAGES.len() - 1]), buffer);
         // Under the cards, with an empty row if there is one.
         let cards = (CARD * count as u16 + 1).min(area.height);
         let place = Rect::new(area.x, area.y + cards, area.width, high);
@@ -2354,7 +2356,8 @@ mod tests {
         let shown = drawn(&mut c, &[], 200, 60);
         let cells = shown.content.iter().enumerate();
         let used: Vec<(usize, usize)> = cells
-            .filter(|(_, cell)| cell.symbol() != " ")
+            // Without the axolotl, which is beside the cards.
+            .filter(|(_, cell)| !" ▀▄█".contains(cell.symbol()))
             .map(|(k, _)| (k % 200, k / 200))
             // Without the keys.
             .filter(|(_, y)| *y < 59)
@@ -2381,6 +2384,17 @@ mod tests {
         c.key(Key::Paste("one\ntwo\nthree\nfour".into()));
         assert!(after(&mut c, &[], 200, 60).contains("four"));
         assert_eq!(c.cards, before);
+    }
+
+    #[test]
+    fn the_axolotl_is_beside_the_cards_if_there_is_room() {
+        let all = [(120, 30), (96, 30), (95, 30), (120, 12)].map(|(width, height)| {
+            let shown = snapshot(&drawn(&mut home(), &[], width, height), false);
+            let rows = shown.lines().filter(|row| row.contains(['▀', '▄', '█']));
+            rows.map(|row| row.chars().take(30).collect::<String>() + "\n")
+                .collect::<String>()
+        });
+        insta::assert_snapshot!(all.join("\n"));
     }
 
     /// As it opens, over a store where pins can be kept.

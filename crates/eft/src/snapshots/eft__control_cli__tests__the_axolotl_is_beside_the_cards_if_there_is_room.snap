@@ -1,0 +1,30 @@
+---
+source: crates/eft/src/control_cli.rs
+expression: "all.join(\"\\n\")"
+---
+            ▀▄█ ╭ Archive ────
+             ▄▄▄│ 4 conversati
+            ██▀▀│ last 2026-12
+            ████│ Sort the pho
+            ██▀▀╰─────────────
+            ▀███╭ Versions ───
+             ▄▄ │ 2 versions ·
+            ▀ ▀ │ live aaaaaaa
+
+▀▄█ ╭ Archive ────────────────
+ ▄▄▄│ 4 conversations         
+██▀▀│ last 2026-12-04 10:15   
+████│ Sort the photos         
+██▀▀╰─────────────────────────
+▀███╭ Versions ───────────────
+ ▄▄ │ 2 versions · 1 fork · no
+▀ ▀ │ live aaaaaaaa           
+
+
+            ▀▄█ ╭ Archive ────
+             ▄▄▄│ 4 conversati
+            ██▀▀│ last 2026-12
+            ████╰─────────────
+            ██▀▀╭ Versions ───
+            ▀███│ 2 versions ·
+             ▄▄ ╰─────────────
