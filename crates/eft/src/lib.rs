@@ -99,6 +99,8 @@ pub enum Error {
     Ledger(String),
     /// Another eft is at the gate of training.
     GateBusy,
+    /// The gate of training can't read a conversation of the store.
+    GateUnread,
     Log(event_log::Error),
     Loop(agent_loop::Error),
     Gateway(gateway::GatewayError),
@@ -152,6 +154,7 @@ impl fmt::Display for Error {
             Error::Rejected(why) => f.write_str(why),
             Error::Ledger(why) => write!(f, "the ledger: {why}"),
             Error::GateBusy => write!(f, "{}", train::Error::Busy),
+            Error::GateUnread => write!(f, "{}", train::Error::Unread),
             Error::Log(e) => write!(f, "log: {e}"),
             Error::Loop(e) => write!(f, "the loop: {e}"),
             Error::Gateway(e) => write!(f, "the gateway: {e}"),
@@ -222,6 +225,7 @@ impl From<train::Error> for Error {
             train::Error::Recipe(why) => Error::Recipe(why),
             train::Error::Args(call) => Error::ArgsGone(call),
             train::Error::Busy => Error::GateBusy,
+            train::Error::Unread => Error::GateUnread,
         }
     }
 }

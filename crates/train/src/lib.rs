@@ -36,7 +36,7 @@ use types::{
     ConversationState, Decision, Event, Seq,
 };
 
-pub use gate::{Asked, Gate, Measure, Record, Recorded};
+pub use gate::{Asked, Gate, Held, Measure, Record, Recorded};
 pub use recipe::{GateLimits, NetGain, Objective, Params, Recipe, WindowSizes};
 pub use windows::{Placed, windows};
 
@@ -51,6 +51,10 @@ pub enum Error {
     Args(CallId),
     /// Another eft is at the gate of training.
     Busy,
+    /// The gate of training can't read a conversation. It does not say
+    /// which: whoever submits a candidate would learn what the gate window
+    /// holds.
+    Unread,
 }
 
 impl fmt::Display for Error {
@@ -60,6 +64,10 @@ impl fmt::Display for Error {
             Error::Recipe(why) => write!(f, "train.toml: {why}"),
             Error::Args(call) => write!(f, "the arguments of call `{}` are gone", call.0),
             Error::Busy => f.write_str("another eft is at the gate of training: submit it again"),
+            Error::Unread => f.write_str(
+                "a conversation of the store can't be read, and the gate of training needs \
+                 them all: `eft control` names the first log that it can't read",
+            ),
         }
     }
 }

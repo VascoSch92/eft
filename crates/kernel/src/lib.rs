@@ -19,7 +19,7 @@ pub use budget::{Budget, Next, Vetoes, keep_going};
 pub use call::State;
 pub use cand::{CandStep, cand_next, tells_why};
 pub use decide::{admits, counts_as, decide, meet};
-pub use gate::{Measured, Rule, Spent, Verdict, WindowBudget, broken, fixed, gate, passes};
+pub use gate::{Judged, Measured, Rule, Spent, Verdict, WindowBudget, broken, fixed, gate, passes};
 pub use params::{FrozenBy, Lists, Param, frozen, frozen_unknown, is_name, tiers};
 pub use schedule::{Schedule, conflict, schedule, undeclared, within};
 pub use score::{CHECKS, DENIED_BY_YOU, Effect, Said, checks, effect, said};

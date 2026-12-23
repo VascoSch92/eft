@@ -52,25 +52,32 @@ fn the_recipe_is_read_whole_or_not_at_all() {
     // no limit is passed over in silence.
     for (old, new) in [
         ("cap = 1", "cap = 1\nquorum = 1"),
-        ("cap = 1", "cpa = 1"),
+        ("cap = 1", "cap = 1\ncpa = 1"),
         ("[gate]", "[schedule]\ntrigger = \"x\"\n\n[gate]"),
         ("dev = 40", "dev = 40\ntrain = 100"),
         ("[objective]", "[objective]\ncost_cap = \"+10% tokens\""),
     ] {
         let e = why(old, new);
+        assert!(e.contains("unknown field"), "{e}");
+    }
+    // Every table and every key is needed, and all that lack are named.
+    for line in RECIPE.lines().filter(|line| line.contains(" = ")) {
+        let key = line.split(' ').next().unwrap();
+        let e = why(&format!("\n{line}\n"), "\n");
         assert!(
-            e.contains("unknown field") || e.contains("missing field"),
+            e.contains("it lacks ") && e.ends_with(&format!(".{key}")),
             "{e}"
         );
     }
-    // Every table and every key is needed.
-    for old in ["dev = 40", "queries = 30", "[windows]"] {
-        let e = why(old, "");
-        assert!(
-            e.contains("missing field") || e.contains("unknown field"),
-            "{e}"
-        );
-    }
+    assert_eq!(RECIPE.matches(" = ").count(), 9);
+    let e = why("[windows]", "");
+    assert!(
+        e.ends_with("it lacks windows.dev, windows.gate, windows.test"),
+        "{e}"
+    );
+    let e = Recipe::parse(RECIPE.split("[gate]").next().unwrap()).unwrap_err();
+    let gate = "it lacks gate.rule, gate.regressions, gate.reproduce, gate.cap, gate.queries";
+    assert!(e.to_string().ends_with(gate), "{e}");
     // A size is a whole number, of 1 at least.
     for new in [
         "test = 0",
@@ -357,6 +364,13 @@ impl Store {
         placed.iter().map(|p| p.window).collect()
     }
 
+    /// The commit of `main`: what was accepted has landed.
+    fn main(&self) -> u8 {
+        let record = self.record();
+        let accepts = record.iter().filter(|l| l.ends_with(" true"));
+        100 + accepts.count() as u8
+    }
+
     /// What the gate says of a candidate, with the recipe that the commit
     /// `at` wrote, and `measure` for its measurements.
     fn judge(
@@ -365,8 +379,22 @@ impl Store {
         at: u8,
         measure: &dyn Fn(&ConversationId, Seq) -> Option<Measured>,
     ) -> Verdict {
+        let measure = |c: &ConversationId, head| Ok(measure(c, head));
+        self.asks(r, at, ("one", 8, self.main()), &measure).unwrap()
+    }
+
+    /// What it says of the candidate `id`, with these commits of it and of
+    /// `main`.
+    fn asks(
+        &self,
+        r: &Recipe,
+        at: u8,
+        (id, tip, main): (&str, u8, u8),
+        measure: train::Measure,
+    ) -> Result<Verdict, Error> {
+        let record = Record::open(self.dir.path());
         let gate = train::Gate {
-            record: &Record::open(self.dir.path()),
+            record: &record.hold().unwrap(),
             log: &self.store,
             ids: &self.store.conversations().unwrap(),
             recipe: r,
@@ -374,11 +402,13 @@ impl Store {
             closed: &[],
         };
         let cand = Asked {
-            id: &CandId("one".into()),
-            commit: &commit(8),
-            main: &commit(9),
+            id: &CandId(id.into()),
+            commit: &commit(tip),
+            main: &commit(main),
         };
-        gate.judge(cand, &|c, head| Ok(measure(c, head))).unwrap()
+        let judged = gate.judge(cand, measure)?;
+        assert_eq!((judged.commit, judged.main), (commit(tip), commit(main)));
+        Ok(judged.verdict)
     }
 
     /// A gate that measures nothing says this.
@@ -395,13 +425,15 @@ impl Store {
             let ids: Vec<String> = ids.into_iter().map(|c| c.0).collect();
             ids.join(",")
         };
+        let mut main = 100;
         let line = |e: types::Event| match e.body {
             Body::GateOpened(o) => {
                 let ids = o.conversations.into_iter().map(|c| c.conversation);
                 format!("opened {}", names(ids.collect()))
             }
             Body::GateQuery(q) => {
-                assert_eq!((q.commit, q.main), (commit(8), commit(9)));
+                assert_eq!((q.commit, q.main), (commit(8), commit(main)));
+                main += u8::from(q.accepted);
                 assert_eq!(e.cand, Some(CandId("one".into())));
                 let (fixed, broken) = (names(q.fixed), names(q.broken));
                 format!("query +{fixed} -{broken} {}", q.accepted)
@@ -540,6 +572,102 @@ fn a_window_stays_as_it_was_first_read_and_so_does_each_conversation_in_it() {
     assert!(first.contains(&("c1".into(), head)), "{first:?}");
     // What left the test window waits behind it, unread.
     assert_eq!(s.windows(&r, 1), [Gate, Gate, Gate, Gate, Test]);
+}
+
+#[test]
+fn an_accept_that_did_not_land_is_good_until_the_candidate_or_main_changes() {
+    let r = recipe(1, 2, 1, &["denied_refused"]);
+    let s = store_of(3);
+    let unread = |_: &ConversationId, _| panic!("the window is read");
+    // A reject is no answer to the next submit: it is measured again.
+    assert_eq!(s.judge(&r, 1, &|_, _| Some(SAME)), Reject);
+    assert_eq!(s.judge(&r, 1, &|_, _| Some(FIX)), Accept);
+    let lines = s.record();
+    assert_eq!(lines[1..3], ["query + - false", "query +c1,c2 - true"]);
+    assert_eq!(lines[3..], ["closed Cap c1,c2"]);
+    // It did not land: `main` is where it was. The window is closed, and
+    // the accept is good, as often as it is asked for.
+    for _ in 0..2 {
+        assert_eq!(s.asks(&r, 1, ("one", 8, 100), &unread).unwrap(), Accept);
+    }
+    // Not for another candidate, another commit of it or another `main`.
+    for other in [("two", 8, 100), ("one", 7, 100), ("one", 8, 101)] {
+        assert_eq!(s.asks(&r, 1, other, &unread).unwrap(), Defer, "{other:?}");
+    }
+    assert_eq!(s.record(), lines);
+    // Nor does the next window ask about it again.
+    s.conversation("c4", 400, &[Said::Deny]);
+    s.conversation("c5", 500, &[Said::Deny]);
+    assert_eq!(s.asks(&r, 1, ("one", 8, 100), &unread).unwrap(), Accept);
+    assert_eq!(s.record(), lines);
+}
+
+#[test]
+fn two_gates_at_once_spend_one_accept() {
+    let r = recipe(1, 2, 1, &["denied_refused"]);
+    let s = store_of(3);
+    let record = Record::open(s.dir.path());
+    let ids = s.store.conversations().unwrap();
+    let start = std::sync::Barrier::new(2);
+    let (at, main) = (commit(1), commit(100));
+    let asks = |id: &str| {
+        let log = JsonlStore::new(s.dir.path());
+        start.wait();
+        let gate = train::Gate {
+            record: &record.hold().unwrap(),
+            log: &log,
+            ids: &ids,
+            recipe: &r,
+            at: &at,
+            closed: &[],
+        };
+        let cand = Asked {
+            id: &CandId(id.into()),
+            commit: &commit(8),
+            main: &main,
+        };
+        // Long enough for the other to come while this one measures.
+        let slow = |_: &ConversationId, _| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            Ok(Some(FIX))
+        };
+        gate.judge(cand, &slow).unwrap().verdict
+    };
+    let both = std::thread::scope(|t| {
+        let both = ["one", "two"].map(|id| t.spawn(move || asks(id)));
+        both.map(|t| t.join().unwrap())
+    });
+    assert!(
+        matches!(both, [Accept, Defer] | [Defer, Accept]),
+        "{both:?}"
+    );
+    let gate = JsonlStore::gate(s.dir.path());
+    let events = gate.read(&ConversationId(GATE.into()), 1, u32::MAX);
+    let query = |e: &types::Event| matches!(e.body, Body::GateQuery(_));
+    assert_eq!(events.unwrap().iter().filter(|e| query(e)).count(), 1);
+}
+
+#[test]
+fn a_conversation_that_cannot_be_read_stops_the_gate_and_is_not_named() {
+    let r = recipe(1, 2, 1, &["denied_refused"]);
+    let s = store_of(3);
+    let corrupt = |_: &ConversationId, _| {
+        let what = "conversation `c1`, line 3".into();
+        Err(event_log::Error::Corrupt(what).into())
+    };
+    let e = s.asks(&r, 1, ("one", 8, 100), &corrupt).unwrap_err();
+    assert!(!e.to_string().contains("c1"), "{e}");
+    // The window is read, and nothing of it is spent.
+    assert_eq!(s.record(), ["opened c1,c2"]);
+    // Nor while the windows are laid out.
+    let s = store_of(3);
+    let log = std::fs::read_dir(s.dir.path().join("conversations/c2/log")).unwrap();
+    let mut log = log.map(|file| file.unwrap().path());
+    let log = log.find(|file| file.extension().is_some_and(|e| e == "jsonl"));
+    std::fs::write(log.unwrap(), "not a line\n").unwrap();
+    let e = s.asks(&r, 1, ("one", 8, 100), &corrupt).unwrap_err();
+    assert!(matches!(e, Error::Unread), "{e}");
+    assert!(s.record().is_empty());
 }
 
 #[test]

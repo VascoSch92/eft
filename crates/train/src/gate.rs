@@ -13,7 +13,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use event_log::{EventDraft, Fence, GATE, JsonlStore, LogStore};
-use kernel::{Measured, Spent, Verdict, Window, broken, fixed};
+use kernel::{Judged, Measured, Spent, Verdict, Window, broken, fixed};
 use types::{
     Body, By, CandId, Commit, ConversationId, GateClosed, GateClosing, GateHead, GateOpened,
     GateQuery, Seq, Timestamp,
@@ -111,8 +111,10 @@ impl Record {
     }
 
     /// Takes the record: until what it returns is dropped, no other eft
-    /// is at the gate, so none spends what this one counts on.
-    fn hold(&self) -> Result<Held<'_>, Error> {
+    /// is at the gate, so none spends what this one counts on. Whoever
+    /// judges a candidate keeps it until the ledger has the answer: the
+    /// next eft then finds the candidate where this one brought it.
+    pub fn hold(&self) -> Result<Held<'_>, Error> {
         let start = Instant::now();
         loop {
             match self.store.acquire(&self.stream) {
@@ -141,7 +143,16 @@ fn spent(recipe: &Recipe, spent: Spent) -> Option<GateClosing> {
     }
 }
 
-struct Held<'a> {
+/// An error of the conversations, without the name of one.
+fn unread(e: Error) -> Error {
+    match e {
+        Error::Store(_) => Error::Unread,
+        e => e,
+    }
+}
+
+/// The record, held to be at the gate.
+pub struct Held<'a> {
     record: &'a Record,
     fence: Fence,
 }
@@ -153,6 +164,21 @@ impl Drop for Held<'_> {
 }
 
 impl Held<'_> {
+    /// Whether the gate accepted this candidate already, as it is and on
+    /// this `main`.
+    fn accepted(&self, cand: &Asked) -> Result<bool, Error> {
+        let Record { store, stream } = self.record;
+        let events = store.read(stream, 1, u32::MAX)?;
+        Ok(events.iter().any(|event| match &event.body {
+            Body::GateQuery(q) => {
+                q.accepted
+                    && event.cand.as_ref() == Some(cand.id)
+                    && (&q.commit, &q.main) == (cand.commit, cand.main)
+            }
+            _ => false,
+        }))
+    }
+
     fn write(&self, cand: Option<&CandId>, body: Body) -> Result<(), Error> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let draft = EventDraft {
@@ -170,7 +196,7 @@ impl Held<'_> {
 
 /// The gate of training of one store, as the recipe on `main` sets it.
 pub struct Gate<'a> {
-    pub record: &'a Record,
+    pub record: &'a Held<'a>,
     /// The conversations, and which there are.
     pub log: &'a dyn LogStore,
     pub ids: &'a [ConversationId],
@@ -194,21 +220,39 @@ pub struct Asked<'a> {
 }
 
 impl Gate<'_> {
-    /// Whether `cand` lands. Each conversation of the window is measured as often as the recipe
-    /// says, and all of that is one query: the answer is one bit.
+    /// Whether `cand` lands. Each conversation of the window is measured
+    /// as often as the recipe says, and all of that is one query: the
+    /// answer is one bit.
+    ///
+    /// One that was accepted and did not land, since eft was stopped or
+    /// git refused, is accepted still while neither it nor `main` changed.
+    /// That accept is spent already: nothing is measured and nothing is
+    /// written, also if the window is closed by now. One that was rejected
+    /// is measured again, as another query.
     ///
     /// The window is read only if it is full: the recipe's size is what
     /// the bound of docs/11, 11.9, is worked out with. Until then a
     /// candidate is deferred, and nothing is measured or spent.
-    pub fn judge(&self, cand: Asked, measure: Measure) -> Result<Verdict, Error> {
-        let held = self.record.hold()?;
-        let mut now = self.record.now(self.recipe, self.at)?;
+    ///
+    /// The caller has checked, with the record held, that `cand` is still
+    /// where it left it and that `cand.main` is still the commit of `main`.
+    pub fn judge(&self, cand: Asked, measure: Measure) -> Result<Judged, Error> {
+        let judged = |verdict| Judged {
+            verdict,
+            commit: cand.commit.clone(),
+            main: cand.main.clone(),
+        };
+        let held = self.record;
+        if held.accepted(&cand)? {
+            return Ok(judged(Verdict::Accept));
+        }
+        let mut now = held.record.now(self.recipe, self.at)?;
         if let Some(closed) = now.unsaid.take() {
             held.write(None, Body::GateClosed(closed))?;
         }
         let mut open = match now.open.take() {
             Some(open) => open,
-            None => match self.next(&now)? {
+            None => match self.next(&now).map_err(unread)? {
                 Some(open) => {
                     let opened = GateOpened {
                         recipe: open.recipe.clone(),
@@ -217,14 +261,14 @@ impl Gate<'_> {
                     held.write(None, Body::GateOpened(opened))?;
                     open
                 }
-                None => return Ok(Verdict::Defer),
+                None => return Ok(judged(Verdict::Defer)),
             },
         };
 
         let (mut fixes, mut breaks) = (Vec::new(), Vec::new());
         for GateHead { conversation, head } in &open.conversations {
             let again = 0..self.recipe.gate.reproduce.get();
-            let measured = again.map(|_| measure(conversation, *head));
+            let measured = again.map(|_| measure(conversation, *head).map_err(unread));
             // One that is not scored is neither.
             let Some(measured) = measured.collect::<Result<Option<Vec<_>>, _>>()? else {
                 continue;
@@ -255,7 +299,7 @@ impl Gate<'_> {
         if let Some(reason) = spent(self.recipe, open.spent) {
             held.write(None, Body::GateClosed(open.closed(reason)))?;
         }
-        Ok(verdict)
+        Ok(judged(verdict))
     }
 
     /// The next gate window, if it is full. Each conversation is read up

@@ -8,6 +8,8 @@
 //! yours. The cap is the kernel's, since a rule alone bounds nothing: one
 //! that asks for no gain accepts every candidate.
 
+use types::Commit;
+
 /// One conversation of the gate window, measured once: whether it passes
 /// with `main`, and whether it passes with the candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +91,17 @@ pub enum Verdict {
     Reject,
     /// The gate window is spent: the candidate waits for the next one.
     Defer,
+}
+
+/// A verdict, and the two commits that were compared for it: it says
+/// nothing of any other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Judged {
+    pub verdict: Verdict,
+    /// The candidate's commit.
+    pub commit: Commit,
+    /// The commit of `main`.
+    pub main: Commit,
 }
 
 /// The gate's decision on a candidate. `frozen` is whether it changes

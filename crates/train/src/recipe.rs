@@ -143,10 +143,34 @@ fn some_names<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Vec<Param>>, 
     names(from).map(Some)
 }
 
+/// The keys that every recipe has.
+const KEYS: [(&str, &str); 9] = [
+    ("objective", "outcomes"),
+    ("windows", "dev"),
+    ("windows", "gate"),
+    ("windows", "test"),
+    ("gate", "rule"),
+    ("gate", "regressions"),
+    ("gate", "reproduce"),
+    ("gate", "cap"),
+    ("gate", "queries"),
+];
+
 impl Recipe {
     /// The recipe that `text` is, the content of a `train.toml`.
     pub fn parse(text: &str) -> Result<Recipe, Error> {
-        let recipe: Recipe = toml::from_str(text).map_err(|e| Error::Recipe(e.to_string()))?;
+        let wrong = |e: toml::de::Error| Error::Recipe(e.to_string());
+        // What it lacks is said at once: a recipe of an older eft may lack
+        // several keys.
+        let has: toml::Table = toml::from_str(text).map_err(wrong)?;
+        let lacks =
+            |(table, key): &(&str, &str)| has.get(*table).and_then(|t| t.get(key)).is_none();
+        let lacks: Vec<_> = KEYS.iter().filter(|key| lacks(key)).collect();
+        if !lacks.is_empty() {
+            let keys: Vec<_> = lacks.iter().map(|(t, key)| format!("{t}.{key}")).collect();
+            return Err(Error::Recipe(format!("it lacks {}", keys.join(", "))));
+        }
+        let recipe: Recipe = toml::from_str(text).map_err(wrong)?;
         let outcomes = &recipe.objective.outcomes;
         let known = kernel::CHECKS.join(", ");
         if outcomes.is_empty() {

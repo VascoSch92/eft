@@ -10,8 +10,8 @@ use agent_loop::{Config, Model, Plugins};
 use event_log::{EventDraft, JsonlStore, LocalBlobStore, Log, LogStore};
 use gateway::{ModelKey, SandboxBackend, Secrets, UnconfinedBackend};
 use host::Host;
-use kernel::{Budget, Verdict};
-use train::{Asked, Record};
+use kernel::{Budget, Judged};
+use train::{Asked, Held, Record};
 use types::{Body, By, CandId, Commit, ConversationId, ConversationStarted, Decision, Timestamp};
 use versions::{Bumped, Frozen, Ledger, Passed, RecipeFile, Upstream, Versions};
 
@@ -122,34 +122,41 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
     let (host, kept) = loader(source, &versions)?;
     let ledger = ledger(source)?;
     let passed = versions.gate(id, &ledger, &host, &kept, &shipped::built(), frozen)?;
-    let verdict = match &recipe {
-        Some(recipe) => Some(judge(source, &versions, recipe, id, &passed, &host, &kept)?),
-        None => None,
+    let Some(recipe) = &recipe else {
+        return Ok(versions.promote(passed, None, &ledger)?);
     };
-    Ok(versions.promote(passed, verdict, &ledger)?)
+    let root = store(source, versions.manifest(passed.main())?.store)?;
+    let record = Record::open(&root);
+    // Held until the ledger has the answer, so that of two submits of one
+    // candidate the second finds it where the first brought it. What may
+    // not land any more is not measured, and nothing is spent on it.
+    let held = record.hold()?;
+    versions.may_land(&passed, &ledger)?;
+    let judged = judge(&root, &held, &versions, recipe, id, &passed, (&host, &kept))?;
+    Ok(versions.promote(passed, Some(judged), &ledger)?)
 }
 
 /// What the gate of training says of a candidate that the mechanical gate
 /// passed. What it measured is in the gate's record, for you, and in no
-/// error and no line of the ledger (T3).
+/// line of the ledger (T3). Nor is it in an error: one of a conversation
+/// does not say of which.
 fn judge(
-    source: &Path,
+    root: &Path,
+    held: &Held,
     versions: &Versions,
     (recipe, file): &(train::Recipe, RecipeFile),
     id: &CandId,
     passed: &Passed,
-    host: &Host,
-    kept: &Path,
-) -> Result<Verdict, Error> {
-    let root = store(source, versions.manifest(passed.main())?.store)?;
-    let (log, blobs) = (JsonlStore::new(&root), LocalBlobStore::new(&root));
+    (host, kept): (&Host, &Path),
+) -> Result<Judged, Error> {
+    let (log, blobs) = (JsonlStore::new(root), LocalBlobStore::new(root));
     let policies = |commit| -> Result<_, Error> {
         let plugins = versions.plugins(commit, host, kept, &shipped::built())?;
         Ok(plugins.policies)
     };
     let (before, after) = (policies(passed.main())?, policies(passed.commit())?);
     let gate = train::Gate {
-        record: &Record::open(&root),
+        record: held,
         log: &log,
         ids: &log.conversations()?,
         recipe,
