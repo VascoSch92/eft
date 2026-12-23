@@ -265,28 +265,28 @@ impl Start {
         } else {
             Style::Border
         };
-        let key = if self.typing { "tab" } else { "n" };
-        let does = if self.typing { " folder " } else { " to type " };
         let room = usize::from(area.width).saturating_sub(20);
         let folder = home_short(&self.folder.display().to_string());
         let folder = one_row(&vec![(Style::Plain, clean(&folder))], room);
         let mut place = vec![Span::raw(" ")];
         place.extend(spans(&folder));
         place.push(Span::raw(" "));
-        let keys = vec![
-            Span::styled(format!(" {key}"), look(Style::Bold)),
-            Span::styled(does, look(Style::Dim)),
-        ];
         let name = match self.typing {
             true => look(Style::Bold),
             false => look(Style::Dim),
         };
-        let block = Block::bordered()
+        let mut block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(look(edge))
             .title(Span::styled(" New conversation ", name))
-            .title_bottom(Line::from(place))
-            .title_bottom(Line::from(keys).right_aligned());
+            .title_bottom(Line::from(place));
+        if self.typing {
+            let keys = vec![
+                Span::styled(" tab", look(Style::Bold)),
+                Span::styled(" folder ", look(Style::Dim)),
+            ];
+            block = block.title_bottom(Line::from(keys).right_aligned());
+        }
         let inner = block.inner(area);
         block.render(area, buffer);
         let width = usize::from(inner.width).saturating_sub(2);
