@@ -1,4 +1,4 @@
-//! The box of `eft control` that starts a conversation: a message, and the
+//! The box of `eft` alone that starts a conversation: a message, and the
 //! folder it works in, which a list of the ones you used helps to pick.
 
 use std::path::{Path, PathBuf};
