@@ -2744,10 +2744,10 @@ fn the_box_at_start_and_ctrl_d_gives_the_terminal_back() {
         let screen = s_.term.screen();
         let fg = |row, col| screen.cell(row, col).unwrap().fgcolor();
         use vt100::Color::Rgb;
-        // The title's gradient, after the margin: green, teal, blue.
-        assert_eq!(fg(0, 1), Rgb(152, 230, 140));
-        assert_eq!(fg(0, 2), Rgb(64, 200, 180));
-        assert_eq!(fg(0, 3), Rgb(90, 150, 245));
+        // The title's gradient, after the margin: from deep to light pink.
+        assert_eq!(fg(0, 1), Rgb(214, 84, 128));
+        assert_eq!(fg(0, 2), Rgb(226, 136, 164));
+        assert_eq!(fg(0, 3), Rgb(250, 178, 200));
         // Grey for the model line, the border and the status line.
         assert_eq!(fg(1, 1), Rgb(138, 138, 138));
         assert_eq!(fg(3, 0), Rgb(98, 98, 98));
@@ -2792,7 +2792,10 @@ fn the_colours_follow_colorterm_and_no_color() {
     {
         let s_ = s.screen.0.lock().unwrap();
         let fg = |row, col| s_.term.screen().cell(row, col).unwrap().fgcolor();
-        assert_eq!([fg(0, 1), fg(0, 2), fg(0, 3)], [Idx(114), Idx(79), Idx(69)]);
+        assert_eq!(
+            [fg(0, 1), fg(0, 2), fg(0, 3)],
+            [Idx(168), Idx(175), Idx(218)]
+        );
         assert_eq!(
             [fg(1, 1), fg(3, 0), fg(6, 0)],
             [Idx(245), Idx(241), Idx(245)]
@@ -2923,42 +2926,32 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
         now(reply("", &[write(&b, "HELLO\n")])),
         now(reply("I wrote b.txt.", &[])),
     ]);
-    source(&h, port, 60_000);
+    // Long enough that the time left is not shown.
+    source(&h, port, 3_600_000);
 
     let cols = 130;
     let mut s = Session::spawn(boxed(&h, &[]), Some((36, cols as u16)), false);
     s.shows("· idle");
     s.send("Copy a.txt to b.txt, in capitals.\r");
     let shown = s.until("the ask", |screen| {
-        rows(screen)
-            .iter()
-            .any(|r| r.contains("waiting for your answer"))
-            && rows(screen).iter().any(|r| r.contains(CHOOSE.trim_end()))
+        rows(screen).iter().any(|r| r.contains("enter confirm"))
     });
     println!("{}", shown.join("\n"));
     let at = shown.iter().position(|r| r.starts_with('╭')).unwrap();
-    // A column in, and an empty line between what is of another kind.
-    // What the agent does is grey, the ask has its own colour, and so has
-    // what you sent.
+    // The ask is in place of the box, and what the agent does is grey.
     let work = h.work.display().to_string();
     let screen = looks_with(
         s.screen.0.lock().unwrap().term.screen(),
         0,
-        at - 2,
+        at + 7,
         &[(&work, "[work]")],
     );
+    // The last border ends where the length of the path in it says.
+    let rest = format!("{}╯", "─".repeat(cols - 4 - work.len()));
+    let (screen, _) = screen.split_once(&rest).unwrap();
     insta::assert_snapshot!("an_ask_in_the_box", screen);
-    assert!(
-        shown[at - 2].starts_with("   expires in "),
-        "{}",
-        shown[at - 2]
-    );
-    assert_eq!(shown[at - 1], "");
-    assert_eq!(shown[at + 1], inside(cols, &format!("{CHOOSE} ")));
-    assert_eq!(shown[at + 2], bottom(cols));
-    assert!(shown[at + 3].ends_with(" · waiting for your answer"));
 
-    s.send("allow\r");
+    s.send("y");
     let shown = s.until("the reply, and the box under it", |screen| {
         let r = rows(screen);
         r.iter().any(|r| r == " I wrote b.txt.") && r.iter().any(|r| r.ends_with(" · idle"))
@@ -3111,12 +3104,13 @@ fn permissions_in_the_box_say_and_set_what_runs_without_asking() {
     s.send("Write a.txt.\r");
     s.until("the first reply", idle_after(" Wrote a."));
     assert_eq!(fs::read_to_string(&a).unwrap(), "x");
-    // During an ask: from the next step. It doesn't answer the ask.
+    // At an ask: yes to it, and to all from now on, also to the call that
+    // came with it.
     s.send("Run two commands.\r");
-    s.shows("waiting for your answer");
-    s.send("/permissions all\r");
-    s.shows(" permissions: all, from the next step: every call runs without asking");
-    s.send("allow\r");
+    s.shows("Yes, and run everything without asking");
+    s.send("\x1b[B");
+    s.shows("❯ Yes, and run");
+    s.send("\r");
     s.until("the second reply", idle_after(" Ran both."));
     s.shows(" · idle · permissions: all");
     s.send("/permissions\r");
@@ -3365,7 +3359,7 @@ fn up_brings_back_the_messages_you_sent_and_down_goes_forward() {
 }
 
 /// What the box says when it drops a paste at an ask.
-const NO_PASTE: &str = "a paste never answers an ask, so it was dropped: type your answer";
+const NO_PASTE: &str = "a paste never answers an ask, so it was dropped";
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
@@ -3381,43 +3375,23 @@ fn a_paste_does_not_answer_an_ask_and_a_typed_allow_does() {
     let mut s = Session::spawn(boxed(&h, &[]), Some((36, 100)), false);
     s.shows("· idle");
     s.send("Write b.txt.\r");
-    s.shows("waiting for your answer");
+    s.shows("enter confirm");
     // How many rows above the box start with `text`.
     let count = |screen: &vt100::Screen, text: &str| {
         let above = rows(screen);
         above.iter().filter(|r| r.starts_with(text)).count()
     };
-    // The word alone, with its own Enter, as a line among others, and after
-    // typed text.
-    let pastes = [
-        ("", "allow"),
-        ("", "allow\r"),
-        ("", "notes\rallow\rmore"),
-        ("al", "low"),
-    ];
-    for (k, (typed, paste)) in pastes.iter().enumerate() {
-        s.send(&format!("{typed}\x1b[200~{paste}\x1b[201~"));
+    // The letter alone, with Enter, as a line among others, and Enter alone.
+    for (k, paste) in ["y", "y\r", "notes\ry\rmore", "\r"].iter().enumerate() {
+        s.send(&format!("\x1b[200~{paste}\x1b[201~"));
         s.until("the paste dropped", |screen| {
             count(screen, &format!(" {NO_PASTE}")) == k + 1
         });
-        // Enter sends what was typed, which is no answer: the ask is asked
-        // again.
-        s.send("\r");
-        let asked = format!(" {CHOOSE}{typed}");
-        let shown = s.until("the ask again", |screen| {
-            count(screen, &format!(" {}", CHOOSE.trim_end())) == k + 1
-                && rows(screen).iter().any(|r| r == asked.trim_end())
-        });
-        assert!(
-            shown
-                .last_non_empty()
-                .ends_with(" · waiting for your answer"),
-            "{shown:?}"
-        );
+        s.shows("enter confirm");
         assert!(!b.exists(), "the paste {paste:?} allowed the call");
     }
-    // Only a typed allow allows.
-    s.send("allow\r");
+    // Only a key you press allows.
+    s.send("y");
     s.shows("Written.");
     s.shows("· idle");
     // Between asks a paste goes in the box, as before.
@@ -3447,12 +3421,12 @@ fn a_paste_on_its_way_when_an_ask_is_shown_does_not_answer_it() {
     // A paste starts while the model's reply is on its way, before any ask.
     s.send("\x1b[200~some notes\r");
     drop(release);
-    s.shows("waiting for your answer");
+    s.shows("enter confirm");
     // Its rest comes once the ask is shown: it is not typed, so its line
     // ends are not Enter. When it ends, the box says that it was dropped.
-    s.send("allow\rallow\r\x1b[201~");
+    s.send("y\ry\r\x1b[201~");
     s.shows(NO_PASTE);
-    s.send("deny\r");
+    s.send("n");
     s.shows("refused: denied by you");
     s.shows("Not written.");
     let shown = s.shows("· idle");
@@ -3484,7 +3458,7 @@ fn a_paste_that_holds_an_end_mark_does_not_answer_an_ask() {
     let mut s = Session::spawn(boxed(&h, &[]), Some((30, 100)), false);
     s.shows("· idle");
     s.send("Write b.txt.\r");
-    s.shows("waiting for your answer");
+    s.shows("enter confirm");
     // How many rows above the box start with `text`.
     let count = |screen: &vt100::Screen, text: &str| {
         let above = rows(screen);
@@ -3495,9 +3469,9 @@ fn a_paste_that_holds_an_end_mark_does_not_answer_an_ask() {
     // read takes, then with the rest in a write of its own, then with
     // Enter typed after it.
     let pastes = [
-        "\x1b[200~notes\x1b[201~allow\r\x1b[201~",
-        "allow\r\x1b[201~",
-        "allow\x1b[201~",
+        "\x1b[200~notes\x1b[201~y\r\x1b[201~",
+        "y\r\x1b[201~",
+        "y\x1b[201~",
     ];
     for (k, paste) in pastes.iter().enumerate() {
         s.send(paste);
@@ -3506,18 +3480,8 @@ fn a_paste_that_holds_an_end_mark_does_not_answer_an_ask() {
         });
         assert!(!b.exists(), "the paste {paste:?} allowed the call");
     }
-    // The box is empty, so Enter sends nothing: the ask is asked again.
-    s.send("\r");
-    let asked = format!(" {}", CHOOSE.trim_end());
-    let shown = s.until("the ask again", |screen| rows(screen).contains(&asked));
-    assert!(
-        shown
-            .last_non_empty()
-            .ends_with(" · waiting for your answer"),
-        "{shown:?}"
-    );
-    assert!(!b.exists(), "the rest of the paste allowed the call");
-    s.send("deny\r");
+    s.shows("enter confirm");
+    s.send("n");
     s.shows("refused: denied by you");
     s.shows("Not written.");
     s.shows("· idle");
@@ -3553,8 +3517,13 @@ fn an_ask_gives_the_box_back_as_it_was_with_what_up_set_aside() {
     s.send("\x1b[A");
     in_box(&s, "one");
     drop(release);
-    s.shows("waiting for your answer");
-    s.send("deny\r");
+    s.shows("enter confirm");
+    // You were typing, so a key counts only after a pause.
+    s.send("y");
+    std::thread::sleep(Duration::from_millis(900));
+    s.shows("enter confirm");
+    assert!(!b.exists(), "what you were typing allowed the call");
+    s.send("n");
     s.shows("Not written.");
     s.shows("· idle");
     // The box is as it was, and Down still gives the draft back.
@@ -3604,8 +3573,8 @@ fn up_skips_your_answers_and_the_commands() {
     let mut s = Session::spawn(boxed(&h, &[]), Some((36, 100)), false);
     s.shows("· idle");
     s.send("Write b.txt.\r");
-    s.shows("waiting for your answer");
-    s.send("allow\r");
+    s.shows("enter confirm");
+    s.send("y");
     s.shows("Written.");
     s.shows("· idle");
     s.send("/help\r");
@@ -3823,11 +3792,11 @@ fn help_shows_the_keys_in_a_frame_and_other_commands_are_not_sent() {
         shown[at + 17],
         " │ A drag             Selects text and copies it                          │"
     );
-    assert!(shown[at + 24].starts_with(" ╰─") && shown[at + 24].ends_with("─╯"));
-    assert_eq!([&shown[at + 25], &shown[at + 26]], ["", &top(80)]);
+    assert!(shown[at + 23].starts_with(" ╰─") && shown[at + 23].ends_with("─╯"));
+    assert_eq!([&shown[at + 24], &shown[at + 25]], ["", &top(80)]);
     let wide = |r: &String| r.chars().count();
     assert!(
-        shown[at + 2..at + 25]
+        shown[at + 2..at + 24]
             .iter()
             .all(|r| wide(r) == wide(&shown[at + 2]))
     );
@@ -3898,7 +3867,7 @@ fn ctrl_c_in_the_box_stops_the_turn_then_leaves() {
     let mut s = Session::spawn(boxed(&h, &[]), Some((24, 100)), false);
     s.shows("· idle");
     s.send("Touch never.txt.\r");
-    s.shows("waiting for your answer");
+    s.shows("enter confirm");
     s.send("\x03");
     s.shows("stopping... (Ctrl-C again leaves at once)");
     let shown = s.until("the turn stopped", |screen| {
@@ -3906,7 +3875,10 @@ fn ctrl_c_in_the_box_stops_the_turn_then_leaves() {
         r.iter().any(|r| r == " stopped") && r.iter().any(|r| r.ends_with(" · idle"))
     });
     println!("{}", shown.join("\n"));
-    assert!(shown.iter().any(|r| r == "   cancelled"), "{shown:?}");
+    assert!(
+        shown.iter().any(|r| r == "   cancelled · touch never.txt"),
+        "{shown:?}"
+    );
     let at = shown.iter().position(|r| r.starts_with('╭')).unwrap();
     assert_eq!(shown[at + 1], inside(100, "❯  "));
     // Between turns, Ctrl-C leaves.
@@ -4171,8 +4143,8 @@ fn escape_sequences_in_the_box_come_out_escaped() {
     let mut s = Session::spawn(boxed(&h, &[]), Some((30, 100)), false);
     s.shows("· idle");
     s.send("Print something red.\r");
-    s.shows("waiting for your answer");
-    s.send("allow\r");
+    s.shows("enter confirm");
+    s.send("y");
     s.shows("Done.");
     s.shows("· idle");
     let shown = s.shows("· idle");
@@ -4278,7 +4250,7 @@ fn control() -> (Home, Session) {
 fn control_goes_through_its_pages_and_gives_the_terminal_back() {
     let (h, mut s) = control();
     // The cards, then the list, and beside it the conversation.
-    s.shows("None has a check yet.");
+    s.shows("0 envs");
     s.shows("enter start");
     s.send("\x1b[A");
     s.shows("enter open");
@@ -4305,7 +4277,7 @@ fn control_goes_through_its_pages_and_gives_the_terminal_back() {
     // A click on the name, on the first card, on the conversation, and on its first part.
     assert_eq!(mouse(&s), vt100::MouseProtocolMode::ButtonMotion);
     s.send("\x1b[<0;5;1M");
-    s.shows("0 of 1 kept their files");
+    s.shows("0 envs");
     s.send("\x1b[<0;5;3M");
     s.until("the list", |screen| rows(screen)[0].ends_with("› Archive"));
     s.send("\x1b[<0;5;3M");
@@ -4410,9 +4382,11 @@ fn an_ask_is_shown_when_the_draft_it_sets_aside_was_longer_than_the_scroll() {
         !rows(x).iter().any(|r| r.contains("Say hi."))
     });
     drop(release);
-    s.shows("allow, deny or edit?");
-    s.shows("would run this command");
-    s.send("deny\r");
+    s.shows("enter confirm");
+    s.shows("Run this command?");
+    s.shows("echo hi");
+    std::thread::sleep(Duration::from_millis(900));
+    s.send("n");
     s.shows("Fine.");
     s.shows("· idle");
     s.signal(libc::SIGTERM);
@@ -4502,7 +4476,7 @@ fn control_starts_a_conversation_and_goes_on_with_it() {
 fn control_says_why_a_chat_could_not_start_and_keeps_the_message() {
     // Its `eft.toml` has nothing in it.
     let (_h, mut s) = control();
-    s.shows("0 of 1 kept their files");
+    s.shows("0 envs");
     s.send("Fix it\r");
     s.shows("eft.toml");
     s.shows("❯ Fix it");
@@ -4586,9 +4560,9 @@ fn left_during_a_turn_goes_back_after_it_and_you_can_still_answer() {
     s.shows(waits);
     drop(release);
     // The turn asks before it is over, and Left is no answer.
-    s.shows("allow, deny or edit");
+    s.shows("enter confirm");
     s.send("\x1b[D");
-    s.send("allow\r");
+    s.send("y");
     // Back by itself, once the turn is over.
     s.shows("1 conversation");
     s.shows("What should eft do?");
@@ -4619,13 +4593,13 @@ fn a_resumed_conversation_shows_what_was_before() {
         Some((24, 80)),
         false,
     );
-    s.shows("allow, deny or edit");
-    s.send("allow\r");
+    s.shows("enter confirm");
+    s.send("y");
     s.until("the second ask", |screen| {
         let shown = rows(screen).join("\n");
-        shown.contains("echo two") && shown.contains("allow, deny or edit")
+        shown.contains("echo two") && shown.contains("enter confirm")
     });
-    s.send("deny\r");
+    s.send("n");
     s.shows("Both ran.");
     s.shows("· idle");
     s.send("/exit\r");
@@ -4657,7 +4631,7 @@ fn a_resumed_conversation_shows_what_was_before() {
     let order = order.map(row);
     assert!(order.is_sorted(), "{order:?} {shown:#?}");
     let all = shown.join("\n");
-    assert!(!all.contains("allow, deny or edit"), "{all}");
+    assert!(!all.contains("enter confirm"), "{all}");
     // The tool calls open on what they gave, and how they ended.
     s.send(&format!(
         "\x1b[<0;5;{0}M\x1b[<0;5;{0}m",
@@ -4673,6 +4647,42 @@ fn a_resumed_conversation_shows_what_was_before() {
     assert_eq!(s.end().0, 0);
     let asked = server.join().unwrap();
     assert!(asked[2].contains("Both ran.") && asked[2].contains("Are you there?"));
+}
+
+/// Yes for files here is for files here: the next one is written without a
+/// question, a command still asks, and a click answers.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_yes_for_files_lets_the_next_file_through_but_no_command() {
+    let h = home();
+    let (a, b) = (h.work.join("a.txt"), h.work.join("b.txt"));
+    let (port, _, server) = serve(vec![
+        now(reply("", &[write(&a, "one\n"), write(&b, "two\n")])),
+        now(reply("", &[shell(&h.work, "touch c.txt")])),
+        now(reply("All there.", &[])),
+    ]);
+    source(&h, port, 60_000);
+    let mut s = Session::spawn(boxed(&h, &["Write three."]), Some((30, 90)), false);
+    s.shows("Create a.txt?");
+    s.shows("+ one");
+    s.shows("Yes, and don't ask again for files in this workspace");
+    s.shows(" s left ─╯");
+    s.send("\x1b[B");
+    s.shows("❯ Yes, and don't");
+    s.send("\r");
+    s.shows("Run this command?");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "two\n");
+    assert!(!h.work.join("c.txt").exists());
+    let shown = rows_until(&s, "enter confirm");
+    // Down and up on Yes.
+    let yes = shown.iter().position(|r| r.contains("❯ Yes")).unwrap() + 1;
+    s.send(&format!("\x1b[<0;6;{yes}M\x1b[<0;6;{yes}m"));
+    s.shows("All there.");
+    s.shows("· idle · permissions: edits");
+    assert!(h.work.join("c.txt").exists());
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    server.join().unwrap();
 }
 
 /// The rows of the screen once it shows `text`.
@@ -4691,7 +4701,7 @@ fn a_conversation_that_asks_in_another_terminal_needs_you() {
     let mut screen = control_of(&h, port);
     screen.shows("Needs you");
     let mut chat = Session::spawn(boxed(&h, &["Say one"]), Some((20, 80)), false);
-    chat.shows("allow, deny or edit");
+    chat.shows("enter confirm");
     screen.until("that it asks", |s| {
         let row = |r: &String| r.contains("Say one") && r.contains("asks");
         rows(s).iter().any(row)
@@ -4703,7 +4713,7 @@ fn a_conversation_that_asks_in_another_terminal_needs_you() {
     screen.shows("esc home");
     screen.send("\x1b");
     screen.shows("enter start");
-    chat.send("allow\r");
+    chat.send("y");
     chat.shows("It ran.");
     chat.shows("· idle");
     screen.until("that it is a recent one", |s| {

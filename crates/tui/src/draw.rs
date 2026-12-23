@@ -124,9 +124,10 @@ pub fn indexed(r: u8, g: u8, b: u8) -> u8 {
     16 + 36 * level(r) + 6 * level(g) + level(b)
 }
 
-/// `text` with a gradient from light green through teal to blue.
+/// `text` with a gradient in the pinks of the axolotl of `eft` alone: its
+/// gills, its eyelids, its skin.
 pub fn gradient(text: &str) -> Vec<(Style, String)> {
-    const STOPS: [(f32, f32, f32); 3] = [(152., 230., 140.), (64., 200., 180.), (90., 150., 245.)];
+    const STOPS: [(f32, f32, f32); 3] = [(214., 84., 128.), (226., 136., 164.), (250., 178., 200.)];
     let n = text.chars().count();
     text.chars()
         .enumerate()
@@ -232,6 +233,12 @@ pub(crate) fn cell(text: &str, style: Style) -> Cell {
         cursor: false,
         selected: false,
     }
+}
+
+/// `cells` in rows at most `width` wide, broken anywhere, so that nothing
+/// is left out. Rows after the first start with `indent` spaces.
+pub(crate) fn wrap_cells(cells: Vec<Cell>, width: usize, indent: usize) -> Vec<Row> {
+    wrap(cells.into_iter().map(Item::Cell).collect(), width, indent)
 }
 
 /// `items` in rows at most `width` wide. Rows after the first start with
@@ -1280,14 +1287,14 @@ mod tests {
     }
 
     #[test]
-    fn the_title_goes_from_green_through_teal_to_blue() {
+    fn the_title_goes_from_deep_to_light_pink() {
         let title = gradient("eft");
         assert_eq!(
             title,
             [
-                (Style::Rgb(152, 230, 140), "e".into()),
-                (Style::Rgb(64, 200, 180), "f".into()),
-                (Style::Rgb(90, 150, 245), "t".into()),
+                (Style::Rgb(214, 84, 128), "e".into()),
+                (Style::Rgb(226, 136, 164), "f".into()),
+                (Style::Rgb(250, 178, 200), "t".into()),
             ]
         );
         let idx: Vec<u8> = title
@@ -1295,7 +1302,7 @@ mod tests {
             .filter_map(|(s, _)| s.rgb())
             .map(|(r, g, b)| indexed(r, g, b))
             .collect();
-        assert_eq!(idx, [114, 79, 69]);
+        assert_eq!(idx, [168, 175, 218]);
         assert_eq!(indexed(138, 138, 138), 245);
     }
 

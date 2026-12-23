@@ -2,6 +2,6 @@
 source: crates/eft/tests/run.rs
 expression: screen
 ---
- [ask|allow, deny or edit? ][you|allow]                                                                                                       ┊
-                                                                                                                                              ┊
- I wrote b.txt.                                                                                                                               ┊
+[d| ▸ 2 tool calls]                                                                                                                   ┊
+                                                                                                                                      ┊
+ I wrote b.txt.                                                                                                                       ┊

@@ -1,0 +1,107 @@
+---
+source: crates/tui/src/ask.rs
+expression: "all.join(\"\\n\")"
+---
+                                                                                    ┊
+[border|╭][ask| Run this command? ][border|───────────────────────────────────────╮]┊
+[border|│ ]line 1                                                  [border| │]      ┊
+[border|│ ]                                                        [border| │]      ┊
+[border|│ ][b|❯ Yes]                                                   [border| │]  ┊
+[border|│ ]  Yes, and run everything without asking                [border| │]      ┊
+[border|│ ]  No                                                    [border| │]      ┊
+[border|╰][d| ~/app ][border|───────────────────────────────────────────────────╯]  ┊
+[d| ↑↓ choose  ·  enter confirm  ·  esc no]                                         ┊
+
+                                                                                                 ┊
+[border|╭][ask| Run this command? ][border|───────────────────────────────────────╮]             ┊
+[border|│ ]line 1                                                  [border| │]                   ┊
+[border|│ ]                                                        [border| │]                   ┊
+[border|│ ]  Yes                                                   [border| │]                   ┊
+[border|│ ][b|❯ Yes, and run everything without asking]                [border| │]               ┊
+[border|│ ]  No                                                    [border| │]                   ┊
+[border|╰][d| ~/app ][border|───────────────────────────────────────][ask| 45 s left ][border|─╯]┊
+[d| ↑↓ choose  ·  enter confirm  ·  esc no]                                                      ┊
+
+                                                                                    ┊
+[border|╭][ask| Run this command? ][border|───────────────────────────────────────╮]┊
+[border|│ ]line 1                                                  [border| │]      ┊
+[border|│ ]line 2                                                  [border| │]      ┊
+[border|│ ]line 3                                                  [border| │]      ┊
+[border|│ ]line 4                                                  [border| │]      ┊
+[border|│ ]line 5                                                  [border| │]      ┊
+[border|│ ]line 6                                                  [border| │]      ┊
+[border|│ ]line 7                                                  [border| │]      ┊
+[border|│ ]line 8                                                  [border| │]      ┊
+[border|│ ]line 9                                                  [border| │]      ┊
+[border|│ ][ask|… 21 more lines, ctrl-o shows all]                       [border| │]┊
+[border|│ ]                                                        [border| │]      ┊
+[border|│ ][b|❯ Yes]                                                   [border| │]  ┊
+[border|│ ]  Yes, and run everything without asking                [border| │]      ┊
+[border|│ ]  No                                                    [border| │]      ┊
+[border|╰][d| ~/app ][border|───────────────────────────────────────────────────╯]  ┊
+[d| ↑↓ choose  ·  enter confirm  ·  esc no]                                         ┊
+
+                                                                                    ┊
+[border|╭][ask| Run this command? ][border|───────────────────────────────────────╮]┊
+[border|│ ]line 1                                                  [border| │]      ┊
+[border|│ ]line 2                                                  [border| │]      ┊
+[border|│ ]line 3                                                  [border| │]      ┊
+[border|│ ]line 4                                                  [border| │]      ┊
+[border|│ ]line 5                                                  [border| │]      ┊
+[border|│ ]line 6                                                  [border| │]      ┊
+[border|│ ]line 7                                                  [border| │]      ┊
+[border|│ ]line 8                                                  [border| │]      ┊
+[border|│ ]line 9                                                  [border| │]      ┊
+[border|│ ]line 10                                                 [border| │]      ┊
+[border|│ ]line 11                                                 [border| │]      ┊
+[border|│ ][ask|1–11 of 30 lines, wheel scrolls]                         [border| │]┊
+[border|│ ]                                                        [border| │]      ┊
+[border|│ ][b|❯ Yes]                                                   [border| │]  ┊
+[border|│ ]  Yes, and run everything without asking                [border| │]      ┊
+[border|│ ]  No                                                    [border| │]      ┊
+[border|╰][d| ~/app ][border|───────────────────────────────────────────────────╯]  ┊
+[d| ↑↓ choose  ·  enter confirm  ·  esc no]                                         ┊
+
+                                                                                    ┊
+[border|╭][ask| Run this command? ][border|───────────────────────────────────────╮]┊
+[border|│ ]line 20                                                 [border| │]      ┊
+[border|│ ]line 21                                                 [border| │]      ┊
+[border|│ ]line 22                                                 [border| │]      ┊
+[border|│ ]line 23                                                 [border| │]      ┊
+[border|│ ]line 24                                                 [border| │]      ┊
+[border|│ ]line 25                                                 [border| │]      ┊
+[border|│ ]line 26                                                 [border| │]      ┊
+[border|│ ]line 27                                                 [border| │]      ┊
+[border|│ ]line 28                                                 [border| │]      ┊
+[border|│ ]line 29                                                 [border| │]      ┊
+[border|│ ]line 30                                                 [border| │]      ┊
+[border|│ ][ask|20–30 of 30 lines, wheel scrolls]                        [border| │]┊
+[border|│ ]                                                        [border| │]      ┊
+[border|│ ][b|❯ Yes]                                                   [border| │]  ┊
+[border|│ ]  Yes, and run everything without asking                [border| │]      ┊
+[border|│ ]  No                                                    [border| │]      ┊
+[border|╰][d| ~/app ][border|───────────────────────────────────────────────────╯]  ┊
+[d| ↑↓ choose  ·  enter confirm  ·  esc no]                                         ┊
+
+                                                        ┊
+[border|╭────────────────────────────╮]                 ┊
+[border|│ ][ask|Edit src/a/long/way/down/m][border| │]  ┊
+[border|│ ][ask|ain.rs?]                   [border| │]  ┊
+[border|│ ][error|- let text = "longer than ][border| │]┊
+[border|│ ]  [error|a row";]                 [border| │]┊
+[border|│ ][d|in ~/code/a/long/way/down/][border| │]    ┊
+[border|│ ]  [d|to/app]                  [border| │]    ┊
+[border|│ ]                          [border| │]        ┊
+[border|│ ][b|❯ Yes]                     [border| │]    ┊
+[border|│ ]  Yes, and run everything[d|…][border| │]    ┊
+[border|│ ]  No                      [border| │]        ┊
+[border|╰────────────────────────────╯]                 ┊
+[d| ↑↓ choose  ·  enter confirm …]                      ┊
+
+[border|╭][ask| Run this command? ][border|───────────────────╮]┊
+[border|│ ]line 1                              [border| │]      ┊
+[border|│ ][ask|… 8 more lines, ctrl-o shows all]    [border| │]┊
+[border|│ ][b|❯ Yes]                               [border| │]  ┊
+[border|│ ]  Yes, and run everything without a[d|…][border| │]  ┊
+[border|│ ]  No                                [border| │]      ┊
+[border|╰][d| ~/app ][border|───────────────────────────────╯]  ┊
