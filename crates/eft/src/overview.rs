@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::cand_cli::listed;
+use crate::names;
 use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore};
 use kernel::Said;
 use types::{Body, Commit, ConversationId, ConversationState, Event, Snapshot, Timestamp};
@@ -67,6 +68,8 @@ pub struct Candidate {
 #[derive(Clone)]
 pub struct Talk {
     pub id: String,
+    /// The name you gave it.
+    pub name: Option<String>,
     pub state: ConversationState,
     pub last: Timestamp,
     pub workspace: Option<String>,
@@ -126,7 +129,6 @@ impl Overview {
         })
     }
 
-    /// The conversations with a turn that ran on `version`.
     /// Reads what the conversations did since, and not the agent's source.
     /// If the store can't be read, what was there stays.
     pub fn follow(&mut self, store: &Path) {
@@ -135,6 +137,7 @@ impl Overview {
         }
     }
 
+    /// The conversations with a turn that ran on `version`.
     pub fn ran_on(&self, version: &Commit) -> impl Iterator<Item = &Talk> {
         let version = version.clone();
         let ran = move |t: &&Talk| t.versions.contains(&version);
@@ -226,6 +229,8 @@ fn talks(store: &Path, mut known: Vec<Talk>) -> Result<(Vec<Talk>, Vec<String>),
     let log = JsonlStore::new(store);
     let blobs = LocalBlobStore::new(store);
     let (mut all, mut unread) = (Vec::new(), Vec::new());
+    // Names that can't be read are said when you give one.
+    let mut names = names::read(store).unwrap_or_default();
     for id in log.conversations().map_err(|e| e.to_string())? {
         // Before it is read: what comes meanwhile is read the next time.
         let size = size(&store.join("conversations").join(&id.0).join("log"));
@@ -249,6 +254,7 @@ fn talks(store: &Path, mut known: Vec<Talk>) -> Result<(Vec<Talk>, Vec<String>),
                 | ConversationState::AwaitingAnswer
                 | ConversationState::Recovering
         );
+        talk.name = names.remove(&id.0);
         talk.live = runs && log.held(&id).unwrap_or(false);
         all.push(talk);
     }
@@ -276,6 +282,7 @@ pub fn manifest(source: Option<&Path>, version: &Commit) -> Result<Manifest, Str
 fn talk(id: &ConversationId, events: &[Event], blobs: &LocalBlobStore) -> Option<Talk> {
     let mut t = Talk {
         id: id.0.clone(),
+        name: None,
         state: ConversationState::Idle,
         last: events.last()?.ts,
         workspace: None,

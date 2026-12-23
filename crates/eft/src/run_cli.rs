@@ -58,8 +58,9 @@ use crate::call::{self, Call, Calls, call_rows, summary};
 use crate::ctrl_c;
 use crate::exit_codes;
 use crate::lines::{self, Lines, say};
+use crate::names;
 use crate::stream::{Stream, end_stream, print_stream};
-use crate::text::{self, clean, home_short, took};
+use crate::text::{self, clean, cut, home_short, took};
 use crate::view::{Boxed, Kind, View};
 
 mod commands;
@@ -81,6 +82,9 @@ const MARK_MS: i32 = 100;
 /// How often a turn that logs nothing is asked whether it stopped on an
 /// error, in milliseconds.
 const ALIVE_MS: i32 = 250;
+
+/// How much of the conversation's name the status line shows, at most.
+const NAME_CHARS: usize = 40;
 
 const CHOOSE: &str = "allow, deny or edit? ";
 const EDIT: &str = "new arguments, as JSON on one line (empty to go back): ";
@@ -875,8 +879,43 @@ impl Chat {
         let back = if self.within { " · ← goes back" } else { "" };
         let about = format!("model: {model} · /help for help{back}\n");
         self.view.say(Kind::Header, &about);
+        // One that can't be read is said when you give one.
+        let name = names::read(self.harness.store()).unwrap_or_default();
+        self.set_place(name.get(&self.conv.id().0).map(String::as_str));
+    }
+
+    /// The start of the status line: the workspace, and the conversation by
+    /// its `name`, or by its id without one.
+    fn set_place(&mut self, name: Option<&str>) {
         let workspace = clean(&home_short(&self.workspace));
-        self.place = format!("{workspace} · {}", self.conv.id().0);
+        let name = match name {
+            Some(name) => cut(&clean(name), NAME_CHARS),
+            None => self.conv.id().0.clone(),
+        };
+        self.place = format!("{workspace} · {name}");
+    }
+
+    /// `/rename name`: names the conversation, at once, also while a turn
+    /// runs. With no name, the box waits for one.
+    fn rename(&mut self, name: &str) {
+        if name.is_empty() {
+            self.view.offer("/rename ");
+            return;
+        }
+        let id = self.conv.id().0.clone();
+        let store = self.harness.store();
+        match names::set(store, &id, name) {
+            Ok(name) => {
+                self.set_place(Some(&name));
+                let text = format!("renamed to {}", clean(&name));
+                self.view.say_line(Kind::Header, &text);
+                self.status();
+            }
+            Err(e) => self.view.say_line(
+                Kind::Error,
+                &format!("/rename: the names can't be written: {e}"),
+            ),
+        }
     }
 
     /// `/clear`: a new conversation in the same workspace, on a clear
