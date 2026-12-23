@@ -61,12 +61,14 @@ fn loader(source: &Path, versions: &Versions) -> Result<(Host, PathBuf), Error> 
 /// The ledger of the agent at `source`: what happened to each of its
 /// candidates. It is in the store of `main`.
 pub fn ledger(source: &Path) -> Result<Ledger, Error> {
+    Ok(Ledger::open(&agent_store(source)?))
+}
+
+/// The log store of the agent at `source`: that of its conversations.
+pub fn agent_store(source: &Path) -> Result<PathBuf, Error> {
     let versions = Versions::open(source)?;
     let main = versions.resolve("refs/heads/main")?;
-    Ok(Ledger::open(&store(
-        source,
-        versions.manifest(&main)?.store,
-    )?))
+    store(source, versions.manifest(&main)?.store)
 }
 
 /// Checks the candidate `id` of the agent at `source` and, if it passes

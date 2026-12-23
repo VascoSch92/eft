@@ -61,6 +61,10 @@ use crate::markdown::Markdown;
 use crate::text::{self, clean, cut, home_short, took};
 use crate::view::{Boxed, Kind, Show, View};
 
+/// How a chat on the screen of `eft control` ends when you sent `/exit`:
+/// eft control leaves too. Any other end goes back to it.
+pub(crate) const LEAVE_ALL: u8 = 10;
+
 /// How often a running command's output is shown, in milliseconds.
 const REFRESH_MS: i32 = 50;
 
@@ -103,7 +107,7 @@ const COMMANDS: [Slash; 4] = [
         menu: ("/help", "Show the keys"),
         help: ("/help", "Show this"),
         choices: &[],
-        run: |chat, _| chat.view.table("help", &help()),
+        run: |chat, _| chat.view.table("help", &help(chat.within)),
     },
     Slash {
         menu: ("/permissions", "What runs without asking you"),
@@ -141,7 +145,7 @@ const COMMANDS: [Slash; 4] = [
         menu: ("/exit", "Leave"),
         help: ("/exit, Ctrl-D", "Leave (Ctrl-D only when the box is empty)"),
         choices: &[],
-        run: |chat, _| chat.eof = true,
+        run: |chat, _| (chat.eof, chat.exit) = (true, true),
     },
 ];
 
@@ -166,10 +170,21 @@ fn command(line: &str) -> Option<(&'static Slash, &str)> {
 }
 
 /// What `/help` shows, in the box: a key or a word, and what it does.
-fn help() -> Vec<(&'static str, &'static str)> {
+fn help(within: bool) -> Vec<(&'static str, &'static str)> {
+    let back = within.then_some(BACK);
     let commands = COMMANDS.iter().map(|c| c.help);
-    KEYS.into_iter().chain(commands).chain(MORE).collect()
+    back.into_iter()
+        .chain(KEYS)
+        .chain(commands)
+        .chain(MORE)
+        .collect()
 }
+
+/// What `/help` shows first on the screen of `eft control`.
+const BACK: (&str, &str) = (
+    "Left, on an empty box",
+    "Go back to eft control, as Ctrl-D does; /exit leaves it too",
+);
 
 /// What `/help` shows before the commands.
 const KEYS: [(&str, &str); 8] = [
@@ -212,6 +227,7 @@ const MORE: [(&str, &str); 9] = [
 #[command(after_help = concat!(
     "Examples:\n",
     "  eft run\n",
+    "  eft run 'Why does the build fail?'\n",
     "  eft run --workspace ~/code/app\n",
     "  eft run --resume conv_01JE7Q\n",
     "  eft run -p 'What does this repo do?'\n",
@@ -232,6 +248,9 @@ const MORE: [(&str, &str); 9] = [
     exit_codes!()
 ))]
 pub struct RunArgs {
+    /// Send this first, and go on from there.
+    #[arg(value_name = "MESSAGE", value_parser = not_empty, conflicts_with = "prompt")]
+    message: Option<String>,
     /// The directory the conversation works in [default: the current directory].
     #[arg(long, value_name = "DIR")]
     workspace: Option<PathBuf>,
@@ -255,6 +274,9 @@ pub struct RunArgs {
     /// What the agent may do without asking you: ask (nothing), edits or all.
     #[arg(long, value_name = "WHAT", value_parser = allowed)]
     allow: Option<Allow>,
+    /// On the screen of `eft control`, which has it back after.
+    #[arg(long, hide = true)]
+    within: bool,
 }
 
 fn allowed(what: &str) -> Result<Allow, String> {
@@ -320,6 +342,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
 
     let mut chat = Chat::new(harness, conv)?;
     chat.log.allow = args.allow;
+    chat.within = args.within;
     chat.workspace = chat.catch_up()?;
     // A version you named is run as it is, whatever is not committed.
     let warning = (version.is_none() && uncommitted(&source)).then(|| {
@@ -328,8 +351,12 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
             source.display()
         )
     });
-    if !args.plain && args.prompt.is_none() && chat.tty && boxable() {
-        let tui = Tui::start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
+    if !args.plain && args.prompt.is_none() && chat.tty && (args.within || boxable()) {
+        let start = match args.within {
+            true => Tui::start_within,
+            false => Tui::start,
+        };
+        let tui = start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
         ctrl_c::wakes(chat.wake);
         let mut view = Boxed::new(tui);
         view.tui.set_commands(&MENU);
@@ -361,10 +388,22 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
             EndReason::BudgetExhausted | EndReason::Failed => ExitCode::FAILURE,
         });
     }
+    let mut first = args.message;
     loop {
-        chat.view.waits();
-        let Some(line) = chat.read_line()? else {
-            return Ok(ExitCode::SUCCESS);
+        if first.is_none() {
+            chat.view.waits();
+        }
+        let line = match first.take() {
+            Some(message) => {
+                // The box is seen before a new version loads.
+                chat.view.draw();
+                message
+            }
+            None => match chat.read_line()? {
+                Some(line) => line,
+                None if chat.within && chat.exit => return Ok(ExitCode::from(LEAVE_ALL)),
+                None => return Ok(ExitCode::SUCCESS),
+            },
         };
         if !line.trim().is_empty() {
             // A version you named is the one that runs, whatever comes.
@@ -493,6 +532,11 @@ struct Chat {
     tty: bool,
     /// Stdin has ended.
     eof: bool,
+    /// On the screen of `eft control`, and `/exit` was sent.
+    within: bool,
+    exit: bool,
+    /// Left was pressed: back to `eft control` once nothing runs or waits.
+    back: bool,
     asking: Option<Ask>,
     view: Box<dyn View>,
     // What only the box uses.
@@ -528,6 +572,9 @@ impl Chat {
             wake,
             tty,
             eof: false,
+            within: false,
+            exit: false,
+            back: false,
             asking: None,
             view: Box::new(Lines::new(tty)),
             queued: VecDeque::new(),
@@ -809,7 +856,7 @@ impl Chat {
             if let Some(line) = queued.or_else(|| self.view.line(self.eof)) {
                 return Ok(Some(line));
             }
-            if self.eof {
+            if self.eof || self.back {
                 return Ok(None);
             }
             if self.view.always_reads() {
@@ -832,6 +879,9 @@ impl Chat {
             match event {
                 tui::Event::Line(line) => self.entered(line),
                 tui::Event::Leave => self.eof = true,
+                // Pressed again while a turn runs, it stays. The input stays
+                // open: the turn may ask you something.
+                tui::Event::Back => self.back = self.within && !self.back,
                 tui::Event::Resize => {}
                 tui::Event::PasteDropped => self.view.say_line(Kind::Ask, NO_PASTE),
             }
@@ -879,6 +929,8 @@ impl Chat {
     /// Takes a line you sent in the box: a command, an answer, or a
     /// message to send.
     fn entered(&mut self, line: String) {
+        // With more to say, you stay.
+        self.back &= self.asking.is_some();
         let typed = line.trim();
         if let Some((command, what)) = command(typed) {
             (command.run)(self, what);
@@ -902,7 +954,8 @@ impl Chat {
     fn header(&mut self) {
         self.view.title("eft");
         let model = clean(&self.harness.model().name);
-        let about = format!("model: {model} · /help for help\n");
+        let back = if self.within { " · ← goes back" } else { "" };
+        let about = format!("model: {model} · /help for help{back}\n");
         self.view.say(Kind::Header, &about);
         let workspace = clean(&home_short(&self.workspace));
         self.place = format!("{workspace} · {}", self.conv.id().0);
@@ -1011,6 +1064,9 @@ impl Chat {
             0 => {}
             1 => status.push_str(" · 1 message waits"),
             n => status.push_str(&format!(" · {n} messages wait")),
+        }
+        if self.back && ctrl_c::in_turn() {
+            status.push_str(" · goes back after this turn, ← stays");
         }
         if self.eof && ctrl_c::in_turn() {
             status.push_str(" · eft leaves after this turn");

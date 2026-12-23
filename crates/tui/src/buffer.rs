@@ -25,17 +25,19 @@ pub fn look(style: Style) -> Look {
     }
 }
 
-/// `row` as spans, one for the cells side by side that look the same.
+/// `row` as spans, one for the cells side by side that look the same. The
+/// cursor is reversed.
 pub fn spans(row: &Row) -> Vec<Span<'static>> {
-    let mut out: Vec<(Style, String)> = Vec::new();
-    for cell in row {
-        match out.last_mut() {
-            Some((style, text)) if *style == cell.style => text.push_str(&cell.text),
-            _ => out.push((cell.style, cell.text.clone())),
-        }
-    }
-    let span = |(style, text)| Span::styled(text, look(style));
-    out.into_iter().map(span).collect()
+    let looks = |cell: &draw::Cell| match cell.cursor {
+        true => look(cell.style).add_modifier(Modifier::REVERSED),
+        false => look(cell.style),
+    };
+    let same = row.chunk_by(|a, b| looks(a) == looks(b));
+    same.map(|cells| {
+        let text: String = cells.iter().map(|c| c.text.as_str()).collect();
+        Span::styled(text, looks(&cells[0]))
+    })
+    .collect()
 }
 
 /// The bytes that draw each row of `buffer`, its look reset at its end.
