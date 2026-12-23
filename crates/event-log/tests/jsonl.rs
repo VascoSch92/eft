@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use event_log::{
-    Break, Error, EventDraft, Fence, Integrity, JsonlStore, LogStore, Problem, line_digest,
+    Break, Error, EventDraft, Fence, Integrity, JsonlStore, LEDGER, LogStore, Problem, line_digest,
 };
 use tempfile::TempDir;
 use types::{Body, By, ConversationId, ConversationState, Event, Seq};
@@ -438,6 +438,63 @@ fn ids_that_are_not_plain_names_are_refused() {
             Err(Error::InvalidConversation(_))
         ));
     }
+}
+
+#[test]
+fn the_ledger_is_a_stream_next_to_the_conversations_and_none_of_them() {
+    let dir = TempDir::new().unwrap();
+    let ledger = JsonlStore::ledger(dir.path()).with_segment_bytes(SEGMENT_BYTES);
+    let name = ConversationId(LEDGER.into());
+    assert_eq!(ledger.head(&name).unwrap(), 0);
+    assert!(ledger.read(&name, 0, u32::MAX).unwrap().is_empty());
+    let fence = ledger.acquire(&name).unwrap();
+    for step in 0..12 {
+        ledger.append(&name, draft(step), fence).unwrap();
+    }
+    // Its files are in `<root>/ledger/log`, in the format of a
+    // conversation, and no conversation was made for them.
+    let segments = |log: &str| {
+        let files = fs::read_dir(dir.path().join(log)).unwrap();
+        let mut files: Vec<PathBuf> = files.map(|f| f.unwrap().path()).collect();
+        files.retain(|f| f.extension().is_some_and(|e| e == "jsonl"));
+        files.sort();
+        files
+    };
+    assert!(segments("ledger/log").len() > 1);
+    assert!(!dir.path().join("conversations").exists());
+    // It holds that one stream.
+    let other = ledger.acquire(&conv());
+    assert!(matches!(other, Err(Error::InvalidConversation(_))));
+
+    // A store of conversations does not list it, and a conversation with
+    // its name is another log.
+    let store = store(&dir);
+    assert!(store.conversations().unwrap().is_empty());
+    let theirs = store.acquire(&name).unwrap();
+    assert_eq!(store.append(&name, draft(0), theirs).unwrap().seq, 1);
+    assert_eq!(store.conversations().unwrap(), vec![name.clone()]);
+    assert_eq!(segments("conversations/ledger/log").len(), 1);
+    assert_eq!(ledger.head(&name).unwrap(), 12);
+
+    // Its hash chain verifies, and names a line that was edited.
+    let intact = Integrity::Intact {
+        head: 12,
+        anchored: 12,
+    };
+    assert_eq!(ledger.verify(&name).unwrap(), intact);
+    let first = &segments("ledger/log")[0];
+    let text = fs::read_to_string(first).unwrap();
+    assert!(text.contains("\"seq\":2,"));
+    let edited = text.replacen("\"step\":1", "\"step\":7", 1);
+    assert_ne!(edited, text);
+    fs::write(first, edited).unwrap();
+    assert_eq!(
+        ledger.verify(&name).unwrap(),
+        Integrity::Broken(Break {
+            seq: 2,
+            problem: Problem::Edited
+        })
+    );
 }
 
 /// Copy a store root, so each case starts from the same files.
