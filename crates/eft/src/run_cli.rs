@@ -1312,9 +1312,9 @@ impl Chat {
                         let fold = self.fold(k);
                         self.screen.count_calls(k, fold);
                     } else {
-                        let text = self.log.calls.get(&id).map(|c| summary(&c.tool, &c.args));
-                        self.screen
-                            .item(Kind::Doing, "- ", &text.unwrap_or_default());
+                        let call = &self.log.calls[&id];
+                        let text = summary(&call.tool, &call.args);
+                        self.screen.item(Kind::Doing, "- ", &text);
                     }
                 }
             }
