@@ -1,5 +1,5 @@
 ---
-source: crates/eft/src/run_cli.rs
+source: crates/eft/src/stream.rs
 expression: "shown.join(\"\\n\")"
 input_file: crates/eft/tests/markdown/tables.md
 ---

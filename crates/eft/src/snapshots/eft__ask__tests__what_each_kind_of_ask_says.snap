@@ -1,5 +1,5 @@
 ---
-source: crates/eft/src/run_cli.rs
+source: crates/eft/src/ask.rs
 expression: "all.join(\"\\n\")"
 ---
 ── shell ──
