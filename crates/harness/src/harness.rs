@@ -10,9 +10,10 @@ use agent_loop::{Config, Model, Plugins};
 use event_log::{EventDraft, JsonlStore, LocalBlobStore, Log, LogStore};
 use gateway::{ModelKey, SandboxBackend, Secrets, UnconfinedBackend};
 use host::Host;
-use kernel::Budget;
+use kernel::{Budget, Judged};
+use train::{Asked, Held, Record};
 use types::{Body, By, CandId, Commit, ConversationId, ConversationStarted, Decision, Timestamp};
-use versions::{Bumped, Frozen, Ledger, Upstream, Versions};
+use versions::{Bumped, Frozen, Ledger, Passed, RecipeFile, Upstream, Versions};
 
 use crate::{Conversation, Error, shipped, snapshot};
 
@@ -22,6 +23,9 @@ const PLUGIN_LIMITS: host::Limits = host::Limits {
     time_ms: 5_000,
     memory_bytes: 64 << 20,
 };
+
+/// The kernel's own decision on a call, before any policy votes.
+const BASE: Decision = Decision::Allow;
 
 /// How long an ask waits for you, unless `eft.toml` says otherwise.
 const ASK_MS: u64 = 5 * 60 * 1000;
@@ -89,6 +93,9 @@ pub fn unmatched_params(source: &Path) -> Result<Vec<String>, Error> {
 
 /// Checks the candidate `id` of the agent at `source` and, if it passes
 /// the gate, lands it on `main`. Returns the tag that it got.
+///
+/// With a recipe, `train.toml`, on `main`, the candidate goes through the
+/// gate of training too: it lands only if it is better on the gate window.
 pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
     let versions = Versions::open(source)?;
     // A candidate may not change any plugin that eft ships, nor what the
@@ -96,7 +103,17 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
     // whether a candidate changes it.
     let upstream: Vec<&str> = own()?.iter().map(|plugin| plugin.0).collect();
     let main = versions.resolve("refs/heads/main")?;
-    let params = params(&versions, &main)?;
+    // Read once: what freezes and what the gate of training goes by are of
+    // one commit, the one that the candidate is checked against.
+    let recipe = match versions.recipe_text(&main)? {
+        Some(_) => {
+            let file = versions.recipe_file(&main)?;
+            Some((train::Recipe::parse(&file.text)?, file))
+        }
+        None => None,
+    };
+    let none = train::Params::default();
+    let params = recipe.as_ref().map_or(&none, |(recipe, _)| &recipe.params);
     let frozen = Frozen {
         main: &main,
         upstream: &upstream,
@@ -105,7 +122,56 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
     let (host, kept) = loader(source, &versions)?;
     let ledger = ledger(source)?;
     let passed = versions.gate(id, &ledger, &host, &kept, &shipped::built(), frozen)?;
-    Ok(versions.promote(passed, &ledger)?)
+    let Some(recipe) = &recipe else {
+        return Ok(versions.promote(passed, None, &ledger)?);
+    };
+    let root = store(source, versions.manifest(passed.main())?.store)?;
+    let record = Record::open(&root);
+    // Held until the ledger has the answer, so that of two submits of one
+    // candidate the second finds it where the first brought it. What may
+    // not land any more is not measured, and nothing is spent on it.
+    let held = record.hold()?;
+    versions.may_land(&passed, &ledger)?;
+    let judged = judge(&root, &held, &versions, recipe, id, &passed, (&host, &kept))?;
+    Ok(versions.promote(passed, Some(judged), &ledger)?)
+}
+
+/// What the gate of training says of a candidate that the mechanical gate
+/// passed. What it measured is in the gate's record, for you, and in no
+/// line of the ledger (T3). Nor is it in an error: one of a conversation
+/// does not say of which.
+fn judge(
+    root: &Path,
+    held: &Held,
+    versions: &Versions,
+    (recipe, file): &(train::Recipe, RecipeFile),
+    id: &CandId,
+    passed: &Passed,
+    (host, kept): (&Host, &Path),
+) -> Result<Judged, Error> {
+    let (log, blobs) = (JsonlStore::new(root), LocalBlobStore::new(root));
+    let policies = |commit| -> Result<_, Error> {
+        let plugins = versions.plugins(commit, host, kept, &shipped::built())?;
+        Ok(plugins.policies)
+    };
+    let (before, after) = (policies(passed.main())?, policies(passed.commit())?);
+    let gate = train::Gate {
+        record: held,
+        log: &log,
+        ids: &log.conversations()?,
+        recipe,
+        at: &file.commit,
+        closed: file.changed.get(1..).unwrap_or_default(),
+    };
+    let cand = Asked {
+        id,
+        commit: passed.commit(),
+        main: passed.main(),
+    };
+    let outcomes = &recipe.objective.outcomes;
+    Ok(gate.judge(cand, &|c, head| {
+        train::measure(&log, &blobs, (c, head), BASE, [&before, &after], outcomes)
+    })?)
 }
 
 /// The conversations of the agent at `source`, each in its window of
@@ -114,19 +180,23 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
 ///
 /// A commit of `main` that changes the recipe closes the gate window: what
 /// it held is shown, in the dev window and in train. The commit that wrote
-/// the recipe closes none.
+/// the recipe closes none. Those that the gate closed, and the window that
+/// it reads, are in its record.
 pub fn windows(source: &Path) -> Result<Vec<train::Placed>, Error> {
     let versions = Versions::open(source)?;
     let main = versions.resolve("refs/heads/main")?;
-    let file = versions.recipe_file()?;
+    let file = versions.recipe_file(&main)?;
     let recipe = train::Recipe::parse(&file.text)?;
-    let store = JsonlStore::new(store(source, versions.manifest(&main)?.store)?);
+    let root = store(source, versions.manifest(&main)?.store)?;
+    let recorded = Record::open(&root).now(&recipe, &file.commit)?;
+    let store = JsonlStore::new(root);
     let closed = file.changed.get(1..).unwrap_or_default();
     Ok(train::windows(
         &store,
         &store.conversations()?,
         &recipe,
         closed,
+        &recorded,
     )?)
 }
 
@@ -226,7 +296,7 @@ impl Harness {
 
         let config = Config {
             gate: kernel::GateSettings {
-                base: Decision::Allow,
+                base: BASE,
                 ask_ms: m.ask_ms.unwrap_or(ASK_MS),
             },
             budget,
@@ -272,7 +342,14 @@ impl Harness {
             return Err(Error::NotFound(id.clone()));
         }
         let (base, policies) = (s.config.gate.base, &s.plugins.policies);
-        Ok(train::replay(&*s.log, &*s.blobs, id, base, policies)?)
+        Ok(train::replay(
+            &*s.log,
+            &*s.blobs,
+            id,
+            u64::MAX,
+            base,
+            policies,
+        )?)
     }
 
     /// The model its conversations call, as `eft.toml` sets it.

@@ -27,6 +27,18 @@ pub struct Sizes {
     pub test: usize,
 }
 
+/// What the gate has on record of the windows. It holds whatever the
+/// sizes and the conversations are now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fixed {
+    /// How many of the oldest conversations were shown when a gate window
+    /// closed. They are never held back again.
+    pub shown: usize,
+    /// The gate window that the gate reads now: where it begins, and
+    /// where it ends. It stays as it is until it closes.
+    pub open: Option<(usize, usize)>,
+}
+
 /// Where the newest `n` of the conversations that count begin, or 0 if
 /// fewer count.
 fn newest(counts: &[bool], n: usize) -> usize {
@@ -49,16 +61,29 @@ fn newest(counts: &[bool], n: usize) -> usize {
 /// what does not fit there to train. The gate window starts again with
 /// what leaves the test window after that.
 ///
-/// Where a closed window ended is worked out with `sizes` and `counts` as
-/// they are now, and nothing records what was shown. So a larger test
-/// window, or fewer conversations that count, can hold back again what was
-/// shown before.
-pub fn windows(counts: &[bool], sizes: Sizes, closed: &[usize]) -> Vec<Window> {
+/// Where such a window ended is worked out with `sizes` and `counts` as
+/// they are now. So a larger test window, or fewer conversations that
+/// count, can hold back again what it showed. Not so what is in `fixed`,
+/// the record of the gate: what a window showed when the gate closed it
+/// stays shown, and the test window then fills with what comes after. The
+/// window that the gate reads stays the gate window, with all of it: what
+/// leaves the test window meanwhile waits behind it.
+pub fn windows(counts: &[bool], sizes: Sizes, closed: &[usize], fixed: Fixed) -> Vec<Window> {
+    let len = counts.len();
     // A closed gate window ended where the test window began then.
-    let then = |n: &usize| newest(&counts[..(*n).min(counts.len())], sizes.test);
+    let then = |n: &usize| newest(&counts[..(*n).min(len)], sizes.test);
     let shown = closed.iter().map(then).max().unwrap_or(0);
-    let test = newest(counts, sizes.test);
-    let gate = newest(&counts[..test], sizes.gate).max(shown);
+    let shown = shown.max(fixed.shown.min(len));
+    let (gate, test) = match fixed.open {
+        Some((from, to)) => {
+            let to = to.min(len);
+            (from.min(to), newest(counts, sizes.test).max(to))
+        }
+        None => {
+            let test = newest(counts, sizes.test).max(shown);
+            (newest(&counts[..test], sizes.gate).max(shown), test)
+        }
+    };
     let dev = newest(&counts[..gate], sizes.dev);
     let window = |i| {
         let starts = [

@@ -3,10 +3,10 @@
 //! it decides on.
 
 use event_log::LogStore;
-use kernel::{Sizes, Window};
+use kernel::{Fixed, Sizes, Window};
 use types::{ConversationId, Decision, Timestamp};
 
-use crate::{Decided, Error, Recipe, decided};
+use crate::{Decided, Error, Recipe, Recorded, decided};
 
 /// A conversation, and the window it is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,13 +25,18 @@ pub struct Placed {
 /// never changes: a conversation that you take up again stays where it is,
 /// and can't get into a window that is held back.
 ///
-/// It is a function of the store, the recipe and those times alone: the
-/// same give the same windows.
+/// `recorded` is what the gate has on record: what a window showed when
+/// it closed is not held back again, and the window that the gate reads
+/// stays as it is.
+///
+/// It is a function of the store, the recipe, those times and that record
+/// alone: the same give the same windows.
 pub fn windows(
     log: &dyn LogStore,
     ids: &[ConversationId],
     recipe: &Recipe,
     closed: &[Timestamp],
+    recorded: &Recorded,
 ) -> Result<Vec<Placed>, Error> {
     let mut all = Vec::new();
     for id in ids {
@@ -60,7 +65,17 @@ pub fn windows(
         gate: size(recipe.windows.gate),
         test: size(recipe.windows.test),
     };
-    let windows = kernel::windows(&counts, sizes, &closed);
+    // One that is no longer in the store has no place.
+    let place = |id: &ConversationId| all.iter().position(|c| c.1 == *id);
+    let shown = recorded.shown.iter().filter_map(place).max();
+    let shown = shown.map_or(0, |last| last + 1);
+    let open = recorded.open.as_ref().map(|open| {
+        let ids = open.conversations.iter().map(|c| &c.conversation);
+        let places: Vec<usize> = ids.filter_map(place).collect();
+        let from = places.iter().min().copied().unwrap_or(shown);
+        (from, places.iter().max().map_or(shown, |last| last + 1))
+    });
+    let windows = kernel::windows(&counts, sizes, &closed, Fixed { shown, open });
     let placed = |((_, id, counts), window)| Placed { id, counts, window };
     Ok(all.into_iter().zip(windows).map(placed).collect())
 }
