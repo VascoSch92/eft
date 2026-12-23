@@ -124,7 +124,7 @@ const KEYS: [(&str, &str); 8] = [
 ];
 
 /// What `/help` shows after them.
-const MORE: [(&str, &str); 9] = [
+const MORE: [(&str, &str); 8] = [
     ("Ctrl-C", "Stop a turn; a second one leaves at once"),
     ("A click", "Opens or closes the tool calls on a line"),
     ("A drag", "Selects text and copies it"),
@@ -134,7 +134,9 @@ const MORE: [(&str, &str); 9] = [
         "During a turn",
         "What you send waits, and is sent when the turn ends",
     ),
-    ("At an ask", "Type allow, deny or edit"),
-    ("edit", "Takes the new arguments, as JSON"),
+    (
+        "When it asks",
+        "Up, Down and Enter choose; y is yes, n and Esc no",
+    ),
     ("A paste", "Is one message, and never answers an ask"),
 ];

@@ -234,6 +234,12 @@ pub(crate) fn cell(text: &str, style: Style) -> Cell {
     }
 }
 
+/// `cells` in rows at most `width` wide, broken anywhere, so that nothing
+/// is left out. Rows after the first start with `indent` spaces.
+pub(crate) fn wrap_cells(cells: Vec<Cell>, width: usize, indent: usize) -> Vec<Row> {
+    wrap(cells.into_iter().map(Item::Cell).collect(), width, indent)
+}
+
 /// `items` in rows at most `width` wide. Rows after the first start with
 /// `indent` spaces. A cell too wide for any row is shown as `?`.
 fn wrap(items: Vec<Item>, width: usize, indent: usize) -> Vec<Row> {
