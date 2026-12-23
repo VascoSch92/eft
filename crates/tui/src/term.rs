@@ -397,6 +397,7 @@ impl Tui {
                     events.push(Event::Line(line));
                 }
                 Some(Done::Leave) => events.push(Event::Leave),
+                Some(Done::Back) => events.push(Event::Back),
                 Some(Done::CtrlO) => self.open_last(),
                 Some(Done::PasteDropped) => {
                     events.push(Event::PasteDropped);
