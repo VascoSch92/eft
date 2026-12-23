@@ -433,6 +433,59 @@ pub struct CandStateChange {
     pub reason: Option<String>,
 }
 
+/// A conversation of a gate window, and how far the gate reads it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateHead {
+    pub conversation: ConversationId,
+    /// Its last event when the gate first read the window. What it grows
+    /// by after that is not read.
+    pub head: Seq,
+}
+
+/// Body of `gate.opened`: the gate of training reads a gate window for
+/// the first time (docs/11, T5). The window is these conversations until
+/// it closes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateOpened {
+    pub conversations: Vec<GateHead>,
+}
+
+/// Body of `gate.query`: what the gate measured of one candidate on the
+/// gate window, and what it said. It is for you: the search gets
+/// `accepted`, and nothing else (T3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateQuery {
+    /// The last commit of the candidate.
+    pub commit: Commit,
+    /// The last commit of `main`, which it is measured against.
+    pub main: Commit,
+    /// The conversations that fail with `main` and pass with it.
+    pub fixed: Vec<ConversationId>,
+    /// The conversations that pass with `main` and fail with it.
+    pub broken: Vec<ConversationId>,
+    pub accepted: bool,
+}
+
+/// Why a gate window closed (T4, T5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GateClosing {
+    /// It accepted as many candidates as its cap.
+    Cap,
+    /// It was asked as often as it may be.
+    Queries,
+    /// You changed the recipe.
+    Recipe,
+}
+
+/// Body of `gate.closed`: the gate window that the gate read closed, and
+/// what it held is shown. Those conversations are never held back again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateClosed {
+    pub reason: GateClosing,
+    pub shown: Vec<ConversationId>,
+}
+
 /// Body of `call.result`: the call's final state and its output.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallResult {
@@ -521,5 +574,8 @@ kinds! {
     "call.result" => CallResult(CallResult),
     "turn.ended" => TurnEnded(TurnEnded),
     "candidate.state" => CandidateState(CandStateChange),
+    "gate.opened" => GateOpened(GateOpened),
+    "gate.query" => GateQuery(GateQuery),
+    "gate.closed" => GateClosed(GateClosed),
     "redacted" => Redacted(Redacted),
 }

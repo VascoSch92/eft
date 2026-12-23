@@ -237,6 +237,41 @@ fn examples() -> Vec<Event> {
                 }),
             )
         },
+        event(
+            23,
+            None,
+            By::Kernel,
+            Body::GateOpened(GateOpened {
+                conversations: vec![GateHead {
+                    conversation: ConversationId("conv_01JE7Q".into()),
+                    head: 41,
+                }],
+            }),
+        ),
+        Event {
+            cand: Some(CandId("3f9a1c2e".into())),
+            ..event(
+                24,
+                None,
+                By::Kernel,
+                Body::GateQuery(GateQuery {
+                    commit: Commit("6".repeat(40)),
+                    main: Commit("5".repeat(40)),
+                    fixed: vec![ConversationId("conv_01JE7Q".into())],
+                    broken: vec![],
+                    accepted: true,
+                }),
+            )
+        },
+        event(
+            25,
+            None,
+            By::Kernel,
+            Body::GateClosed(GateClosed {
+                reason: GateClosing::Cap,
+                shown: vec![ConversationId("conv_01JE7Q".into())],
+            }),
+        ),
     ]
 }
 
