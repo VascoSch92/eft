@@ -289,7 +289,13 @@ mod tests {
         };
         let host = Host::new(log, Arc::new(LocalBlobStore::new(&store)), limits).unwrap();
         let kept = tmp.path().join("kept");
-        let gate = versions.gate(&cand.id, &ledger, &host, &kept, &[], Default::default());
+        let main = versions.resolve("main").unwrap();
+        let frozen = versions::Frozen {
+            main: &main,
+            upstream: &[],
+            params: Default::default(),
+        };
+        let gate = versions.gate(&cand.id, &ledger, &host, &kept, &[], frozen);
         assert!(gate.is_err());
 
         // Another store is shown than the agent's.

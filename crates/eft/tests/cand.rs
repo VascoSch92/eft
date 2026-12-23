@@ -487,12 +487,16 @@ fn a_source_from_before_plugin_toml_runs_and_takes_candidates_and_a_bump() {
     let said = submits(drops_shell);
     let why = "it changes the tool `tool-shell`, frozen by train.toml, which only you change";
     assert!(said.contains(why), "{said}");
+    assert!(!said.contains("no such plugin"), "{said}");
     recipe("[params]\nfrozen = [\"sandbox\"]\n");
     let said = submits(drops_shell);
     assert!(said.contains("eft: train.toml:"), "{said}");
-    recipe("[params]\ntrainable = [\"tool.*\"]\n");
+    // A name that no plugin has is told, and holds nothing up.
+    recipe("[params]\ntrainable = [\"tool.*\", \"policy.later\"]\n");
     let said = submits(drops_shell);
     assert!(said.contains(" passed."), "{said}");
+    let told = "eft: train.toml: [params] names `policy.later`, and main has no such plugin\n";
+    assert!(said.contains(told), "{said}");
     let said = submits(binds_shell);
     assert!(said.contains(" passed."), "{said}");
 }

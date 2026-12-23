@@ -24,6 +24,7 @@ use std::sync::{Mutex, PoisonError};
 
 use agent_loop::{LoadedPlugin, Plugins};
 use host::Host;
+use kernel::is_name;
 use serde::Deserialize;
 use types::{CandId, Commit, Digest, Timestamp};
 
@@ -319,13 +320,12 @@ impl Versions {
         Ok(RecipeFile { text, changed })
     }
 
-    /// What the recipe says, or `None` if `main` has no recipe.
-    pub fn recipe_text(&self) -> Result<Option<String>, Error> {
-        let main = self.resolve(gate::MAIN)?;
-        if self.at(&main, RECIPE)?.is_none() {
+    /// What the recipe of `commit` says, or `None` if it has no recipe.
+    pub fn recipe_text(&self, commit: &Commit) -> Result<Option<String>, Error> {
+        if self.at(commit, RECIPE)?.is_none() {
             return Ok(None);
         }
-        let text = self.read(&main, RECIPE)?;
+        let text = self.read(commit, RECIPE)?;
         let text = String::from_utf8(text).map_err(|e| Error::Source(format!("{RECIPE}: {e}")))?;
         Ok(Some(text))
     }
@@ -515,13 +515,6 @@ impl Versions {
         }
         Err(Error::Source("git cat-file --batch stopped".into()))
     }
-}
-
-/// Whether `eft.toml` can name a plugin so. With a line's end in it, what
-/// git is asked would be two things.
-fn is_name(name: &str) -> bool {
-    let odd = |c: char| c == '/' || c == '\\' || c.is_control();
-    !name.is_empty() && !name.starts_with('.') && !name.contains(odd)
 }
 
 /// `git` on the repo at `git_dir`. It gets no `GIT_*` variable: in a git

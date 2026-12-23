@@ -7,12 +7,12 @@
 
 use std::collections::BTreeSet;
 
-use kernel::{FrozenBy, frozen, tiers};
+use kernel::{FrozenBy, Lists, frozen_unknown, is_name, tiers};
 use serde::Deserialize;
 use types::{Commit, ConversationId, PluginKind, Tier};
 
 use crate::gate::{Frozen, Rejected};
-use crate::{Error, Slots, Versions, is_name};
+use crate::{Error, Slots, Versions};
 
 /// The `plugin.toml` of a crate.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -80,10 +80,43 @@ impl Slots {
     }
 }
 
-/// The names of what `from` binds and `to` does not.
-fn only<'a>(from: &[Bound<'a>], to: &[Bound<'a>]) -> Vec<&'a str> {
-    let gone = from.iter().filter(|bound| !to.contains(bound));
-    gone.map(|(_, _, name)| *name).collect()
+/// The plugins that a slot binds, in its order.
+fn names<'a>(bound: &[Bound<'a>], slot: &str) -> Vec<&'a str> {
+    let of = bound.iter().filter(|(of, _, _)| *of == slot);
+    of.map(|(_, _, name)| *name).collect()
+}
+
+/// What is wrong with a plugin that says this, in this slot.
+fn misfit(file: &PluginFile, slot: &str, kind: PluginKind) -> Option<String> {
+    let (what, takes, says) = if file.kind != kind {
+        ("kind", kind.name().to_string(), file.kind.name())
+    } else if !tiers(kind).contains(&file.tier) {
+        let takes: Vec<&str> = tiers(kind).iter().map(|tier| tier.name()).collect();
+        ("tier", takes.join(" or "), file.tier.name())
+    } else {
+        return None;
+    };
+    Some(format!(
+        "`{slot}` binds it, which takes a plugin of the {what} {takes}, and its plugin.toml \
+         says {says}"
+    ))
+}
+
+/// Why a candidate is refused for a `plugin.toml` that `main` has.
+fn of_main(why: &str) -> String {
+    format!(
+        "main has a plugin.toml for it that is not right: {why}. That is not the \
+         candidate's doing, and no candidate can fix it: fix it with a commit on main"
+    )
+}
+
+/// What a plugin of a commit is.
+struct Is {
+    /// Whether the commit has it.
+    there: bool,
+    /// Each kind that it is taken for, with its tier. Empty if nothing
+    /// says a kind.
+    kinds: Vec<(PluginKind, Tier)>,
 }
 
 impl Versions {
@@ -120,32 +153,53 @@ impl Versions {
         Ok(Some(text.and_then(|text| PluginFile::parse(&text))))
     }
 
-    /// What the plugin `name` of `commit` is: the kind and the tier that
-    /// its `plugin.toml` says. Without the file it is what each slot that
-    /// binds it takes, at the strictest tier of that kind: a policy
-    /// that says no tier is the kernel's. A name that is no plugin of the
-    /// commit is nothing.
+    /// What the plugin `name` of `commit` is: of the kind that its
+    /// `plugin.toml` says, and of that of each slot that binds it. Without
+    /// the file it is at the strictest tier of the kind: a policy that says
+    /// no tier is the kernel's.
     fn is(
         &self,
         commit: &Commit,
         bound: &[Bound<'_>],
         name: &str,
-    ) -> Result<Result<Vec<(PluginKind, Tier)>, String>, Error> {
-        match self.says(commit, name)? {
-            Some(Ok(file)) => return Ok(Ok(vec![(file.kind, file.tier)])),
+    ) -> Result<Result<Is, String>, Error> {
+        let file = match self.says(commit, name)? {
+            Some(Ok(file)) => Some(file),
             Some(Err(why)) => return Ok(Err(why)),
-            None => {}
+            None => None,
+        };
+        let at = |path: String| Ok::<bool, Error>(self.at(commit, &path)?.is_some());
+        let there = is_name(name)
+            && (at(format!("plugins/{name}"))? || at(format!("plugins/{name}.wasm"))?);
+        let mut kinds: Vec<_> = file.iter().map(|file| (file.kind, file.tier)).collect();
+        if there {
+            let binds = bound.iter().filter(|(_, _, plugin)| *plugin == name);
+            kinds.extend(binds.map(|(_, kind, _)| {
+                let tier = file.as_ref().map_or(tiers(*kind)[0], |file| file.tier);
+                (*kind, tier)
+            }));
         }
-        let there = |path: String| Ok::<bool, Error>(self.at(commit, &path)?.is_some());
-        if !is_name(name)
-            || !(there(format!("plugins/{name}"))? || there(format!("plugins/{name}.wasm"))?)
-        {
-            return Ok(Ok(Vec::new()));
+        Ok(Ok(Is { there, kinds }))
+    }
+
+    /// The names in the recipe's lists that no plugin of `commit` has: each
+    /// may be spelt wrong, or be of a plugin that is still to come.
+    pub fn unmatched(&self, commit: &Commit, params: Lists<'_>) -> Result<Vec<String>, Error> {
+        let slots = self.manifest(commit)?.plugins;
+        let bound = slots.bound();
+        let mut none = Vec::new();
+        for param in params.trainable.into_iter().flatten().chain(params.frozen) {
+            let Some(name) = &param.name else { continue };
+            // Of a file that is not valid, the gate says so.
+            let Ok(is) = self.is(commit, &bound, name)? else {
+                continue;
+            };
+            let kind = is.kinds.iter().any(|(kind, _)| *kind == param.kind);
+            if !is.there || !(is.kinds.is_empty() || kind) {
+                none.push(format!("{}.{name}", param.kind.name()));
+            }
         }
-        let binds = bound.iter().filter(|(_, _, plugin)| *plugin == name);
-        Ok(Ok(binds
-            .map(|(_, kind, _)| (*kind, tiers(*kind)[0]))
-            .collect()))
+        Ok(none)
     }
 
     /// Whether a candidate's plugins say what they are, and whether what
@@ -155,19 +209,33 @@ impl Versions {
     ///
     /// A crate that it changes, or binds to a slot that did not have it,
     /// has a `plugin.toml`, with the kind that its slot takes and a tier
-    /// of that kind. A plugin is changed by a change to its crate, and by
-    /// one to the slots that bind it. A crate that eft ships may lack the
-    /// file, in a source from before it was there: no candidate can add it.
+    /// of that kind. A crate that eft ships may lack the file, in a source
+    /// from before it was there: no candidate can add it.
+    ///
+    /// A plugin is changed by a change to its crate, and by one to the
+    /// slots that bind it. A slot is a list, and its order counts: the
+    /// frozen plugins of each stay as they are, in their order, and others
+    /// may come and go between them.
     pub(crate) fn plugin_files(
         &self,
         (base, old): (&Commit, &Slots),
         (tip, new): (&Commit, &Slots),
         crates: &BTreeSet<String>,
-        Frozen { upstream, params }: Frozen<'_>,
+        Frozen {
+            upstream, params, ..
+        }: Frozen<'_>,
     ) -> Result<Result<(), Rejected>, Error> {
         let refused = |name: &str, why: String| Ok(Err(Rejected::PluginFile(name.into(), why)));
         let (was, now) = (old.bound(), new.bound());
         for bound @ &(slot, kind, name) in &now {
+            let wrong = match self.says(base, name)? {
+                Some(Err(why)) => Some(why),
+                Some(Ok(file)) if was.contains(bound) => misfit(&file, slot, kind),
+                _ => None,
+            };
+            if let Some(why) = wrong {
+                return refused(name, of_main(&why));
+            }
             let file = match self.says(tip, name)? {
                 Some(Ok(file)) => file,
                 Some(Err(why)) => return refused(name, format!("its plugin.toml: {why}")),
@@ -188,52 +256,77 @@ impl Versions {
                     continue;
                 }
             };
-            if file.kind != kind {
-                let why = format!(
-                    "`{slot}` binds it, which takes a plugin of the kind {}, and its \
-                     plugin.toml says {}",
-                    kind.name(),
-                    file.kind.name()
-                );
-                return refused(name, why);
-            }
-            if !tiers(kind).contains(&file.tier) {
-                let takes: Vec<&str> = tiers(kind).iter().map(|tier| tier.name()).collect();
-                let why = format!(
-                    "`{slot}` binds it, which takes a plugin of the tier {}, and its \
-                     plugin.toml says {}",
-                    takes.join(" or "),
-                    file.tier.name()
-                );
+            if let Some(why) = misfit(&file, slot, kind) {
                 return refused(name, why);
             }
         }
 
-        let mut changed: BTreeSet<&str> = crates.iter().map(String::as_str).collect();
-        changed.extend(only(&was, &now));
-        changed.extend(only(&now, &was));
-        for name in changed {
-            // What it was on main counts too: a change of its tier frees
-            // nothing.
-            for (commit, bound, on) in [(base, &was, " on main"), (tip, &now, "")] {
-                let is = match self.is(commit, bound, name)? {
-                    Ok(is) => is,
-                    Err(why) => return refused(name, format!("its plugin.toml{on}: {why}")),
-                };
-                for (kind, tier) in is {
-                    let Some(by) = frozen(tier, kind, name, params) else {
-                        continue;
-                    };
-                    let kind = kind.name();
-                    let what = match by {
-                        FrozenBy::Tier => format!("the {kind} `{name}` of the kernel tier"),
-                        FrozenBy::Frozen => format!("the {kind} `{name}`, frozen by train.toml"),
-                        FrozenBy::Trainable => {
-                            format!("the {kind} `{name}`, not trainable by train.toml")
-                        }
-                    };
-                    return Ok(Err(Rejected::Frozen(what)));
+        let frozen = |name: &str| -> Result<Result<Option<String>, Rejected>, Error> {
+            let refused = |why| Ok(Err(Rejected::PluginFile(name.into(), why)));
+            let main = match self.is(base, &was, name)? {
+                Ok(is) => is,
+                Err(why) => return refused(of_main(&why)),
+            };
+            let own = match self.is(tip, &now, name)? {
+                Ok(is) => is.kinds,
+                Err(why) => return refused(format!("its plugin.toml: {why}")),
+            };
+            let because = |by, what: String| match by {
+                FrozenBy::Tier => format!("{what} of the kernel tier"),
+                FrozenBy::Frozen => format!("{what}, frozen by train.toml"),
+                FrozenBy::Trainable => format!("{what}, not trainable by train.toml"),
+            };
+            // What it was on main counts too: a candidate that says
+            // another kind or tier of it frees nothing. If main does not
+            // say its kind, it had the strictest tier of the one that the
+            // candidate says.
+            let mut kinds = main.kinds;
+            if main.there && kinds.is_empty() && crates.contains(name) {
+                if let Some(by) = frozen_unknown(name, params) {
+                    let what = format!("the plugin `{name}`, which says no kind on main");
+                    return Ok(Ok(Some(because(by, what))));
                 }
+                kinds.extend(own.iter().map(|(kind, _)| (*kind, tiers(*kind)[0])));
+            }
+            kinds.extend(own);
+            Ok(Ok(kinds.into_iter().find_map(|(kind, tier)| {
+                let by = kernel::frozen(tier, kind, name, params)?;
+                Some(because(by, format!("the {} `{name}`", kind.name())))
+            })))
+        };
+        for name in crates {
+            match frozen(name)? {
+                Ok(None) => {}
+                Ok(Some(what)) => return Ok(Err(Rejected::Frozen(what))),
+                Err(why) => return Ok(Err(why)),
+            }
+        }
+        for slot in ["messages", "context", "policies", "tools", "models"] {
+            let (was, now) = (names(&was, slot), names(&now, slot));
+            if was == now {
+                continue;
+            }
+            let mut held: [Vec<(&str, String)>; 2] = Default::default();
+            for (names, held) in [&was, &now].into_iter().zip(&mut held) {
+                for &name in names {
+                    match frozen(name)? {
+                        Ok(None) => {}
+                        Ok(Some(what)) => held.push((name, what)),
+                        Err(why) => return Ok(Err(why)),
+                    }
+                }
+            }
+            let [was, now] = held;
+            let times = |list: &[(&str, String)], name: &str| {
+                list.iter().filter(|(of, _)| *of == name).count()
+            };
+            let other = |(name, _): &&(&str, String)| times(&was, name) != times(&now, name);
+            if let Some((_, what)) = was.iter().chain(&now).find(other) {
+                return Ok(Err(Rejected::Frozen(what.clone())));
+            }
+            if let Some(((_, what), _)) = was.iter().zip(&now).find(|(a, b)| a.0 != b.0) {
+                let what = format!("the order of `{slot}`: it moves {what}");
+                return Ok(Err(Rejected::Frozen(what)));
             }
         }
         Ok(Ok(()))

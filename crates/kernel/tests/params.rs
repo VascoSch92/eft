@@ -1,6 +1,6 @@
 //! T1: what a candidate may change of the plugins.
 
-use kernel::{FrozenBy, Lists, Param, frozen, tiers};
+use kernel::{FrozenBy, Lists, Param, frozen, frozen_unknown, is_name, tiers};
 use proptest::prelude::*;
 use types::{PluginKind, Tier};
 
@@ -27,16 +27,20 @@ fn a_name_is_a_kind_and_a_plugin_or_every_plugin() {
         ".mine",
         "policies.*",
         "kernel",
-        "policy.Mine",
-        "policy.a.b",
-        "policy.**",
-        "policy. mine",
+        "policy..mine",
+        "policy.a/b",
+        "policy.a\nb",
         "Policy.*",
         "*.mine",
         "*",
-        "policy.*x",
     ] {
         assert_eq!(Param::parse(none), None, "{none}");
+    }
+
+    // Whatever eft.toml can bind has a name here.
+    for name in ["MyTool", "my.tool", "My tool", "**", "ünï"] {
+        assert!(is_name(name));
+        assert_eq!(param(&format!("tool.{name}")).name.as_deref(), Some(name));
     }
 
     assert!(every.names(PluginKind::Policy, "any"));
@@ -92,6 +96,22 @@ fn the_recipe_freezes_what_it_names_and_what_it_does_not_train() {
         Some(FrozenBy::Frozen)
     );
     assert_eq!(frozen(Tier::Free, Policy, "mine", only), None);
+}
+
+#[test]
+fn a_plugin_of_no_known_kind_is_frozen_if_it_may_be() {
+    let by = |trainable: Option<&[Param]>, frozen: &[Param]| {
+        frozen_unknown("mine", Lists { trainable, frozen })
+    };
+    assert_eq!(by(None, &[]), None);
+    for frozen in ["policy.mine", "tool.mine", "tool.*"] {
+        assert_eq!(by(None, &[param(frozen)]), Some(FrozenBy::Frozen));
+    }
+    assert_eq!(by(None, &[param("tool.other")]), None);
+    // `tool.*` does not say that this is a tool.
+    let trained = |name| by(Some(&[param(name)]), &[]);
+    assert_eq!(trained("tool.*"), Some(FrozenBy::Trainable));
+    assert_eq!(trained("tool.mine"), None);
 }
 
 #[test]

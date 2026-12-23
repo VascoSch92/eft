@@ -14,6 +14,13 @@ pub fn tiers(kind: PluginKind) -> &'static [Tier] {
     }
 }
 
+/// Whether `eft.toml` can name a plugin so. With a line's end in it, what
+/// git is asked would be two things.
+pub fn is_name(name: &str) -> bool {
+    let odd = |c: char| c == '/' || c == '\\' || c.is_control();
+    !name.is_empty() && !name.starts_with('.') && !name.contains(odd)
+}
+
 /// A name in the recipe's `trainable` or `frozen`: `policy.*` is every
 /// policy, and `policy.mine` the one named `mine`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,10 +36,9 @@ impl Param {
     pub fn parse(text: &str) -> Option<Param> {
         let (kind, name) = text.split_once('.')?;
         let kind = PluginKind::ALL.into_iter().find(|k| k.name() == kind)?;
-        let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_';
         let name = match name {
             "*" => None,
-            name if !name.is_empty() && name.chars().all(plain) => Some(name.to_string()),
+            name if is_name(name) => Some(name.to_string()),
             _ => return None,
         };
         Some(Param { kind, name })
@@ -75,6 +81,20 @@ pub fn frozen(tier: Tier, kind: PluginKind, name: &str, lists: Lists) -> Option<
     } else if names(lists.frozen) {
         Some(FrozenBy::Frozen)
     } else if lists.trainable.is_some_and(|list| !names(list)) {
+        Some(FrozenBy::Trainable)
+    } else {
+        None
+    }
+}
+
+/// What freezes the plugin `name` if nothing says its kind, so that it may
+/// be of any. The lists are read for the safe side: `frozen` names it if
+/// an entry of any kind does, and `trainable` only with its own name.
+pub fn frozen_unknown(name: &str, lists: Lists) -> Option<FrozenBy> {
+    let own = |param: &Param| param.name.as_deref() == Some(name);
+    if lists.frozen.iter().any(|p| p.name.is_none() || own(p)) {
+        Some(FrozenBy::Frozen)
+    } else if lists.trainable.is_some_and(|list| !list.iter().any(own)) {
         Some(FrozenBy::Trainable)
     } else {
         None

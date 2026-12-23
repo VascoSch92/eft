@@ -71,6 +71,22 @@ pub fn agent_store(source: &Path) -> Result<PathBuf, Error> {
     store(source, versions.manifest(&main)?.store)
 }
 
+/// `[params]` of the recipe of `main`, or none if it has no recipe.
+fn params(versions: &Versions, main: &Commit) -> Result<train::Params, Error> {
+    Ok(match versions.recipe_text(main)? {
+        Some(text) => train::Recipe::parse(&text)?.params,
+        None => train::Params::default(),
+    })
+}
+
+/// The names in `[params]` of the recipe that no plugin of `main` has.
+pub fn unmatched_params(source: &Path) -> Result<Vec<String>, Error> {
+    let versions = Versions::open(source)?;
+    let main = versions.resolve("refs/heads/main")?;
+    let params = params(&versions, &main)?;
+    Ok(versions.unmatched(&main, params.lists())?)
+}
+
 /// Checks the candidate `id` of the agent at `source` and, if it passes
 /// the gate, lands it on `main`. Returns the tag that it got.
 pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
@@ -79,11 +95,10 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
     // recipe freezes (T1). Without a recipe, a plugin's tier says alone
     // whether a candidate changes it.
     let upstream: Vec<&str> = own()?.iter().map(|plugin| plugin.0).collect();
-    let params = match versions.recipe_text()? {
-        Some(text) => train::Recipe::parse(&text)?.params,
-        None => train::Params::default(),
-    };
+    let main = versions.resolve("refs/heads/main")?;
+    let params = params(&versions, &main)?;
     let frozen = Frozen {
+        main: &main,
         upstream: &upstream,
         params: params.lists(),
     };

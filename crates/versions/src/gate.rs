@@ -107,8 +107,11 @@ impl Passed {
 /// What no candidate changes of the plugins, besides what the gate keeps
 /// for you whatever is here: a policy that `main` binds, and the model's
 /// adapter.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct Frozen<'a> {
+    /// The commit of `main` that the recipe was read at. The gate checks
+    /// against it: what passes lands only if `main` is still there.
+    pub main: &'a Commit,
     /// The plugins that eft ships, by name.
     pub upstream: &'a [&'a str],
     /// `[params]` of the recipe of `main` (T1).
@@ -169,7 +172,10 @@ impl fmt::Display for Rejected {
                  file systems hold the two as one"
             ),
             Rejected::Frozen(what) => write!(f, "it changes {what}, which only you change"),
-            Rejected::PluginFile(name, why) => write!(f, "plugin `{name}`: {}", plain(why)),
+            // In one line: it may quote what the candidate wrote.
+            Rejected::PluginFile(name, why) => {
+                write!(f, "plugin `{name}`: {}", plain(why).replace('\n', "\\n"))
+            }
             Rejected::Unbound(name) => write!(
                 f,
                 "it changes the crate plugins/{name}/, which eft.toml binds to no slot"
@@ -407,7 +413,7 @@ impl Versions {
         Ok(all)
     }
 
-    /// Checks the candidate `id` against the last commit of `main`. What
+    /// Checks the candidate `id` against `frozen.main`, a commit of `main`. What
     /// passes may be promoted. Each step is a line of the ledger, and so is
     /// why it was rejected. `frozen` is what no candidate changes.
     pub fn gate(
@@ -423,7 +429,7 @@ impl Versions {
         let Some(cand) = all.iter().find(|c| &c.id == id) else {
             return Err(Error::Source(format!("there is no candidate `{}`", id.0)));
         };
-        let (base, tip) = (self.resolve(MAIN)?, &cand.commit);
+        let (base, tip) = (frozen.main.clone(), &cand.commit);
         let refused = |why| Err(Error::Rejected(id.clone(), why));
         let mut last = cand.last.as_ref().map(|(seq, _)| *seq);
         let mut was = cand.last.as_ref().map(|(_, was)| was.state);

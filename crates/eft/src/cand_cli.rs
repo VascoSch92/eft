@@ -153,6 +153,10 @@ fn cand(command: Cand) -> Result<(), String> {
             }
         }
         Cand::Submit { id } => {
+            // What makes this fail makes the submit fail, which says why.
+            for name in eft::unmatched_params(&source).unwrap_or_default() {
+                eprintln!("eft: train.toml: [params] names `{name}`, and main has no such plugin");
+            }
             let tag = eft::submit(&source, &CandId(id.clone())).map_err(|e| e.to_string())?;
             println!("Candidate {id} passed. It is on main, as {tag}.");
             if std::env::current_dir().is_err() {

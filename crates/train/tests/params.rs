@@ -85,7 +85,7 @@ fn a_name_that_eft_does_not_read_is_an_error() {
         "policy",
         "notes.*",
         "policy.",
-        "policy.Mine",
+        "policy.a/b",
         "",
     ] {
         for list in ["trainable", "frozen"] {
