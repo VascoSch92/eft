@@ -17,7 +17,7 @@ use tui::{Print, Printed, Style};
 use types::{BlobRef, Body, CallId, CallState, ConversationId, EndReason, Event, Timestamp, Vote};
 use unicode_width::UnicodeWidthStr;
 
-use crate::control_cli::{count, day, short};
+use crate::control_cli::day;
 use crate::markdown::{Markdown, Piece};
 use crate::overview::Talk;
 use crate::run_cli::{clean, cut, home_short, summary, took};
@@ -151,32 +151,30 @@ impl Story {
             .enumerate()
             .map(|(k, events)| turn(k + 1, events, &calls, workspace, text))
             .collect();
-        let ran: Vec<String> = t.versions.iter().map(short).collect();
-        let mut place = vec![(Style::Bold, clean(&home_short(workspace)))];
-        if !ran.is_empty() {
-            place.push((Style::Dim, format!(" · version {}", ran.join(", "))));
-        }
-        let mut facts = vec![(
-            Style::Dim,
-            [
-                count(turns.len(), "turn"),
-                count(t.calls, "tool call"),
-                format!("{} tokens", thousands(t.tokens)),
-            ]
-            .join(" · "),
-        )];
-        for (n, style, what) in [
-            (t.allowed, Style::Math, "✓ you allowed"),
-            (t.denied, Style::Error, "✗ you denied"),
-        ] {
-            if n > 0 {
-                facts.push((Style::Dim, " · ".into()));
-                facts.push((style, format!("{what} {n}")));
+        let mut models: Vec<String> = Vec::new();
+        let (mut read, mut wrote) = (0, 0);
+        for e in events {
+            if let Body::ModelResponse(r) = &e.body {
+                let model = clean(&r.model);
+                if !models.contains(&model) {
+                    models.push(model);
+                }
+                read += r.tokens.input;
+                wrote += r.tokens.output;
             }
         }
-        let resume = format!("eft run --resume {}", clean(&t.id));
+        let mut head = vec![("Workspace", clean(&home_short(workspace)))];
+        if !models.is_empty() {
+            head.push(("Model", models.join(", ")));
+            let tokens = format!("{} in, {} out", thousands(read), thousands(wrote));
+            head.push(("Tokens", tokens));
+        }
+        let row = |(name, what)| {
+            let name = (Style::Dim, format!("{name:<11}"));
+            vec![name, (Style::Plain, what)]
+        };
         Story {
-            head: vec![place, facts, vec![(Style::Code, resume)]],
+            head: head.into_iter().map(row).collect(),
             turns,
             open: HashSet::new(),
             chosen: (0, 0, None),
@@ -1208,7 +1206,7 @@ mod tests {
         let mut story = log.story();
         let rows = texts(&mut story, 10);
         assert!(!rows.iter().any(|r| r.contains("Turn")), "{rows:?}");
-        row(&rows, "0 turns");
+        row(&rows, "Workspace  /w/app");
         story.toggle();
         story.toggle_all();
         story.turn(true);

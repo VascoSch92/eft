@@ -4280,7 +4280,7 @@ fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
     let (h, mut s) = control();
     // The list, and beside it the conversation.
     s.shows("1 conversation");
-    s.shows("eft run --resume conv_1");
+    s.shows("Workspace");
     // A row is erased before it is drawn, never after: that would take the
     // frame off the last column, where a terminal's cursor stays.
     for (k, _) in s.shown().match_indices("\x1b[K") {
@@ -4305,10 +4305,10 @@ fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
     s.shows("1 conversation");
     s.send("\x1b[<0;5;3M");
     s.shows("▸ User");
-    s.send("\x1b[<0;5;8M\x1b[<0;5;8m");
+    s.send("\x1b[<0;5;6M\x1b[<0;5;6m");
     s.shows("▾ User");
     // A drag over what it opened on: the text in the box is copied.
-    s.send("\x1b[<0;4;9M\x1b[<32;50;9M\x1b[<0;50;9m");
+    s.send("\x1b[<0;4;7M\x1b[<32;50;7M\x1b[<0;50;7m");
     s.shows("Copied");
     // "What does a.txt say?", in base64.
     let copied = "\x1b]52;c;V2hhdCBkb2VzIGEudHh0IHNheT8=\x07";
