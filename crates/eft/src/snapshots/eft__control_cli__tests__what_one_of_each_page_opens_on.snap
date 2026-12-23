@@ -45,16 +45,16 @@ expression: "all.join(\"\\n\")"
                          ↑↓ scroll   esc list   q leave                         ┊
 
  eft › Versions                                                                 ┊
-╭ cand/3f9a1c2e ───────────────────────────────────────────────────────────────╮┊
-│ candidate       3f9a1c2e                                                     │┊
-│ commit          cccccccccccccccccccccccccccccccccccccccc                     │┊
+╭ Not committed in cand/3f9a1c2e ──────────────────────────────────────────────╮┊
 │ directory       /c/3f9a1c2e                                                  │┊
-│ rejected        it does not build                                            │┊
+│ changed from    cccccccc                                                     │┊
 │                                                                              │┊
-│ eft cand submit 3f9a1c2e                                                     │┊
+│ Files that are not committed                                                 │┊
+│ eft.toml                                                                     │┊
+│ new \u{1b}[2J.md                                                             │┊
 │                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
+│ To make a version of them                                                    │┊
+│ cd /c/3f9a1c2e && git add -A && git commit                                   │┊
 │                                                                              │┊
 │                                                                              │┊
 │                                                                              │┊
@@ -66,23 +66,44 @@ expression: "all.join(\"\\n\")"
                          ↑↓ scroll   esc list   q leave                         ┊
 
  eft › Versions                                                                 ┊
-╭ Add policy-no-rm ────────────────────────────────────────────────────────────╮┊
-│ version         bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb                     │┊
-│ tags            h/2026-12-02.1                                               │┊
-│ date            2026-12-02 10:15                                             │┊
-│ change          Add policy-no-rm                                             │┊
+╭ Try another policy ──────────────────────────────────────────────────────────╮┊
+│ version         cccccccccccccccccccccccccccccccccccccccc                     │┊
+│ change          Try another policy                                           │┊
+│ date            2026-12-03 10:15                                             │┊
+│ branch          cand/3f9a1c2e, 1 ahead of main and 1 behind                  │┊
+│ state           rejected                                                     │┊
+│ rejected        it does not build                                            │┊
+│ directory       /c/3f9a1c2e                                                  │┊
 │                                                                              │┊
 │ eft.toml        the source: /no/source is not a git repo                     │┊
 │                                                                              │┊
-│ Conversations that ran on it                                                 │┊
-│ you allowed 9 calls and denied 3, for 3.7k tokens                            │┊
-│ 2026-12-04 10:15 conv_big  Sort the photos                                   │┊
-│ 2026-12-03 10:15 conv_full  Write a parser for dates, with tests for leap    │┊
-│                  years                                                       │┊
-│ 2026-12-02 10:15 conv_empty  (nothing sent)                                  │┊
+│ eft run --version cccccccc                                                   │┊
+│ eft cand submit 3f9a1c2e                                                     │┊
 │                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+                         ↑↓ scroll   esc list   q leave                         ┊
+
+ eft › Versions                                                                 ┊
+╭ Add policy-no-rm ────────────────────────────────────────────────────────────╮┊
+│ version         bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb                     ┃┊
+│ change          Add policy-no-rm                                             ┃┊
+│ date            2026-12-02 10:15                                             ┃┊
+│ tags            h/2026-12-02.1                                               ┃┊
+│ branch          main                                                         ┃┊
+│                                                                              ┃┊
+│ eft.toml        the source: /no/source is not a git repo                     ┃┊
+│                                                                              ┃┊
+│ Conversations that ran on it                                                 ┃┊
+│ you allowed 9 calls and denied 3, for 3.7k tokens                            ┃┊
+│ 2026-12-04 10:15 conv_big  Sort the photos                                   ┃┊
+│ 2026-12-03 10:15 conv_full  Write a parser for dates, with tests for leap    ┃┊
+│                  years                                                       ┃┊
+│ 2026-12-02 10:15 conv_empty  (nothing sent)                                  ┃┊
+│                                                                              ┃┊
 │ eft run --version bbbbbbbb                                                   │┊
-│ eft rollback bbbbbbbb                                                        │┊
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
                          ↑↓ scroll   esc list   q leave                         ┊
 

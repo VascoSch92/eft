@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::cand_cli::listed;
 use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore};
 use kernel::Said;
 use types::{Body, Commit, ConversationId, ConversationState, Event, Snapshot, Timestamp};
@@ -26,6 +27,10 @@ pub struct Agent {
     pub live: Commit,
     pub versions: Vec<Version>,
     pub candidates: Vec<Candidate>,
+    /// The commits of every branch, the latest first.
+    pub graph: Vec<Version>,
+    /// What is not committed.
+    pub changes: Vec<Changes>,
     /// The plugins of the version that runs: those that are on first.
     pub plugins: Result<Vec<Plugin>, String>,
 }
@@ -38,11 +43,22 @@ pub struct Plugin {
     pub on: Vec<&'static str>,
 }
 
+/// Files that are not as the last commit of their branch has them.
+pub struct Changes {
+    /// The source, or the directory of a candidate.
+    pub dir: PathBuf,
+    /// The commit they were changed from.
+    pub on: Commit,
+    pub files: Vec<String>,
+}
+
 /// A change to the agent that waits for the gate.
 pub struct Candidate {
     pub id: String,
     pub commit: Commit,
     pub dir: Option<PathBuf>,
+    /// Where it is on its way to `main`, in a word.
+    pub state: String,
     /// Why the gate refused it, if it did.
     pub rejected: Option<String>,
 }
@@ -127,21 +143,35 @@ fn agent(source: &Path, shown: &Path) -> Result<Agent, versions::Error> {
     // Of the agent's store, whichever store is shown. With an `eft.toml`
     // that does not say which that is, of the one that is shown.
     let ledger = eft::ledger(source).unwrap_or_else(|_| Ledger::open(shown));
-    let candidates = versions
+    let candidates: Vec<Candidate> = versions
         .candidates(&ledger)?
         .into_iter()
         .map(|c| Candidate {
+            state: listed(c.state, None, c.superseded),
             id: c.id.0,
             commit: c.commit,
             dir: c.dir,
             rejected: c.rejected,
-        });
+        })
+        .collect();
     let live = versions.head()?;
+    // One that can't be read says nothing here: its page does.
+    let changes = |dir: &Path, on: &Commit| {
+        let files = versions.changed(dir).unwrap_or_default();
+        let (dir, on) = (dir.to_path_buf(), on.clone());
+        (!files.is_empty()).then_some(Changes { dir, on, files })
+    };
+    let of_cands = candidates
+        .iter()
+        .filter_map(|c| changes(c.dir.as_deref()?, &c.commit));
+    let changes = changes(source, &live).into_iter().chain(of_cands).collect();
     Ok(Agent {
         plugins: plugins(&versions, &live).map_err(|e| e.to_string()),
         live,
         versions: versions.history()?,
-        candidates: candidates.collect(),
+        graph: versions.graph()?,
+        changes,
+        candidates,
     })
 }
 
@@ -293,8 +323,18 @@ mod tests {
         assert!(gate.is_err());
 
         // Another store is shown than the agent's.
+        fs::write(dir.join("new.md"), "x").unwrap();
         let seen = Overview::read(&shown, Some(&source)).unwrap();
-        let why = seen.agent.unwrap().candidates.remove(0).rejected;
+        let mut agent = seen.agent.unwrap();
+        // Its commit is beside main, and what is not committed on it too.
+        assert_eq!((agent.graph.len(), agent.versions.len()), (2, 1));
+        let own = agent.changes.iter().find(|c| c.dir != source).unwrap();
+        assert_eq!(
+            (&own.on, &own.files[..]),
+            (&agent.graph[0].commit, &["new.md".to_string()][..])
+        );
+        assert_eq!(agent.candidates[0].state, "rejected");
+        let why = agent.candidates.remove(0).rejected;
         assert!(why.is_some_and(|why| why.contains("eft.toml")));
     }
 

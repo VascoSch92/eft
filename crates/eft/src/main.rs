@@ -11,6 +11,8 @@ mod cand_cli;
 mod control_cli;
 #[cfg(unix)]
 mod copy;
+#[cfg(unix)]
+mod graph;
 mod init;
 #[cfg(unix)]
 mod latex;

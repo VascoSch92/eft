@@ -1,0 +1,80 @@
+---
+source: crates/eft/src/graph.rs
+expression: "shown.join(\"\\n\")"
+---
+only main:
+● b
+│
+│
+● a
+
+
+
+a fork of its last commit, and one of the commit before:
+  ● y
+  │
+  │
+  │ ● z
+  │ │
+  │ │
+  ● │ x
+  │ │
+  │ │
+●─╯ │ b
+│   │
+│   │
+●───╯ a
+
+
+
+main went on, with changes not committed on both:
+○ w
+│
+│
+● c
+│
+│
+│ ○ v
+│ │
+│ │
+│ ● x
+│ │
+│ │
+● │ b
+│ │
+│ │
+●─╯ a
+
+
+
+a merge into main, and one of main into a fork:
+● m
+├─╮
+│ │
+│ │ ● y
+│ │ ├─╮
+│ │ │ │
+●─┼─┼─╯ c
+│ │ │
+│ │ │
+│ ●─╯ x
+│ │
+│ │
+●─╯ a
+
+
+
+three forks of one commit, and another start:
+  ● x
+  │
+  │
+  │ ● y
+  │ │
+  │ │
+  │ │ ● z
+  │ │ │
+  │ │ │
+  │ │ │ ● o
+  │ │ │
+  │ │ │
+●─┴─┴─╯ a

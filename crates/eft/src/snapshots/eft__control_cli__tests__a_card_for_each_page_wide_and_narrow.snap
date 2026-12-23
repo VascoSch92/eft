@@ -13,7 +13,7 @@ expression: "all.join(\"\\n\")"
                 │ Sort the photos                          ││                                          │                ┊
                 ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯                ┊
                 ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮                ┊
-                │ 2 versions · 1 candidate                 ││ 3 plugins                                │                ┊
+                │ 2 versions · 1 fork · not all committed  ││ 3 plugins                                │                ┊
                 │ live aaaaaaaa                            ││ 2 on · 1 off · 1 missing                 │                ┊
                 │ eft init                                 ││ policy-base, model-http, tool-typo, too… │                ┊
                 ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯                ┊
@@ -61,7 +61,7 @@ expression: "all.join(\"\\n\")"
 10 border|─────────────────────────────────╮
 11 border|│
 11 1|2 versions
-11 ask| · 1 candidate
+11 ask| · 1 fork · not all committed
 11 border|││
 11 1|3 plugins
 11 border|│
@@ -107,7 +107,7 @@ expression: "all.join(\"\\n\")"
 │ last 2026-12-04 10:15                ││ None has a check yet.                │┊
 ╰──────────────────────────────────────╯╰──────────────────────────────────────╯┊
 ╭ Versions ────────────────────────────╮╭ Plugins ─────────────────────────────╮┊
-│ 2 versions · 1 candidate             ││ 3 plugins                            │┊
+│ 2 versions · 1 fork · not all commi… ││ 3 plugins                            │┊
 │ live aaaaaaaa                        ││ 2 on · 1 off · 1 missing             │┊
 ╰──────────────────────────────────────╯╰──────────────────────────────────────╯┊
 ╭ New conversation ────────────────────────────────────────────────────────────╮┊
@@ -126,7 +126,7 @@ expression: "all.join(\"\\n\")"
 │                                          │┊
 ╰──────────────────────────────────────────╯┊
 ╭ Versions ────────────────────────────────╮┊
-│ 2 versions · 1 candidate                 │┊
+│ 2 versions · 1 fork · not all committed  │┊
 │ live aaaaaaaa                            │┊
 ╰──────────────────────────────────────────╯┊
 ╭ Plugins ─────────────────────────────────╮┊
