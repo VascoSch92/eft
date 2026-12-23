@@ -195,6 +195,76 @@ impl CallState {
     }
 }
 
+/// The states of a candidate: a change to the agent that goes to the gate
+/// (docs/15, level 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CandState {
+    /// It is being changed, on its branch.
+    Draft,
+    /// It was handed to the gate.
+    Submitted,
+    /// The kernel builds it.
+    Building,
+    /// What was built is checked: it loads as what its slots need.
+    Mechanical,
+    /// Your validators run on it.
+    Validating,
+    /// It is at the gate of training.
+    Gating,
+    /// It waits for your review.
+    Asking,
+    /// It is on `main`, with a tag.
+    Accepted,
+    /// It waits for the next turn to begin.
+    Pending,
+    /// It runs your conversations.
+    Live,
+    Kept,
+    RolledBack,
+    Rejected,
+    /// `main` moved under it. It is rebased and built again.
+    Superseded,
+    /// It no longer works with what a new eft ships, and is bound no more.
+    Unbound,
+    /// The gate window is spent. It waits for the next one.
+    Deferred,
+    /// It was stopped before it was accepted.
+    Cancelled,
+}
+
+impl CandState {
+    /// Kept, RolledBack, Rejected, Unbound and Cancelled are final: nothing
+    /// follows them (V4).
+    pub fn is_final(self) -> bool {
+        use CandState::*;
+        matches!(self, Kept | RolledBack | Rejected | Unbound | Cancelled)
+    }
+
+    /// Its name, as eft shows it.
+    pub fn name(self) -> &'static str {
+        use CandState::*;
+        match self {
+            Draft => "draft",
+            Submitted => "submitted",
+            Building => "building",
+            Mechanical => "mechanical",
+            Validating => "validating",
+            Gating => "gating",
+            Asking => "asking",
+            Accepted => "accepted",
+            Pending => "pending",
+            Live => "live",
+            Kept => "kept",
+            RolledBack => "rolled-back",
+            Rejected => "rejected",
+            Superseded => "superseded",
+            Unbound => "unbound",
+            Deferred => "deferred",
+            Cancelled => "cancelled",
+        }
+    }
+}
+
 /// Why a turn, or the conversation, ended (docs/15, level 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EndReason {
@@ -346,6 +416,23 @@ pub struct CallStateChange {
     pub deadline: Option<Timestamp>,
 }
 
+/// Body of `candidate.state`: a kernel transition of one candidate, in the
+/// ledger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandStateChange {
+    pub state: CandState,
+    /// The last commit of the candidate then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<Commit>,
+    /// The last commit of `main` then: where the candidate was made, what
+    /// moved under it, or what it landed on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<Commit>,
+    /// Why it was rejected, if that may be told (V6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Body of `call.result`: the call's final state and its output.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallResult {
@@ -433,5 +520,6 @@ kinds! {
     "call.state" => CallState(CallStateChange),
     "call.result" => CallResult(CallResult),
     "turn.ended" => TurnEnded(TurnEnded),
+    "candidate.state" => CandidateState(CandStateChange),
     "redacted" => Redacted(Redacted),
 }

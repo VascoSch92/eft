@@ -1192,3 +1192,55 @@ fn the_history_is_every_version_of_main_with_its_tags() {
     let subject = git(&source, &["log", "-1", "--format=%s", &first.0]);
     assert_eq!(all[1].subject, subject.trim());
 }
+
+#[test]
+fn the_plugins_in_a_version_say_what_they_are() {
+    let (_tmp, source) = source();
+    let versions = Versions::open(&source).unwrap();
+    let none = commit(&source, &manifest("one", ""));
+    assert_eq!(versions.installed(&none).unwrap(), []);
+    let krate = |name: &str, toml: &str| {
+        let krate = source.join("plugins").join(name);
+        fs::create_dir_all(&krate).unwrap();
+        fs::write(krate.join("Cargo.toml"), toml).unwrap();
+    };
+    krate(
+        "tool-a",
+        "[package]\nname = \"a\"\ndescription = \"A tool.\"\n",
+    );
+    // One that does not parse, and names that no `eft.toml` can use: git is
+    // asked a line at a time, so a line's end in one would ask it twice.
+    krate("odd", "not toml [");
+    krate("two\nlines", "");
+    krate(".hidden", "");
+    // A built one, and what is no plugin.
+    fs::write(source.join("plugins/built.wasm"), "x").unwrap();
+    fs::write(source.join("plugins/README.md"), "x").unwrap();
+    fs::create_dir_all(source.join("plugins/notes")).unwrap();
+    fs::write(source.join("plugins/notes/a.md"), "x").unwrap();
+    let all = commit(&source, &manifest("two", ""));
+    // What is not committed is not in it.
+    fs::write(source.join("plugins/late.wasm"), "x").unwrap();
+    let plugin = |name: &str, path: &str, description: &str| versions::Installed {
+        name: name.into(),
+        path: path.into(),
+        description: description.into(),
+    };
+    assert_eq!(
+        versions.installed(&all).unwrap(),
+        [
+            plugin("built", "plugins/built.wasm", ""),
+            plugin("odd", "plugins/odd", ""),
+            plugin("tool-a", "plugins/tool-a", "A tool."),
+        ]
+    );
+    // Git still answers what it is asked.
+    assert_eq!(versions.manifest(&all).unwrap().model.name, "two");
+    assert_eq!(versions.manifest(&none).unwrap().model.name, "one");
+
+    // A file where the directory should be.
+    fs::remove_dir_all(source.join("plugins")).unwrap();
+    fs::write(source.join("plugins"), "100644 a.wasm\0 not a tree").unwrap();
+    let file = commit(&source, &manifest("three", ""));
+    assert_eq!(versions.installed(&file).unwrap(), []);
+}
