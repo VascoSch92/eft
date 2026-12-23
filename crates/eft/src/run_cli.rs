@@ -182,7 +182,7 @@ fn help(within: bool) -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
-/// What `/help` shows first on the screen of `eft control`.
+/// What `/help` shows first on the screen of `eft` alone.
 const BACK: (&str, &str) = (
     "Left, on an empty box",
     "Go back to where you were, as Ctrl-D does; /exit leaves eft",
