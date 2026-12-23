@@ -165,6 +165,14 @@ pub struct Version {
 /// What git says of a name that is no commit, when it says no more.
 const NO_COMMIT: &str = "fatal: Needed a single revision";
 
+/// A plugin that is in a version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installed {
+    pub name: String,
+    /// What its `Cargo.toml` says it is. Empty for a built file.
+    pub description: String,
+}
+
 /// The source, a git repo. Each of its commits is one version.
 pub struct Versions {
     /// The source, where its files are.
@@ -311,6 +319,40 @@ impl Versions {
         list.args(["rev-list", "--reverse", "--first-parent", "--timestamp"]);
         list.args([&tip.0, "--", RECIPE]);
         gate::said(list, "rev-list")
+    }
+
+    /// Every plugin that is in `commit`, by name, whether its `eft.toml`
+    /// names it or not.
+    pub fn installed(&self, commit: &Commit) -> Result<Vec<Installed>, Error> {
+        let Some(dir) = self.at(commit, "plugins")? else {
+            return Ok(Vec::new());
+        };
+        // A row of a tree is `<mode> <name>`, a zero byte, and a hash of
+        // half as many bytes as its text has.
+        let mut rest = &dir.bytes[..];
+        let mut all = Vec::new();
+        while let Some(end) = rest.iter().position(|&b| b == 0) {
+            let row = String::from_utf8_lossy(&rest[..end]).into_owned();
+            rest = rest.get(end + 1 + commit.0.len() / 2..).unwrap_or(&[]);
+            let (mode, name) = row.split_once(' ').unwrap_or(("", &row));
+            if let Some(name) = name.strip_suffix(".wasm") {
+                all.push(Installed {
+                    name: name.into(),
+                    description: String::new(),
+                });
+            } else if mode == "40000" {
+                let file = self.at(commit, &format!("plugins/{name}/Cargo.toml"))?;
+                let text = file.map(|f| f.bytes).unwrap_or_default();
+                let text = String::from_utf8_lossy(&text);
+                let krate: toml::Table = toml::from_str(&text).unwrap_or_default();
+                let says = krate.get("package").and_then(|p| p.get("description"));
+                all.push(Installed {
+                    name: name.into(),
+                    description: says.and_then(|d| d.as_str()).unwrap_or("").into(),
+                });
+            }
+        }
+        Ok(all)
     }
 
     /// The plugins that `commit` binds, loaded on `host`. Each name in its

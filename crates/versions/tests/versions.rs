@@ -1192,3 +1192,35 @@ fn the_history_is_every_version_of_main_with_its_tags() {
     let subject = git(&source, &["log", "-1", "--format=%s", &first.0]);
     assert_eq!(all[1].subject, subject.trim());
 }
+
+#[test]
+fn the_plugins_in_a_version_say_what_they_are() {
+    let (_tmp, source) = source();
+    let versions = Versions::open(&source).unwrap();
+    let none = commit(&source, &manifest("one", ""));
+    assert_eq!(versions.installed(&none).unwrap(), []);
+    let krate = source.join("plugins/tool-a");
+    fs::create_dir_all(&krate).unwrap();
+    let toml = "[package]\nname = \"tool-a\"\ndescription = \"A tool.\"\n";
+    fs::write(krate.join("Cargo.toml"), toml).unwrap();
+    // A built one, one with nothing that can be read, and no plugin.
+    fs::write(source.join("plugins/built.wasm"), "x").unwrap();
+    fs::create_dir_all(source.join("plugins/odd")).unwrap();
+    fs::write(source.join("plugins/odd/Cargo.toml"), "not toml [").unwrap();
+    fs::write(source.join("plugins/README.md"), "x").unwrap();
+    let all = commit(&source, &manifest("two", ""));
+    // What is not committed is not in it.
+    fs::write(source.join("plugins/late.wasm"), "x").unwrap();
+    let plugin = |name: &str, description: &str| versions::Installed {
+        name: name.into(),
+        description: description.into(),
+    };
+    assert_eq!(
+        versions.installed(&all).unwrap(),
+        [
+            plugin("built", ""),
+            plugin("odd", ""),
+            plugin("tool-a", "A tool."),
+        ]
+    );
+}

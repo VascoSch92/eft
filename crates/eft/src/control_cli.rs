@@ -25,15 +25,17 @@ use crate::copy;
 use crate::exit_codes;
 use crate::list_cli::words;
 use crate::log_cli::clean;
-use crate::overview::{Lacks, Overview, Talk, manifest};
+use crate::overview::{Lacks, Overview, Plugin, Talk, manifest};
 use crate::run_cli::home_short;
 use crate::story::{Story, thousands};
 
 /// From this width on, what is chosen is shown beside the list.
 const WIDE: u16 = 90;
 
-/// From this width on the cards are side by side. How high one is.
-const SIDE_BY_SIDE: u16 = 72;
+/// From this width on the cards are all side by side, and from this one two
+/// by two. How high one is.
+const SIDE_BY_SIDE: u16 = 112;
+const TWO_BY_TWO: u16 = 56;
 const CARD: u16 = 5;
 
 /// The rows of one in the list: its name, what it says of it, and an empty
@@ -45,12 +47,13 @@ const TALL: usize = 3;
     "Examples:\n",
     "  eft control\n\n",
     "It opens on a card for each of its pages. Archive has the conversations;\n",
-    "Envs those whose task could be done again; and Versions the versions of\n",
-    "the agent, with the candidates. It changes nothing.\n\n",
+    "Envs those whose task could be done again; Versions the versions of the\n",
+    "agent, with the candidates; and Plugins those of the version that runs,\n",
+    "on or off. It changes nothing.\n\n",
     "An env needs the files its conversation started from, a task, and a\n",
     "check. eft keeps the files of each conversation it starts, in\n",
     "snapshots.git in the store. There is no way to name a check yet.\n\n",
-    "A click opens a card, and so does Enter. 1, 2 and 3 go to a page from\n",
+    "A click opens a card, and so does Enter. 1 to 4 go to a page from\n",
     "anywhere, and Tab to the next. A page has a list on the left, and what is\n",
     "chosen in it on the right. Up and Down choose, Enter goes to the right,\n",
     "and Escape goes back, up to the cards; a click on eft control does too. r\n",
@@ -135,12 +138,14 @@ enum Page {
     Archive,
     Envs,
     Versions,
+    Plugins,
 }
 
-const PAGES: [(Page, &str); 3] = [
+const PAGES: [(Page, &str); 4] = [
     (Page::Archive, "Archive"),
     (Page::Envs, "Envs"),
     (Page::Versions, "Versions"),
+    (Page::Plugins, "Plugins"),
 ];
 
 /// What to do after a key.
@@ -161,14 +166,16 @@ struct Control {
     /// The cards are shown, one for each page, and not the page itself.
     home: bool,
     /// The one chosen in each page.
-    chosen: [usize; 3],
+    chosen: [usize; 4],
     /// The keys go to what is chosen, not to the list.
     inside: bool,
     /// What is chosen, once it was read: of which page and place in it.
     open: Option<(Page, usize, Open)>,
     /// Where things are, as last drawn.
     name: Rect,
-    cards: [Rect; 3],
+    cards: [Rect; 4],
+    /// How many cards are side by side.
+    across: usize,
     list: Rect,
     top: usize,
     pane: Rect,
@@ -215,11 +222,12 @@ impl Control {
             source,
             page: Page::Archive,
             home: true,
-            chosen: [0; 3],
+            chosen: [0; 4],
             inside: false,
             open: None,
             name: Rect::ZERO,
-            cards: [Rect::ZERO; 3],
+            cards: [Rect::ZERO; 4],
+            across: 1,
             list: Rect::ZERO,
             top: 0,
             pane: Rect::ZERO,
@@ -247,7 +255,7 @@ impl Control {
         match key {
             Key::Char('q') | Key::CtrlD => return Then::Leave,
             Key::Char('r') => return Then::Read,
-            Key::Char(c @ '1'..='3') => self.go(c as usize - '1' as usize),
+            Key::Char(c @ '1'..='4') => self.go(c as usize - '1' as usize),
             Key::Tab if self.home => self.go(self.at()),
             Key::Tab => self.go((self.at() + 1) % PAGES.len()),
             Key::Mouse(m) => return self.mouse(m),
@@ -270,10 +278,14 @@ impl Control {
     /// A key to the cards.
     fn card(&mut self, key: Key) {
         let at = self.at();
+        // Up and down go to the row above and under, if there are rows.
+        let row = self.across % PAGES.len();
         match key {
             Key::Enter | Key::Char(' ') => self.go(at),
-            Key::Left | Key::Up => self.page = PAGES[at.saturating_sub(1)].0,
-            Key::Right | Key::Down => self.page = PAGES[(at + 1).min(PAGES.len() - 1)].0,
+            Key::Left => self.page = PAGES[at.saturating_sub(1)].0,
+            Key::Right => self.page = PAGES[(at + 1).min(PAGES.len() - 1)].0,
+            Key::Up if at >= row => self.page = PAGES[at - row].0,
+            Key::Down if at + row < PAGES.len() => self.page = PAGES[at + row].0,
             _ => {}
         }
     }
@@ -568,6 +580,33 @@ impl Control {
                     items: candidates.chain(versions).collect(),
                 }
             }
+            Page::Plugins => match self.plugins() {
+                Ok(all) => List {
+                    title: count(all.len(), "plugin"),
+                    note: unread,
+                    items: all
+                        .iter()
+                        .map(|p| Item {
+                            name: clean(&p.is.name),
+                            about: match p.on.is_empty() {
+                                true => vec![dim("off".into())],
+                                false => vec![
+                                    (Style::Math, "on".into()),
+                                    dim(format!(" · {}", p.on.join(", "))),
+                                ],
+                            },
+                        })
+                        .collect(),
+                },
+                Err(e) => List {
+                    title: "plugins".into(),
+                    note: Some((
+                        Style::Error,
+                        format!("The plugins can't be read: {}", clean(e)),
+                    )),
+                    items: Vec::new(),
+                },
+            },
         }
     }
 
@@ -643,6 +682,12 @@ impl Control {
                     }
                 }
             }
+            Page::Plugins => {
+                let source = self.source.as_deref()?.join("plugins");
+                let live = &self.seen.agent.as_ref().ok()?.live;
+                let plugin = self.plugins().ok()?.get(k)?;
+                Some(Open::Lines(about_plugin(plugin, live, &source), 0))
+            }
         }
     }
 
@@ -656,7 +701,7 @@ impl Control {
         .areas(buffer.area);
         self.bar(bar, buffer);
         self.keys(keys, buffer);
-        (self.list, self.pane, self.cards) = (Rect::ZERO, Rect::ZERO, [Rect::ZERO; 3]);
+        (self.list, self.pane, self.cards) = (Rect::ZERO, Rect::ZERO, [Rect::ZERO; 4]);
         if self.home {
             return self.draw_cards(body, buffer);
         }
@@ -694,16 +739,20 @@ impl Control {
         }
     }
 
-    /// A card for each page: side by side, or on a narrow screen one under
-    /// the other.
+    /// A card for each page, as many side by side as there is room for.
     fn draw_cards(&mut self, area: Rect, buffer: &mut Buffer) {
-        self.cards = if area.width >= SIDE_BY_SIDE {
-            let [row, _] =
-                Layout::vertical([Constraint::Length(CARD), Constraint::Min(0)]).areas(area);
-            Layout::horizontal([Constraint::Fill(1); 3]).areas(row)
-        } else {
-            Layout::vertical([Constraint::Max(CARD); 3]).areas(area)
+        self.across = match area.width {
+            SIDE_BY_SIDE.. => PAGES.len(),
+            TWO_BY_TWO.. => 2,
+            _ => 1,
         };
+        let rows = vec![Constraint::Max(CARD); PAGES.len() / self.across];
+        let rows = Layout::vertical(rows).split(area);
+        let columns = Layout::horizontal(vec![Constraint::Fill(1); self.across]);
+        let cards = rows.iter().flat_map(|row| columns.split(*row).to_vec());
+        for (card, at) in self.cards.iter_mut().zip(cards) {
+            *card = at;
+        }
         for (k, (page, name)) in PAGES.into_iter().enumerate() {
             let inner = framed(name, page == self.page, self.cards[k], buffer);
             let width = usize::from(inner.width).saturating_sub(2);
@@ -712,6 +761,13 @@ impl Control {
                 buffer.set_line(inner.x + 1, y, &line, width as u16);
             }
         }
+    }
+
+    /// The plugins of the version that runs.
+    fn plugins(&self) -> Result<&[Plugin], &str> {
+        let agent = self.seen.agent.as_ref().map_err(String::as_str)?;
+        let plugins = agent.plugins.as_ref();
+        plugins.map(Vec::as_slice).map_err(String::as_str)
     }
 
     /// What the card of `page` says, a row each.
@@ -765,6 +821,22 @@ impl Control {
                     dim(is.map_or(String::new(), |v| clean(&v.subject))),
                 ]
             }
+            Page::Plugins => match self.plugins() {
+                Ok(all) => {
+                    let on: Vec<&Plugin> = all.iter().filter(|p| !p.on.is_empty()).collect();
+                    let names: Vec<String> = on.iter().map(|p| clean(&p.is.name)).collect();
+                    let mut state = vec![(Style::Math, format!("{} on", on.len()))];
+                    if on.len() < all.len() {
+                        state.push((Style::Dim, format!(" · {} off", all.len() - on.len())));
+                    }
+                    vec![
+                        bold(count(all.len(), "plugin")),
+                        state,
+                        dim(names.join(", ")),
+                    ]
+                }
+                Err(e) => vec![vec![(Style::Error, clean(e))]],
+            },
         }
     }
 
@@ -936,6 +1008,26 @@ fn scrollbar(area: Rect, all: usize, top: usize, shown: usize, buffer: &mut Buff
         .render(edge, buffer, &mut state);
 }
 
+/// What a plugin of the version `live` opens on: what it is, whether it is
+/// on, and where it is.
+fn about_plugin(p: &Plugin, live: &Commit, source: &Path) -> Vec<Spans> {
+    let mut state = field("state", "");
+    state[1] = match p.on.is_empty() {
+        true => (Style::Dim, "off: eft.toml does not name it".into()),
+        false => (Style::Math, format!("on · {}", p.on.join(", "))),
+    };
+    let source = source.join(&p.is.name).display().to_string();
+    let mut out = Vec::new();
+    if !p.is.description.is_empty() {
+        out.push(vec![(Style::Plain, clean(&p.is.description))]);
+        out.push(Vec::new());
+    }
+    out.push(state);
+    out.push(field("version", &short(live)));
+    out.push(field("source", &home_short(&source)));
+    out
+}
+
 /// What an env opens on: the three things it needs, and how to get its
 /// files.
 fn env(t: &Talk, store: &Path) -> Vec<Spans> {
@@ -1050,6 +1142,16 @@ mod tests {
         Commit(c.to_string().repeat(40))
     }
 
+    fn plugin(name: &str, description: &str, on: &[&'static str]) -> Plugin {
+        Plugin {
+            is: versions::Installed {
+                name: name.into(),
+                description: description.into(),
+            },
+            on: on.to_vec(),
+        }
+    }
+
     fn talk(id: &str, day: u32, version: char, said: &[&str]) -> Talk {
         Talk {
             id: id.into(),
@@ -1110,6 +1212,11 @@ mod tests {
                     dir: Some("/c/3f9a1c2e".into()),
                     rejected: Some("it does not build".into()),
                 }],
+                plugins: Ok(vec![
+                    plugin("policy-base", "Allows reads in the workspace.", &["policy"]),
+                    plugin("model-http", "", &["model", "context"]),
+                    plugin("tool-old", "An old \x1b[2J tool.", &[]),
+                ]),
             }),
             unread: Vec::new(),
         };
@@ -1154,7 +1261,7 @@ mod tests {
 
     #[test]
     fn each_page_wide_and_narrow() {
-        let mut all: Vec<String> = ['1', '2', '3']
+        let mut all: Vec<String> = ['1', '2', '3', '4']
             .iter()
             .flat_map(|&page| [(110, 16), (44, 12)].map(|(w, h)| (page, w, h)))
             .map(|(page, w, h)| after(&mut control(), &[Key::Char(page)], w, h))
@@ -1174,6 +1281,10 @@ mod tests {
             vec![Key::Char('2'), Key::End, Key::Enter],
             vec![Key::Char('3'), Key::Enter],
             vec![Key::Char('3'), Key::Down, Key::Enter],
+            // A plugin, one that says nothing, and one that is off.
+            vec![Key::Char('4'), Key::Enter],
+            vec![Key::Char('4'), Key::Down, Key::Enter],
+            vec![Key::Char('4'), Key::End, Key::Enter],
         ];
         let all = rows.map(|keys| after(&mut control(), &keys, 80, 20));
         insta::assert_snapshot!(all.join("\n"));
@@ -1184,7 +1295,7 @@ mod tests {
         let mut c = control();
         c.seen.agent = Err("/no/source is not a git repo".into());
         c.seen.unread = vec!["conv_x: corrupt".into()];
-        let all = ['1', '3'].map(|page| after(&mut c, &[Key::Char(page)], 60, 9));
+        let all = ['1', '3', '4'].map(|page| after(&mut c, &[Key::Char(page)], 60, 9));
         insta::assert_snapshot!(all.join("\n"));
         // There is nothing to open.
         c.key(Key::Enter);
@@ -1206,7 +1317,7 @@ mod tests {
         }
         assert!(c.inside);
         c.key(Key::Escape);
-        assert_eq!((c.chosen, c.inside), ([1, 0, 0], false));
+        assert_eq!((c.chosen, c.inside), ([1, 0, 0, 0], false));
         // A list that got shorter, and one that is empty.
         c.seen.conversations.truncate(1);
         assert!(after(&mut c, &[], 60, 6).contains("Sort the photos"));
@@ -1244,28 +1355,29 @@ mod tests {
     #[test]
     fn a_card_for_each_page_wide_and_narrow() {
         let mut all = vec![
-            snapshot(&drawn(&mut home(), &[], 100, 8), true),
-            after(&mut home(), &[Key::Right], 44, 17),
+            snapshot(&drawn(&mut home(), &[], 120, 8), true),
+            after(&mut home(), &[Key::Down], 80, 13),
+            after(&mut home(), &[Key::Right], 44, 22),
             after(&mut home(), &[], 44, 12),
         ];
         let mut c = home();
         c.seen.agent = Err("/no/source is not a git repo".into());
         c.seen.unread = vec!["conv_x: corrupt".into()];
-        all.push(after(&mut c, &[], 100, 8));
+        all.push(after(&mut c, &[], 120, 8));
         c.seen.conversations.clear();
-        all.push(after(&mut c, &[], 100, 8));
+        all.push(after(&mut c, &[], 120, 8));
         insta::assert_snapshot!(all.join("\n"));
     }
 
     #[test]
     fn the_cards_open_the_pages_and_escape_goes_back() {
         let mut c = home();
-        let shown = after(&mut c, &[], 100, 8);
+        let shown = after(&mut c, &[], 120, 8);
         for (k, (_, name)) in PAGES.iter().enumerate() {
             // A click on the card, by its name.
             let row = shown.lines().nth(1).unwrap();
             let col = row[..row.find(name).unwrap()].chars().count() as u16;
-            let page = after(&mut c, &[press(col, 2)], 100, 8);
+            let page = after(&mut c, &[press(col, 2)], 120, 8);
             assert!(page.contains(&format!("eft control › {name}")), "{page}");
             assert!(!c.home && c.at() == k);
             // Escape goes to the list, then to the cards, on the same one.
@@ -1273,7 +1385,7 @@ mod tests {
             c.key(Key::Escape);
             assert!(!c.home && !c.inside);
             assert_eq!(
-                after(&mut c, &[Key::Escape], 100, 8).lines().next(),
+                after(&mut c, &[Key::Escape], 120, 8).lines().next(),
                 shown.lines().next()
             );
             assert!(c.home && c.at() == k);
@@ -1290,10 +1402,20 @@ mod tests {
             c.key(key);
         }
         assert!(!c.home && c.at() == 1);
+        // Two by two, up and down go a row, and stop.
+        c.key(Key::Escape);
+        after(&mut c, &[], 80, 13);
+        let mut seen = Vec::new();
+        for key in [Key::Down, Key::Down, Key::Left, Key::Up, Key::Up] {
+            c.key(key);
+            seen.push(c.at());
+        }
+        assert_eq!(seen, [3, 3, 2, 0, 0]);
+        c.key(Key::Char('2'));
         // The name goes back, from inside too; elsewhere there is nothing.
-        after(&mut c, &[Key::Enter], 100, 8);
+        after(&mut c, &[Key::Enter], 120, 8);
         assert!(c.inside);
-        after(&mut c, &[press(3, 0)], 100, 8);
+        after(&mut c, &[press(3, 0)], 120, 8);
         assert!(c.home && !c.inside);
         after(
             &mut c,
@@ -1301,7 +1423,7 @@ mod tests {
             100,
             8,
         );
-        assert!(c.home && c.chosen == [0; 3]);
+        assert!(c.home && c.chosen == [0; 4]);
     }
 
     #[test]
@@ -1381,7 +1503,7 @@ mod tests {
         for (width, height) in [(0, 0), (1, 1), (3, 2), (10, 4), (200, 3), (90, 5)] {
             let mut c = home();
             after(&mut c, &[], width, height);
-            for page in ['1', '2', '3'] {
+            for page in ['1', '2', '3', '4'] {
                 let open = [Key::Char(page), Key::Enter, Key::End, Key::Down];
                 for keys in [&open[..1], &open] {
                     after(&mut c, keys, width, height);

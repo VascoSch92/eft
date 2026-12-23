@@ -141,14 +141,15 @@ Examples:
   eft control
 
 It opens on a card for each of its pages. Archive has the conversations;
-Envs those whose task could be done again; and Versions the versions of
-the agent, with the candidates. It changes nothing.
+Envs those whose task could be done again; Versions the versions of the
+agent, with the candidates; and Plugins those of the version that runs,
+on or off. It changes nothing.
 
 An env needs the files its conversation started from, a task, and a
 check. eft keeps the files of each conversation it starts, in
 snapshots.git in the store. There is no way to name a check yet.
 
-A click opens a card, and so does Enter. 1, 2 and 3 go to a page from
+A click opens a card, and so does Enter. 1 to 4 go to a page from
 anywhere, and Tab to the next. A page has a list on the left, and what is
 chosen in it on the right. Up and Down choose, Enter goes to the right,
 and Escape goes back, up to the cards; a click on eft control does too. r

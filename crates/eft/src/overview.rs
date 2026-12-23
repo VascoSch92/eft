@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore};
 use kernel::Said;
 use types::{Body, Commit, ConversationId, ConversationState, Event, Snapshot, Timestamp};
-use versions::{Manifest, Version, Versions};
+use versions::{Installed, Manifest, Version, Versions};
 
 /// Bytes read of one message.
 const MESSAGE_BYTES: usize = 4000;
@@ -26,6 +26,14 @@ pub struct Agent {
     pub live: Commit,
     pub versions: Vec<Version>,
     pub candidates: Vec<Candidate>,
+    /// The plugins of the version that runs: those that are on first.
+    pub plugins: Result<Vec<Plugin>, String>,
+}
+
+/// A plugin, and what its version uses it for: nothing if it is off.
+pub struct Plugin {
+    pub is: Installed,
+    pub on: Vec<&'static str>,
 }
 
 /// A change to the agent that waits for the gate.
@@ -120,11 +128,46 @@ fn agent(source: &Path) -> Result<Agent, versions::Error> {
         dir: c.dir,
         rejected: c.rejected,
     });
+    let live = versions.head()?;
     Ok(Agent {
-        live: versions.head()?,
+        plugins: plugins(&versions, &live).map_err(|e| e.to_string()),
+        live,
         versions: versions.history()?,
         candidates: candidates.collect(),
     })
+}
+
+/// The plugins of `version`, in the order of its `eft.toml`, then those it
+/// does not name.
+fn plugins(versions: &Versions, version: &Commit) -> Result<Vec<Plugin>, versions::Error> {
+    let slots = versions.manifest(version)?.plugins;
+    let messages = [slots.messages];
+    let named = [
+        ("messages", &messages[..]),
+        ("context", &slots.context),
+        ("policy", &slots.policies),
+        ("tool", &slots.tools),
+        ("model", &slots.models),
+    ];
+    let uses: Vec<(&str, &String)> = named
+        .iter()
+        .flat_map(|(what, names)| names.iter().map(move |name| (*what, name)))
+        .collect();
+    let plugin = |is: Installed| {
+        let on = uses.iter().filter(|(_, name)| **name == is.name);
+        let on = on.map(|(what, _)| *what).collect();
+        Plugin { is, on }
+    };
+    let mut all: Vec<Plugin> = versions
+        .installed(version)?
+        .into_iter()
+        .map(plugin)
+        .collect();
+    all.sort_by_key(|p| {
+        let at = uses.iter().position(|(_, name)| **name == p.is.name);
+        at.unwrap_or(uses.len())
+    });
+    Ok(all)
 }
 
 /// `eft.toml` of `version`.
