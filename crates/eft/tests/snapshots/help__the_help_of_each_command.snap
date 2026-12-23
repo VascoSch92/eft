@@ -153,7 +153,7 @@ Options:
 Examples:
   eft control
 
-It opens on a card for each of its pages. Archive has the conversations;
+Under a card for each of its pages is a box. Archive has the conversations;
 Envs those whose task could be done again; Versions the versions of the
 agent, with the candidates; and Plugins those of the version that runs,
 on or off. It changes nothing.
@@ -168,10 +168,11 @@ chosen in it on the right. Up and Down choose, Enter goes to the right,
 and Escape goes back, up to the cards; a click on eft control does too. r
 reads all of it again, and q leaves.
 
-n, or Down from the cards, starts a conversation: type what eft should
-do, and Enter opens the chat with it. Tab picks the folder it works in.
-c goes on with the conversation chosen in Archive. When you leave the
-chat, you are back.
+It opens in the box that starts a conversation: type what eft should do,
+and Enter opens the chat with it. Tab picks the folder it works in, Up
+goes to the cards, and /exit leaves. n goes to the box from anywhere. c
+goes on with the conversation chosen in Archive. In a chat, Left on an
+empty box comes back here, and /exit leaves eft control too.
 
 A conversation is shown in parts: what you sent, what the agent thought
 or said before it acted, its tool calls, and its answer. Up and Down go

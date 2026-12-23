@@ -59,6 +59,10 @@ use crate::markdown::{Markdown, Piece};
 /// The exit code when you leave with Ctrl-C.
 const STOPPED: i32 = 3;
 
+/// How a chat on the screen of `eft control` ends when you sent `/exit`:
+/// eft control leaves too. Any other end goes back to it.
+pub(crate) const LEAVE_ALL: u8 = 10;
+
 /// How often a running command's output is shown, in milliseconds.
 const REFRESH_MS: i32 = 50;
 
@@ -109,6 +113,10 @@ const COMMANDS: [tui::Command; 7] = [
 ];
 
 /// What `/help` shows, in the box: a key or a word, and what it does.
+const BACK: (&str, &str) = (
+    "Left, on an empty box",
+    "Go back to eft control, as Ctrl-D does; /exit leaves it too",
+);
 const HELP: [(&str, &str); 21] = [
     ("Enter", "Send the message"),
     (
@@ -271,6 +279,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
 
     let mut chat = Chat::new(harness, conv)?;
     chat.allow = args.allow;
+    chat.within = args.within;
     let workspace = chat.catch_up()?;
     chat.workspace = PathBuf::from(&workspace);
     // A version you named is run as it is, whatever is not committed.
@@ -292,7 +301,8 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
             tui.set_commands(&COMMANDS);
             tui.title("eft");
         }
-        let about = format!("model: {} · /help for help\n", clean(&model));
+        let back = if args.within { " · ← goes back" } else { "" };
+        let about = format!("model: {} · /help for help{back}\n", clean(&model));
         chat.screen.say(Kind::Header, &about);
         if let Some(warning) = warning {
             chat.screen.say(Kind::Error, &warning);
@@ -331,6 +341,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
             Some(message) => message,
             None => match chat.read_line()? {
                 Some(line) => line,
+                None if chat.within && chat.exit => return Ok(ExitCode::from(LEAVE_ALL)),
                 None => return Ok(ExitCode::SUCCESS),
             },
         };
@@ -606,6 +617,11 @@ struct Chat {
     typed: Vec<u8>,
     /// Stdin has ended.
     eof: bool,
+    /// On the screen of `eft control`, and `/exit` was sent.
+    within: bool,
+    exit: bool,
+    /// Left was pressed: back to `eft control` once nothing runs or waits.
+    back: bool,
     calls: HashMap<CallId, Call>,
     /// The tool calls since eft run started, in the groups that a line
     /// counts, the first first, and the group of each.
@@ -661,6 +677,9 @@ impl Chat {
             tty: unsafe { libc::isatty(libc::STDIN_FILENO) } == 1,
             typed: Vec::new(),
             eof: false,
+            within: false,
+            exit: false,
+            back: false,
             calls: HashMap::new(),
             groups: Vec::new(),
             group_of: HashMap::new(),
@@ -957,7 +976,7 @@ impl Chat {
                 if let Some(line) = self.queued.pop_front() {
                     return Ok(Some(line));
                 }
-                if self.eof {
+                if self.eof || self.back {
                     return Ok(None);
                 }
                 self.wait()?;
@@ -999,6 +1018,9 @@ impl Chat {
                 match event {
                     tui::Event::Line(line) => self.entered(line),
                     tui::Event::Leave => self.eof = true,
+                    // Pressed again while a turn runs, it stays. The input
+                    // stays open: the turn may ask you something.
+                    tui::Event::Back => self.back = self.within && !self.back,
                     tui::Event::Resize => {}
                     tui::Event::PasteDropped => self.screen.say_line(Kind::Ask, NO_PASTE),
                 }
@@ -1053,13 +1075,19 @@ impl Chat {
     /// Takes a line you sent in the box: a command, an answer, or a
     /// message to send.
     fn entered(&mut self, line: String) {
+        // With more to say, you stay.
+        self.back &= self.asking.is_some();
         let command = line.trim();
         if command == "/help" {
-            self.screen.table("help", &HELP);
+            let mut help = HELP.to_vec();
+            if self.within {
+                help.insert(0, BACK);
+            }
+            self.screen.table("help", &help);
             return;
         }
         if command == "/exit" {
-            self.eof = true;
+            (self.eof, self.exit) = (true, true);
             return;
         }
         if command == "/clear" {
@@ -1205,6 +1233,9 @@ impl Chat {
             0 => {}
             1 => status.push_str(" · 1 message waits"),
             n => status.push_str(&format!(" · {n} messages wait")),
+        }
+        if self.back && TURN.load(SeqCst) {
+            status.push_str(" · goes back after this turn, ← stays");
         }
         if self.eof && TURN.load(SeqCst) {
             status.push_str(" · eft leaves after this turn");
