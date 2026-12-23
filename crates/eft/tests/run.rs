@@ -4280,6 +4280,9 @@ fn control_goes_through_its_pages_and_gives_the_terminal_back() {
     let (h, mut s) = control();
     // The cards, then the list, and beside it the conversation.
     s.shows("None has a check yet.");
+    s.shows("enter start");
+    s.send("\x1b[A");
+    s.shows("enter open");
     s.send("\r");
     s.shows("Workspace");
     // A row is erased before it is drawn, never after: that would take the
@@ -4376,7 +4379,6 @@ fn control_starts_a_conversation_and_goes_on_with_it() {
     ]);
     let mut s = control_of(&h, port);
     s.shows("0 conversations");
-    s.send("n");
     s.shows("enter start");
     s.send("--say hello\r");
     // The chat, with the message sent.
@@ -4387,6 +4389,10 @@ fn control_starts_a_conversation_and_goes_on_with_it() {
     s.shows("1 conversation");
     s.shows("What should eft do?");
     assert_eq!(mouse(&s), vt100::MouseProtocolMode::ButtonMotion);
+    // In the box again, with the cards above it.
+    s.shows("enter start");
+    s.send("\x1b[A");
+    s.shows("enter open");
     s.send("1");
     s.shows("▸ User  --say hello");
     s.send("c");
@@ -4420,12 +4426,10 @@ fn control_says_why_a_chat_could_not_start_and_keeps_the_message() {
     // Its `eft.toml` has nothing in it.
     let (_h, mut s) = control();
     s.shows("0 of 1 kept their files");
-    s.send("nFix it\r");
+    s.send("Fix it\r");
     s.shows("eft.toml");
     s.shows("❯ Fix it");
-    s.send("\x1b");
-    s.shows("n new conversation");
-    s.send("q");
+    s.send("\x15/exit\r");
     let (code, _) = s.end();
     assert_eq!(code, 0);
     assert_eq!(s.mode(), s.before);
@@ -4470,7 +4474,7 @@ fn exit_in_a_chat_leaves_control_too() {
     let (port, _, server) = serve(vec![now(reply("Hello.", &[]))]);
     let mut s = control_of(&h, port);
     s.shows("0 conversations");
-    s.send("nHi\r");
+    s.send("Hi\r");
     s.shows("Hello.");
     s.shows("· idle");
     s.send("/exit\r");
@@ -4491,7 +4495,7 @@ fn left_during_a_turn_goes_back_after_it_and_you_can_still_answer() {
     let (port, arrivals, server) = serve(vec![first, now(reply("All done.", &[]))]);
     let mut s = control_of(&h, port);
     s.shows("0 conversations");
-    s.send("nMake it\r");
+    s.send("Make it\r");
     arrivals.recv_timeout(WAIT).unwrap();
     let waits = "goes back after this turn";
     s.send("\x1b[D");
@@ -4513,7 +4517,9 @@ fn left_during_a_turn_goes_back_after_it_and_you_can_still_answer() {
     s.shows("What should eft do?");
     let made = fs::read_to_string(h.work.join("out.txt")).unwrap();
     assert_eq!(made, "made\n");
-    s.send("q");
+    // Ready for the next one.
+    s.shows("enter start");
+    s.send("/exit\r");
     assert_eq!(s.end().0, 0);
     server.join().unwrap();
 }
