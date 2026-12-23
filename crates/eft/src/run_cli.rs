@@ -159,7 +159,7 @@ static MENU: LazyLock<Vec<tui::Command>> = LazyLock::new(|| {
 
 /// The command `line` is, and what comes after its name.
 fn command(line: &str) -> Option<(&'static Slash, &str)> {
-    const { &COMMANDS }.iter().find_map(|c| {
+    COMMANDS.iter().find_map(|c| {
         let rest = line.strip_prefix(c.menu.0)?;
         let takes = !c.choices.is_empty() && rest.starts_with(char::is_whitespace);
         (rest.is_empty() || takes).then_some((c, rest.trim()))
@@ -603,8 +603,9 @@ struct Log {
     /// The last event that was read.
     seen: Seq,
     calls: Calls,
-    /// The tool calls since eft run started, in the groups that a line
-    /// counts, the first first, and the group of each.
+    /// The tool calls since eft run started, or since the last /clear, in
+    /// the groups that a line counts, the first first, and the group of
+    /// each.
     groups: Vec<Vec<CallId>>,
     group_of: HashMap<CallId, usize>,
     streams: HashMap<CallId, Stream>,
