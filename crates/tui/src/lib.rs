@@ -13,6 +13,9 @@
 //! and a line too long for the screen is broken between words. The cursor
 //! you see is drawn in the box; the terminal's own is hidden.
 //!
+//! What is printed or set is seen at the next [`Tui::draw`], or once
+//! [`Tui::read`] or [`Tui::signaled`] returns: draw before you wait.
+//!
 //! A program that draws the whole screen itself, with no box, takes a
 //! [`Panel`] instead, and draws with ratatui's widgets ([`buffer`]).
 //!
@@ -31,6 +34,8 @@ pub mod input;
 pub mod keys;
 mod screen;
 mod select;
+#[cfg(unix)]
+pub mod signal;
 #[cfg(unix)]
 mod term;
 mod transcript;
