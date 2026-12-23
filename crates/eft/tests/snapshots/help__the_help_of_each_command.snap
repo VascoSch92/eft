@@ -76,6 +76,7 @@ Commands:
   list    List the candidates: id, commit, state and directory
   submit  Check a candidate and, if it passes, make it the agent
   show    Show what happened to a candidate: each state it came to
+  review  Show what a candidate changes, and answer whether it lands
   drop    Remove a candidate: its branch and its directory
   help    Print this message or the help of the given subcommand(s)
 
@@ -98,6 +99,10 @@ With a train.toml on main, a candidate must also do better on conversations
 that are held back. If not, all it says is `rejected`. What was measured is
 in the store, in gate/log. A candidate that is deferred waits for more
 conversations: submit it again.
+
+A candidate that changes a gated plugin lands only with your yes: `review`
+shows what it changes and asks you. With no answer in a week, it is
+rejected.
 
 Exit codes:
   0  ok
@@ -140,6 +145,17 @@ Usage: eft cand show <ID>
 
 Arguments:
   <ID>  The candidate's id. One that landed or was removed is still shown
+
+Options:
+  -h, --help  Print help
+
+── eft cand review --help ──
+Show what a candidate changes, and answer whether it lands
+
+Usage: eft cand review <ID>
+
+Arguments:
+  <ID>  The id of a candidate that is asking, as `eft cand list` shows it
 
 Options:
   -h, --help  Print help

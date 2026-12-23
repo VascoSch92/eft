@@ -2259,6 +2259,8 @@ fn a_change_to_a_gated_plugin_lands_only_with_your_yes() {
     let (id, dir) = w.candidate();
     fs::write(dir.join("eft.toml"), manifest("")).unwrap();
     commit(&dir);
+    // Also one that was at the gate already, and goes on from there.
+    w.gate(&id).unwrap();
     w.to_review(&id);
     let main = w.main();
     let review = w.versions.review(&id, &w.ledger).unwrap();
