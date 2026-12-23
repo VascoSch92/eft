@@ -123,12 +123,16 @@ fn a_candidate_that_passes_is_the_agent_and_one_that_does_not_says_why() {
     assert_eq!(says(home, &["cand", "list"]), "");
 
     // A policy of its own next to the default one: a crate, built here.
+    // It was learned, and says from what.
+    const LEARNED: &str = "kind = \"policy\"\ntier = \"free\"\n\
+        learned_from = [\"conv_1\", \"conv_2\"]\nsignal = \"you denied the same call twice\"\n";
     const BOTH: &str = "policies = [\"policy-base\", \"my-policy\"]";
     let (id, dir) = candidate(home, |dir, manifest| {
         copy(
             &dir.join("plugins/policy-base"),
             &dir.join("plugins/my-policy"),
         );
+        fs::write(dir.join("plugins/my-policy/plugin.toml"), LEARNED).unwrap();
         let bound = manifest.replace("policies = [\"policy-base\"]", BOTH);
         assert_ne!(bound, manifest);
         bound
@@ -164,6 +168,16 @@ fn a_candidate_that_passes_is_the_agent_and_one_that_does_not_says_why() {
             .contains(BOTH)
     );
     assert!(source.join("plugins/my-policy/src/lib.rs").is_file());
+    // What landed names the conversations that it came from.
+    let versions = versions::Versions::open(&source).unwrap();
+    let main = versions.resolve("main").unwrap();
+    let learned = versions.plugin_file(&main, "my-policy").unwrap().unwrap();
+    let from: Vec<&str> = learned.learned_from.iter().map(|id| &id.0[..]).collect();
+    assert_eq!(from, ["conv_1", "conv_2"]);
+    let signal = learned.signal.as_deref();
+    assert_eq!(signal, Some("you denied the same call twice"));
+    let base = versions.plugin_file(&main, "policy-base").unwrap().unwrap();
+    assert!(base.learned_from.is_empty() && base.signal.is_none());
     assert_eq!(says(home, &["cand", "list"]), "");
     assert!(!dir.exists());
     // The ledger still has what happened to it: each state it came to,
@@ -388,4 +402,97 @@ fn a_candidate_that_passes_is_the_agent_and_one_that_does_not_says_why() {
         e.starts_with("eft: the ledger was changed, at its line "),
         "{e}"
     );
+}
+
+/// A source that an eft wrote before a plugin had a `plugin.toml` runs,
+/// takes a candidate, and gets the files with a bump.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_source_from_before_plugin_toml_runs_and_takes_candidates_and_a_bump() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    says(home, &["init"]);
+    let source = home.join(".eft/source");
+    git(&source, &["rm", "-q", "plugins/*/plugin.toml"]);
+    // With a tool of yours that has none either.
+    copy(
+        &source.join("plugins/tool-fs"),
+        &source.join("plugins/mine"),
+    );
+    let file = source.join("eft.toml");
+    let manifest = fs::read_to_string(&file).unwrap();
+    let (alone, both) = ("tools = [\"mine\"]", "tools = [\"mine\", \"tool-shell\"]");
+    let yours = manifest.replace("tools = [\"tool-fs\", \"tool-shell\"]", alone);
+    assert_ne!(yours, manifest);
+    fs::write(&file, yours).unwrap();
+    git(&source, &["add", "-A"]);
+    git(&source, &["commit", "-q", "-m", "before"]);
+    let loads = || {
+        let run = eft(home, &["run", "--plain"]);
+        let e = text(&run.stderr);
+        assert!(run.status.success() || e.contains("is not set"), "{e}");
+    };
+    loads();
+    let submits = |change: Change| {
+        let (id, _) = candidate(home, change);
+        let out = eft(home, &["cand", "submit", &id]);
+        if !out.status.success() {
+            says(home, &["cand", "drop", &id]);
+        }
+        text(&out.stdout) + &text(&out.stderr)
+    };
+    let drops_shell: Change = &|_, manifest| manifest.replace(both, alone);
+    let binds_shell: Change = &|_, manifest| manifest.replace(alone, both);
+
+    // It binds a plugin that eft ships.
+    let said = submits(binds_shell);
+    assert!(said.contains(" passed."), "{said}");
+    // Your own crate is changed only with the file.
+    let changes = |dir: &Path| {
+        let lib = dir.join("plugins/mine/src/lib.rs");
+        let text = fs::read_to_string(&lib).unwrap();
+        fs::write(lib, format!("{text}// more\n")).unwrap();
+    };
+    let said = submits(&|dir, manifest| {
+        changes(dir);
+        manifest
+    });
+    assert!(said.contains("it has no plugin.toml"), "{said}");
+    let said = submits(&|dir, manifest| {
+        changes(dir);
+        let says = "kind = \"tool\"\ntier = \"free\"\n";
+        fs::write(dir.join("plugins/mine/plugin.toml"), says).unwrap();
+        manifest
+    });
+    assert!(said.contains(" passed."), "{said}");
+
+    // A bump brings the files of what eft ships, and unbinds nothing.
+    let bound = fs::read_to_string(&file).unwrap();
+    let said = says(home, &["bump"]);
+    assert!(said.starts_with("Took what this eft ships"), "{said}");
+    assert!(source.join("plugins/tool-shell/plugin.toml").is_file());
+    assert_eq!(fs::read_to_string(&file).unwrap(), bound);
+    loads();
+
+    // The recipe of main freezes what it names (T1), and one that eft
+    // can't read lets nothing through.
+    let recipe = |params: &str| {
+        let rest = "[objective]\noutcomes = [\"denied_refused\"]\n\n[windows]\ndev = 1\n\
+                    gate = 1\ntest = 1\n\n[gate]\ncap = 1\nqueries = 1\n\n";
+        fs::write(source.join("train.toml"), format!("{rest}{params}")).unwrap();
+        git(&source, &["add", "-A"]);
+        git(&source, &["commit", "-q", "-m", "recipe"]);
+    };
+    recipe("[params]\nfrozen = [\"tool.tool-shell\"]\n");
+    let said = submits(drops_shell);
+    let why = "it changes the tool `tool-shell`, frozen by train.toml, which only you change";
+    assert!(said.contains(why), "{said}");
+    recipe("[params]\nfrozen = [\"sandbox\"]\n");
+    let said = submits(drops_shell);
+    assert!(said.contains("eft: train.toml:"), "{said}");
+    recipe("[params]\ntrainable = [\"tool.*\"]\n");
+    let said = submits(drops_shell);
+    assert!(said.contains(" passed."), "{said}");
+    let said = submits(binds_shell);
+    assert!(said.contains(" passed."), "{said}");
 }

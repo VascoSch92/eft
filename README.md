@@ -15,6 +15,7 @@ The design lives in the architecture repo:
 - `RULES.md` — the rules that comments cite by a code, such as L2.
 - `plugins/` — the default plugins, each a crate of its own, built for
   `wasm32-unknown-unknown`. `eft init` writes them into the agent's source.
+  The `plugin.toml` of each says its kind and its tier.
 
 ## Control
 
