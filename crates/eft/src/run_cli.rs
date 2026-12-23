@@ -827,6 +827,8 @@ impl Chat {
             }
         }
         self.status();
+        // What you sent waits, and a new version of the agent may load first.
+        self.view.draw();
         Ok(())
     }
 
@@ -903,6 +905,7 @@ impl Chat {
         if ctrl_c::in_turn() {
             return Err("a turn runs; Ctrl-C stops it, and /clear works after".into());
         }
+        self.view.draw();
         let said = |e: eft::Error| e.to_string();
         let conv = self
             .harness
@@ -1281,6 +1284,7 @@ impl Chat {
         };
         let call = ask.call.clone();
         self.end_ask();
+        self.view.draw();
         match self.conv.answer(&call, reply) {
             Ok(()) => {}
             Err(eft::Error::NotAsking(_)) => self.view.say(Kind::Ask, "the ask is over\n"),

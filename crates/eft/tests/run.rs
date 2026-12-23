@@ -4349,3 +4349,60 @@ fn control_without_a_terminal_says_so() {
         "eft: eft control needs a terminal; `eft list` does not\n"
     );
 }
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_message_sent_between_turns_is_said_to_wait_before_its_turn() {
+    let h = home();
+    let (port, _, server) = serve(vec![now(reply("Hello.", &[]))]);
+    source(&h, port, 60_000);
+    let mut s = Session::spawn(boxed(&h, &[]), Some((24, 120)), false);
+    s.shows("· idle");
+    s.send("Hi.\r");
+    s.shows("Hello.");
+    // A new version of the agent may load first, which takes a while.
+    // So the frame that says it comes before the one with the message.
+    let shown = s.shown();
+    let mut frames = shown.split("\x1b[?2026h");
+    let waits = frames.find(|f| f.contains("1 message waits")).unwrap();
+    assert!(!waits.contains("Hi."), "{waits:?}");
+    s.shows("· idle");
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    server.join().unwrap();
+}
+
+/// The box is shorter at an ask, which sets a draft aside. If you had
+/// scrolled up by less than that, the ask is shown.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn an_ask_is_shown_when_the_draft_it_sets_aside_was_longer_than_the_scroll() {
+    let h = home();
+    let long: String = (0..40).map(|k| format!("line {k}\n\n")).collect();
+    let (asks, release) = held(reply("", &[shell(&h.work, "echo hi")]));
+    let (port, _, server) = serve(vec![now(reply(&long, &[])), asks, now(reply("Fine.", &[]))]);
+    source(&h, port, 60_000);
+    let mut s = Session::spawn(boxed(&h, &[]), Some((30, 100)), false);
+    s.shows("· idle");
+    s.send("Count.\r");
+    s.shows("Worked for");
+    s.shows("· idle");
+    s.send("Say hi.\r");
+    s.shows("running, step 1");
+    s.send("one\ntwo\nthree\nfour\nfive\nsix\nseven");
+    s.shows("seven");
+    // One turn of the wheel: three rows up.
+    s.send("\x1b[<64;4;4M");
+    s.until("scrolled", |x| {
+        !rows(x).iter().any(|r| r.contains("Say hi."))
+    });
+    drop(release);
+    s.shows("allow, deny or edit?");
+    s.shows("would run this command");
+    s.send("deny\r");
+    s.shows("Fine.");
+    s.shows("· idle");
+    s.signal(libc::SIGTERM);
+    s.end();
+    server.join().unwrap();
+}

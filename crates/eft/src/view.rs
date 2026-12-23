@@ -350,6 +350,9 @@ impl View for Boxed {
     fn before_ask(&mut self) {
         self.tui.flush_input();
         self.tui.only_typed(true);
+        // The box may be shorter now: if you had scrolled up less than that,
+        // the end is shown again, and so is the ask.
+        self.tui.draw();
     }
 
     /// At the start of the box.
@@ -366,6 +369,7 @@ impl View for Boxed {
     fn after_ask(&mut self) {
         self.tui.only_typed(false);
         self.tui.set_prompt(PROMPT, Style::Plain);
+        self.tui.draw();
     }
 
     fn no_answer(&mut self, text: &str) {
