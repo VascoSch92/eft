@@ -679,7 +679,13 @@ impl Chat {
         // message. Its state is logged just after its end.
         let mut ours = false;
         loop {
+            let mut drawn = Instant::now();
             while let Some(e) = self.poll_event()? {
+                // Many events at once are seen as they are read.
+                if drawn.elapsed() >= Duration::from_millis(REFRESH_MS as u64) {
+                    self.view.draw();
+                    drawn = Instant::now();
+                }
                 if matches!(e.body, Body::InputUser(_)) {
                     ours = true;
                     lines::started();
