@@ -2,11 +2,11 @@
 //! the agent thought, its tool calls and its answer. A part opens on what it
 //! holds, and so does each of the tool calls in one.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
-use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore};
+use event_log::{BlobStore, JsonlStore, LocalBlobStore, LogStore};
 use serde_json::Value;
 use tui::buffer::{look, spans};
 use tui::ratatui::buffer::Buffer;
@@ -14,13 +14,14 @@ use tui::ratatui::layout::Rect;
 use tui::ratatui::style::{Modifier, Style as Look};
 use tui::ratatui::text::{Line, Span};
 use tui::{Print, Printed, Style};
-use types::{BlobRef, Body, CallId, CallState, ConversationId, EndReason, Event, Timestamp, Vote};
+use types::{BlobRef, Body, CallState, ConversationId, EndReason, Event, Timestamp};
 use unicode_width::UnicodeWidthStr;
 
+use crate::call::{self, Call, Calls, summary};
 use crate::control_cli::day;
 use crate::markdown::{Markdown, Piece};
 use crate::overview::Talk;
-use crate::run_cli::{clean, cut, home_short, summary, took};
+use crate::text::{self, clean, cut, home_short, took};
 
 /// What a call opens on of a text, at most.
 const LINES: usize = 40;
@@ -107,23 +108,6 @@ struct Shown {
 /// A row, and what it is of.
 type Drawn = (Line<'static>, Option<(At, bool)>);
 
-/// One tool call, as its events have it.
-#[derive(Default)]
-struct Call {
-    tool: String,
-    args: String,
-    /// Each policy's vote that said something, with who cast it.
-    votes: Vec<(String, String)>,
-    /// Whether it asked you, and what came of it.
-    asked: bool,
-    answer: Option<&'static str>,
-    state: Option<CallState>,
-    reason: Option<String>,
-    output: Option<String>,
-    began: Option<Timestamp>,
-    ended: Option<Timestamp>,
-}
-
 impl Story {
     /// Reads the log of `t`.
     pub fn read(store: &Path, t: &Talk) -> Result<Story, String> {
@@ -131,19 +115,21 @@ impl Story {
         let blobs = LocalBlobStore::new(store);
         let id = ConversationId(t.id.clone());
         let events = log.read(&id, 1, u32::MAX).map_err(|e| e.to_string())?;
-        let text = |blob: &BlobRef| match blobs.get(&blob.blob) {
-            Ok(Content::Present(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
-            Ok(Content::Redacted { reason }) => format!("[redacted: {reason}]"),
-            Ok(Content::Missing) => "[missing]".into(),
-            Err(e) => format!("[can't be read: {e}]"),
-        };
+        let text = |blob: &BlobRef| text::blob(blobs.get(&blob.blob));
         Ok(Story::tell(t, &events, &text))
     }
 
     /// Tells `events`, whose blobs hold what `text` says.
     fn tell(t: &Talk, events: &[Event], text: &dyn Fn(&BlobRef) -> String) -> Story {
         let workspace = t.workspace.as_deref().unwrap_or("");
-        let calls = calls(events, text);
+        let mut calls = Calls::new();
+        for e in events {
+            call::take(&mut calls, e, |tool, args| match tool {
+                // What a model call was given is the whole conversation so far.
+                agent_loop::MODEL_TOOL => String::new(),
+                _ => text(args),
+            });
+        }
         // A turn goes on to its end, and what comes after is of the next.
         let turns: Vec<Turn> = events
             .split_inclusive(|e| matches!(e.body, Body::TurnEnded(_)))
@@ -482,11 +468,12 @@ impl Part {
 }
 
 impl Shown {
-    fn new(call: &Call, workspace: &str) -> Shown {
+    fn new(call: &Call, workspace: &str, text: &dyn Fn(&BlobRef) -> String) -> Shown {
+        let gave = call.output.as_ref().map(|o| call.gave(&text(o)));
         let line = head(call, workspace);
         let words = if call.tool == "fs" { 2 } else { 1 };
         let tool = line.split(' ').take(words).collect::<Vec<_>>().join(" ");
-        let (mark, mut note) = went(call);
+        let (mark, mut note) = went(call, gave.as_ref().and_then(|g| g.1));
         if let (Some(began), Some(ended)) = (call.began, call.ended) {
             let time = between(began, ended);
             if time >= Duration::from_millis(QUICK_MS) {
@@ -502,7 +489,7 @@ impl Shown {
             line,
             mark,
             note,
-            rows: details(call),
+            rows: details(call, gave.map(|g| g.0)),
         }
     }
 
@@ -593,79 +580,11 @@ fn tells(body: &Body) -> bool {
     )
 }
 
-/// What became of each tool call.
-fn calls<'a>(events: &'a [Event], text: &dyn Fn(&BlobRef) -> String) -> HashMap<&'a CallId, Call> {
-    let mut calls: HashMap<&CallId, Call> = HashMap::new();
-    for e in events {
-        let Some(id) = &e.call else { continue };
-        if let Body::CallProposed(p) = &e.body {
-            // What a model call was given is the whole conversation so far.
-            let model = p.tool == agent_loop::MODEL_TOOL;
-            let call = Call {
-                tool: p.tool.clone(),
-                args: if model { String::new() } else { text(&p.args) },
-                ..Call::default()
-            };
-            calls.insert(id, call);
-            continue;
-        }
-        let Some(call) = calls.get_mut(id) else {
-            continue;
-        };
-        let model = call.tool == agent_loop::MODEL_TOOL;
-        match &e.body {
-            // Declared again if you edited it.
-            Body::CallDeclared(d) if !model => call.args = text(&d.args),
-            Body::CallVote(v) => {
-                let by = match &e.by {
-                    types::By::Plugin { plugin, .. } => plugin.clone(),
-                    types::By::Kernel => "eft".into(),
-                };
-                let vote = match v.vote {
-                    Vote::Allow => "allow",
-                    Vote::Ask => "ask you",
-                    Vote::Deny => "deny",
-                    Vote::Failed => "failed, so deny",
-                    Vote::Abstain => continue,
-                };
-                let why = v.reason.as_ref().map(|r| format!(": {r}"));
-                call.votes
-                    .push((by, vote.to_string() + &why.unwrap_or_default()));
-            }
-            Body::CallState(s) => {
-                match s.state {
-                    CallState::Asking => call.asked = true,
-                    CallState::Enforcing => call.began = Some(e.ts),
-                    CallState::Deciding if call.asked => call.answer = Some("you edited it"),
-                    _ => {}
-                }
-                if call.asked && call.answer.is_none() {
-                    call.answer = match kernel::said(s) {
-                        Some(kernel::Said::Allow) => Some("you allowed it"),
-                        Some(kernel::Said::Deny) => Some("you denied it"),
-                        None => None,
-                    };
-                }
-                if s.state.is_final() {
-                    (call.state, call.reason) = (Some(s.state), s.reason.clone());
-                    call.ended = Some(e.ts);
-                }
-            }
-            Body::CallResult(r) => {
-                (call.state, call.ended) = (Some(r.state), Some(e.ts));
-                call.output = (!model).then(|| text(&r.output));
-            }
-            _ => {}
-        }
-    }
-    calls
-}
-
 /// Turn `n`, as its events tell it.
 fn turn(
     n: usize,
     events: &[Event],
-    calls: &HashMap<&CallId, Call>,
+    calls: &Calls,
     workspace: &str,
     text: &dyn Fn(&BlobRef) -> String,
 ) -> Turn {
@@ -730,7 +649,7 @@ fn turn(
                     parts.push(Part::new(Kind::Calls, String::new()));
                 }
                 if let Some(part) = parts.last_mut() {
-                    part.calls.push(Shown::new(call, workspace));
+                    part.calls.push(Shown::new(call, workspace, text));
                 }
             }
             Body::CallState(s) if matches!(s.state, CallState::Failed | CallState::Refused) => {
@@ -795,7 +714,7 @@ fn head(call: &Call, workspace: &str) -> String {
 
 /// How a call went, as a mark, and what is worth saying of it: what you
 /// answered, and that it did not go well.
-fn went(call: &Call) -> ((Style, &'static str), Option<(Style, String)>) {
+fn went(call: &Call, exit_code: Option<i64>) -> ((Style, &'static str), Option<(Style, String)>) {
     let why = call.reason.as_deref().map(clean).unwrap_or_default();
     let bad = match call.state {
         Some(CallState::Refused) if call.answer == Some("you denied it") => Some(String::new()),
@@ -803,7 +722,7 @@ fn went(call: &Call) -> ((Style, &'static str), Option<(Style, String)>) {
         Some(CallState::Failed) => Some(format!("failed: {why}")),
         Some(CallState::Cancelled) => Some("cancelled".into()),
         None => Some("it did not end".into()),
-        _ => exit_code(call)
+        _ => exit_code
             .filter(|&code| code != 0)
             .map(|code| format!("exit code {code}")),
     };
@@ -824,14 +743,9 @@ fn went(call: &Call) -> ((Style, &'static str), Option<(Style, String)>) {
     (mark, (!said.is_empty()).then(|| (style, said.join(" · "))))
 }
 
-fn exit_code(call: &Call) -> Option<i64> {
-    let output: Value = serde_json::from_str(call.output.as_deref()?).ok()?;
-    (call.tool == "shell").then(|| output["exit_code"].as_i64())?
-}
-
 /// What a call opens on: what it was given, who decided on it, and what it
 /// gave.
-fn details(call: &Call) -> Vec<(String, String, Style)> {
+fn details(call: &Call, gave: Option<String>) -> Vec<(String, String, Style)> {
     let mut rows = Vec::new();
     let mut add = |name: &str, text: &str, style| lines(&mut rows, name, text, style);
     let args: Value = serde_json::from_str(&call.args).unwrap_or(Value::Null);
@@ -864,17 +778,7 @@ fn details(call: &Call) -> Vec<(String, String, Style)> {
     if let Some(answer) = call.answer {
         add("", answer, Style::Ask);
     }
-    if let Some(output) = &call.output {
-        let shell: Option<Value> = (call.tool == "shell")
-            .then(|| serde_json::from_str(output).ok())
-            .flatten();
-        let output = match &shell {
-            Some(v) => {
-                let s = |key: &str| v[key].as_str().unwrap_or("");
-                s("stdout").to_string() + s("stderr")
-            }
-            None => output.clone(),
-        };
+    if let Some(output) = gave {
         match clean(output.trim_end()) {
             output if output.is_empty() => add("gave", "nothing", Style::Dim),
             output => add("gave", &output, Style::Plain),

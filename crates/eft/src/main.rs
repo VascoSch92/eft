@@ -4,6 +4,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+#[cfg(unix)]
+mod call;
 mod cand_cli;
 #[cfg(unix)]
 mod control_cli;
@@ -24,6 +26,8 @@ mod run_cli;
 mod secret_cli;
 #[cfg(unix)]
 mod story;
+#[cfg(unix)]
+mod text;
 
 /// The exit codes, for `--help`.
 macro_rules! exit_codes {

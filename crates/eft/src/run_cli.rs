@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use clap::Args;
 use eft::{Chunk, Conversation, ConversationSpec, FileSecrets, Harness, UserAnswer};
-use event_log::{Content, Subscription, SubscriptionItem};
+use event_log::{Subscription, SubscriptionItem};
 use gateway::{Pipe, Secrets};
 use serde_json::Value;
 use tui::{Colors, Print, Style, Tui};
@@ -53,8 +53,10 @@ use types::{
 };
 use versions::Versions;
 
+use crate::call::{self, Call, Calls, SUMMARY_CHARS, summary};
 use crate::exit_codes;
 use crate::markdown::{Markdown, Piece};
+use crate::text::{self, clean, cut, home_short, took};
 
 /// The exit code when you leave with Ctrl-C.
 const STOPPED: i32 = 3;
@@ -74,9 +76,6 @@ const ALIVE_MS: i32 = 250;
 /// What an ask shows of a file's new content, at most.
 const SHOWN_LINES: usize = 40;
 const SHOWN_CHARS: usize = 4000;
-
-/// What a line about a call shows of a command or arguments, at most.
-const SUMMARY_CHARS: usize = 100;
 
 /// What the line of a call's group opens on of its output, at most.
 const OUTPUT_LINES: usize = 20;
@@ -406,19 +405,6 @@ fn boxable() -> bool {
     tty && term.is_some_and(|t| !t.is_empty() && t != "dumb")
 }
 
-/// `path` with `~` for the home directory.
-pub(crate) fn home_short(path: &str) -> String {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    match home
-        .as_deref()
-        .and_then(|h| Path::new(path).strip_prefix(h).ok())
-    {
-        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.to_string(),
-    }
-}
-
 /// How the chat is shown.
 enum Screen<T = Tui> {
     /// Lines, as the terminal shows them: the model's text on stdout, the
@@ -581,22 +567,6 @@ impl Screen {
     }
 }
 
-/// A call of the turn, as the log tells it.
-struct Call {
-    tool: String,
-    /// Its arguments, as JSON.
-    args: String,
-    claims: Option<Claims>,
-    /// Between Enforcing and its final state.
-    running: bool,
-    /// You were asked about it.
-    asked: bool,
-    /// Its final state, why, and what it gave.
-    state: Option<CallState>,
-    reason: Option<String>,
-    output: Option<BlobRef>,
-}
-
 /// What a call puts out while it runs: a command's output, or the reply
 /// a model writes.
 struct Stream {
@@ -632,7 +602,7 @@ struct Log {
     events: Subscription,
     /// The last event that was read.
     seen: Seq,
-    calls: HashMap<CallId, Call>,
+    calls: Calls,
     /// The tool calls since eft run started, in the groups that a line
     /// counts, the first first, and the group of each.
     groups: Vec<Vec<CallId>>,
@@ -659,7 +629,7 @@ impl Log {
         Log {
             events,
             seen: 0,
-            calls: HashMap::new(),
+            calls: Calls::new(),
             groups: Vec::new(),
             group_of: HashMap::new(),
             streams: HashMap::new(),
@@ -1276,6 +1246,10 @@ impl Chat {
     }
 
     fn show(&mut self, e: Event) {
+        let conv = &self.conv;
+        call::take(&mut self.log.calls, &e, |_, args| {
+            text::blob(conv.blob(args))
+        });
         let Some(id) = e.call else {
             match e.body {
                 Body::ModelResponse(r) => {
@@ -1323,20 +1297,7 @@ impl Chat {
         };
         match e.body {
             Body::CallProposed(p) => {
-                let args = self.text(&p.args);
                 let shown = p.tool != agent_loop::MODEL_TOOL;
-                let text = summary(&p.tool, &args);
-                let call = Call {
-                    tool: p.tool,
-                    args,
-                    claims: None,
-                    running: false,
-                    asked: false,
-                    state: None,
-                    reason: None,
-                    output: None,
-                };
-                self.log.calls.insert(id.clone(), call);
                 if shown {
                     if let Screen::Boxed(..) = self.screen {
                         // One line counts the calls that come together;
@@ -1350,16 +1311,13 @@ impl Chat {
                         let fold = self.fold(k);
                         self.screen.count_calls(k, fold);
                     } else {
-                        self.screen.item(Kind::Doing, "- ", &text);
+                        let text = self.log.calls.get(&id).map(|c| summary(&c.tool, &c.args));
+                        self.screen
+                            .item(Kind::Doing, "- ", &text.unwrap_or_default());
                     }
                 }
             }
-            Body::CallDeclared(d) => {
-                let args = self.text(&d.args);
-                if let Some(call) = self.log.calls.get_mut(&id) {
-                    call.args = args;
-                    call.claims = Some(d.claims);
-                }
+            Body::CallDeclared(_) => {
                 // It may run already: its stream has what it put out so far.
                 if !self.log.streams.contains_key(&id) {
                     let rx = self.conv.stream(&id);
@@ -1380,28 +1338,20 @@ impl Chat {
             }
             Body::CallState(s) => match s.state {
                 CallState::Asking => self.ask(id, s.deadline),
-                CallState::Enforcing => {
-                    if let Some(call) = self.log.calls.get_mut(&id) {
-                        call.running = true;
-                    }
-                }
                 state if state.is_final() => self.finished(&id, state, s.reason),
                 _ => {}
             },
             Body::CallResult(r) => {
                 self.finished(&id, r.state, None);
-                if let Some(call) = self.log.calls.get_mut(&id) {
-                    call.output = Some(r.output.clone());
-                }
                 // A command that failed says how; in the box, its line does.
-                let lines = matches!(self.screen, Screen::Lines);
-                if lines && self.log.calls.get(&id).is_some_and(|c| c.tool == "shell") {
-                    let out: Option<Value> = serde_json::from_str(&self.text(&r.output)).ok();
-                    let code = out.as_ref().and_then(|v| v["exit_code"].as_i64());
-                    if let Some(code) = code.filter(|&c| c != 0) {
-                        let text = format!("  exit code {code}");
-                        self.screen.say_line(Kind::Doing, &text);
-                    }
+                if let Screen::Lines = self.screen
+                    && let Some(call) = self.log.calls.get(&id)
+                    && call.tool == "shell"
+                    && let Some(code) = call.gave(&self.text(&r.output)).1
+                    && code != 0
+                {
+                    let text = format!("  exit code {code}");
+                    self.screen.say_line(Kind::Doing, &text);
                 }
             }
             _ => {}
@@ -1425,19 +1375,9 @@ impl Chat {
                 self.screen.say(Kind::Doing, "\n");
             }
         }
-        let mut asked = false;
-        let model = match self.log.calls.get_mut(id) {
-            Some(call) => {
-                asked = call.asked;
-                call.running = false;
-                call.state = Some(state);
-                if reason.is_some() {
-                    call.reason.clone_from(&reason);
-                }
-                call.tool == agent_loop::MODEL_TOOL
-            }
-            None => true,
-        };
+        let call = self.log.calls.get(id);
+        let asked = call.is_some_and(|c| c.asked);
+        let model = call.is_none_or(|c| c.tool == agent_loop::MODEL_TOOL);
         let word = match state {
             CallState::Refused => "refused",
             CallState::Failed => "failed",
@@ -1524,11 +1464,8 @@ impl Chat {
                 }
             }
         }
-        let mut text = match self.log.calls.get_mut(&id) {
-            Some(call) => {
-                call.asked = true;
-                describe(call)
-            }
+        let mut text = match self.log.calls.get(&id) {
+            Some(call) => describe(call),
             None => format!("ask: call {} waits for your answer\n", clean(&id.0)),
         };
         if let Some(deadline) = deadline {
@@ -1632,12 +1569,7 @@ impl Chat {
 
     /// A blob's text, or what stands in for it.
     fn text(&self, blob: &BlobRef) -> String {
-        match self.conv.blob(blob) {
-            Ok(Content::Present(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
-            Ok(Content::Redacted { reason }) => format!("[redacted: {reason}]"),
-            Ok(Content::Missing) => "[missing]".into(),
-            Err(e) => format!("[can't be read: {e}]"),
-        }
+        text::blob(self.conv.blob(blob))
     }
 }
 
@@ -1726,9 +1658,7 @@ fn call_rows(call: &Call, output: Option<String>) -> Vec<(String, String)> {
     let at = what.match_indices(' ').nth(words - 1).map(|(k, _)| k);
     let (tool, what) = at.map_or((what.as_str(), ""), |k| (&what[..k], &what[k + 1..]));
     rows.push((tool.into(), what.into()));
-    let shell: Option<Value> = (call.tool == "shell")
-        .then(|| serde_json::from_str(output.as_deref().unwrap_or("")).ok())
-        .flatten();
+    let (text, exit_code) = call.gave(output.as_deref().unwrap_or(""));
     let mut state = match call.state {
         None if call.running => "running".to_string(),
         None => "waiting".into(),
@@ -1746,17 +1676,10 @@ fn call_rows(call: &Call, output: Option<String>) -> Vec<(String, String)> {
             None => format!("{state}: {why}"),
         };
     }
-    if let Some(code) = shell.as_ref().and_then(|v| v["exit_code"].as_i64()) {
+    if let Some(code) = exit_code {
         state.push_str(&format!(" · exit code {code}"));
     }
     rows.push((String::new(), state));
-    let text = match &shell {
-        Some(v) => {
-            let s = |key: &str| v[key].as_str().unwrap_or("").to_string();
-            s("stdout") + &s("stderr")
-        }
-        None => output.unwrap_or_default(),
-    };
     let lines: Vec<&str> = text.trim_end().lines().collect();
     for line in lines.iter().take(OUTPUT_LINES) {
         rows.push((String::new(), cut(&clean(line), SUMMARY_CHARS * 2)));
@@ -1766,40 +1689,6 @@ fn call_rows(call: &Call, output: Option<String>) -> Vec<(String, String)> {
         rows.push((String::new(), more));
     }
     rows
-}
-
-/// One line about a call: the tool and what it touches.
-pub(crate) fn summary(tool: &str, args: &str) -> String {
-    let v: Value = serde_json::from_str(args).unwrap_or(Value::Null);
-    let s = |key: &str| v[key].as_str().map(clean);
-    // A path or a search text stays on this line, whatever is in it.
-    let line = |key: &str| s(key).map(|text| text.replace('\n', "\\n"));
-    match (
-        tool,
-        v["op"].as_str(),
-        line("path"),
-        s("command"),
-        line("cwd"),
-    ) {
-        ("fs", Some("read_file"), Some(path), ..) => format!("fs read {path}"),
-        ("fs", Some("edit_file"), Some(path), ..) => format!("fs edit {path}"),
-        ("fs", Some("write_file"), Some(path), ..) => format!("fs write {path}"),
-        ("fs", Some("list_dir"), Some(path), ..) => format!("fs list {path}"),
-        ("fs", Some("search_text"), Some(path), ..) => {
-            let text = line("text").unwrap_or_default();
-            format!("fs search {path} for {}", cut(&text, SUMMARY_CHARS))
-        }
-        ("shell", _, _, Some(command), Some(cwd)) => {
-            let first = command.lines().next().unwrap_or("");
-            let more = if first.len() < command.len() {
-                " ..."
-            } else {
-                ""
-            };
-            format!("shell {}{more} (in {cwd})", cut(first, SUMMARY_CHARS))
-        }
-        _ => format!("{} {}", clean(tool), cut(&clean(args), SUMMARY_CHARS)),
-    }
 }
 
 /// What an ask shows: what would happen, in enough detail to decide.
@@ -1927,34 +1816,6 @@ fn shorten(text: &str) -> String {
     kept
 }
 
-/// `text` cut after `max` characters, with `...` if it was.
-pub(crate) fn cut(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((k, _)) => format!("{}...", &text[..k]),
-        None => text.to_string(),
-    }
-}
-
-/// `text` with what could take over the terminal escaped: control
-/// characters other than newline and tab, and the characters that change
-/// the direction of text.
-pub(crate) fn clean(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\n' | '\t' => out.push(c),
-            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
-            '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}' => out.push_str(&format!("\\u{{{:04x}}}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Adds `bytes` to `cut`, the end of the last piece, and returns the text
 /// they make. A character cut in two at the end waits in `cut`.
 fn decode(cut: &mut Vec<u8>, bytes: &[u8]) -> String {
@@ -1999,16 +1860,6 @@ fn uncommitted(source: &Path) -> bool {
         .args(["status", "--porcelain"])
         .output();
     out.is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
-}
-
-/// How long `d` is, as `25s`, `1m 5s` or `1h 2m`.
-pub(crate) fn took(d: Duration) -> String {
-    let s = d.as_secs();
-    match s {
-        0..60 => format!("{s}s"),
-        60..3600 => format!("{}m {}s", s / 60, s % 60),
-        _ => format!("{}h {}m", s / 3600, s / 60 % 60),
-    }
 }
 
 /// The time of day here, as `9:00 AM`.
@@ -2249,16 +2100,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn took_says_how_long_in_the_largest_units() {
-        let at = |s| took(Duration::from_secs(s));
-        assert_eq!(at(0), "0s");
-        assert_eq!(at(25), "25s");
-        assert_eq!(at(65), "1m 5s");
-        assert_eq!(at(3599), "59m 59s");
-        assert_eq!(at(3720), "1h 2m");
-    }
-
-    #[test]
     fn the_clock_is_hours_and_minutes_with_am_or_pm() {
         let c = clock();
         let (time, half) = c.split_once(' ').unwrap();
@@ -2266,15 +2107,6 @@ mod tests {
         let (h, m) = time.split_once(':').unwrap();
         assert!((1..=12).contains(&h.parse::<u32>().unwrap()), "{c}");
         assert!(m.len() == 2 && m.parse::<u32>().unwrap() < 60, "{c}");
-    }
-
-    #[test]
-    fn clean_escapes_what_could_take_over_the_terminal() {
-        let text = "a\tb\nc\x1b[2J\r\x07\x7f\u{9b}d\u{202e}e\u{2066}f é";
-        assert_eq!(
-            clean(text),
-            "a\tb\nc\\x1b[2J\\x0d\\x07\\x7f\\x9bd\\u{202e}e\\u{2066}f é"
-        );
     }
 
     #[test]
@@ -2294,11 +2126,7 @@ mod tests {
             tool: tool.into(),
             args,
             claims,
-            running: false,
-            asked: false,
-            state: None,
-            reason: None,
-            output: None,
+            ..Call::default()
         };
         let fs = |args: Value| call("fs", args.to_string(), None);
         let long: String = (0..60).map(|k| format!("line {k}\n")).collect();
@@ -2385,12 +2213,9 @@ mod tests {
         let call = |tool: &str, args: Value, state: Option<CallState>, reason: Option<&str>| Call {
             tool: tool.into(),
             args: args.to_string(),
-            claims: None,
-            running: false,
-            asked: false,
             state,
             reason: reason.map(Into::into),
-            output: None,
+            ..Call::default()
         };
         let read = json!({"op": "read_file", "path": "a.txt"});
         let write = json!({"op": "write_file", "path": "/etc/hosts", "content": "x"});
