@@ -5,12 +5,12 @@ expression: "all.join(\"\\n\\n\")"
 ── eft --help ──
 A plugin-based agent harness
 
-Usage: eft <COMMAND>
+Usage: eft [OPTIONS]
+       eft <COMMAND>
 
 Commands:
   bump      Take what this eft ships into the agent's source
   cand      Make, check and remove candidates: changes to the agent
-  control   See the conversations, the envs and the versions of the agent
   init      Make the agent's source, ~/.eft/source, and the store
   list      List the conversations
   log       Show, verify and tail conversation logs
@@ -20,11 +20,20 @@ Commands:
   help      Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --store <DIR>  With no command: the store to show [default: ~/.eft/store]
+  -h, --help         Print help
+  -V, --version      Print version
 
-Example:
+Examples:
+  eft
+  eft run 'Why does the build fail?'
   eft log show conv_01JE7Q --inline-blobs
+
+With no command, in a terminal, eft opens its screen: a box to start a
+conversation, and a card for each page. Archive has the conversations,
+Envs those whose task could be done again, Versions the versions of the
+agent, and Plugins those it runs with. The last row says what the keys
+do. A click works too, and a drag over a conversation copies its text.
 
 Exit codes:
   0  ok
@@ -145,53 +154,6 @@ Arguments:
 
 Options:
   -h, --help  Print help
-
-── eft control --help ──
-See the conversations, the envs and the versions of the agent
-
-Usage: eft control [OPTIONS]
-
-Options:
-      --store <DIR>  The store [default: ~/.eft/store]
-  -h, --help         Print help
-
-Examples:
-  eft control
-
-Under a card for each of its pages is a box. Archive has the conversations;
-Envs those whose task could be done again; Versions the versions of the
-agent, with the candidates; and Plugins those of the version that runs,
-on or off. It changes nothing.
-
-An env needs the files its conversation started from, a task, and a
-check. eft keeps the files of each conversation it starts, in
-snapshots.git in the store. There is no way to name a check yet.
-
-A click opens a card, and so does Enter. 1 to 4 go to a page from
-anywhere, and Tab to the next. A page has a list on the left, and what is
-chosen in it on the right. Up and Down choose, Enter goes to the right,
-and Escape goes back, up to the cards; a click on eft control does too. r
-reads all of it again, and q leaves.
-
-It opens in the box that starts a conversation: type what eft should do,
-and Enter opens the chat with it. Tab picks the folder it works in, Up
-goes to the cards, and /exit leaves. n goes to the box from anywhere. c
-goes on with the conversation chosen in Archive. In a chat, Left on an
-empty box comes back here, and /exit leaves eft control too.
-
-A conversation is shown in parts: what you sent, what the agent thought
-or said before it acted, its tool calls, and its answer. Up and Down go
-from part to part, and Enter opens one or closes it; so does a click. a
-opens all of them, n and p go to the next turn and the one before.
-
-A drag on the right selects text, and copies it when you let go.
-
-Exit codes:
-  0  ok
-  1  error
-  2  usage error
-  3  stopped by you: Ctrl-C left eft run
-  4  eft log verify found the log broken
 
 ── eft init --help ──
 Make the agent's source, ~/.eft/source, and the store

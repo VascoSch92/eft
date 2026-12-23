@@ -1,4 +1,4 @@
-//! The box of `eft control` that starts a conversation: a message, and the
+//! The box of `eft` alone that starts a conversation: a message, and the
 //! folder it works in, which a list of the ones you used helps to pick.
 
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use tui::{Spans, Style};
 
 use crate::log_cli::clean;
 use crate::overview::Talk;
-use crate::run_cli::home_short;
+use crate::text::home_short;
 
 /// The most rows of the message, and of folders, that are shown at once.
 const MESSAGE_ROWS: usize = 6;

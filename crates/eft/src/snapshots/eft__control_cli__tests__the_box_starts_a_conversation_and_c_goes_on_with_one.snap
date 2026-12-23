@@ -2,7 +2,7 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
-  eft control                                                                             ┊
+  eft                                                                                     ┊
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 2 of 4 kept their files                  │ ┊
@@ -19,9 +19,9 @@ expression: "all.join(\"\\n\")"
  │ ❯  What should eft do?                                                               │ ┊
  ╰ /w/app ────────────────────────────────────────────────────────────────── tab folder ╯ ┊
                                                                                           ┊
-  enter start   tab folder   ↑ cards   /exit leave                                        ┊
+                     enter start   tab folder   ↑ cards   /exit leave                     ┊
 
-  eft control                                                                             ┊
+  eft                                                                                     ┊
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 2 of 4 kept their files                  │ ┊
@@ -38,17 +38,10 @@ expression: "all.join(\"\\n\")"
  │ ❯ q1 rn                                                                              │ ┊
  ╰ /w/app ────────────────────────────────────────────────────────────────── tab folder ╯ ┊
                                                                                           ┊
-  enter start   tab folder   ↑ cards   /exit leave                                        ┊
+                     enter start   tab folder   ↑ cards   /exit leave                     ┊
 0 #98e68c+1|e
-0 #86e094+1|f
-0 #75da9c+1|t
-0 #52ceac+1|c
-0 #40c8b4+1|o
-0 #45bec1+1|n
-0 #4ab4ce+1|t
-0 #50aadb+1|r
-0 #55a0e8+1|o
-0 #5a96f5+1|l
+0 #40c8b4+1|f
+0 #5a96f5+1|t
 2 border|╭
 2 dim| Archive 
 2 border|─────────────────────────────────╮╭
@@ -105,15 +98,15 @@ expression: "all.join(\"\\n\")"
 15 dim| folder 
 15 you|╯
 17 1|enter
-17 dim| start   
+17 dim| start
 17 1|tab
-17 dim| folder   
+17 dim| folder
 17 1|↑
-17 dim| cards   
+17 dim| cards
 17 1|/exit
-17 dim| leave   
+17 dim| leave
 
-  eft control                                                                             ┊
+  eft                                                                                     ┊
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 2 of 4 kept their files                  │ ┊
@@ -130,9 +123,9 @@ expression: "all.join(\"\\n\")"
  │  /w/app                                                                 1 minute ago │ ┊
  │▌ /w/web                                                                              │ ┊
  ╰──────────────────────────────────────────────────────────────────────────────────────╯ ┊
-  ↑↓ choose   enter take   tab go in   esc back                                           ┊
+                      ↑↓ choose   enter take   tab go in   esc back                       ┊
 
-  eft control                                                                             ┊
+  eft                                                                                     ┊
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 2 of 4 kept their files                  │ ┊
@@ -149,4 +142,4 @@ expression: "all.join(\"\\n\")"
  │ ❯ q1 rn                                                                              │ ┊
  ╰ /w/web ────────────────────────────────────────────────────────────────── tab folder ╯ ┊
                                                                                           ┊
-  no \u{1b}[2J key                                                                        ┊
+                                     no \u{1b}[2J key                                     ┊

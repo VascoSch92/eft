@@ -1,4 +1,4 @@
-//! `eft control`: the conversations, the envs and the versions of the agent
+//! `eft` alone: the conversations, the envs and the versions of the agent
 //! on one screen. It only reads.
 
 use std::borrow::Cow;
@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::Args;
 use tui::buffer::{look, spans};
 use tui::draw::one_row;
 use tui::keys::{Key, Mouse, MouseDid};
@@ -25,13 +24,13 @@ use tui::{Colors, Panel, Print, Printed, Selection, Spans, Style};
 use types::{Commit, Timestamp};
 
 use crate::copy;
-use crate::exit_codes;
 use crate::list_cli::words;
 use crate::log_cli::clean;
 use crate::overview::{Lacks, Overview, Plugin, Talk, manifest};
-use crate::run_cli::{LEAVE_ALL, home_short};
+use crate::run_cli::LEAVE_ALL;
 use crate::start::{Asked, Start, folders};
 use crate::story::{Story, thousands};
+use crate::text::home_short;
 
 /// From this width on, what is chosen is shown beside the list.
 const WIDE: u16 = 90;
@@ -48,42 +47,9 @@ const CARD: u16 = 5;
 /// one.
 const TALL: usize = 3;
 
-#[derive(Args)]
-#[command(after_help = concat!(
-    "Examples:\n",
-    "  eft control\n\n",
-    "Under a card for each of its pages is a box. Archive has the conversations;\n",
-    "Envs those whose task could be done again; Versions the versions of the\n",
-    "agent, with the candidates; and Plugins those of the version that runs,\n",
-    "on or off. It changes nothing.\n\n",
-    "An env needs the files its conversation started from, a task, and a\n",
-    "check. eft keeps the files of each conversation it starts, in\n",
-    "snapshots.git in the store. There is no way to name a check yet.\n\n",
-    "A click opens a card, and so does Enter. 1 to 4 go to a page from\n",
-    "anywhere, and Tab to the next. A page has a list on the left, and what is\n",
-    "chosen in it on the right. Up and Down choose, Enter goes to the right,\n",
-    "and Escape goes back, up to the cards; a click on eft control does too. r\n",
-    "reads all of it again, and q leaves.\n\n",
-    "It opens in the box that starts a conversation: type what eft should do,\n",
-    "and Enter opens the chat with it. Tab picks the folder it works in, Up\n",
-    "goes to the cards, and /exit leaves. n goes to the box from anywhere. c\n",
-    "goes on with the conversation chosen in Archive. In a chat, Left on an\n",
-    "empty box comes back here, and /exit leaves eft control too.\n\n",
-    "A conversation is shown in parts: what you sent, what the agent thought\n",
-    "or said before it acted, its tool calls, and its answer. Up and Down go\n",
-    "from part to part, and Enter opens one or closes it; so does a click. a\n",
-    "opens all of them, n and p go to the next turn and the one before.\n\n",
-    "A drag on the right selects text, and copies it when you let go.\n\n",
-    exit_codes!()
-))]
-pub struct ControlArgs {
-    /// The store [default: ~/.eft/store].
-    #[arg(long, value_name = "DIR")]
-    store: Option<PathBuf>,
-}
-
-pub fn run(args: ControlArgs) -> ExitCode {
-    match control(args) {
+/// Shows `store`, or the default one.
+pub fn run(store: Option<PathBuf>) -> ExitCode {
+    match control(store) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("eft: {}", clean(&e));
@@ -92,14 +58,23 @@ pub fn run(args: ControlArgs) -> ExitCode {
     }
 }
 
-fn control(args: ControlArgs) -> Result<(), String> {
-    let store = args.store.or_else(event_log::default_store);
+fn control(store: Option<PathBuf>) -> Result<(), String> {
+    if let Some(source) = eft::default_source()
+        && !source.exists()
+        && store.is_none()
+    {
+        let source = source.display();
+        return Err(format!(
+            "there is no agent at {source}; run `eft init` to make one"
+        ));
+    }
+    let store = store.or_else(event_log::default_store);
     let store = store.ok_or("HOME is not set; pass --store DIR")?;
     if !store.is_dir() {
         return Err(format!("there is no store at {}", store.display()));
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err("eft control needs a terminal; `eft list` does not".into());
+        return Err("this needs a terminal; `eft list` does not".into());
     }
     let source = eft::default_source();
     let read = || Overview::read(&store, source.as_deref());
@@ -890,23 +865,19 @@ impl Control {
         self.keys(keys, buffer);
     }
 
-    /// The name of the program, which goes back to the cards, and the page.
+    /// The name of the program and the page, which go back to the cards.
     fn bar(&mut self, area: Rect, buffer: &mut Buffer) {
         let mut line = vec![Span::raw(" ")];
-        for (style, c) in tui::draw::gradient("eft control") {
+        for (style, c) in tui::draw::gradient("eft") {
             line.push(Span::styled(c, look(style).add_modifier(Modifier::BOLD)));
+        }
+        if !self.home {
+            line.push(Span::styled(" › ", look(Style::Dim)));
+            line.push(Span::styled(PAGES[self.at()].1, look(Style::Bold)));
         }
         let line = Line::from(line);
         self.name = Rect::new(area.x, area.y, line.width() as u16, 1).intersection(area);
         line.render(area, buffer);
-        if !self.home {
-            let page = Line::from(vec![
-                Span::styled(" › ", look(Style::Dim)),
-                Span::styled(PAGES[self.at()].1, look(Style::Bold)),
-            ]);
-            let rest = Rect::new(self.name.right(), area.y, area.width, area.height);
-            page.render(rest.intersection(area), buffer);
-        }
     }
 
     /// The name, the cards and the box, in the middle of the screen, and the
@@ -1100,23 +1071,26 @@ impl Control {
             ],
         };
         if self.opening {
-            let line = Span::styled(" Starting…", look(Style::Ask));
-            return Line::from(line).render(area, buffer);
+            let line = Span::styled("Starting…", look(Style::Ask));
+            return in_the_middle(vec![line], area, buffer);
         }
         if let Some(why) = &self.failed {
-            let why = vec![(Style::Error, format!(" {}", clean(why)))];
+            let why = vec![(Style::Error, clean(why))];
             let row = one_row(&why, usize::from(area.width));
-            return Line::from(spans(&row)).render(area, buffer);
+            return in_the_middle(spans(&row), area, buffer);
         }
-        let mut line = vec![Span::raw(" ")];
+        let mut line = Vec::new();
         if self.copied {
-            line.push(Span::styled("Copied   ", look(Style::Math)));
+            line.push(Span::styled("Copied", look(Style::Math)));
         }
         for (key, does) in keys {
+            if !line.is_empty() {
+                line.push(Span::raw("   "));
+            }
             line.push(Span::styled(*key, look(Style::Bold)));
-            line.push(Span::styled(format!(" {does}   "), look(Style::Dim)));
+            line.push(Span::styled(format!(" {does}"), look(Style::Dim)));
         }
-        Line::from(line).render(area, buffer);
+        in_the_middle(line, area, buffer);
     }
 
     /// The list, with the chosen one in sight.
@@ -1207,6 +1181,13 @@ impl Control {
         }
         scrollbar(area, all, top, height, buffer);
     }
+}
+
+/// Draws `line` in the middle of `area`, or from its start if it is wider.
+fn in_the_middle(line: Vec<Span>, area: Rect, buffer: &mut Buffer) {
+    let line = Line::from(line);
+    let before = area.width.saturating_sub(line.width() as u16) / 2;
+    buffer.set_line(area.x + before, area.y, &line, area.width - before);
 }
 
 /// Draws a frame in `area`, lit if the keys go to what is in it, and
@@ -1664,7 +1645,7 @@ mod tests {
                 .unwrap();
             let col = row[..row.find(name).unwrap()].chars().count() as u16;
             let page = after(&mut c, &[press(col, y as u16 + 1)], 88, 18);
-            assert!(page.contains(&format!("eft control › {name}")), "{page}");
+            assert!(page.contains(&format!(" eft › {name}")), "{page}");
             assert!(!c.home && c.at() == k);
             // Escape goes to the list, then to the cards, on the same one.
             c.key(Key::Enter);
@@ -1931,6 +1912,16 @@ mod tests {
         let (top, bottom) = (used[0].1, used[used.len() - 1].1);
         assert_eq!((left, 199 - right), (56, 56));
         assert!(top.abs_diff(58 - bottom) <= 1, "{top} {bottom}");
+        // The keys too, whatever they are.
+        for keys in [&[][..], &[Key::Up], &[Key::Char('1')], &[Key::Enter]] {
+            let shown = after(&mut c, keys, 200, 60);
+            let keys = shown.lines().last().unwrap().trim_end_matches('┊');
+            let left = keys.len() - keys.trim_start().len();
+            let right = keys.len() - keys.trim_end().len();
+            assert!(left.abs_diff(right) <= 1 && left > 40, "{keys:?}");
+        }
+        let mut c = opened();
+        after(&mut c, &[], 200, 60);
         let before = c.cards;
         c.key(Key::Char('n'));
         c.key(Key::Paste("one\ntwo\nthree\nfour".into()));
