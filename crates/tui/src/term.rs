@@ -248,6 +248,17 @@ impl Tui {
         self.draw();
     }
 
+    /// Empties the conversation above the box, its folds too, and
+    /// shows its end again.
+    pub fn clear(&mut self) {
+        *conversation() = Transcript::with(self.colors);
+        self.layout = Layout::default();
+        self.top = None;
+        self.pressed = None;
+        self.selection = None;
+        self.draw();
+    }
+
     /// Puts `text` in the box, with the cursor at its end.
     pub fn set_text(&mut self, text: &str) {
         self.input.set(text);

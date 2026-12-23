@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::SeqCst};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -89,7 +89,9 @@ const NO_PASTE: &str = "a paste never answers an ask, so it was dropped: type yo
 
 /// What the box's menu offers when you type `/`. [`Chat::entered`] runs
 /// them.
-const COMMANDS: [tui::Command; 6] = [
+const COMMANDS: [tui::Command; 7] = [
+    ("/clear", "Start a new conversation in this workspace"),
+    ("/exit", "Leave"),
     ("/help", "Show the keys"),
     ("/permissions", "What runs without asking you"),
     (
@@ -104,11 +106,10 @@ const COMMANDS: [tui::Command; 6] = [
         "/permissions all",
         "Run every call without asking; a deny still refuses",
     ),
-    ("/quit", "Leave"),
 ];
 
 /// What `/help` shows, in the box: a key or a word, and what it does.
-const HELP: [(&str, &str); 20] = [
+const HELP: [(&str, &str); 21] = [
     ("Enter", "Send the message"),
     (
         "Ctrl-J, Alt-Enter",
@@ -131,7 +132,8 @@ const HELP: [(&str, &str); 20] = [
         "/permissions",
         "What runs without asking: ask, edits or all",
     ),
-    ("/quit, Ctrl-D", "Leave (Ctrl-D only when the box is empty)"),
+    ("/clear", "Start a new conversation in this workspace"),
+    ("/exit, Ctrl-D", "Leave (Ctrl-D only when the box is empty)"),
     ("Ctrl-C", "Stop a turn; a second one leaves at once"),
     ("A click", "Opens or closes the tool calls on a line"),
     ("A drag", "Selects text and copies it"),
@@ -221,8 +223,9 @@ pub fn run(args: RunArgs) -> ExitCode {
     if let Err(e) = &result {
         say(&format!("eft: {}\n", clean(e)));
     }
-    if let Some(hint) = HINT.get() {
-        say(hint);
+    let hint = hint().clone();
+    if !hint.is_empty() {
+        say(&hint);
     }
     result.unwrap_or(ExitCode::FAILURE)
 }
@@ -256,12 +259,13 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     };
     let conv = Arc::new(conv.map_err(|e| e.to_string())?);
     let id = conv.id().0.clone();
-    let _ = HINT.set(format!("to go on: eft run --resume {id}\n"));
+    *hint() = format!("to go on: eft run --resume {id}\n");
     *stopped() = Some(conv.clone());
 
     let mut chat = Chat::new(harness, conv)?;
     chat.allow = args.allow;
     let workspace = chat.catch_up()?;
+    chat.workspace = PathBuf::from(&workspace);
     // A version you named is run as it is, whatever is not committed.
     let warning = (version.is_none() && uncommitted(&source)).then(|| {
         format!(
@@ -612,6 +616,8 @@ struct Chat {
     answers: VecDeque<String>,
     /// The workspace and the conversation, for the status line.
     place: String,
+    /// The workspace, for /clear.
+    workspace: PathBuf,
     /// What the conversation does, for the status line.
     state: String,
     /// A turn runs and does not wait for you.
@@ -652,6 +658,7 @@ impl Chat {
             queued: VecDeque::new(),
             answers: VecDeque::new(),
             place: String::new(),
+            workspace: PathBuf::new(),
             state: "idle".into(),
             working: false,
             since: Instant::now(),
@@ -1035,8 +1042,14 @@ impl Chat {
             self.screen.table("help", &HELP);
             return;
         }
-        if command == "/quit" {
+        if command == "/exit" {
             self.eof = true;
+            return;
+        }
+        if command == "/clear" {
+            if let Err(e) = self.clear() {
+                self.screen.say_line(Kind::Error, &format!("/clear: {e}"));
+            }
             return;
         }
         if let Some(what) = command.strip_prefix("/permissions")
@@ -1056,6 +1069,51 @@ impl Chat {
         } else if !command.is_empty() {
             self.queued.push_back(line);
         }
+    }
+
+    /// `/clear`: a new conversation in the same workspace, on a clear
+    /// screen, between turns. What runs without asking goes on as it was.
+    /// The last conversation can be resumed, and eft says how.
+    fn clear(&mut self) -> Result<(), String> {
+        if TURN.load(SeqCst) {
+            return Err("a turn runs; Ctrl-C stops it, and /clear works after".into());
+        }
+        let said = |e: eft::Error| e.to_string();
+        let conv = self
+            .harness
+            .start(ConversationSpec::new(&self.workspace))
+            .map_err(said)?;
+        let events = conv.subscribe(1).map_err(said)?;
+        let old = self.conv.id().0.clone();
+        let id = conv.id().0.clone();
+        self.hand(conv, events);
+        self.seen = 0;
+        self.calls.clear();
+        self.groups.clear();
+        self.group_of.clear();
+        self.streams.clear();
+        self.failure = None;
+        self.streamed = (false, false);
+        self.answers.clear();
+        // What runs without asking goes on, with the next message.
+        let allowed = self.allow.unwrap_or(self.allowed);
+        self.allowed = Allow::Ask;
+        self.allow = (allowed != Allow::Ask).then_some(allowed);
+        *hint() = format!("to go on: eft run --resume {id}\n");
+        let workspace = self.workspace.to_string_lossy().into_owned();
+        self.place = format!("{} · {id}", clean(&home_short(&workspace)));
+        if let Screen::Boxed(tui, last, counting) = &mut self.screen {
+            tui.clear();
+            tui.title("eft");
+            (*last, *counting) = (None, false);
+        }
+        let model = clean(&self.harness.model().name);
+        let about = format!("model: {model} · /help for help\n");
+        self.screen.say(Kind::Header, &about);
+        let text = format!("a new conversation; the last one goes on with eft run --resume {old}");
+        self.screen.say_line(Kind::Header, &text);
+        self.status();
+        Ok(())
     }
 
     /// `/permissions what`: sets what runs without asking. With no `what`
@@ -1932,11 +1990,16 @@ static WAITING: AtomicBool = AtomicBool::new(false);
 /// Stdout was closed, as by `| head`.
 static CLOSED: AtomicBool = AtomicBool::new(false);
 /// How to go on with the conversation, said on the way out.
-static HINT: OnceLock<String> = OnceLock::new();
+static HINT: Mutex<String> = Mutex::new(String::new());
 /// The conversation Ctrl-C stops.
 static CONVERSATION: Mutex<Option<Arc<Conversation>>> = Mutex::new(None);
 
 /// The conversation Ctrl-C stops, to read or to set.
+/// How to go on with the conversation, said on the way out.
+fn hint() -> std::sync::MutexGuard<'static, String> {
+    HINT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn stopped() -> std::sync::MutexGuard<'static, Option<Arc<Conversation>>> {
     CONVERSATION.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -2014,8 +2077,9 @@ fn leave() -> ! {
     if !tui::restore_and_print() {
         raw_say("\n");
     }
-    if let Some(hint) = HINT.get() {
-        raw_say(hint);
+    let hint = hint().clone();
+    if !hint.is_empty() {
+        raw_say(&hint);
     }
     // SAFETY: ends the process; nothing runs after it.
     unsafe { libc::_exit(STOPPED) }
