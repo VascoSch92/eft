@@ -170,8 +170,8 @@ reads all of it again, and q leaves.
 
 n, or Down from the cards, starts a conversation: type what eft should
 do, and Enter opens the chat with it. Tab picks the folder it works in.
-c goes on with the conversation chosen in Archive. When you leave the
-chat, you are back.
+c goes on with the conversation chosen in Archive. In a chat, Left on an
+empty box comes back here, and /exit leaves eft control too.
 
 A conversation is shown in parts: what you sent, what the agent thought
 or said before it acted, its tool calls, and its answer. Up and Down go

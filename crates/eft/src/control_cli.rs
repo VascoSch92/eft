@@ -29,7 +29,7 @@ use crate::exit_codes;
 use crate::list_cli::words;
 use crate::log_cli::clean;
 use crate::overview::{Lacks, Overview, Plugin, Talk, manifest};
-use crate::run_cli::home_short;
+use crate::run_cli::{LEAVE_ALL, home_short};
 use crate::start::{Asked, Start, folders};
 use crate::story::{Story, thousands};
 
@@ -66,8 +66,8 @@ const TALL: usize = 3;
     "reads all of it again, and q leaves.\n\n",
     "n, or Down from the cards, starts a conversation: type what eft should\n",
     "do, and Enter opens the chat with it. Tab picks the folder it works in.\n",
-    "c goes on with the conversation chosen in Archive. When you leave the\n",
-    "chat, you are back.\n\n",
+    "c goes on with the conversation chosen in Archive. In a chat, Left on an\n",
+    "empty box comes back here, and /exit leaves eft control too.\n\n",
     "A conversation is shown in parts: what you sent, what the agent thought\n",
     "or said before it acted, its tool calls, and its answer. Up and Down go\n",
     "from part to part, and Enter opens one or closes it; so does a click. a\n",
@@ -120,6 +120,10 @@ fn control(args: ControlArgs) -> Result<(), String> {
                         let ran = panel.aside(|| talk_in(&chat));
                         ran.map_err(|e| format!("the terminal: {e}"))?
                     });
+                    if ran == Ok(Ended::Exit) {
+                        return Ok(());
+                    }
+                    let ran = ran.map(|_| ());
                     control.came_back(&chat, ran, read()?, now_ms());
                     // What was typed after was for the chat.
                     break;
@@ -156,9 +160,17 @@ fn other_store(shown: &Path, source: Option<&Path>) -> Result<(), String> {
     }
 }
 
+/// How you left a chat.
+#[derive(Debug, PartialEq, Eq)]
+enum Ended {
+    Back,
+    /// With `/exit`, which leaves all of it.
+    Exit,
+}
+
 /// Runs `eft run` in this terminal until you leave it. Fails with what it
 /// said if it could not run.
-fn talk_in(chat: &Chat) -> Result<(), String> {
+fn talk_in(chat: &Chat) -> Result<Ended, String> {
     let eft = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut run = Command::new(eft);
     run.args(["run", "--within"]);
@@ -171,8 +183,10 @@ fn talk_in(chat: &Chat) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("eft run: {e}"))?;
     let ended = child.wait().map_err(|e| format!("eft run: {e}"))?;
-    if ended.success() {
-        return Ok(());
+    match ended.code() {
+        Some(0) => return Ok(Ended::Back),
+        Some(code) if code == i32::from(LEAVE_ALL) => return Ok(Ended::Exit),
+        _ => {}
     }
     // What is there now: a command it left running may hold the other end.
     let mut said = Vec::new();
@@ -185,7 +199,7 @@ fn talk_in(chat: &Chat) -> Result<(), String> {
     // Without a word it was a Ctrl-C.
     match said.lines().find_map(|line| line.strip_prefix("eft: ")) {
         Some(why) => Err(why.into()),
-        None => Ok(()),
+        None => Ok(Ended::Back),
     }
 }
 
