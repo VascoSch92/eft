@@ -223,6 +223,20 @@ fn examples() -> Vec<Event> {
                 allow: Allow::Edits,
             }),
         ),
+        Event {
+            cand: Some(CandId("3f9a1c2e".into())),
+            ..event(
+                22,
+                None,
+                By::Kernel,
+                Body::CandidateState(CandStateChange {
+                    state: CandState::Rejected,
+                    commit: Some(Commit("6".repeat(40))),
+                    main: Some(Commit("5".repeat(40))),
+                    reason: Some("plugin `mine` was not built".into()),
+                }),
+            )
+        },
     ]
 }
 
@@ -321,17 +335,17 @@ fn unknown_kind_is_kept_opaque() {
         "seq": 30,
         "ts": "2026-12-03T10:16:00.000Z",
         "conversation": "conv_01JE7Q",
-        "kind": "candidate.state",
+        "kind": "candidate.verdict",
         "cand": "k_3",
         "by": {"kernel": true},
-        "body": {"state": "Building", "parent": "0123456"},
+        "body": {"accepted": true, "parent": "0123456"},
         "prev": digest('7'),
     });
     assert_valid("envelope", &line);
     let ev: Event = serde_json::from_value(line.clone()).unwrap();
-    assert_eq!(ev.kind(), "candidate.state");
+    assert_eq!(ev.kind(), "candidate.verdict");
     assert_eq!(ev.cand, Some(CandId("k_3".into())));
-    assert!(matches!(&ev.body, Body::Unknown { body, .. } if body["state"] == "Building"));
+    assert!(matches!(&ev.body, Body::Unknown { body, .. } if body["accepted"] == true));
     assert_eq!(serde_json::to_value(&ev).unwrap(), line);
 }
 

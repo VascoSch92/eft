@@ -1,6 +1,6 @@
 [package]
 name = "kernel"
-description = "Meet, scheduler, budget, continue rule, the call state machine, the score of a replayed policy, and the windows of training, as pure functions."
+description = "Meet, scheduler, budget, continue rule, the state machines of a call and of a candidate, the score of a replayed policy, and the windows of training, as pure functions."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

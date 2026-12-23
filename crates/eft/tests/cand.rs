@@ -166,6 +166,21 @@ fn a_candidate_that_passes_is_the_agent_and_one_that_does_not_says_why() {
     assert!(source.join("plugins/my-policy/src/lib.rs").is_file());
     assert_eq!(says(home, &["cand", "list"]), "");
     assert!(!dir.exists());
+    // The ledger still has what happened to it: each state it came to,
+    // and the commit that landed. It is in the store, and no conversation.
+    let states = |id: &str| {
+        let shown = says(home, &["cand", "show", id]);
+        let state = |line: &str| line.split_whitespace().nth(1).unwrap().to_string();
+        (shown.lines().map(state).collect::<Vec<_>>(), shown)
+    };
+    let (run, shown) = states(&id);
+    let passes = "draft submitted building mechanical validating gating accepted";
+    assert_eq!(run.join(" "), passes, "{shown}");
+    assert!(shown.trim_end().ends_with(&tip[..12]), "{shown}");
+    assert!(home.join(".eft/store/ledger/log").is_dir());
+    assert!(!text(&eft(home, &["list"]).stdout).contains("ledger"));
+    let e = fails(home, &["cand", "show", "none"]);
+    assert_eq!(e, "eft: the ledger has no candidate `none`\n");
     // The agent loads with it, up to the key that this home lacks.
     let run = eft(home, &["run", "--plain"]);
     let e = text(&run.stderr);
@@ -198,6 +213,10 @@ fn a_candidate_that_passes_is_the_agent_and_one_that_does_not_says_why() {
             "{e}"
         );
         assert_eq!(git(&source, &["rev-parse", "main"]), tip);
+        // The ledger says why too.
+        let (run, shown) = states(&id);
+        assert_eq!(run.join(" "), "draft submitted building rejected");
+        assert!(shown.lines().last().unwrap().contains(why), "{shown}");
         ids.push(id);
     }
     // A submodule is refused too, also when eft is started where a
@@ -231,6 +250,15 @@ fn a_candidate_that_passes_is_the_agent_and_one_that_does_not_says_why() {
         says(home, &["cand", "drop", id]);
     }
     assert_eq!(says(home, &["cand", "list"]), "");
+    // Removed, they are still in the ledger, as they ended. One that is
+    // removed before it ended is cancelled.
+    assert_eq!(
+        states(&ids[0]).0.join(" "),
+        "draft submitted building rejected"
+    );
+    let (id, _) = new(home);
+    says(home, &["cand", "drop", &id]);
+    assert_eq!(states(&id).0.join(" "), "draft cancelled");
     let e = fails(home, &["cand", "submit", &ids[0]]);
     assert!(e.contains("there is no candidate"), "{e}");
 
@@ -342,4 +370,22 @@ fn a_candidate_that_passes_is_the_agent_and_one_that_does_not_says_why() {
     says(home, &["rollback", "main"]);
     assert_eq!(git(&source, &["rev-parse", "HEAD"]), main);
     assert_eq!(fs::read_to_string(&file).unwrap(), shipped);
+
+    // A ledger with a line that was changed is not shown as what happened.
+    let log = home.join(".eft/store/ledger/log");
+    let mut segments: Vec<PathBuf> = fs::read_dir(log)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .collect();
+    segments.retain(|f| f.extension().is_some_and(|e| e == "jsonl"));
+    segments.sort();
+    let lines = fs::read_to_string(&segments[0]).unwrap();
+    let changed = lines.replacen("\"state\":\"Rejected\"", "\"state\":\"Accepted\"", 1);
+    assert_ne!(changed, lines);
+    fs::write(&segments[0], changed).unwrap();
+    let e = fails(home, &["cand", "show", &ids[0]]);
+    assert!(
+        e.starts_with("eft: the ledger was changed, at its line "),
+        "{e}"
+    );
 }
