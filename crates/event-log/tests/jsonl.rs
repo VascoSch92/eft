@@ -5,7 +5,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use event_log::{
-    Break, Error, EventDraft, Fence, Integrity, JsonlStore, LEDGER, LogStore, Problem, line_digest,
+    Break, Error, EventDraft, Fence, GATE, Integrity, JsonlStore, LEDGER, LogStore, Problem,
+    line_digest,
 };
 use tempfile::TempDir;
 use types::{Body, By, ConversationId, ConversationState, Event, Seq};
@@ -495,6 +496,32 @@ fn the_ledger_is_a_stream_next_to_the_conversations_and_none_of_them() {
             problem: Problem::Edited
         })
     );
+}
+
+#[test]
+fn the_record_of_the_gate_is_a_stream_that_neither_the_ledger_nor_a_conversation_reaches() {
+    let dir = TempDir::new().unwrap();
+    let gate = JsonlStore::gate(dir.path());
+    let name = ConversationId(GATE.into());
+    let fence = gate.acquire(&name).unwrap();
+    for step in 0..3 {
+        gate.append(&name, draft(step), fence).unwrap();
+    }
+    assert!(dir.path().join("gate/log").is_dir());
+    assert!(!dir.path().join("conversations").exists());
+    assert!(!dir.path().join("ledger").exists());
+
+    // The ledger holds its one stream, and the gate's is not it.
+    let ledger = JsonlStore::ledger(dir.path());
+    let theirs = ledger.read(&name, 1, u32::MAX);
+    assert!(matches!(theirs, Err(Error::InvalidConversation(_))));
+    let ours = gate.read(&ConversationId(LEDGER.into()), 1, u32::MAX);
+    assert!(matches!(ours, Err(Error::InvalidConversation(_))));
+    // A conversation with its name is another log, with nothing in it.
+    let store = store(&dir);
+    assert!(store.conversations().unwrap().is_empty());
+    assert!(store.read(&name, 1, u32::MAX).unwrap().is_empty());
+    assert_eq!(gate.head(&name).unwrap(), 3);
 }
 
 /// Copy a store root, so each case starts from the same files.

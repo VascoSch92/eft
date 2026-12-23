@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gate.closed",
+  "description": "A gate window closed, in the gate's record: its cap or its queries are spent, or the recipe changed. shown names the conversations that it held, which are never held back again.",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "gate.closed" },
+    "body": {
+      "type": "object",
+      "required": ["reason", "shown"],
+      "properties": {
+        "reason": { "enum": ["cap", "queries", "recipe"] },
+        "shown": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+      }
+    }
+  }
+}

@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use types::{ConversationId, Digest, ENVELOPE_VERSION, Event, Seq};
 
-use crate::{Error, EventDraft, Fence, LEDGER, LogStore, Result, line_digest};
+use crate::{Error, EventDraft, Fence, GATE, LEDGER, LogStore, Result, line_digest};
 
 /// Rotate a segment once it would grow past this size (~64 MiB, docs/19).
 const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
@@ -37,8 +37,9 @@ pub fn default_store() -> Option<PathBuf> {
 /// [`Fence`].
 pub struct JsonlStore {
     root: PathBuf,
-    /// Whether this is the ledger of the store, and no conversation.
-    ledger: bool,
+    /// The one stream that this is, if it is the ledger of the store or
+    /// the record of its gate, and no conversation.
+    stream: Option<&'static str>,
     segment_bytes: u64,
     /// The conversations this store holds the lease on. Each has its own
     /// lock, so a slow fsync in one conversation never blocks another. This
@@ -138,7 +139,7 @@ impl JsonlStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         JsonlStore {
             root: root.into(),
-            ledger: false,
+            stream: None,
             segment_bytes: DEFAULT_SEGMENT_BYTES,
             slots: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -152,7 +153,17 @@ impl JsonlStore {
     /// conversations does not reach it, whatever a conversation is named.
     pub fn ledger(root: impl Into<PathBuf>) -> Self {
         let mut store = Self::new(root);
-        store.ledger = true;
+        store.stream = Some(LEDGER);
+        store
+    }
+
+    /// The record of the gate of training of the store at `root`: one
+    /// stream, named [`GATE`], at `<root>/gate`. Like the ledger, it is
+    /// none of the conversations, and it is not the ledger: neither a
+    /// store of conversations nor the ledger reaches it.
+    pub fn gate(root: impl Into<PathBuf>) -> Self {
+        let mut store = Self::new(root);
+        store.stream = Some(GATE);
         store
     }
 
@@ -371,10 +382,10 @@ impl JsonlStore {
 
     fn conversation_dir(&self, conversation: &ConversationId) -> Result<PathBuf> {
         let id = &conversation.0;
-        if self.ledger {
-            return match &id[..] {
-                LEDGER => Ok(self.root.join(LEDGER)),
-                _ => Err(Error::InvalidConversation(id.clone())),
+        if let Some(stream) = self.stream {
+            return match id == stream {
+                true => Ok(self.root.join(stream)),
+                false => Err(Error::InvalidConversation(id.clone())),
             };
         }
         let ok = !id.is_empty()

@@ -23,6 +23,10 @@ use crate::exit_codes;
     "policy out. An `eft run` that is open keeps its version until it is started\n",
     "again. What happens to a candidate is written to the ledger, in the store:\n",
     "`show` reads it.\n\n",
+    "With a train.toml on main, a candidate must also do better on conversations\n",
+    "that are held back. If not, all it says is `rejected`. What was measured is\n",
+    "in the store, in gate/log. A candidate that is deferred waits for more\n",
+    "conversations: submit it again.\n\n",
     exit_codes!()
 ))]
 pub struct CandArgs {

@@ -154,6 +154,8 @@ pub struct RecipeFile {
     /// When each commit of `main` changed the file, oldest first. The
     /// first of them wrote it.
     pub changed: Vec<Timestamp>,
+    /// The last of those commits.
+    pub commit: Commit,
 }
 
 /// Where the recipe is in the source.
@@ -342,11 +344,11 @@ impl Versions {
         Ok(m)
     }
 
-    /// The recipe, and when it changed. It is read from `main`, which
-    /// keeps every commit: a rollback takes no change of it back.
-    pub fn recipe_file(&self) -> Result<RecipeFile, Error> {
-        let main = self.resolve(gate::MAIN)?;
-        let text = self.read(&main, RECIPE)?;
+    /// The recipe at `main`, a commit of `main`, and when it changed. It is
+    /// not read from the version that runs: `main` keeps every commit, so a
+    /// rollback takes no change of it back.
+    pub fn recipe_file(&self, main: &Commit) -> Result<RecipeFile, Error> {
+        let text = self.read(main, RECIPE)?;
         let text = String::from_utf8(text).map_err(|e| Error::Source(format!("{RECIPE}: {e}")))?;
         // Git has the time in whole seconds. What began in that second
         // was there when the file changed: the time is the second's end.
@@ -356,9 +358,15 @@ impl Versions {
             )),
             _ => Err(Error::Source(format!("git rev-list: `{line}` has no time"))),
         };
-        let changed = self.recipe_changes(&main)?;
+        let changed = self.recipe_changes(main)?;
+        let last = changed.lines().last().and_then(|line| line.split_once(' '));
+        let commit = last.map_or_else(|| main.clone(), |(_, commit)| Commit(commit.into()));
         let changed = changed.lines().map(time).collect::<Result<_, _>>()?;
-        Ok(RecipeFile { text, changed })
+        Ok(RecipeFile {
+            text,
+            changed,
+            commit,
+        })
     }
 
     /// What the recipe of `commit` says, or `None` if it has no recipe.
