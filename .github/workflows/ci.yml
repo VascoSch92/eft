@@ -37,6 +37,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install && rustc --version
+      # What eft depends on, compiled. Its own crates and the plugins are
+      # built in each run.
+      - name: Cache the dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install wasm-tools
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
@@ -65,17 +69,14 @@ jobs:
           (cd "$again/plugins/$built" && sha256sum *.wasm) > "$RUNNER_TEMP/second"
           cat "$RUNNER_TEMP/first"
           diff "$RUNNER_TEMP/first" "$RUNNER_TEMP/second"
-      - name: Tests that need the plugins
-        working-directory: .
-        run: cargo test --workspace --tests --locked -- --ignored
-      # A missing or changed snapshot already fails cargo test: insta writes
-      # none when CI is set. This fails on a .snap file no test uses. Here,
-      # where the plugins are built, since some snapshots are of tests that
-      # need them.
       - name: Install cargo-insta
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-insta@1.49.0
-      - name: Snapshots no test uses
+      # All tests, with those that need the plugins, in one run. A missing or
+      # changed snapshot fails, and so does a .snap file that no test uses.
+      # Here, where the plugins are built, since some snapshots are of tests
+      # that need them.
+      - name: Tests, with those that need the plugins
         working-directory: .
-        run: cargo insta test -p tui -p eft --check --unreferenced=reject -- --include-ignored
+        run: cargo insta test --workspace --check --unreferenced=reject -- --include-ignored
