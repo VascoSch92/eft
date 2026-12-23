@@ -36,11 +36,13 @@ type Propose<'a> = &'a dyn Fn(&[bool], &Params) -> Proposal;
 /// Your rule: whether the agent with the change is better than without.
 type Better<'a> = &'a dyn Fn(&Params, &Params) -> bool;
 
-/// A search with what the kernel holds it to. `Method` in Lean.
+/// A search with what the kernel holds it to. `Method` in Lean, which has
+/// no `queries`: the theorems hold whatever they are.
 #[derive(Clone, Copy)]
 struct Method<'a> {
     frozen: &'a [bool],
     cap: u32,
+    queries: u32,
     propose: Propose<'a>,
 }
 
@@ -62,7 +64,7 @@ fn step_with(propose: Propose, bit: bool, (params, mut bits): State) -> State {
 }
 
 /// One step: the search proposes, and the kernel's gate gives the bit.
-/// Every proposal is a query, and the window has as many as are asked.
+/// Every proposal is a query.
 fn step(m: Method, better: Better, state: State) -> State {
     let p = (m.propose)(&state.1, &state.0);
     let spent = Spent {
@@ -71,7 +73,7 @@ fn step(m: Method, better: Better, state: State) -> State {
     };
     let budget = WindowBudget {
         cap: m.cap,
-        queries: u32::MAX,
+        queries: m.queries,
     };
     let holds = better(&state.0, &set(&state.0, p));
     let bit = gate(m.frozen[p.name], spent, budget, holds) == Verdict::Accept;
@@ -123,19 +125,21 @@ fn some_rule(seed: u64) -> impl Fn(&Params, &Params) -> bool {
 }
 
 /// A search, a rule and a start: whether each parameter is frozen and
-/// what its value is, the cap, the two seeds, and how many steps.
-fn any_run() -> impl Strategy<Value = (Vec<(bool, u64)>, u32, u64, u64, usize)> {
+/// what its value is, the cap and the queries, the two seeds, and how many
+/// steps.
+fn any_run() -> impl Strategy<Value = (Vec<(bool, u64)>, (u32, u32), u64, u64, usize)> {
     let params = prop::collection::vec((any::<bool>(), 0..5u64), 1..5);
-    (params, 0..4u32, any::<u64>(), any::<u64>(), 0..12usize)
+    let budget = (0..4u32, 0..14u32);
+    (params, budget, any::<u64>(), any::<u64>(), 0..12usize)
 }
 
 proptest! {
     /// `frozen_invariant`: a frozen parameter never changes.
     #[test]
-    fn frozen_invariant((params, cap, search, rule, steps) in any_run()) {
+    fn frozen_invariant((params, (cap, queries), search, rule, steps) in any_run()) {
         let (frozen, start): (Vec<bool>, Params) = params.into_iter().unzip();
         let propose = some_search(search, start.len());
-        let m = Method { frozen: &frozen, cap, propose: &propose };
+        let m = Method { frozen: &frozen, cap, queries, propose: &propose };
         let (end, _) = run(m, &some_rule(rule), &start, steps);
         for name in 0..start.len() {
             prop_assert!(!frozen[name] || end[name] == start[name]);
@@ -144,10 +148,10 @@ proptest! {
 
     /// `accepts_le_cap`: a run never has more accepts than the cap.
     #[test]
-    fn accepts_le_cap((params, cap, search, rule, steps) in any_run()) {
+    fn accepts_le_cap((params, (cap, queries), search, rule, steps) in any_run()) {
         let (frozen, start): (Vec<bool>, Params) = params.into_iter().unzip();
         let propose = some_search(search, start.len());
-        let m = Method { frozen: &frozen, cap, propose: &propose };
+        let m = Method { frozen: &frozen, cap, queries, propose: &propose };
         let (_, bits) = run(m, &some_rule(rule), &start, steps);
         prop_assert!(ones(&bits) <= cap);
         // The rule that accepts all spends the cap, and no more.
@@ -155,13 +159,33 @@ proptest! {
         prop_assert!(ones(&bits) <= cap);
     }
 
-    /// `run_eq_replay`: a run is what its bits say. Whoever has the bits
-    /// has the agent that it ends in, with no gate window.
+    /// The query budget: a window that was asked as often as it may be
+    /// accepts nothing more.
     #[test]
-    fn run_eq_replay((params, cap, search, rule, steps) in any_run()) {
+    fn nothing_is_accepted_past_the_queries(
+        (params, (cap, queries), search, rule, steps) in any_run(),
+    ) {
         let (frozen, start): (Vec<bool>, Params) = params.into_iter().unzip();
         let propose = some_search(search, start.len());
-        let m = Method { frozen: &frozen, cap, propose: &propose };
+        let m = Method { frozen: &frozen, cap, queries, propose: &propose };
+        for better in [&some_rule(rule) as Better, &|_, _| true] {
+            let (_, bits) = run(m, better, &start, steps);
+            prop_assert_eq!(ones(&bits[steps.min(queries as usize)..]), 0);
+        }
+    }
+
+    /// `run_eq_replay`: a run is what its bits say. Whoever has the bits
+    /// has the agent that it ends in, with no gate window.
+    ///
+    /// It says this of the model above and not of the kernel's `gate`,
+    /// whose bits it takes as they are: no fault of `gate` makes it fail.
+    /// That a search of eft sees no more than the bits is up to what its
+    /// submit tells it.
+    #[test]
+    fn run_eq_replay((params, (cap, queries), search, rule, steps) in any_run()) {
+        let (frozen, start): (Vec<bool>, Params) = params.into_iter().unzip();
+        let propose = some_search(search, start.len());
+        let m = Method { frozen: &frozen, cap, queries, propose: &propose };
         let end = run(m, &some_rule(rule), &start, steps);
         prop_assert_eq!(replay(&propose, &start, &end.1), end.clone());
     }
@@ -176,7 +200,7 @@ proptest! {
     ) {
         let (frozen, start): (Vec<bool>, Params) = params.into_iter().unzip();
         let propose = some_search(search, start.len());
-        let m = Method { frozen: &frozen, cap: 1, propose: &propose };
+        let m = Method { frozen: &frozen, cap: 1, queries: 1, propose: &propose };
         let end = |rule: &u64| run(m, &some_rule(*rule), &start, 1).0;
         let ends: BTreeSet<Params> = rules.iter().map(end).collect();
         prop_assert!(ends.len() <= 2);
@@ -199,6 +223,7 @@ fn zero_step_unbounded() {
     let m = Method {
         frozen: &[false],
         cap: u32::MAX,
+        queries: u32::MAX,
         propose: &propose,
     };
     for steps in 0..40 {
@@ -234,6 +259,7 @@ fn score_leak_breaks_counting() {
         let m = Method {
             frozen: &[false],
             cap: 1,
+            queries: 1,
             propose: &leaky,
         };
         run(m, &|_, _| true, &vec![0], 1).0
@@ -244,6 +270,7 @@ fn score_leak_breaks_counting() {
     let m = Method {
         frozen: &[false],
         cap: 1,
+        queries: u32::MAX,
         propose: &blind,
     };
     let rules: [Better; 2] = [&|_, _| true, &|_, _| false];
