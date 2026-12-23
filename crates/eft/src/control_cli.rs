@@ -2098,7 +2098,7 @@ mod tests {
         let shown = after(&mut c, &[], 120, 24);
         let row =
             |shown: &str, text: &str| shown.lines().position(|l| l.contains(text)).unwrap() as u16;
-        let (ask, place) = (row(&shown, "What should"), row(&shown, "to type"));
+        let (ask, place) = (row(&shown, "What should"), row(&shown, "What should") + 1);
         after(&mut c, &[press(30, ask)], 120, 24);
         assert!(c.start.typing && !c.start.picking());
         let list = after(&mut c, &[press(30, place)], 120, 24);
