@@ -7,7 +7,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tui::buffer::{look, spans};
 use tui::draw::one_row;
@@ -24,7 +24,7 @@ use tui::{Colors, Panel, Print, Printed, Selection, Spans, Style};
 use types::{Commit, Timestamp};
 use versions::Version;
 
-use crate::axolotl;
+use crate::axolotl::{self, Pose};
 use crate::copy;
 use crate::graph::{self, Node};
 use crate::list_cli::words;
@@ -50,7 +50,7 @@ const CARD: u16 = 5;
 /// The most rows each of the lists under the box has, and how often they are
 /// read again.
 const LISTED: usize = 5;
-const FOLLOW_MS: i32 = 2_000;
+const FOLLOW_MS: u64 = 2_000;
 
 /// The rows of one in the list: its name, what it says of it, and an empty
 /// one.
@@ -90,15 +90,20 @@ fn control(store: Option<PathBuf>) -> Result<(), String> {
     let here = std::env::current_dir().map_err(|e| format!("the current directory: {e}"))?;
     let mut control = Control::new(read()?, store.clone(), source.clone(), here, now_ms());
     let mut panel = Panel::start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
+    let ms = |since: Instant| since.elapsed().as_millis() as u64;
+    let (came, mut followed) = (Instant::now(), Instant::now());
     loop {
+        let (pose, left) = axolotl::pose(ms(came));
+        control.pose = pose;
         panel.draw(|buffer| control.draw(buffer));
         // Another terminal may go on with a conversation meanwhile.
-        let every = control.home.then_some(FOLLOW_MS);
+        let left = left.min(FOLLOW_MS.saturating_sub(ms(followed)));
         let keys = panel
-            .wait(every)
+            .wait(control.home.then_some(left as i32))
             .map_err(|e| format!("the terminal: {e}"))?;
-        if keys.is_empty() && control.home {
+        if keys.is_empty() && control.home && ms(followed) >= FOLLOW_MS {
             control.follow(now_ms());
+            followed = Instant::now();
         }
         for key in keys {
             match control.key(key) {
@@ -287,6 +292,8 @@ struct Control {
     /// one it shows.
     listed: Option<String>,
     lists: [(Rect, usize); 3],
+    /// What the axolotl beside the cards does.
+    pose: Pose,
     /// A chat is about to open.
     opening: bool,
     /// Why the last chat could not run.
@@ -370,6 +377,7 @@ impl Control {
             listed: None,
             lists: [(Rect::ZERO, 0); 3],
             start,
+            pose: Pose::default(),
             opening: false,
             failed: None,
             now,
@@ -1200,7 +1208,8 @@ impl Control {
                 buffer.set_line(inner.x + 1, y, &line, width as u16);
             }
         }
-        axolotl::draw(self.cards[0].union(self.cards[PAGES.len() - 1]), buffer);
+        let cards = self.cards[0].union(self.cards[PAGES.len() - 1]);
+        axolotl::draw(cards, self.pose, buffer);
         // Under the cards, with an empty row if there is one.
         let cards = (CARD * count as u16 + 1).min(area.height);
         let place = Rect::new(area.x, area.y + cards, area.width, high);
@@ -2388,8 +2397,18 @@ mod tests {
 
     #[test]
     fn the_axolotl_is_beside_the_cards_if_there_is_room() {
-        let all = [(120, 30), (96, 30), (95, 30), (120, 12)].map(|(width, height)| {
-            let shown = snapshot(&drawn(&mut home(), &[], width, height), false);
+        let screens = [
+            (120, 30, Pose::Looks),
+            (120, 30, Pose::Blinks),
+            (120, 30, Pose::Folds),
+            (96, 30, Pose::Looks),
+            (95, 30, Pose::Looks),
+            (120, 12, Pose::Looks),
+        ];
+        let all = screens.map(|(width, height, pose)| {
+            let mut c = home();
+            c.pose = pose;
+            let shown = snapshot(&drawn(&mut c, &[], width, height), false);
             let rows = shown.lines().filter(|row| row.contains(['▀', '▄', '█']));
             rows.map(|row| row.chars().take(30).collect::<String>() + "\n")
                 .collect::<String>()
