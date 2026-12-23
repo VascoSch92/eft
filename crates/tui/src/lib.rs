@@ -35,6 +35,8 @@ pub mod keys;
 mod screen;
 mod select;
 #[cfg(unix)]
+pub mod signal;
+#[cfg(unix)]
 mod term;
 mod transcript;
 
