@@ -2744,10 +2744,10 @@ fn the_box_at_start_and_ctrl_d_gives_the_terminal_back() {
         let screen = s_.term.screen();
         let fg = |row, col| screen.cell(row, col).unwrap().fgcolor();
         use vt100::Color::Rgb;
-        // The title's gradient, after the margin: green, teal, blue.
-        assert_eq!(fg(0, 1), Rgb(152, 230, 140));
-        assert_eq!(fg(0, 2), Rgb(64, 200, 180));
-        assert_eq!(fg(0, 3), Rgb(90, 150, 245));
+        // The title's gradient, after the margin: from deep to light pink.
+        assert_eq!(fg(0, 1), Rgb(214, 84, 128));
+        assert_eq!(fg(0, 2), Rgb(226, 136, 164));
+        assert_eq!(fg(0, 3), Rgb(250, 178, 200));
         // Grey for the model line, the border and the status line.
         assert_eq!(fg(1, 1), Rgb(138, 138, 138));
         assert_eq!(fg(3, 0), Rgb(98, 98, 98));
@@ -2792,7 +2792,10 @@ fn the_colours_follow_colorterm_and_no_color() {
     {
         let s_ = s.screen.0.lock().unwrap();
         let fg = |row, col| s_.term.screen().cell(row, col).unwrap().fgcolor();
-        assert_eq!([fg(0, 1), fg(0, 2), fg(0, 3)], [Idx(114), Idx(79), Idx(69)]);
+        assert_eq!(
+            [fg(0, 1), fg(0, 2), fg(0, 3)],
+            [Idx(168), Idx(175), Idx(218)]
+        );
         assert_eq!(
             [fg(1, 1), fg(3, 0), fg(6, 0)],
             [Idx(245), Idx(241), Idx(245)]
