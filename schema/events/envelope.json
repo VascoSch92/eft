@@ -55,6 +55,12 @@
     "callState": {
       "enum": ["Scheduled", "Deciding", "Asking", "Granted", "Enforcing", "Done", "Refused", "Failed", "Cancelled"]
     },
+    "candState": {
+      "enum": [
+        "Draft", "Submitted", "Building", "Mechanical", "Validating", "Gating", "Asking", "Accepted", "Pending",
+        "Live", "Kept", "RolledBack", "Rejected", "Superseded", "Unbound", "Deferred", "Cancelled"
+      ]
+    },
     "endReason": { "enum": ["Completed", "BudgetExhausted", "StoppedByYou", "Failed"] }
   }
 }

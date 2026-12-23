@@ -12,7 +12,7 @@ use gateway::{ModelKey, SandboxBackend, Secrets, UnconfinedBackend};
 use host::Host;
 use kernel::Budget;
 use types::{Body, By, CandId, Commit, ConversationId, ConversationStarted, Decision, Timestamp};
-use versions::{Bumped, Upstream, Versions};
+use versions::{Bumped, Ledger, Upstream, Versions};
 
 use crate::{Conversation, Error, shipped, snapshot};
 
@@ -58,6 +58,17 @@ fn loader(source: &Path, versions: &Versions) -> Result<(Host, PathBuf), Error> 
     Ok((host, root.join("artifacts")))
 }
 
+/// The ledger of the agent at `source`: what happened to each of its
+/// candidates. It is in the store of `main`.
+pub fn ledger(source: &Path) -> Result<Ledger, Error> {
+    let versions = Versions::open(source)?;
+    let main = versions.resolve("refs/heads/main")?;
+    Ok(Ledger::open(&store(
+        source,
+        versions.manifest(&main)?.store,
+    )?))
+}
+
 /// Checks the candidate `id` of the agent at `source` and, if it passes
 /// the gate, lands it on `main`. Returns the tag that it got.
 pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
@@ -65,8 +76,9 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
     // A candidate may not change any plugin that eft ships.
     let upstream: Vec<&str> = own()?.iter().map(|plugin| plugin.0).collect();
     let (host, kept) = loader(source, &versions)?;
-    let passed = versions.gate(id, &host, &kept, &shipped::built(), &upstream)?;
-    Ok(versions.promote(passed)?)
+    let ledger = ledger(source)?;
+    let passed = versions.gate(id, &ledger, &host, &kept, &shipped::built(), &upstream)?;
+    Ok(versions.promote(passed, &ledger)?)
 }
 
 /// The conversations of the agent at `source`, each in its window of

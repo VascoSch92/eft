@@ -4276,10 +4276,11 @@ fn control() -> (Home, Session) {
 }
 
 #[test]
-fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
+fn control_goes_through_its_pages_and_gives_the_terminal_back() {
     let (h, mut s) = control();
-    // The list, and beside it the conversation.
-    s.shows("1 conversation");
+    // The cards, then the list, and beside it the conversation.
+    s.shows("None has a check yet.");
+    s.send("\r");
     s.shows("Workspace");
     // A row is erased before it is drawn, never after: that would take the
     // frame off the last column, where a terminal's cursor stays.
@@ -4289,7 +4290,7 @@ fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
     s.send("\r");
     s.shows("open or close");
     s.send("\x1b");
-    s.shows("next tab");
+    s.shows("home");
     s.send("\t");
     s.shows("0 of 1 kept their files");
     s.send("3");
@@ -4299,10 +4300,12 @@ fn control_goes_through_its_tabs_and_gives_the_terminal_back() {
     s.until("the keys on the last row", |screen| {
         rows(screen)[11].contains("choose")
     });
-    // A click on the first tab, on the conversation, and on its first part.
+    // A click on the name, on the first card, on the conversation, and on its first part.
     assert_eq!(mouse(&s), vt100::MouseProtocolMode::ButtonMotion);
-    s.send("\x1b[<0;20;1M");
-    s.shows("1 conversation");
+    s.send("\x1b[<0;5;1M");
+    s.shows("0 of 1 kept their files");
+    s.send("\x1b[<0;5;3M");
+    s.until("the list", |screen| rows(screen)[0].ends_with("› Archive"));
     s.send("\x1b[<0;5;3M");
     s.shows("▸ User");
     s.send("\x1b[<0;5;6M\x1b[<0;5;6m");

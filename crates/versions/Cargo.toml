@@ -11,6 +11,7 @@ agent-loop = { path = "../agent-loop" }
 event-log = { path = "../event-log" }
 gateway = { path = "../gateway" }
 host = { path = "../host" }
+kernel = { path = "../kernel" }
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27.0"
 toml = "1.2.3"

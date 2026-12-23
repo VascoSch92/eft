@@ -1,0 +1,171 @@
+---
+source: crates/eft/src/control_cli.rs
+expression: "all.join(\"\\n\")"
+---
+ eft control › Envs                                                             ┊
+╭ Write a parser for dates, with tests for leap years ─────────────────────────╮┊
+│ conversation    conv_full                                                    │┊
+│ workspace       /w/app                                                       │┊
+│ files           5555555555555555555555555555555555555555, with 2 left out    │┊
+│ check           none: there is no way to name one yet                        │┊
+│                                                                              │┊
+│ Task                                                                         │┊
+│                                                                              │┊
+│ Write a parser for dates, with tests for leap years                          │┊
+│                                                                              │┊
+│ Use no crate.                                                                │┊
+│                                                                              │┊
+│ To put its files in a new directory                                          │┊
+│ mkdir env && git --git-dir /s/snapshots.git archive 55555555 | tar -x -C env │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+ ↑↓ scroll   esc list   q leave                                                 ┊
+
+ eft control › Envs                                                             ┊
+╭ Fix the \u{1b}[2J build ─────────────────────────────────────────────────────╮┊
+│ conversation    conv_old                                                     │┊
+│ workspace       /w/app                                                       │┊
+│ files           none: it started before eft kept them                        │┊
+│ check           none: there is no way to name one yet                        │┊
+│                                                                              │┊
+│ Task                                                                         │┊
+│ Fix the \u{1b}[2J build                                                      │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+ ↑↓ scroll   esc list   q leave                                                 ┊
+
+ eft control › Versions                                                         ┊
+╭ cand/3f9a1c2e ───────────────────────────────────────────────────────────────╮┊
+│ candidate       3f9a1c2e                                                     │┊
+│ commit          cccccccccccccccccccccccccccccccccccccccc                     │┊
+│ directory       /c/3f9a1c2e                                                  │┊
+│ rejected        it does not build                                            │┊
+│                                                                              │┊
+│ eft cand submit 3f9a1c2e                                                     │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+ ↑↓ scroll   esc list   q leave                                                 ┊
+
+ eft control › Versions                                                         ┊
+╭ Add policy-no-rm ────────────────────────────────────────────────────────────╮┊
+│ version         bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb                     │┊
+│ tags            h/2026-12-02.1                                               │┊
+│ date            2026-12-02 10:15                                             │┊
+│ change          Add policy-no-rm                                             │┊
+│                                                                              │┊
+│ eft.toml        the source: /no/source is not a git repo                     │┊
+│                                                                              │┊
+│ Conversations that ran on it                                                 │┊
+│ you allowed 9 calls and denied 3, for 3.7k tokens                            │┊
+│ 2026-12-04 10:15 conv_big  Sort the photos                                   │┊
+│ 2026-12-03 10:15 conv_full  Write a parser for dates, with tests for leap    │┊
+│                  years                                                       │┊
+│ 2026-12-02 10:15 conv_empty  (nothing sent)                                  │┊
+│                                                                              │┊
+│ eft run --version bbbbbbbb                                                   │┊
+│ eft rollback bbbbbbbb                                                        │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+ ↑↓ scroll   esc list   q leave                                                 ┊
+
+ eft control › Plugins                                                          ┊
+╭ policy-base ─────────────────────────────────────────────────────────────────╮┊
+│ Allows reads in the workspace.                                               │┊
+│                                                                              │┊
+│ state           on · policy                                                  │┊
+│ version         aaaaaaaa                                                     │┊
+│ source          /no/source/plugins/policy-base                               │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+ ↑↓ scroll   esc list   q leave                                                 ┊
+
+ eft control › Plugins                                                          ┊
+╭ tool-typo ───────────────────────────────────────────────────────────────────╮┊
+│ eft.toml names it, but it is not in plugins/: eft can't start.               │┊
+│                                                                              │┊
+│ state           missing · tool                                               │┊
+│ version         aaaaaaaa                                                     │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+ ↑↓ scroll   esc list   q leave                                                 ┊
+
+ eft control › Plugins                                                          ┊
+╭ model-http ──────────────────────────────────────────────────────────────────╮┊
+│ state           on · model, context                                          │┊
+│ version         aaaaaaaa                                                     │┊
+│ source          /no/source/plugins/model-http                                │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+ ↑↓ scroll   esc list   q leave                                                 ┊
+
+ eft control › Plugins                                                          ┊
+╭ tool-old ────────────────────────────────────────────────────────────────────╮┊
+│ An old \u{1b}[2J tool.                                                       │┊
+│                                                                              │┊
+│ state           off                                                          │┊
+│ version         aaaaaaaa                                                     │┊
+│ source          /no/source/plugins/tool-old                                  │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+ ↑↓ scroll   esc list   q leave                                                 ┊

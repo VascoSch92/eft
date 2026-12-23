@@ -25,12 +25,18 @@ use crate::copy;
 use crate::exit_codes;
 use crate::list_cli::words;
 use crate::log_cli::clean;
-use crate::overview::{Lacks, Overview, Talk, manifest};
+use crate::overview::{Lacks, Overview, Plugin, Talk, manifest};
 use crate::run_cli::home_short;
 use crate::story::{Story, thousands};
 
 /// From this width on, what is chosen is shown beside the list.
 const WIDE: u16 = 90;
+
+/// From this width on the cards are all side by side, and from this one two
+/// by two. How high one is.
+const SIDE_BY_SIDE: u16 = 112;
+const TWO_BY_TWO: u16 = 56;
+const CARD: u16 = 5;
 
 /// The rows of one in the list: its name, what it says of it, and an empty
 /// one.
@@ -40,15 +46,18 @@ const TALL: usize = 3;
 #[command(after_help = concat!(
     "Examples:\n",
     "  eft control\n\n",
-    "Three tabs: the conversations; the envs, which are conversations whose\n",
-    "task could be done again; and the versions of the agent, with the\n",
-    "candidates. It changes nothing.\n\n",
+    "It opens on a card for each of its pages. Archive has the conversations;\n",
+    "Envs those whose task could be done again; Versions the versions of the\n",
+    "agent, with the candidates; and Plugins those of the version that runs,\n",
+    "on or off. It changes nothing.\n\n",
     "An env needs the files its conversation started from, a task, and a\n",
     "check. eft keeps the files of each conversation it starts, in\n",
     "snapshots.git in the store. There is no way to name a check yet.\n\n",
-    "The list is on the left, and what is chosen in it on the right. Tab,\n",
-    "1, 2 and 3 change the tab. Up and Down choose, Enter goes to the right,\n",
-    "and Escape goes back. r reads all of it again, and q leaves.\n\n",
+    "A click opens a card, and so does Enter. 1 to 4 go to a page from\n",
+    "anywhere, and Tab to the next. A page has a list on the left, and what is\n",
+    "chosen in it on the right. Up and Down choose, Enter goes to the right,\n",
+    "and Escape goes back, up to the cards; a click on eft control does too. r\n",
+    "reads all of it again, and q leaves.\n\n",
     "A conversation is shown in parts: what you sent, what the agent thought\n",
     "or said before it acted, its tool calls, and its answer. Up and Down go\n",
     "from part to part, and Enter opens one or closes it; so does a click. a\n",
@@ -125,16 +134,18 @@ fn pbcopy(text: &str) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Conversations,
+enum Page {
+    Archive,
     Envs,
     Versions,
+    Plugins,
 }
 
-const TABS: [(Tab, &str); 3] = [
-    (Tab::Conversations, "Conversations"),
-    (Tab::Envs, "Envs"),
-    (Tab::Versions, "Versions"),
+const PAGES: [(Page, &str); 4] = [
+    (Page::Archive, "Archive"),
+    (Page::Envs, "Envs"),
+    (Page::Versions, "Versions"),
+    (Page::Plugins, "Plugins"),
 ];
 
 /// What to do after a key.
@@ -151,15 +162,20 @@ struct Control {
     seen: Overview,
     store: PathBuf,
     source: Option<PathBuf>,
-    tab: Tab,
-    /// The one chosen in each tab.
-    chosen: [usize; 3],
+    page: Page,
+    /// The cards are shown, one for each page, and not the page itself.
+    home: bool,
+    /// The one chosen in each page.
+    chosen: [usize; 4],
     /// The keys go to what is chosen, not to the list.
     inside: bool,
-    /// What is chosen, once it was read: of which tab and place in it.
-    open: Option<(Tab, usize, Open)>,
+    /// What is chosen, once it was read: of which page and place in it.
+    open: Option<(Page, usize, Open)>,
     /// Where things are, as last drawn.
-    tabs: [Rect; 3],
+    name: Rect,
+    cards: [Rect; 4],
+    /// How many cards are side by side.
+    across: usize,
     list: Rect,
     top: usize,
     pane: Rect,
@@ -184,7 +200,7 @@ enum Open {
 const WHEEL: usize = 3;
 const PAGE: usize = 10;
 
-/// The list of a tab.
+/// The list of a page.
 struct List {
     title: String,
     /// What it says above the list.
@@ -204,11 +220,14 @@ impl Control {
             seen,
             store,
             source,
-            tab: Tab::Conversations,
-            chosen: [0; 3],
+            page: Page::Archive,
+            home: true,
+            chosen: [0; 4],
             inside: false,
             open: None,
-            tabs: [Rect::ZERO; 3],
+            name: Rect::ZERO,
+            cards: [Rect::ZERO; 4],
+            across: 1,
             list: Rect::ZERO,
             top: 0,
             pane: Rect::ZERO,
@@ -226,7 +245,7 @@ impl Control {
     }
 
     fn at(&self) -> usize {
-        self.tab as usize
+        self.page as usize
     }
 
     fn key(&mut self, key: Key) -> Then {
@@ -236,10 +255,13 @@ impl Control {
         match key {
             Key::Char('q') | Key::CtrlD => return Then::Leave,
             Key::Char('r') => return Then::Read,
-            Key::Char(c @ '1'..='3') => self.go(c as usize - '1' as usize),
-            Key::Tab => self.go((self.at() + 1) % TABS.len()),
+            Key::Char(c @ '1'..='4') => self.go(c as usize - '1' as usize),
+            Key::Tab if self.home => self.go(self.at()),
+            Key::Tab => self.go((self.at() + 1) % PAGES.len()),
             Key::Mouse(m) => return self.mouse(m),
-            Key::Escape | Key::Backspace | Key::Left => self.inside = false,
+            key if self.home => self.card(key),
+            Key::Escape | Key::Backspace | Key::Left if self.inside => self.inside = false,
+            Key::Escape | Key::Backspace | Key::Left => self.home = true,
             key if self.inside => self.inside(key),
             Key::Enter | Key::Right => self.enter(),
             Key::Up => self.choose(|n| n.saturating_sub(1)),
@@ -251,6 +273,21 @@ impl Control {
             _ => {}
         }
         Then::Stay
+    }
+
+    /// A key to the cards.
+    fn card(&mut self, key: Key) {
+        let at = self.at();
+        // Up and down go to the row above and under, if there are rows.
+        let row = self.across % PAGES.len();
+        match key {
+            Key::Enter | Key::Char(' ') => self.go(at),
+            Key::Left => self.page = PAGES[at.saturating_sub(1)].0,
+            Key::Right => self.page = PAGES[(at + 1).min(PAGES.len() - 1)].0,
+            Key::Up if at >= row => self.page = PAGES[at - row].0,
+            Key::Down if at + row < PAGES.len() => self.page = PAGES[at + row].0,
+            _ => {}
+        }
     }
 
     /// A key to what is chosen.
@@ -331,12 +368,15 @@ impl Control {
         match m.what {
             MouseDid::Press => {
                 self.unselect();
-                if let Some(tab) = self.tabs.iter().position(|t| t.contains(at)) {
-                    self.go(tab);
+                if let Some(page) = self.cards.iter().position(|c| c.contains(at)) {
+                    self.go(page);
+                } else if self.name.contains(at) {
+                    self.home = true;
+                    self.inside = false;
                 } else if self.list.contains(at) {
                     let k = self.top + usize::from(m.row - self.list.y) / TALL;
                     if k < self.items().items.len() {
-                        self.chosen[self.tab as usize] = k;
+                        self.chosen[self.page as usize] = k;
                         self.enter();
                     }
                 } else if self.pane.contains(at) {
@@ -347,6 +387,7 @@ impl Control {
                     }
                 }
             }
+            MouseDid::WheelUp | MouseDid::WheelDown if self.home => {}
             MouseDid::WheelUp | MouseDid::WheelDown => {
                 if self.pane.contains(at) {
                     self.wheel(down);
@@ -394,8 +435,10 @@ impl Control {
         Then::Stay
     }
 
-    fn go(&mut self, tab: usize) {
-        self.tab = TABS[tab].0;
+    /// Goes to a page, on its list.
+    fn go(&mut self, page: usize) {
+        self.page = PAGES[page].0;
+        self.home = false;
         self.inside = false;
     }
 
@@ -407,19 +450,19 @@ impl Control {
 
     fn choose(&mut self, to: impl Fn(usize) -> usize) {
         let last = self.items().items.len().saturating_sub(1);
-        let tab = self.at();
-        self.chosen[tab] = to(self.chosen[tab]).min(last);
+        let page = self.at();
+        self.chosen[page] = to(self.chosen[page]).min(last);
     }
 
     /// Reads what is chosen, unless it was.
     fn load(&mut self) {
-        let (tab, k) = (self.tab, self.chosen[self.at()]);
-        if !matches!(&self.open, Some((t, n, _)) if (*t, *n) == (tab, k)) {
-            self.open = self.details().map(|open| (tab, k, open));
+        let (page, k) = (self.page, self.chosen[self.at()]);
+        if !matches!(&self.open, Some((t, n, _)) if (*t, *n) == (page, k)) {
+            self.open = self.details().map(|open| (page, k, open));
         }
     }
 
-    /// The conversations in the order of the tab of envs: those that lack
+    /// The conversations in the order of the page of envs: those that lack
     /// the least first.
     fn envs(&self) -> Vec<&Talk> {
         let mut envs: Vec<&Talk> = self.seen.conversations.iter().collect();
@@ -438,8 +481,8 @@ impl Control {
             (Style::Error, format!("{n} can't be read: {}", clean(first)))
         });
         let dim = |text: String| (Style::Dim, text);
-        match self.tab {
-            Tab::Conversations => List {
+        match self.page {
+            Page::Archive => List {
                 title: count(seen.conversations.len(), "conversation"),
                 note: unread,
                 items: seen
@@ -463,7 +506,7 @@ impl Control {
                     })
                     .collect(),
             },
-            Tab::Envs => {
+            Page::Envs => {
                 let envs = self.envs();
                 let kept = envs
                     .iter()
@@ -489,7 +532,7 @@ impl Control {
                         .collect(),
                 }
             }
-            Tab::Versions => {
+            Page::Versions => {
                 let agent = match &seen.agent {
                     Ok(agent) => agent,
                     Err(e) => {
@@ -537,25 +580,46 @@ impl Control {
                     items: candidates.chain(versions).collect(),
                 }
             }
+            Page::Plugins => match self.plugins() {
+                Ok(all) => List {
+                    title: count(all.len(), "plugin"),
+                    note: unread,
+                    items: all
+                        .iter()
+                        .map(|p| Item {
+                            name: clean(&p.name),
+                            about: state(p),
+                        })
+                        .collect(),
+                },
+                Err(e) => List {
+                    title: "plugins".into(),
+                    note: Some((
+                        Style::Error,
+                        format!("The plugins can't be read: {}", clean(e)),
+                    )),
+                    items: Vec::new(),
+                },
+            },
         }
     }
 
     /// What the chosen one opens on.
     fn details(&self) -> Option<Open> {
         let k = self.chosen[self.at()];
-        match self.tab {
-            Tab::Conversations => {
+        match self.page {
+            Page::Archive => {
                 let t = self.seen.conversations.get(k)?;
                 Some(match Story::read(&self.store, t) {
                     Ok(story) => Open::Story(story),
                     Err(e) => Open::Lines(vec![field("conversation", &t.id), field("log", &e)], 0),
                 })
             }
-            Tab::Envs => {
+            Page::Envs => {
                 let envs = self.envs();
                 Some(Open::Lines(env(envs.get(k)?, &self.store), 0))
             }
-            Tab::Versions => {
+            Page::Versions => {
                 let agent = self.seen.agent.as_ref().ok()?;
                 match agent.candidates.get(k) {
                     Some(c) => {
@@ -612,14 +676,17 @@ impl Control {
                     }
                 }
             }
+            Page::Plugins => {
+                let source = self.source.as_deref()?;
+                let live = &self.seen.agent.as_ref().ok()?.live;
+                let plugin = self.plugins().ok()?.get(k)?;
+                Some(Open::Lines(about_plugin(plugin, live, source), 0))
+            }
         }
     }
 
     /// Draws the whole screen.
     fn draw(&mut self, buffer: &mut Buffer) {
-        self.choose(|n| n);
-        self.load();
-        self.inside &= self.open.is_some();
         let [bar, body, keys] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
@@ -627,6 +694,14 @@ impl Control {
         ])
         .areas(buffer.area);
         self.bar(bar, buffer);
+        self.keys(keys, buffer);
+        (self.list, self.pane, self.cards) = (Rect::ZERO, Rect::ZERO, [Rect::ZERO; 4]);
+        if self.home {
+            return self.draw_cards(body, buffer);
+        }
+        self.choose(|n| n);
+        self.load();
+        self.inside &= self.open.is_some();
         let [list, pane] = if body.width >= WIDE {
             let list = (body.width / 3).clamp(34, 56);
             Layout::horizontal([Constraint::Length(list), Constraint::Min(0)]).areas(body)
@@ -637,30 +712,130 @@ impl Control {
         };
         self.draw_list(list, buffer);
         self.draw_pane(pane, buffer);
-        self.keys(keys, buffer);
     }
 
-    /// The name of the program, and the tabs.
+    /// The name of the program, which goes back to the cards, and the page.
     fn bar(&mut self, area: Rect, buffer: &mut Buffer) {
-        let mut x = area.x;
-        let mut put = |span: Span| {
-            let room = area.right().saturating_sub(x);
-            let start = x;
-            x = buffer.set_span(x, area.y, &span, room).0;
-            Rect::new(start, area.y, x - start, area.height)
-        };
-        put(Span::raw(" "));
+        let mut line = vec![Span::raw(" ")];
         for (style, c) in tui::draw::gradient("eft control") {
-            put(Span::styled(c, look(style).add_modifier(Modifier::BOLD)));
+            line.push(Span::styled(c, look(style).add_modifier(Modifier::BOLD)));
         }
-        put(Span::raw("  "));
-        for (k, (tab, name)) in TABS.iter().enumerate() {
-            let look = match *tab == self.tab {
-                true => look(Style::You).add_modifier(Modifier::BOLD | Modifier::REVERSED),
-                false => look(Style::Dim),
-            };
-            self.tabs[k] = put(Span::styled(format!(" {} {name} ", k + 1), look));
-            put(Span::raw(" "));
+        let line = Line::from(line);
+        self.name = Rect::new(area.x, area.y, line.width() as u16, 1).intersection(area);
+        line.render(area, buffer);
+        if !self.home {
+            let page = Line::from(vec![
+                Span::styled(" › ", look(Style::Dim)),
+                Span::styled(PAGES[self.at()].1, look(Style::Bold)),
+            ]);
+            let rest = Rect::new(self.name.right(), area.y, area.width, area.height);
+            page.render(rest.intersection(area), buffer);
+        }
+    }
+
+    /// A card for each page, as many side by side as there is room for.
+    fn draw_cards(&mut self, area: Rect, buffer: &mut Buffer) {
+        self.across = match area.width {
+            SIDE_BY_SIDE.. => PAGES.len(),
+            TWO_BY_TWO.. => 2,
+            _ => 1,
+        };
+        let rows = vec![Constraint::Max(CARD); PAGES.len() / self.across];
+        let rows = Layout::vertical(rows).split(area);
+        let columns = Layout::horizontal(vec![Constraint::Fill(1); self.across]);
+        let cards = rows.iter().flat_map(|row| columns.split(*row).to_vec());
+        for (card, at) in self.cards.iter_mut().zip(cards) {
+            *card = at;
+        }
+        for (k, (page, name)) in PAGES.into_iter().enumerate() {
+            let inner = framed(name, page == self.page, self.cards[k], buffer);
+            let width = usize::from(inner.width).saturating_sub(2);
+            for (row, y) in self.about(page).iter().zip(inner.top()..inner.bottom()) {
+                let line = Line::from(spans(&one_row(row, width)));
+                buffer.set_line(inner.x + 1, y, &line, width as u16);
+            }
+        }
+    }
+
+    /// The plugins of the version that runs.
+    fn plugins(&self) -> Result<&[Plugin], &str> {
+        let agent = self.seen.agent.as_ref().map_err(String::as_str)?;
+        let plugins = agent.plugins.as_ref();
+        plugins.map(Vec::as_slice).map_err(String::as_str)
+    }
+
+    /// What the card of `page` says, a row each.
+    fn about(&self, page: Page) -> Vec<Spans> {
+        let seen = &self.seen;
+        let dim = |text: String| vec![(Style::Dim, text)];
+        let bold = |text: String| vec![(Style::Bold, text)];
+        match page {
+            Page::Archive => {
+                let mut out = vec![bold(count(seen.conversations.len(), "conversation"))];
+                if let Some(last) = seen.conversations.first() {
+                    out.push(dim(format!("last {}", day(last.last))));
+                    out.push(dim(task(last)));
+                }
+                if !seen.unread.is_empty() {
+                    let unread = count(seen.unread.len(), "log");
+                    out.insert(1, vec![(Style::Error, format!("{unread} can't be read"))]);
+                }
+                out
+            }
+            Page::Envs => {
+                let all = &seen.conversations;
+                let kept = all.iter().filter(|t| !matches!(t.lacks(), Lacks::Files(_)));
+                vec![
+                    bold(format!(
+                        "{} of {} kept their files",
+                        kept.count(),
+                        all.len()
+                    )),
+                    dim("None has a check yet.".into()),
+                ]
+            }
+            Page::Versions => {
+                let agent = match &seen.agent {
+                    Ok(agent) => agent,
+                    Err(e) => return vec![vec![(Style::Error, clean(e))]],
+                };
+                let mut first = bold(count(agent.versions.len(), "version"));
+                if !agent.candidates.is_empty() {
+                    let n = count(agent.candidates.len(), "candidate");
+                    first.push((Style::Ask, format!(" · {n}")));
+                }
+                let live = vec![
+                    (Style::Math, "live ".into()),
+                    (Style::Dim, short(&agent.live)),
+                ];
+                let is = agent.versions.iter().find(|v| v.commit == agent.live);
+                vec![
+                    first,
+                    live,
+                    dim(is.map_or(String::new(), |v| clean(&v.subject))),
+                ]
+            }
+            Page::Plugins => match self.plugins() {
+                Ok(all) => {
+                    let names: Vec<String> = all.iter().map(|p| clean(&p.name)).collect();
+                    let missing = all.iter().filter(|p| p.is.is_none()).count();
+                    let off = all.iter().filter(|p| p.on.is_empty()).count();
+                    let on = all.len() - missing - off;
+                    let mut state = vec![(Style::Math, format!("{on} on"))];
+                    if off > 0 {
+                        state.push((Style::Dim, format!(" · {off} off")));
+                    }
+                    if missing > 0 {
+                        state.push((Style::Error, format!(" · {missing} missing")));
+                    }
+                    vec![
+                        bold(count(all.len() - missing, "plugin")),
+                        state,
+                        dim(names.join(", ")),
+                    ]
+                }
+                Err(e) => vec![vec![(Style::Error, clean(e))]],
+            },
         }
     }
 
@@ -668,6 +843,12 @@ impl Control {
     fn keys(&self, area: Rect, buffer: &mut Buffer) {
         let story = matches!(self.open, Some((.., Open::Story(_))));
         let keys: &[(&str, &str)] = match (self.inside, story) {
+            _ if self.home => &[
+                ("←→", "choose"),
+                ("enter", "open"),
+                ("r", "read again"),
+                ("q", "leave"),
+            ],
             (true, true) => &[
                 ("↑↓", "part"),
                 ("enter", "open or close"),
@@ -680,7 +861,7 @@ impl Control {
             _ => &[
                 ("↑↓", "choose"),
                 ("enter", "open"),
-                ("tab", "next tab"),
+                ("esc", "home"),
                 ("r", "read again"),
                 ("q", "leave"),
             ],
@@ -826,6 +1007,43 @@ fn scrollbar(area: Rect, all: usize, top: usize, shown: usize, buffer: &mut Buff
         .render(edge, buffer, &mut state);
 }
 
+/// Whether a plugin is on, and as what.
+fn state(p: &Plugin) -> Spans {
+    let (style, says) = match (&p.is, p.on.is_empty()) {
+        (None, _) => (Style::Error, "missing"),
+        (_, true) => return vec![(Style::Dim, "off".into())],
+        (_, false) => (Style::Math, "on"),
+    };
+    let uses = (Style::Dim, format!(" · {}", p.on.join(", ")));
+    vec![(style, says.into()), uses]
+}
+
+/// What a plugin of the version `live` opens on: what it is, whether it is
+/// on, and where it is in `source`.
+fn about_plugin(p: &Plugin, live: &Commit, source: &Path) -> Vec<Spans> {
+    let mut out = Vec::new();
+    let says = match &p.is {
+        Some(is) => (Style::Plain, clean(&is.description)),
+        None => (
+            Style::Error,
+            "eft.toml names it, but it is not in plugins/: eft can't start.".into(),
+        ),
+    };
+    if !says.1.is_empty() {
+        out.extend([vec![says], Vec::new()]);
+    }
+    let mut row = field("state", "");
+    row.pop();
+    row.extend(state(p));
+    out.push(row);
+    out.push(field("version", &short(live)));
+    if let Some(is) = &p.is {
+        let source = source.join(&is.path).display().to_string();
+        out.push(field("source", &home_short(&source)));
+    }
+    out
+}
+
 /// What an env opens on: the three things it needs, and how to get its
 /// files.
 fn env(t: &Talk, store: &Path) -> Vec<Spans> {
@@ -940,6 +1158,18 @@ mod tests {
         Commit(c.to_string().repeat(40))
     }
 
+    fn plugin(name: &str, description: &str, on: &[&'static str]) -> Plugin {
+        Plugin {
+            name: name.into(),
+            is: Some(versions::Installed {
+                name: name.into(),
+                path: format!("plugins/{name}"),
+                description: description.into(),
+            }),
+            on: on.to_vec(),
+        }
+    }
+
     fn talk(id: &str, day: u32, version: char, said: &[&str]) -> Talk {
         Talk {
             id: id.into(),
@@ -961,8 +1191,8 @@ mod tests {
     }
 
     /// Four conversations, one for each thing an env can lack, and two
-    /// versions with a candidate.
-    fn control() -> Control {
+    /// versions with a candidate. It shows the cards.
+    fn home() -> Control {
         let old = Talk {
             snapshot: None,
             ..talk("conv_old", 1, 'a', &["Fix the \x1b[2J build"])
@@ -1000,10 +1230,27 @@ mod tests {
                     dir: Some("/c/3f9a1c2e".into()),
                     rejected: Some("it does not build".into()),
                 }],
+                plugins: Ok(vec![
+                    plugin("policy-base", "Allows reads in the workspace.", &["policy"]),
+                    plugin("model-http", "", &["model", "context"]),
+                    Plugin {
+                        name: "tool-typo".into(),
+                        is: None,
+                        on: vec!["tool"],
+                    },
+                    plugin("tool-old", "An old \x1b[2J tool.", &[]),
+                ]),
             }),
             unread: Vec::new(),
         };
         Control::new(seen, "/s".into(), Some("/no/source".into()))
+    }
+
+    /// The same, on the first page.
+    fn control() -> Control {
+        let mut control = home();
+        control.key(Key::Char('1'));
+        control
     }
 
     /// The screen after `keys`, on `width` by `height`.
@@ -1036,11 +1283,11 @@ mod tests {
     }
 
     #[test]
-    fn each_tab_wide_and_narrow() {
-        let mut all: Vec<String> = ['1', '2', '3']
+    fn each_page_wide_and_narrow() {
+        let mut all: Vec<String> = ['1', '2', '3', '4']
             .iter()
-            .flat_map(|&tab| [(110, 16), (44, 12)].map(|(w, h)| (tab, w, h)))
-            .map(|(tab, w, h)| after(&mut control(), &[Key::Char(tab)], w, h))
+            .flat_map(|&page| [(110, 16), (44, 12)].map(|(w, h)| (page, w, h)))
+            .map(|(page, w, h)| after(&mut control(), &[Key::Char(page)], w, h))
             .collect();
         // Once with how it looks.
         let looks = drawn(&mut control(), &[Key::Char('2')], 100, 9);
@@ -1049,7 +1296,7 @@ mod tests {
     }
 
     #[test]
-    fn what_one_of_each_tab_opens_on() {
+    fn what_one_of_each_page_opens_on() {
         let rows = [
             // An env with its files, on a screen with no room for the list.
             vec![Key::Char('2'), Key::Enter],
@@ -1057,6 +1304,12 @@ mod tests {
             vec![Key::Char('2'), Key::End, Key::Enter],
             vec![Key::Char('3'), Key::Enter],
             vec![Key::Char('3'), Key::Down, Key::Enter],
+            // A plugin, one that says nothing, one that is missing, and one
+            // that is off.
+            vec![Key::Char('4'), Key::Enter],
+            vec![Key::Char('4'), Key::Down, Key::Down, Key::Enter],
+            vec![Key::Char('4'), Key::Down, Key::Enter],
+            vec![Key::Char('4'), Key::End, Key::Enter],
         ];
         let all = rows.map(|keys| after(&mut control(), &keys, 80, 20));
         insta::assert_snapshot!(all.join("\n"));
@@ -1067,7 +1320,7 @@ mod tests {
         let mut c = control();
         c.seen.agent = Err("/no/source is not a git repo".into());
         c.seen.unread = vec!["conv_x: corrupt".into()];
-        let all = ['1', '3'].map(|tab| after(&mut c, &[Key::Char(tab)], 60, 9));
+        let all = ['1', '3', '4'].map(|page| after(&mut c, &[Key::Char(page)], 60, 9));
         insta::assert_snapshot!(all.join("\n"));
         // There is nothing to open.
         c.key(Key::Enter);
@@ -1082,14 +1335,14 @@ mod tests {
         assert!(last.contains("Fix the"), "{last}");
         let first = after(&mut c, &[Key::PageUp, Key::Home, Key::Up], 60, 6);
         assert!(first.contains("Sort the photos"), "{first}");
-        // Each tab keeps its own, and Escape goes back to it.
+        // Each page keeps its own, and Escape goes back to it.
         c.key(Key::Down);
         for key in [Key::Char('2'), Key::Char('1'), Key::Enter] {
             c.key(key);
         }
         assert!(c.inside);
         c.key(Key::Escape);
-        assert_eq!((c.chosen, c.inside), ([1, 0, 0], false));
+        assert_eq!((c.chosen, c.inside), ([1, 0, 0, 0], false));
         // A list that got shorter, and one that is empty.
         c.seen.conversations.truncate(1);
         assert!(after(&mut c, &[], 60, 6).contains("Sort the photos"));
@@ -1100,13 +1353,8 @@ mod tests {
     }
 
     #[test]
-    fn a_click_goes_to_a_tab_and_opens_one_and_the_wheel_moves() {
+    fn a_click_opens_one_and_the_wheel_moves() {
         let mut c = control();
-        let bar = after(&mut c, &[], 110, 16);
-        for (k, (_, name)) in TABS.iter().enumerate().rev() {
-            c.key(press(bar.find(name).unwrap() as u16, 0));
-            assert_eq!(c.at(), k, "{name}");
-        }
         // The frame, the room under the list and the keys choose nothing.
         after(&mut c, &[Key::Char('3')], 110, 16);
         for row in [1, 12, 15] {
@@ -1127,6 +1375,80 @@ mod tests {
         let shown = after(&mut c, &[mouse(MouseDid::WheelDown, 60, 4)], 110, 8);
         assert!(!shown.contains(&"b".repeat(40)), "{shown}");
         assert_eq!((c.chosen[2], c.inside), (1, false));
+    }
+
+    #[test]
+    fn a_card_for_each_page_wide_and_narrow() {
+        let mut all = vec![
+            snapshot(&drawn(&mut home(), &[], 120, 8), true),
+            after(&mut home(), &[Key::Down], 80, 13),
+            after(&mut home(), &[Key::Right], 44, 22),
+            after(&mut home(), &[], 44, 12),
+        ];
+        let mut c = home();
+        c.seen.agent = Err("/no/source is not a git repo".into());
+        c.seen.unread = vec!["conv_x: corrupt".into()];
+        all.push(after(&mut c, &[], 120, 8));
+        c.seen.conversations.clear();
+        all.push(after(&mut c, &[], 120, 8));
+        insta::assert_snapshot!(all.join("\n"));
+    }
+
+    #[test]
+    fn the_cards_open_the_pages_and_escape_goes_back() {
+        let mut c = home();
+        let shown = after(&mut c, &[], 120, 8);
+        for (k, (_, name)) in PAGES.iter().enumerate() {
+            // A click on the card, by its name.
+            let row = shown.lines().nth(1).unwrap();
+            let col = row[..row.find(name).unwrap()].chars().count() as u16;
+            let page = after(&mut c, &[press(col, 2)], 120, 8);
+            assert!(page.contains(&format!("eft control › {name}")), "{page}");
+            assert!(!c.home && c.at() == k);
+            // Escape goes to the list, then to the cards, on the same one.
+            c.key(Key::Enter);
+            c.key(Key::Escape);
+            assert!(!c.home && !c.inside);
+            assert_eq!(
+                after(&mut c, &[Key::Escape], 120, 8).lines().next(),
+                shown.lines().next()
+            );
+            assert!(c.home && c.at() == k);
+        }
+        // With the keys, which stop at the ends.
+        for key in [
+            Key::Right,
+            Key::Left,
+            Key::Left,
+            Key::Left,
+            Key::Right,
+            Key::Enter,
+        ] {
+            c.key(key);
+        }
+        assert!(!c.home && c.at() == 1);
+        // Two by two, up and down go a row, and stop.
+        c.key(Key::Escape);
+        after(&mut c, &[], 80, 13);
+        let mut seen = Vec::new();
+        for key in [Key::Down, Key::Down, Key::Left, Key::Up, Key::Up] {
+            c.key(key);
+            seen.push(c.at());
+        }
+        assert_eq!(seen, [3, 3, 2, 0, 0]);
+        c.key(Key::Char('2'));
+        // The name goes back, from inside too; elsewhere there is nothing.
+        after(&mut c, &[Key::Enter], 120, 8);
+        assert!(c.inside);
+        after(&mut c, &[press(3, 0)], 120, 8);
+        assert!(c.home && !c.inside);
+        after(
+            &mut c,
+            &[press(3, 6), mouse(MouseDid::WheelDown, 3, 3)],
+            100,
+            8,
+        );
+        assert!(c.home && c.chosen == [0; 4]);
     }
 
     #[test]
@@ -1204,9 +1526,10 @@ mod tests {
     #[test]
     fn no_screen_is_too_small() {
         for (width, height) in [(0, 0), (1, 1), (3, 2), (10, 4), (200, 3), (90, 5)] {
-            let mut c = control();
-            for tab in ['1', '2', '3'] {
-                let open = [Key::Char(tab), Key::Enter, Key::End, Key::Down];
+            let mut c = home();
+            after(&mut c, &[], width, height);
+            for page in ['1', '2', '3', '4'] {
+                let open = [Key::Char(page), Key::Enter, Key::End, Key::Down];
                 for keys in [&open[..1], &open] {
                     after(&mut c, keys, width, height);
                 }
