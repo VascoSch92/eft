@@ -168,6 +168,11 @@ chosen in it on the right. Up and Down choose, Enter goes to the right,
 and Escape goes back, up to the cards; a click on eft control does too. r
 reads all of it again, and q leaves.
 
+n, or Down from the cards, starts a conversation: type what eft should
+do, and Enter opens the chat with it. Tab picks the folder it works in.
+c goes on with the conversation chosen in Archive. When you leave the
+chat, you are back.
+
 A conversation is shown in parts: what you sent, what the agent thought
 or said before it acted, its tool calls, and its answer. Up and Down go
 from part to part, and Enter opens one or closes it; so does a click. a
@@ -342,7 +347,10 @@ Exit codes:
 ── eft run --help ──
 Chat with the agent in the terminal
 
-Usage: eft run [OPTIONS]
+Usage: eft run [OPTIONS] [MESSAGE]
+
+Arguments:
+  [MESSAGE]  Send this first, and go on from there
 
 Options:
       --workspace <DIR>   The directory the conversation works in [default: the current directory]
@@ -356,6 +364,7 @@ Options:
 
 Examples:
   eft run
+  eft run 'Why does the build fail?'
   eft run --workspace ~/code/app
   eft run --resume conv_01JE7Q
   eft run -p 'What does this repo do?'
