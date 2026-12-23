@@ -1244,3 +1244,38 @@ fn the_plugins_in_a_version_say_what_they_are() {
     let file = commit(&source, &manifest("three", ""));
     assert_eq!(versions.installed(&file).unwrap(), []);
 }
+
+#[test]
+fn the_graph_has_every_branch_with_what_each_commit_was_made_from() {
+    let (_tmp, source) = source();
+    let first = commit(&source, &manifest("one", ""));
+    git(&source, &["checkout", "-q", "-b", "cand/x,y"]);
+    let fork = commit(&source, &manifest("fork", ""));
+    git(&source, &["checkout", "-q", "main"]);
+    let second = commit(&source, &manifest("two", ""));
+    git(
+        &source,
+        &["-c", "tag.gpgSign=false", "tag", "h/1", &second.0],
+    );
+    let versions = Versions::open(&source).unwrap();
+    let all = versions.graph().unwrap();
+    let of = |c: &Commit| all.iter().find(|v| &v.commit == c).unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[2].commit, first);
+    assert_eq!(of(&second).branches, ["main"]);
+    assert_eq!(of(&second).tags, ["h/1"]);
+    assert_eq!(of(&fork).parents, std::slice::from_ref(&first));
+    assert_eq!(of(&fork).branches, ["cand/x,y"]);
+    assert_eq!(
+        (of(&first).parents.len(), of(&first).branches.len()),
+        (0, 0)
+    );
+
+    // What is not committed, new files too, and nothing after it is.
+    assert!(versions.changed(&source).unwrap().is_empty());
+    fs::write(source.join("eft.toml"), "x").unwrap();
+    fs::write(source.join("new.md"), "x").unwrap();
+    assert_eq!(versions.changed(&source).unwrap(), ["eft.toml", "new.md"]);
+    commit(&source, &manifest("three", ""));
+    assert!(versions.changed(&source).unwrap().is_empty());
+}

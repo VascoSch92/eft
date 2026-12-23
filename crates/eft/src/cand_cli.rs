@@ -197,7 +197,7 @@ fn cand(command: Cand) -> Result<(), String> {
 
 /// Where a candidate is, as `eft cand list` says it. How often `main`
 /// moved under it is said in any state: the others wait for it (W5).
-fn listed(state: CandState, rejected: Option<&str>, superseded: u32) -> String {
+pub(crate) fn listed(state: CandState, rejected: Option<&str>, superseded: u32) -> String {
     let at = match (state, rejected) {
         (CandState::Rejected, Some(why)) => format!("rejected: {why}"),
         (state, _) => state.name().to_string(),
