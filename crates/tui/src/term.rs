@@ -705,9 +705,9 @@ impl Panel {
     }
 
     /// Waits for you, and returns the keys you pressed: none when the
-    /// screen has to be drawn again, at its new size. The end of input is
-    /// Ctrl-D.
-    pub fn wait(&mut self) -> io::Result<Vec<Key>> {
+    /// screen has to be drawn again, at its new size, or after `ms`
+    /// milliseconds, if that is said. The end of input is Ctrl-D.
+    pub fn wait(&mut self, ms: Option<i32>) -> io::Result<Vec<Key>> {
         let poll = |fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -715,12 +715,16 @@ impl Panel {
         };
         let mut fds = [poll(IN), poll(self.term.signals)];
         // SAFETY: valid pollfds, as many as it is told.
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, ms.unwrap_or(-1)) };
+        if ready < 0 {
             let e = io::Error::last_os_error();
             return match e.kind() {
                 io::ErrorKind::Interrupted => Ok(Vec::new()),
                 _ => Err(e),
             };
+        }
+        if ready == 0 {
+            return Ok(Vec::new());
         }
         if fds[1].revents != 0 {
             self.term.signaled();

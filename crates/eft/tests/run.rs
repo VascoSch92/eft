@@ -4679,3 +4679,40 @@ fn a_resumed_conversation_shows_what_was_before() {
 fn rows_until(s: &Session, text: &str) -> Vec<String> {
     s.until(text, |screen| rows(screen).join("\n").contains(text))
 }
+
+/// What a chat in another terminal does is seen under the box without a
+/// key: that it asks, and that it does no more.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_conversation_that_asks_in_another_terminal_needs_you() {
+    let h = home();
+    let call = shell(&h.work, "echo one");
+    let (port, _, server) = serve(vec![now(reply("", &[call])), now(reply("It ran.", &[]))]);
+    let mut screen = control_of(&h, port);
+    screen.shows("Needs you");
+    let mut chat = Session::spawn(boxed(&h, &["Say one"]), Some((20, 80)), false);
+    chat.shows("allow, deny or edit");
+    screen.until("that it asks", |s| {
+        let row = |r: &String| r.contains("Say one") && r.contains("asks");
+        rows(s).iter().any(row)
+    });
+    // It can be read there, but not gone on with.
+    screen.send("\x1b[B\r");
+    screen.shows("It runs in another terminal");
+    screen.send("\x1b");
+    screen.shows("esc home");
+    screen.send("\x1b");
+    screen.shows("enter start");
+    chat.send("allow\r");
+    chat.shows("It ran.");
+    chat.shows("· idle");
+    screen.until("that it is a recent one", |s| {
+        let row = |r: &String| r.contains("Say one") && !r.contains("asks");
+        rows(s).iter().any(row)
+    });
+    chat.send("/exit\r");
+    assert_eq!(chat.end().0, 0);
+    screen.send("/exit\r");
+    assert_eq!(screen.end().0, 0);
+    server.join().unwrap();
+}

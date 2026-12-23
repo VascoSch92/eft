@@ -29,6 +29,7 @@ use crate::graph::{self, Node};
 use crate::list_cli::words;
 use crate::log_cli::clean;
 use crate::overview::{Agent, Candidate, Changes, Lacks, Overview, Plugin, Talk, manifest};
+use crate::recent::{self, Pins};
 use crate::run_cli::LEAVE_ALL;
 use crate::start::{Asked, Start, folders};
 use crate::story::{Story, thousands};
@@ -44,6 +45,11 @@ const HOME: u16 = 88;
 /// From this width on the cards are two by two. How high one is.
 const TWO_BY_TWO: u16 = 56;
 const CARD: u16 = 5;
+
+/// The most rows each of the lists under the box has, and how often they are
+/// read again.
+const LISTED: usize = 5;
+const FOLLOW_MS: i32 = 2_000;
 
 /// The rows of one in the list: its name, what it says of it, and an empty
 /// one.
@@ -85,7 +91,15 @@ fn control(store: Option<PathBuf>) -> Result<(), String> {
     let mut panel = Panel::start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
     loop {
         panel.draw(|buffer| control.draw(buffer));
-        for key in panel.wait().map_err(|e| format!("the terminal: {e}"))? {
+        // Another terminal may go on with a conversation meanwhile.
+        let every = control.home.then_some(FOLLOW_MS);
+        let keys = panel
+            .wait(every)
+            .map_err(|e| format!("the terminal: {e}"))?;
+        if keys.is_empty() && control.home {
+            control.follow(now_ms());
+        }
+        for key in keys {
             match control.key(key) {
                 Then::Stay => {}
                 Then::Read => control.renew(read()?, now_ms()),
@@ -266,6 +280,12 @@ struct Control {
     copied: bool,
     /// The box that starts a conversation.
     start: Start,
+    pins: Pins,
+    /// The conversation chosen in the lists under the box, if the keys go
+    /// there; and where the lists are, as last drawn, each with the first
+    /// one it shows.
+    listed: Option<String>,
+    lists: [(Rect, usize); 3],
     /// A chat is about to open.
     opening: bool,
     /// Why the last chat could not run.
@@ -324,6 +344,7 @@ impl Control {
         here: PathBuf,
         now: u64,
     ) -> Control {
+        let pins = Pins::read(&store);
         let start = Start::new(here, folders(&seen.conversations, now));
         Control {
             seen,
@@ -344,6 +365,9 @@ impl Control {
             pressed: None,
             selection: None,
             copied: false,
+            pins,
+            listed: None,
+            lists: [(Rect::ZERO, 0); 3],
             start,
             opening: false,
             failed: None,
@@ -353,9 +377,106 @@ impl Control {
 
     /// Takes what was read again. The same one stays chosen, by its place.
     fn renew(&mut self, seen: Overview, now: u64) {
+        let archive = Page::Archive as usize;
+        let was = self.seen.conversations.get(self.chosen[archive]);
+        let is = |t: &Talk| was.is_some_and(|was| was.id == t.id);
+        if let Some(k) = seen.conversations.iter().position(is) {
+            self.chosen[archive] = k;
+        }
         self.start.set_folders(folders(&seen.conversations, now));
+        self.pins = Pins::read(&self.store);
         (self.seen, self.now) = (seen, now);
         self.open = None;
+    }
+
+    /// Reads what other terminals did with the conversations.
+    fn follow(&mut self, now: u64) {
+        let agent = std::mem::replace(&mut self.seen.agent, Err(String::new()));
+        let mut seen = Overview {
+            conversations: self.seen.conversations.clone(),
+            unread: Vec::new(),
+            agent,
+        };
+        seen.follow(&self.store);
+        self.renew(seen, now);
+    }
+
+    /// The conversations under the box.
+    fn sections(&self) -> [Vec<&Talk>; 3] {
+        recent::sections(&self.seen.conversations, &self.pins, self.now)
+    }
+
+    /// In which list the chosen one is, and where in it.
+    fn place(&self) -> Option<(usize, usize)> {
+        let id = self.listed.as_ref()?;
+        let all = self.sections();
+        let at = |list: &Vec<&Talk>| list.iter().position(|t| t.id == *id);
+        (0..all.len()).find_map(|k| Some((k, at(&all[k])?)))
+    }
+
+    /// A key to the lists under the box, or `None` if it is not for them.
+    fn list_key(&mut self, key: &Key) -> Option<Then> {
+        // One that is gone from the lists takes the keys back to the box.
+        let Some((list, row)) = self.place() else {
+            self.go_home();
+            return Some(Then::Stay);
+        };
+        let all = self.sections();
+        let near = |list: usize| {
+            all[list]
+                .get(row)
+                .or(all[list].last())
+                .map(|t| t.id.clone())
+        };
+        let to = match key {
+            Key::Escape => None,
+            Key::Up if row == 0 => None,
+            Key::Up => Some(all[list][row - 1].id.clone()),
+            Key::Down => all[list]
+                .get(row + 1)
+                .map(|t| t.id.clone())
+                .or(self.listed.clone()),
+            Key::Left => (0..list).rev().find_map(near).or(self.listed.clone()),
+            Key::Right => (list + 1..all.len()).find_map(near).or(self.listed.clone()),
+            Key::Enter => return Some(self.open_listed()),
+            Key::Char('p') => {
+                self.pin(self.listed.clone());
+                return Some(Then::Stay);
+            }
+            _ => return None,
+        };
+        match to {
+            Some(id) => self.listed = Some(id),
+            None => self.go_home(),
+        }
+        Some(Then::Stay)
+    }
+
+    /// Opens the chat of the conversation chosen under the box. While
+    /// another eft runs it, only its page: one at a time writes to it.
+    fn open_listed(&mut self) -> Then {
+        let is = |t: &Talk| Some(&t.id) == self.listed.as_ref();
+        let Some(k) = self.seen.conversations.iter().position(is) else {
+            return Then::Stay;
+        };
+        let talk = &self.seen.conversations[k];
+        if !talk.live {
+            return Then::Chat(Chat::Resume(talk.id.clone()));
+        }
+        self.go(Page::Archive as usize);
+        self.chosen[Page::Archive as usize] = k;
+        self.enter();
+        self.failed = Some("It runs in another terminal: here you can read it".into());
+        Then::Stay
+    }
+
+    /// Pins the conversation `id`, or takes the pin off.
+    fn pin(&mut self, id: Option<String>) {
+        if let Some(id) = id
+            && let Err(e) = self.pins.toggle(&id)
+        {
+            self.failed = Some(format!("the pins can't be written: {e}"));
+        }
     }
 
     /// `chat` was left, or could not run. `seen` is what there is now.
@@ -374,6 +495,9 @@ impl Control {
             // It is the last one that did something now.
             Chat::Resume(_) if ran.is_ok() => self.chosen[Page::Archive as usize] = 0,
             Chat::Resume(_) => {}
+        }
+        if self.home {
+            self.go_home();
         }
         self.failed = ran.err();
     }
@@ -398,6 +522,14 @@ impl Control {
                     folder: self.start.folder.clone(),
                     message,
                 }),
+                Asked::Down => {
+                    let first = self.sections().into_iter().flatten().next();
+                    let first = first.map(|t| t.id.clone());
+                    if first.is_some() {
+                        (self.listed, self.start.typing) = (first, false);
+                    }
+                    Then::Stay
+                }
                 Asked::Leave => Then::Leave,
                 Asked::NoCommand(name) => {
                     let why = "is not a command here, so it was not sent";
@@ -406,7 +538,17 @@ impl Control {
                 }
             };
         }
+        if self.home
+            && self.listed.is_some()
+            && let Some(then) = self.list_key(&key)
+        {
+            return then;
+        }
         match key {
+            Key::Char('p') if !self.home && !self.inside && self.page == Page::Archive => {
+                let talk = self.seen.conversations.get(self.chosen[self.at()]);
+                self.pin(talk.map(|t| t.id.clone()));
+            }
             Key::Char('c') if !self.home && self.page == Page::Archive => {
                 let talk = self.seen.conversations.get(self.chosen[self.at()]);
                 if let Some(talk) = talk {
@@ -532,6 +674,10 @@ impl Control {
                 self.unselect();
                 if self.home && self.start.click(at) {
                     // It was for the box.
+                    self.listed = None;
+                } else if let Some(id) = self.listed_at(at) {
+                    self.listed = Some(id);
+                    return self.open_listed();
                 } else if let Some(page) = self.cards.iter().position(|c| c.contains(at)) {
                     self.go(page);
                 } else if self.name.contains(at) {
@@ -598,17 +744,27 @@ impl Control {
         Then::Stay
     }
 
+    /// The conversation under the box that is drawn at `at`.
+    fn listed_at(&self, at: Position) -> Option<String> {
+        let k = self.lists.iter().position(|(list, _)| list.contains(at))?;
+        let (list, top) = self.lists[k];
+        let row = top + usize::from(at.y - list.y);
+        self.sections()[k].get(row).map(|t| t.id.clone())
+    }
+
     /// Goes to the home page, in the box.
     fn go_home(&mut self) {
         self.home = true;
         self.inside = false;
         self.start.typing = true;
+        self.listed = None;
     }
 
     /// Goes to a page, on its list.
     fn go(&mut self, page: usize) {
         self.page = PAGES[page].0;
         self.home = false;
+        self.listed = None;
         self.inside = false;
     }
 
@@ -665,6 +821,9 @@ impl Control {
                             count(t.calls, "call"),
                             place(t)
                         ))];
+                        if self.pins.has(&t.id) {
+                            about.insert(0, (Style::You, "pinned · ".into()));
+                        }
                         let state = words(&t.state);
                         if state != "idle" {
                             about.insert(0, (Style::Ask, format!("{state} · ")));
@@ -944,6 +1103,7 @@ impl Control {
         ])
         .areas(buffer.area);
         (self.list, self.pane, self.cards) = (Rect::ZERO, Rect::ZERO, [Rect::ZERO; 4]);
+        self.lists = [(Rect::ZERO, 0); 3];
         if self.home {
             return self.draw_home(buffer);
         }
@@ -996,7 +1156,11 @@ impl Control {
         // before the next. A longer message grows the box down, so that
         // nothing moves while you type.
         let cards = CARD * (PAGES.len() / self.across) as u16;
+        let most = self.sections().iter().map(Vec::len).max().unwrap_or(0);
+        // Under it the lists, each with its name, if there is room.
+        let lists = 1 + 1 + most.clamp(1, LISTED) as u16;
         let high = 1 + 1 + cards + 1 + 3;
+        let high = (high + lists).min(body.height.max(high));
         let above = body.height.saturating_sub(high) / 2;
         let gap = u16::from(body.height >= high);
         let [_, name, _, rest] = Layout::vertical([
@@ -1027,7 +1191,7 @@ impl Control {
             *card = at;
         }
         for (k, (page, name)) in PAGES.into_iter().enumerate() {
-            let lit = page == self.page && !self.start.typing;
+            let lit = page == self.page && !self.start.typing && self.listed.is_none();
             let inner = framed(name, lit, self.cards[k], buffer);
             let width = usize::from(inner.width).saturating_sub(2);
             for (row, y) in self.about(page).iter().zip(inner.top()..inner.bottom()) {
@@ -1039,7 +1203,63 @@ impl Control {
         let cards = (CARD * count as u16 + 1).min(area.height);
         let place = Rect::new(area.x, area.y + cards, area.width, high);
         self.start.draw(place, buffer);
+        let under = (self.start.bottom() + 1).min(whole.bottom());
+        let lists = Rect::new(area.x, under, area.width, whole.bottom() - under);
+        self.draw_lists(lists, buffer);
         self.start.draw_picker(whole, self.now, buffer);
+    }
+
+    /// The conversations under the box, in three lists side by side, each
+    /// with its name above it.
+    fn draw_lists(&mut self, area: Rect, buffer: &mut Buffer) {
+        if area.height < 2 || area.width < TWO_BY_TWO {
+            return;
+        }
+        let place = self.place();
+        let columns: [Rect; 3] = Layout::horizontal([Constraint::Fill(1); 3])
+            .spacing(2)
+            .areas(area);
+        let mut lists = self.lists;
+        for (k, (talks, column)) in self.sections().iter().zip(columns).enumerate() {
+            let style = match k {
+                recent::NEEDS if !talks.is_empty() => Style::Ask,
+                _ => Style::Dim,
+            };
+            let name = look(style).add_modifier(Modifier::BOLD);
+            let width = usize::from(column.width) - 2;
+            buffer.set_string(column.x + 2, column.y, recent::NAMES[k], name);
+            let rows = Rect::new(
+                column.x,
+                column.y + 1,
+                column.width,
+                (column.height - 1).min(LISTED as u16),
+            );
+            if talks.is_empty() {
+                buffer.set_string(rows.x + 2, rows.y, "none", look(Style::Border));
+            }
+            let chosen = place.filter(|(list, _)| *list == k).map(|(_, row)| row);
+            // The chosen one is in sight.
+            let top = chosen.map_or(0, |c| (c + 1).saturating_sub(rows.height.into()));
+            for (row, (t, y)) in talks
+                .iter()
+                .skip(top)
+                .zip(rows.top()..rows.bottom())
+                .enumerate()
+            {
+                let (style, when) = recent::when(t, self.now);
+                let room = width.saturating_sub(when.len() + 2);
+                let mut name = Line::from(spans(&one_row(&vec![(Style::Plain, task(t))], room)));
+                if chosen == Some(top + row) {
+                    buffer.set_string(rows.x, y, "▌", look(Style::You));
+                    name = name.style(Look::new().add_modifier(Modifier::BOLD));
+                }
+                buffer.set_line(rows.x + 2, y, &name, room as u16);
+                let x = rows.right().saturating_sub(when.len() as u16);
+                buffer.set_string(x, y, when, look(style));
+            }
+            lists[k] = (rows, top);
+        }
+        self.lists = lists;
     }
 
     /// The plugins of the version that runs.
@@ -1141,7 +1361,15 @@ impl Control {
                 ("enter", "start"),
                 ("tab", "folder"),
                 ("↑", "cards"),
+                ("↓", "conversations"),
                 ("/exit", "leave"),
+            ],
+            _ if self.home && self.listed.is_some() => &[
+                ("←→↑↓", "choose"),
+                ("enter", "open"),
+                ("p", "pin"),
+                ("n", "new conversation"),
+                ("q", "leave"),
             ],
             _ if self.home => &[
                 ("n", "new conversation"),
@@ -1163,6 +1391,7 @@ impl Control {
                 ("↑↓", "choose"),
                 ("enter", "open"),
                 ("c", "continue"),
+                ("p", "pin"),
                 ("n", "new"),
                 ("esc", "home"),
                 ("q", "leave"),
@@ -1611,6 +1840,8 @@ mod tests {
             denied: 1,
             calls: 9,
             tokens: 1234,
+            live: false,
+            size: 0,
         }
     }
 
@@ -2150,6 +2381,110 @@ mod tests {
         c.key(Key::Paste("one\ntwo\nthree\nfour".into()));
         assert!(after(&mut c, &[], 200, 60).contains("four"));
         assert_eq!(c.cards, before);
+    }
+
+    /// As it opens, over a store where pins can be kept.
+    fn with_pins() -> (tempfile::TempDir, Control) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = opened();
+        c.store = tmp.path().into();
+        c.pins = Pins::read(tmp.path());
+        (tmp, c)
+    }
+
+    #[test]
+    fn the_conversations_under_the_box_are_chosen_opened_and_pinned() {
+        let (_tmp, mut c) = with_pins();
+        // One waits for an answer, one runs, and one has nothing sent.
+        let asks = ConversationState::AwaitingAnswer;
+        (c.seen.conversations[1].state, c.seen.conversations[1].live) = (asks, true);
+        let mut all = vec![snapshot(&drawn(&mut c, &[Key::Down], 90, 26), true)];
+        let on = |c: &Control| c.listed.clone().unwrap_or_default();
+        // The first there is, and it stays at the ends.
+        assert_eq!(on(&c), "conv_full");
+        let mut seen = Vec::new();
+        for key in [
+            Key::Down,
+            Key::Left,
+            Key::Right,
+            Key::Down,
+            Key::Down,
+            Key::Up,
+        ] {
+            c.key(key);
+            seen.push(on(&c));
+        }
+        let (full, big, old) = ("conv_full", "conv_big", "conv_old");
+        assert_eq!(seen, [full, full, big, old, old, big]);
+        // Enter goes on with it.
+        assert_eq!(c.key(Key::Enter), Then::Chat(Chat::Resume(big.into())));
+        // Pinned, it moves, and stays the chosen one.
+        c.key(Key::Char('p'));
+        assert_eq!((on(&c), c.place()), (big.into(), Some((0, 0))));
+        all.push(after(&mut c, &[], 90, 26));
+        // One that asks is not in two places, though it is pinned.
+        for key in [Key::Right, Key::Char('p')] {
+            c.key(key);
+        }
+        assert_eq!(c.place(), Some((recent::NEEDS, 0)));
+        assert_eq!(c.sections().map(|s| s.len()), [1, 1, 1]);
+        // Its page opens, as another terminal has the chat.
+        let shown = after(&mut c, &[Key::Enter], 90, 26);
+        assert!(shown.contains("eft › Archive") && shown.contains("another terminal"));
+        assert!(!c.home && c.inside && c.chosen[0] == 1);
+        all.push(after(&mut c, &[Key::Escape], 90, 26));
+        insta::assert_snapshot!(all.join("\n"));
+        // Up from the first is the box, and so is Escape.
+        for keys in [
+            &[Key::Down, Key::Up][..],
+            &[Key::Down, Key::Down, Key::Escape],
+        ] {
+            c.go_home();
+            after(&mut c, keys, 90, 26);
+            assert!(c.home && c.start.typing && c.listed.is_none());
+        }
+    }
+
+    #[test]
+    fn a_click_opens_a_conversation_under_the_box() {
+        let (_tmp, mut c) = with_pins();
+        let shown = after(&mut c, &[], 90, 26);
+        let row = shown.lines().position(|l| l.contains("Fix the")).unwrap() as u16;
+        let line = shown.lines().nth(row.into()).unwrap();
+        let col = line.chars().take_while(|c| *c == ' ').count() as u16;
+        assert_eq!(
+            c.key(press(col, row)),
+            Then::Chat(Chat::Resume("conv_old".into()))
+        );
+        // Beside the lists there is nothing.
+        assert_eq!(c.key(press(col, row + 1)), Then::Stay);
+        assert_eq!(c.key(press(3, row)), Then::Stay);
+    }
+
+    #[test]
+    fn more_than_there_is_room_for_scrolls_with_the_choice() {
+        let (_tmp, mut c) = with_pins();
+        c.seen.conversations = (0..9)
+            .map(|n| talk(&format!("conv_{n}"), 4, 'b', &[&format!("Task {n}.")]))
+            .collect();
+        let shown = after(&mut c, &[Key::Down], 90, 26);
+        assert!(shown.contains("Task 4.") && !shown.contains("Task 5."));
+        let shown = after(&mut c, &vec![Key::Down; 7], 90, 26);
+        assert!(shown.contains("▌ Task 7.") && !shown.contains("Task 2."));
+    }
+
+    #[test]
+    fn the_archive_pins_too_and_keeps_its_choice_when_the_order_changes() {
+        let (_tmp, mut c) = with_pins();
+        c.go(0);
+        let shown = after(&mut c, &[Key::Down, Key::Char('p')], 110, 16);
+        assert!(shown.contains("pinned · 2026-12-03"), "{shown}");
+        let mut seen = opened().seen;
+        seen.conversations.swap(0, 1);
+        let now = c.now;
+        c.renew(seen, now);
+        assert_eq!(c.chosen[0], 0);
+        assert!(c.pins.has("conv_full"));
     }
 
     #[test]
