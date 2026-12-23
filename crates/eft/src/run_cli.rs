@@ -9,8 +9,8 @@
 //!
 //! Above the box, an empty line sets apart what you sent, what the model
 //! thought, what it said and what the agent did, and the model's text is
-//! shown as the Markdown it is ([`Markdown`]). With lines it is left as the
-//! model wrote it.
+//! shown as the Markdown it is ([`crate::markdown`]). With lines it is left
+//! as the model wrote it.
 //!
 //! Text from the model, tools and files is escaped before it is shown, so
 //! it can't move the cursor, hide text or draw an ask of its own.
@@ -34,32 +34,36 @@ use std::io;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::mpsc::Receiver;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Args;
-use eft::{Chunk, Conversation, ConversationSpec, FileSecrets, Harness, UserAnswer};
+use eft::{Conversation, ConversationSpec, FileSecrets, Harness, UserAnswer};
 use event_log::{Subscription, SubscriptionItem};
-use gateway::{Pipe, Secrets};
+use gateway::Secrets;
 use serde_json::Value;
 use tui::signal::{drain, pipe, ring};
 use tui::{Colors, Tui};
 use types::{
-    Allow, BlobRef, Body, CallId, CallState, Claims, Commit, ConversationId, ConversationState,
-    EndReason, Event, Risk, Seq, Timestamp,
+    Allow, BlobRef, Body, CallId, CallState, Commit, ConversationId, ConversationState, EndReason,
+    Event, Seq, Timestamp,
 };
 use versions::Versions;
 
-use crate::call::{self, Call, Calls, SUMMARY_CHARS, summary};
+use crate::ask::describe;
+use crate::call::{self, Call, Calls, call_rows, summary};
 use crate::ctrl_c;
 use crate::exit_codes;
 use crate::lines::{self, Lines, say};
-use crate::markdown::Markdown;
-use crate::text::{self, clean, cut, home_short, took};
-use crate::view::{Boxed, Kind, Show, View};
+use crate::stream::{Stream, end_stream, print_stream};
+use crate::text::{self, clean, home_short, took};
+use crate::view::{Boxed, Kind, View};
+
+mod commands;
+
+use commands::{MENU, command};
 
 /// How a chat on the screen of `eft` alone ends when you sent `/exit`: that
 /// leaves too. Any other end goes back to it.
@@ -77,151 +81,10 @@ const MARK_MS: i32 = 100;
 /// error, in milliseconds.
 const ALIVE_MS: i32 = 250;
 
-/// What an ask shows of a file's new content, at most.
-const SHOWN_LINES: usize = 40;
-const SHOWN_CHARS: usize = 4000;
-
-/// What the line of a call's group opens on of its output, at most.
-const OUTPUT_LINES: usize = 20;
-
 const CHOOSE: &str = "allow, deny or edit? ";
 const EDIT: &str = "new arguments, as JSON on one line (empty to go back): ";
 /// What the box says when it drops a paste at an ask.
 const NO_PASTE: &str = "a paste never answers an ask, so it was dropped: type your answer";
-
-/// A command you can type in the box.
-struct Slash {
-    /// Its name and what it does, as the menu says it when you type `/`.
-    menu: tui::Command,
-    /// The same, as `/help` says it.
-    help: (&'static str, &'static str),
-    /// What the menu offers after it. A command with none takes nothing.
-    choices: &'static [tui::Command],
-    /// Runs it, with what came after its name.
-    run: fn(&mut Chat, &str),
-}
-
-/// The commands, in the order `/help` has them. The menu has them by name.
-const COMMANDS: [Slash; 4] = [
-    Slash {
-        menu: ("/help", "Show the keys"),
-        help: ("/help", "Show this"),
-        choices: &[],
-        run: |chat, _| chat.view.table("help", &help(chat.within)),
-    },
-    Slash {
-        menu: ("/permissions", "What runs without asking you"),
-        help: (
-            "/permissions",
-            "What runs without asking: ask, edits or all",
-        ),
-        choices: &[
-            (
-                "/permissions ask",
-                "Ask before each call that a policy asks about",
-            ),
-            (
-                "/permissions edits",
-                "Read and write files in the workspace without asking",
-            ),
-            (
-                "/permissions all",
-                "Run every call without asking; a deny still refuses",
-            ),
-        ],
-        run: Chat::permissions,
-    },
-    Slash {
-        menu: ("/clear", "Start a new conversation in this workspace"),
-        help: ("/clear", "Start a new conversation in this workspace"),
-        choices: &[],
-        run: |chat, _| {
-            if let Err(e) = chat.clear() {
-                chat.view.say_line(Kind::Error, &format!("/clear: {e}"));
-            }
-        },
-    },
-    Slash {
-        menu: ("/exit", "Leave"),
-        help: ("/exit, Ctrl-D", "Leave (Ctrl-D only when the box is empty)"),
-        choices: &[],
-        run: |chat, _| (chat.eof, chat.exit) = (true, true),
-    },
-];
-
-/// What the box's menu offers when you type `/`: each command, by name,
-/// with its choices after it.
-static MENU: LazyLock<Vec<tui::Command>> = LazyLock::new(|| {
-    let mut commands: Vec<&Slash> = COMMANDS.iter().collect();
-    commands.sort_by_key(|c| c.menu.0);
-    commands
-        .into_iter()
-        .flat_map(|c| std::iter::once(c.menu).chain(c.choices.iter().copied()))
-        .collect()
-});
-
-/// The command `line` is, and what comes after its name.
-fn command(line: &str) -> Option<(&'static Slash, &str)> {
-    COMMANDS.iter().find_map(|c| {
-        let rest = line.strip_prefix(c.menu.0)?;
-        let takes = !c.choices.is_empty() && rest.starts_with(char::is_whitespace);
-        (rest.is_empty() || takes).then_some((c, rest.trim()))
-    })
-}
-
-/// What `/help` shows, in the box: a key or a word, and what it does.
-fn help(within: bool) -> Vec<(&'static str, &'static str)> {
-    let back = within.then_some(BACK);
-    let commands = COMMANDS.iter().map(|c| c.help);
-    back.into_iter()
-        .chain(KEYS)
-        .chain(commands)
-        .chain(MORE)
-        .collect()
-}
-
-/// What `/help` shows first on the screen of `eft` alone.
-const BACK: (&str, &str) = (
-    "Left, on an empty box",
-    "Go back to where you were, as Ctrl-D does; /exit leaves eft",
-);
-
-/// What `/help` shows before the commands.
-const KEYS: [(&str, &str); 8] = [
-    ("Enter", "Send the message"),
-    (
-        "Ctrl-J, Alt-Enter",
-        "Start a new line (Alt-Enter where Alt sends Escape)",
-    ),
-    ("Up, Down", "Go through the messages you sent"),
-    ("Left, Right", "Move by a character"),
-    (
-        "Home, End",
-        "Go to the start or end of the line (Ctrl-A, Ctrl-E)",
-    ),
-    ("Backspace, Delete", "Delete a character"),
-    (
-        "Ctrl-U, Ctrl-W",
-        "Delete to the start of the line, or a word",
-    ),
-    ("/", "List the commands: Up, Down, Tab and Enter pick one"),
-];
-
-/// What `/help` shows after them.
-const MORE: [(&str, &str); 9] = [
-    ("Ctrl-C", "Stop a turn; a second one leaves at once"),
-    ("A click", "Opens or closes the tool calls on a line"),
-    ("A drag", "Selects text and copies it"),
-    ("Ctrl-O", "Opens or closes the last tool calls"),
-    ("Wheel, PgUp, PgDn", "Scroll the conversation"),
-    (
-        "During a turn",
-        "What you send waits, and is sent when the turn ends",
-    ),
-    ("At an ask", "Type allow, deny or edit"),
-    ("edit", "Takes the new arguments, as JSON"),
-    ("A paste", "Is one message, and never answers an ask"),
-];
 
 #[derive(Args)]
 #[command(after_help = concat!(
@@ -343,7 +206,8 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
     let mut chat = Chat::new(harness, conv)?;
     chat.log.allow = args.allow;
     chat.within = args.within;
-    chat.workspace = chat.catch_up()?;
+    let past;
+    (chat.workspace, past) = chat.catch_up()?;
     // A version you named is run as it is, whatever is not committed.
     let warning = (version.is_none() && uncommitted(&source)).then(|| {
         format!(
@@ -362,8 +226,9 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
         view.tui.set_commands(&MENU);
         chat.view = Box::new(view);
         chat.header();
+        chat.show_past(past);
         if let Some(warning) = warning {
-            chat.view.say(Kind::Error, &warning);
+            chat.view.say_line(Kind::Error, warning.trim_end());
         }
         chat.status();
     } else {
@@ -434,27 +299,6 @@ fn boxable() -> bool {
     let tty = unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
     let term = std::env::var_os("TERM");
     tty && term.is_some_and(|t| !t.is_empty() && t != "dumb")
-}
-
-/// What a call puts out while it runs: a command's output, or the reply
-/// a model writes.
-struct Stream {
-    rx: Receiver<Chunk>,
-    /// The end of a character of a command's output that was cut in two.
-    cut: Vec<u8>,
-    /// The part of the model's reply the last piece was of: its reasoning
-    /// or its text.
-    part: Option<Pipe>,
-    /// Something of that part is shown.
-    shown: bool,
-    /// The whitespace that part has at its end so far. It is shown once
-    /// more of the part comes, so a part ends as a whole reply does.
-    held: String,
-    /// Some reasoning was shown, and some text.
-    thought: bool,
-    said: bool,
-    /// Reads the text as the Markdown it is, for the box.
-    markdown: Markdown,
 }
 
 /// An ask that waits for your answer.
@@ -586,15 +430,68 @@ impl Chat {
         })
     }
 
-    /// Reads the events already logged, and returns the workspace.
-    fn catch_up(&mut self) -> Result<String, String> {
-        let mut workspace = String::new();
+    /// Reads what the log has already: the workspace, and every event.
+    fn catch_up(&mut self) -> Result<(String, Vec<Event>), String> {
+        let (mut workspace, mut past) = (String::new(), Vec::new());
         while let Some(e) = self.poll_event()? {
-            if let Body::ConversationStarted(s) = e.body {
-                workspace = s.workspace;
+            if let Body::ConversationStarted(s) = &e.body {
+                workspace.clone_from(&s.workspace);
+            }
+            past.push(e);
+        }
+        Ok((workspace, past))
+    }
+
+    /// Shows the turns of `past`, events from before eft run started, as
+    /// they were shown then. What was asked is not: it was answered, and a
+    /// call says how it ended where its line opens.
+    fn show_past(&mut self, past: Vec<Event>) {
+        // When the turn that is read started.
+        let mut since = None;
+        for e in past {
+            let (at, call) = (e.ts, e.call.clone());
+            match &e.body {
+                Body::InputUser(m) | Body::InputSteer(m) => {
+                    since.get_or_insert(at);
+                    let text = clean(&self.text(&m.message));
+                    self.view.sent(&text);
+                }
+                Body::ConversationState(ConversationState::Ended { reason }) => {
+                    if let Some(since) = since.take() {
+                        let took = at.as_ms().saturating_sub(since.as_ms());
+                        let text = worked(*reason, Duration::from_millis(took), at.as_ms());
+                        self.view.worked(&text);
+                    }
+                }
+                Body::ConversationState(_) => {}
+                Body::CallDeclared(_) | Body::CallState(_) | Body::CallResult(_) => {
+                    let conv = &self.conv;
+                    call::take(&mut self.log.calls, &e, |_, args| {
+                        text::blob(conv.blob(args))
+                    });
+                    if let Body::CallState(s) = &e.body
+                        && matches!(s.state, CallState::Refused | CallState::Failed)
+                    {
+                        self.log.failure.clone_from(&s.reason);
+                    }
+                }
+                _ => self.show(e),
+            }
+            // It is over: no other event of it comes, but of a turn that a
+            // crash left open.
+            if let Some(call) = call.and_then(|id| self.log.calls.get_mut(&id)) {
+                call.running = false;
             }
         }
-        Ok(workspace)
+        self.log.failure = None;
+        self.log
+            .calls
+            .retain(|_, c| c.tool != agent_loop::MODEL_TOOL);
+        // What each line opens on, now that all of it is known.
+        for k in 0..self.log.groups.len() {
+            let fold = self.fold(k);
+            self.view.set_fold(k, fold);
+        }
     }
 
     /// The next event if there is one now.
@@ -741,13 +638,8 @@ impl Chat {
                 lines::event(&e)?;
                 // How long it took, before the status says it is over.
                 if ours && let Some(reason) = ended {
-                    let word = match reason {
-                        EndReason::Completed => "done",
-                        _ => "ended",
-                    };
-                    let took = took(self.since.elapsed());
-                    self.view
-                        .worked(&format!("Worked for {took} · {word} {}", clock()));
+                    let text = worked(reason, self.since.elapsed(), now_ms());
+                    self.view.worked(&text);
                 }
                 let call = e.call.clone();
                 self.show(e);
@@ -1158,19 +1050,7 @@ impl Chat {
                 // It may run already: its stream has what it put out so far.
                 if !self.log.streams.contains_key(&id) {
                     let rx = self.conv.stream(&id);
-                    self.log.streams.insert(
-                        id,
-                        Stream {
-                            rx,
-                            cut: Vec::new(),
-                            part: None,
-                            shown: false,
-                            held: String::new(),
-                            thought: false,
-                            said: false,
-                            markdown: Markdown::default(),
-                        },
-                    );
+                    self.log.streams.insert(id, Stream::new(rx));
                 }
             }
             Body::CallState(s) => match s.state {
@@ -1197,12 +1077,8 @@ impl Chat {
 
     /// A call reached its final state.
     fn finished(&mut self, id: &CallId, state: CallState, reason: Option<String>) {
-        if let Some(mut s) = self.log.streams.remove(id) {
-            print_stream(&mut *self.view, &mut s);
-            let rest = clean(&String::from_utf8_lossy(&s.cut));
-            self.view.printed(&rest);
-            end_part(&mut *self.view, &mut s);
-            self.log.streamed = (s.thought, s.said);
+        if let Some(s) = self.log.streams.remove(id) {
+            self.log.streamed = end_stream(&mut *self.view, s);
         }
         if self.asking.as_ref().is_some_and(|a| a.call == *id) {
             self.end_ask();
@@ -1375,270 +1251,6 @@ impl Chat {
     }
 }
 
-/// Shows what came since last time: what a command printed, stdout and
-/// stderr alike, or what a model wrote.
-fn print_stream(view: &mut dyn Show, s: &mut Stream) {
-    let mut text = String::new();
-    while let Ok(chunk) = s.rx.try_recv() {
-        match chunk.pipe {
-            Pipe::Stdout | Pipe::Stderr => text.push_str(&decode(&mut s.cut, &chunk.bytes)),
-            part => print_piece(view, s, part, &String::from_utf8_lossy(&chunk.bytes)),
-        }
-    }
-    view.printed(&clean(&text));
-}
-
-/// Shows a piece of the reply a model writes, as the whole reply is shown
-/// once it is there: its reasoning under `thinking`, then its text.
-fn print_piece(view: &mut dyn Show, s: &mut Stream, part: Pipe, piece: &str) {
-    if s.part != Some(part) {
-        end_part(view, s);
-        (s.part, s.shown) = (Some(part), false);
-        s.held.clear();
-    }
-    let reasoning = part == Pipe::Reasoning;
-    let piece = [&s.held, piece].concat();
-    let mut text = piece.trim_end();
-    s.held = piece[text.len()..].into();
-    if !s.shown {
-        if reasoning {
-            text = text.trim_start();
-        }
-        if text.is_empty() {
-            // Reasoning starts at its first word; text keeps what it starts with.
-            if !reasoning {
-                s.held = piece;
-            }
-            return;
-        }
-        if reasoning {
-            view.say_line(Kind::Thought, "thinking");
-            view.say(Kind::Thought, "  ");
-        } else {
-            view.end_line(Kind::Doing);
-        }
-        s.shown = true;
-    }
-    let text = clean(text);
-    if reasoning {
-        s.thought = true;
-        view.say(Kind::Thought, &text.replace('\n', "\n  "));
-    } else {
-        s.said = true;
-        view.written(&mut s.markdown, &text);
-    }
-}
-
-/// Ends the line of the part of the model's reply that was shown last.
-fn end_part(view: &mut dyn Show, s: &mut Stream) {
-    if !s.shown {
-        return;
-    }
-    if s.part == Some(Pipe::Text) {
-        view.written_all(&mut s.markdown);
-    } else {
-        view.end_line(Kind::Doing);
-    }
-}
-
-/// What `call` did, how it ended, and `output`, what it gave, as rows of
-/// a name and what it means.
-fn call_rows(call: &Call, output: Option<String>) -> Vec<(String, String)> {
-    let mut rows: Vec<(String, String)> = Vec::new();
-    // The tool, and for a file its operation, then what it is on.
-    let what = summary(&call.tool, &call.args);
-    let words = if call.tool == "fs" { 2 } else { 1 };
-    let at = what.match_indices(' ').nth(words - 1).map(|(k, _)| k);
-    let (tool, what) = at.map_or((what.as_str(), ""), |k| (&what[..k], &what[k + 1..]));
-    rows.push((tool.into(), what.into()));
-    let (text, exit_code) = call.gave(output.as_deref().unwrap_or(""));
-    let mut state = match call.state {
-        None if call.running => "running".to_string(),
-        None => "waiting".into(),
-        Some(CallState::Done) => "done".into(),
-        Some(CallState::Refused) => "refused".into(),
-        Some(CallState::Failed) => "failed".into(),
-        Some(CallState::Cancelled) => "cancelled".into(),
-        Some(other) => format!("{other:?}").to_lowercase(),
-    };
-    if let Some(why) = &call.reason {
-        // A reason may say the state already.
-        let why = clean(why);
-        state = match why.strip_prefix(&format!("{state}: ")) {
-            Some(_) => why,
-            None => format!("{state}: {why}"),
-        };
-    }
-    if let Some(code) = exit_code {
-        state.push_str(&format!(" · exit code {code}"));
-    }
-    rows.push((String::new(), state));
-    let lines: Vec<&str> = text.trim_end().lines().collect();
-    for line in lines.iter().take(OUTPUT_LINES) {
-        rows.push((String::new(), cut(&clean(line), SUMMARY_CHARS * 2)));
-    }
-    if lines.len() > OUTPUT_LINES {
-        let more = format!("… {} more lines", lines.len() - OUTPUT_LINES);
-        rows.push((String::new(), more));
-    }
-    rows
-}
-
-/// What an ask shows: what would happen, in enough detail to decide.
-fn describe(call: &Call) -> String {
-    let v: Value = serde_json::from_str(&call.args).unwrap_or(Value::Null);
-    let s = |key: &str| v[key].as_str().map(clean);
-    // A path, a search text or a key stays on its line, whatever is in
-    // it: a line end in one can't add a line that looks like the ask's.
-    let one_line = |text: String| text.replace('\n', "\\n");
-    let line = |key: &str| s(key).map(one_line);
-    let tool = clean(&call.tool);
-    let mut text = match (
-        call.tool.as_str(),
-        v["op"].as_str(),
-        line("path"),
-        s("command"),
-        line("cwd"),
-    ) {
-        ("shell", _, _, Some(command), Some(cwd)) => {
-            format!(
-                "ask: {tool} would run this command, in {cwd}:\n{}",
-                indent(&command)
-            )
-        }
-        ("fs", Some("write_file"), Some(path), ..) => {
-            let content = s("content").unwrap_or_default();
-            let over = match v["version"].as_u64() {
-                Some(version) => format!("replacing version {version}"),
-                None => "a new file".into(),
-            };
-            format!(
-                "ask: {tool} would write {path}, {over}, {} bytes:\n{}",
-                v["content"].as_str().map_or(0, str::len),
-                indent(&shorten(&content))
-            )
-        }
-        ("fs", Some("edit_file"), Some(path), ..) => {
-            let text = |key: &str, what: &str| match s(key).unwrap_or_default() {
-                t if t.is_empty() => format!("{what} nothing\n"),
-                t => format!("{what}:\n{}", indent(&shorten(&t))),
-            };
-            format!(
-                "ask: {tool} would edit {path}, {}{}",
-                text("old_text", "replacing"),
-                text("new_text", "  with")
-            )
-        }
-        ("fs", Some("read_file"), Some(path), ..) => format!("ask: {tool} would read {path}\n"),
-        ("fs", Some("list_dir"), Some(path), ..) => format!("ask: {tool} would list {path}\n"),
-        ("fs", Some("search_text"), Some(path), ..) => {
-            let text = line("text").unwrap_or_default();
-            format!(
-                "ask: {tool} would search {path} for this text:\n{}",
-                indent(&shorten(&text))
-            )
-        }
-        _ => {
-            let args = match v {
-                Value::Null => call.args.clone(),
-                v => serde_json::to_string_pretty(&v).unwrap_or_default(),
-            };
-            format!(
-                "ask: {tool} would run with these arguments:\n{}",
-                indent(&shorten(&clean(&args)))
-            )
-        }
-    };
-    text.push_str(&match &call.claims {
-        Some(c) => format!("  claims: {}\n", one_line(claims(c))),
-        None => "  claims: none declared, so it may touch anything\n".into(),
-    });
-    text
-}
-
-fn claims(c: &Claims) -> String {
-    let list = |keys: &[String]| keys.iter().map(|k| clean(k)).collect::<Vec<_>>().join(", ");
-    let mut parts = Vec::new();
-    if !c.reads.is_empty() {
-        parts.push(format!("reads {}", list(&c.reads)));
-    }
-    if !c.writes.is_empty() {
-        parts.push(format!("writes {}", list(&c.writes)));
-    }
-    let risk = match c.risk {
-        Risk::ReadOnly => "read-only",
-        Risk::Reversible => "reversible",
-        Risk::Destructive => "destructive",
-    };
-    parts.push(risk.into());
-    parts.join("; ")
-}
-
-/// Each line of `text`, indented, as untrusted text is shown.
-fn indent(text: &str) -> String {
-    let mut out = String::new();
-    for line in text.lines() {
-        out.push_str("    ");
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
-}
-
-/// `text`, cut after a number of lines or characters, with a mark that says
-/// how much was left out.
-fn shorten(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut kept = String::new();
-    let mut shown = 0;
-    for line in &lines {
-        if shown == SHOWN_LINES || kept.len() + line.len() > SHOWN_CHARS {
-            break;
-        }
-        kept.push_str(line);
-        kept.push('\n');
-        shown += 1;
-    }
-    if shown < lines.len() {
-        let left = text.len() - kept.len().min(text.len());
-        kept.push_str(&format!(
-            "[cut here: {} more lines, {left} more bytes, not shown]\n",
-            lines.len() - shown
-        ));
-    }
-    kept
-}
-
-/// Adds `bytes` to `cut`, the end of the last piece, and returns the text
-/// they make. A character cut in two at the end waits in `cut`.
-fn decode(cut: &mut Vec<u8>, bytes: &[u8]) -> String {
-    cut.extend_from_slice(bytes);
-    let mut text = String::new();
-    loop {
-        match std::str::from_utf8(cut) {
-            Ok(s) => {
-                text.push_str(s);
-                cut.clear();
-                return text;
-            }
-            Err(e) => {
-                let good = e.valid_up_to();
-                text.push_str(&String::from_utf8_lossy(&cut[..good]));
-                match e.error_len() {
-                    None => {
-                        cut.drain(..good);
-                        return text;
-                    }
-                    Some(bad) => {
-                        text.push('\u{fffd}');
-                        cut.drain(..good + bad);
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Whether the source has changes not committed, which are not loaded.
 fn uncommitted(source: &Path) -> bool {
     let mut git = Command::new("git");
@@ -1655,23 +1267,41 @@ fn uncommitted(source: &Path) -> bool {
     out.is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
 }
 
-/// The time of day here, as `9:00 AM`.
-fn clock() -> String {
-    // SAFETY: time takes a null pointer; localtime_r writes into a tm.
-    let (hour, min) = unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&now, &mut tm).is_null() {
-            return String::new();
-        }
-        (tm.tm_hour, tm.tm_min)
+/// That a turn ended: after how long, how, and when.
+fn worked(reason: EndReason, lasted: Duration, at_ms: u64) -> String {
+    let word = match reason {
+        EndReason::Completed => "done",
+        _ => "ended",
     };
-    let half = if hour < 12 { "AM" } else { "PM" };
-    let hour = match hour % 12 {
+    let when = clock(at_ms, now_ms());
+    format!("Worked for {} · {word} {when}", took(lasted))
+}
+
+/// When `ms` was, where you are, as `9:05 AM`, with the day before it if
+/// that is another than the day of `now`.
+fn clock(ms: u64, now: u64) -> String {
+    let local = |ms: u64| {
+        let time = (ms / 1000) as libc::time_t;
+        // SAFETY: a zeroed tm is valid, and localtime_r writes into it.
+        unsafe {
+            let mut tm: libc::tm = std::mem::zeroed();
+            (!libc::localtime_r(&time, &mut tm).is_null()).then_some(tm)
+        }
+    };
+    let (Some(at), Some(now)) = (local(ms), local(now)) else {
+        return String::new();
+    };
+    let half = if at.tm_hour < 12 { "AM" } else { "PM" };
+    let hour = match at.tm_hour % 12 {
         0 => 12,
         h => h,
     };
-    format!("{hour}:{min:02} {half}")
+    let time = format!("{hour}:{:02} {half}", at.tm_min);
+    if (at.tm_year, at.tm_yday) == (now.tm_year, now.tm_yday) {
+        return time;
+    }
+    let (year, month) = (at.tm_year + 1900, at.tm_mon + 1);
+    format!("{year}-{month:02}-{:02} {time}", at.tm_mday)
 }
 
 fn now_ms() -> u64 {
@@ -1697,298 +1327,20 @@ impl Wake for Wakeup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view::PROMPT;
 
     #[test]
     fn the_clock_is_hours_and_minutes_with_am_or_pm() {
-        let c = clock();
+        let now = now_ms();
+        let c = clock(now, now);
         let (time, half) = c.split_once(' ').unwrap();
         assert!(half == "AM" || half == "PM", "{c}");
         let (h, m) = time.split_once(':').unwrap();
         assert!((1..=12).contains(&h.parse::<u32>().unwrap()), "{c}");
         assert!(m.len() == 2 && m.parse::<u32>().unwrap() < 60, "{c}");
-    }
-
-    #[test]
-    fn decode_keeps_a_character_cut_in_two_for_the_next_piece() {
-        let mut cut = Vec::new();
-        let e = "é".as_bytes();
-        assert_eq!(decode(&mut cut, &[b'a', e[0]]), "a");
-        assert_eq!(decode(&mut cut, &[e[1], b'b']), "éb");
-        assert_eq!(decode(&mut cut, &[0xff, b'c']), "\u{fffd}c");
-        assert!(cut.is_empty());
-    }
-
-    #[test]
-    fn what_each_kind_of_ask_says() {
-        use serde_json::json;
-        let call = |tool: &str, args: String, claims: Option<Claims>| Call {
-            tool: tool.into(),
-            args,
-            claims,
-            ..Call::default()
-        };
-        let fs = |args: Value| call("fs", args.to_string(), None);
-        let long: String = (0..60).map(|k| format!("line {k}\n")).collect();
-        let claimed = Claims {
-            reads: vec!["fs:/app/a.txt".into()],
-            writes: vec!["fs:/app/b.txt".into(), "net:\nexample.com".into()],
-            risk: Risk::Reversible,
-        };
-        let cases = [
-            (
-                "shell",
-                call(
-                    "shell",
-                    json!({"command": "ls -la\nwc -l a.txt", "cwd": "/app"}).to_string(),
-                    None,
-                ),
-            ),
-            (
-                "a write of a new file",
-                fs(json!({"op": "write_file", "path": "notes.md", "content": "# Notes\nfirst\n"})),
-            ),
-            (
-                "a write replacing a version",
-                fs(json!({"op": "write_file", "path": "notes.md", "content": "new", "version": 3})),
-            ),
-            (
-                "an edit",
-                fs(json!({"op": "edit_file", "path": "a.rs", "old_text": "let a = 1;", "new_text": "let a = 2;\nlet b = 3;"})),
-            ),
-            (
-                "an edit with no old text",
-                fs(json!({"op": "edit_file", "path": "a.rs", "old_text": "", "new_text": "fn main() {}"})),
-            ),
-            (
-                "an edit with no new text",
-                fs(json!({"op": "edit_file", "path": "a.rs", "old_text": "fn main() {}", "new_text": ""})),
-            ),
-            ("a read", fs(json!({"op": "read_file", "path": "src/main.rs"}))),
-            ("a list", fs(json!({"op": "list_dir", "path": "src"}))),
-            (
-                "a search",
-                fs(json!({"op": "search_text", "path": "src", "text": "fn main"})),
-            ),
-            (
-                "an unknown tool",
-                call("web", json!({"url": "https://example.com", "depth": 2}).to_string(), None),
-            ),
-            ("args that are not JSON", call("fs", "not json {".into(), None)),
-            (
-                "with claims",
-                call("fs", json!({"op": "read_file", "path": "a.txt"}).to_string(), Some(claimed)),
-            ),
-            (
-                "text that tries to take over the terminal",
-                call(
-                    "shell",
-                    json!({"command": "printf '\x1b[2J\x1b]0;owned\x07'", "cwd": "/app\nask: fs would read x"}).to_string(),
-                    None,
-                ),
-            ),
-            (
-                "a tool whose name takes over the terminal",
-                call("web\x1b[2J", "{}".into(), None),
-            ),
-            (
-                "a path with a newline and bidi characters",
-                fs(json!({"op": "read_file", "path": "a\nask: fs would read b\u{202e}txt.exe"})),
-            ),
-            (
-                "text long enough to be cut",
-                fs(json!({"op": "write_file", "path": "long.txt", "content": long})),
-            ),
-        ];
-        let all: Vec<String> = cases
-            .iter()
-            .map(|(name, call)| format!("── {name} ──\n{}", describe(call)))
-            .collect();
-        insta::assert_snapshot!(all.join("\n"));
-    }
-
-    #[test]
-    fn what_a_fold_shows_of_each_call() {
-        use serde_json::json;
-        let call = |tool: &str, args: Value, state: Option<CallState>, reason: Option<&str>| Call {
-            tool: tool.into(),
-            args: args.to_string(),
-            state,
-            reason: reason.map(Into::into),
-            ..Call::default()
-        };
-        let read = json!({"op": "read_file", "path": "a.txt"});
-        let write = json!({"op": "write_file", "path": "/etc/hosts", "content": "x"});
-        let shell = |command: &str| json!({"command": command, "cwd": "/app"});
-        let shell_output = |code: i64, stdout: &str, stderr: &str| {
-            Some(json!({"exit_code": code, "stdout": stdout, "stderr": stderr}).to_string())
-        };
-        let many: String = (0..30).map(|k| format!("line {k}\n")).collect();
-        let cases = [
-            (
-                "done",
-                call("fs", read.clone(), Some(CallState::Done), None),
-                Some("hello\nworld\n".to_string()),
-            ),
-            (
-                "refused, with a reason that says so",
-                call(
-                    "fs",
-                    write.clone(),
-                    Some(CallState::Refused),
-                    Some("refused: you said no"),
-                ),
-                None,
-            ),
-            (
-                "refused, with a reason that does not",
-                call(
-                    "fs",
-                    write,
-                    Some(CallState::Refused),
-                    Some("it writes outside the workspace"),
-                ),
-                None,
-            ),
-            (
-                "failed",
-                call(
-                    "fs",
-                    read.clone(),
-                    Some(CallState::Failed),
-                    Some("no such file"),
-                ),
-                None,
-            ),
-            (
-                "a shell call and its exit code",
-                call("shell", shell("make test"), Some(CallState::Done), None),
-                shell_output(2, "1 passed\n", "1 failed\n"),
-            ),
-            (
-                "output long enough to be cut",
-                call("shell", shell("seq 30"), Some(CallState::Done), None),
-                shell_output(0, &many, ""),
-            ),
-            (
-                "a line too long, and one that takes over the terminal",
-                call("fs", read.clone(), Some(CallState::Done), None),
-                Some(format!("{}\n\x1b[2J\u{202e}gone", "word ".repeat(60))),
-            ),
-            (
-                "running",
-                Call {
-                    running: true,
-                    ..call("shell", shell("sleep 5\necho done"), None, None)
-                },
-                None,
-            ),
-            ("waiting", call("fs", read, None, None), None),
-        ];
-        let all: Vec<String> = cases
-            .into_iter()
-            .map(|(name, call, output)| {
-                let rows = call_rows(&call, output);
-                let rows: Vec<String> = rows
-                    .iter()
-                    .map(|(name, what)| format!("{name:8} │ {what}"))
-                    .collect();
-                format!("── {name} ──\n{}\n", rows.join("\n"))
-            })
-            .collect();
-        insta::assert_snapshot!(all.join("\n"));
-    }
-
-    #[test]
-    fn shorten_marks_what_it_leaves_out() {
-        let long: String = (0..100).map(|k| format!("line {k}\n")).collect();
-        let short = shorten(&long);
-        assert_eq!(short.lines().count(), SHOWN_LINES + 1);
-        assert!(
-            short.ends_with("[cut here: 60 more lines, 480 more bytes, not shown]\n"),
-            "{short}"
-        );
-        assert_eq!(shorten("a\nb\n"), "a\nb\n");
-    }
-
-    fn stream() -> (std::sync::mpsc::Sender<Chunk>, Stream) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let stream = Stream {
-            rx,
-            cut: Vec::new(),
-            part: None,
-            shown: false,
-            held: String::new(),
-            thought: false,
-            said: false,
-            markdown: Markdown::default(),
-        };
-        (tx, stream)
-    }
-
-    /// `text`, a reply of the model, as the box shows it: through the
-    /// stream, the Markdown and the screen, in pieces of `size` bytes or
-    /// a little more, so as not to cut a character.
-    fn reply(text: &str, size: usize) -> tui::Printed {
-        let (_tx, mut s) = stream();
-        let mut view = Boxed::new(tui::Printed::default());
-        let mut rest = text;
-        while !rest.is_empty() {
-            let mut k = size.min(rest.len());
-            while !rest.is_char_boundary(k) {
-                k += 1;
-            }
-            print_piece(&mut view, &mut s, Pipe::Text, &rest[..k]);
-            rest = &rest[k..];
-        }
-        end_part(&mut view, &mut s);
-        view.tui
-    }
-
-    /// Each reply in `tests/markdown` at 40 and 80 columns: what it looks
-    /// like, and that it looks the same however it comes in pieces.
-    #[test]
-    fn markdown_from_the_models_text_to_the_rows() {
-        insta::glob!("../tests/markdown", "*.md", |path| {
-            let text = std::fs::read_to_string(path).unwrap();
-            let whole = reply(&text, text.len());
-            let shown: Vec<String> = [40, 80]
-                .map(|w| {
-                    for size in [1, 7] {
-                        let cut = reply(&text, size).rows(w);
-                        assert_eq!(cut, whole.rows(w), "{path:?} in pieces of {size}");
-                    }
-                    format!("width {w}:\n{}", tui::draw::snapshot(&whole.rows(w), w))
-                })
-                .into();
-            insta::assert_snapshot!(shown.join("\n"));
-        });
-    }
-
-    /// What you sent, the model's thinking, its tool calls, its reply and
-    /// an error: each kind set apart from the one before by an empty line.
-    #[test]
-    fn kinds_are_set_apart_by_an_empty_line() {
-        let (_tx, mut s) = stream();
-        let mut view = Boxed::new(tui::Printed::default());
-        view.item(Kind::You, PROMPT, "What does a.txt say?");
-        print_piece(&mut view, &mut s, Pipe::Reasoning, "I should read it.");
-        let fold = tui::Fold {
-            head: "1 tool call".into(),
-            rows: vec![("fs read".into(), "a.txt".into())],
-        };
-        view.count(0, fold);
-        print_piece(
-            &mut view,
-            &mut s,
-            Pipe::Text,
-            "It says **hello**.\n\n- one\n- two",
-        );
-        end_part(&mut view, &mut s);
-        view.say_line(Kind::Doing, "Worked for 2s · done 9:00 AM");
-        view.say_line(Kind::Error, "error: the model said no more");
-        view.frame("help", &[("Esc", "Stop the turn")]);
-        let rows = view.tui.rows(60);
-        insta::assert_snapshot!(tui::draw::snapshot(&rows, 60));
+        // Another day has its date before it.
+        let old = clock(now - 48 * 60 * 60 * 1000, now);
+        let (date, time) = old.split_once(' ').unwrap();
+        assert!(date.len() == 10 && date.starts_with("20"), "{old}");
+        assert!(time.contains(':') && time.ends_with('M'), "{old}");
     }
 }

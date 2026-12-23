@@ -20,7 +20,7 @@ expression: "all.join(\"\\n\")"
                                                                                                                         ┊
                 ╭ New conversation ────────────────────────────────────────────────────────────────────╮                ┊
                 │ ❯ What should eft do?                                                                │                ┊
-                ╰ /w/app ─────────────────────────────────────────────────────────────────── n to type ╯                ┊
+                ╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯                ┊
                                                                                                                         ┊
                                                                                                                         ┊
                                                                                                                         ┊
@@ -86,10 +86,7 @@ expression: "all.join(\"\\n\")"
 17 you|❯ 
 17 dim|What should eft do?
 17 border|│
-18 border|╰ /w/app ───────────────────────────────────────────────────────────────────
-18 border+1| n
-18 dim| to type 
-18 border|╯
+18 border|╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯
 23 1|n
 23 dim| new conversation
 23 1|←→↑↓
@@ -112,7 +109,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────╯╰──────────────────────────────────────╯┊
 ╭ New conversation ────────────────────────────────────────────────────────────╮┊
 │ ❯ What should eft do?                                                        │┊
-╰ /w/app ─────────────────────────────────────────────────────────── n to type ╯┊
+╰ /w/app ──────────────────────────────────────────────────────────────────────╯┊
      n new conversation   ←→↑↓ choose   enter open   r read again   q leave     ┊
 
  eft                                        ┊
@@ -135,7 +132,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────╯┊
 ╭ New conversation ────────────────────────╮┊
 │ ❯ What should eft do?                    │┊
-╰ /w/app ─────────────────────── n to type ╯┊
+╰ /w/app ──────────────────────────────────╯┊
 n new conversation   ←→↑↓ choose   enter ope┊
 
  eft                                        ┊
@@ -148,7 +145,7 @@ n new conversation   ←→↑↓ choose   enter ope┊
 ╰──────────────────────────────────────────╯┊
 ╭ New conversation ────────────────────────╮┊
 │ ❯ What should eft do?                    │┊
-╰ /w/app ─────────────────────── n to type ╯┊
+╰ /w/app ──────────────────────────────────╯┊
 n new conversation   ←→↑↓ choose   enter ope┊
 
  eft                                                                                    ┊
@@ -165,7 +162,7 @@ n new conversation   ←→↑↓ choose   enter ope┊
                                                                                         ┊
 ╭ New conversation ────────────────────────────────────────────────────────────────────╮┊
 │ ❯ What should eft do?                                                                │┊
-╰ /w/app ─────────────────────────────────────────────────────────────────── n to type ╯┊
+╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯┊
          n new conversation   ←→↑↓ choose   enter open   r read again   q leave         ┊
 
  eft                                                                                    ┊
@@ -182,5 +179,5 @@ n new conversation   ←→↑↓ choose   enter ope┊
                                                                                         ┊
 ╭ New conversation ────────────────────────────────────────────────────────────────────╮┊
 │ ❯ What should eft do?                                                                │┊
-╰ /w/app ─────────────────────────────────────────────────────────────────── n to type ╯┊
+╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯┊
          n new conversation   ←→↑↓ choose   enter open   r read again   q leave         ┊

@@ -1,5 +1,5 @@
 ---
-source: crates/eft/src/run_cli.rs
+source: crates/eft/src/stream.rs
 expression: "tui::draw::snapshot(&rows, 60)"
 ---
  [you|❯ What does a.txt say?]                                                     ┊
