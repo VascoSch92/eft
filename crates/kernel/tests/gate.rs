@@ -124,10 +124,12 @@ fn some_rule(seed: u64) -> impl Fn(&Params, &Params) -> bool {
     move |now, next| mix(seed, now.iter().chain(next).copied()) % 3 != 0
 }
 
+type AnyRun = (Vec<(bool, u64)>, (u32, u32), u64, u64, usize);
+
 /// A search, a rule and a start: whether each parameter is frozen and
 /// what its value is, the cap and the queries, the two seeds, and how many
 /// steps.
-fn any_run() -> impl Strategy<Value = (Vec<(bool, u64)>, (u32, u32), u64, u64, usize)> {
+fn any_run() -> impl Strategy<Value = AnyRun> {
     let params = prop::collection::vec((any::<bool>(), 0..5u64), 1..5);
     let budget = (0..4u32, 0..14u32);
     (params, budget, any::<u64>(), any::<u64>(), 0..12usize)
