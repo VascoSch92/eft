@@ -2,7 +2,7 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
- eft control   1 Conversations   2 Envs   3 Versions                            ┊
+ eft control › Envs                                                             ┊
 ╭ Write a parser for dates, with tests for leap years ─────────────────────────╮┊
 │ conversation    conv_full                                                    │┊
 │ workspace       /w/app                                                       │┊
@@ -23,7 +23,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
  ↑↓ scroll   esc list   q leave                                                 ┊
 
- eft control   1 Conversations   2 Envs   3 Versions                            ┊
+ eft control › Envs                                                             ┊
 ╭ Fix the \u{1b}[2J build ─────────────────────────────────────────────────────╮┊
 │ conversation    conv_old                                                     │┊
 │ workspace       /w/app                                                       │┊
@@ -44,7 +44,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
  ↑↓ scroll   esc list   q leave                                                 ┊
 
- eft control   1 Conversations   2 Envs   3 Versions                            ┊
+ eft control › Versions                                                         ┊
 ╭ cand/3f9a1c2e ───────────────────────────────────────────────────────────────╮┊
 │ candidate       3f9a1c2e                                                     │┊
 │ commit          cccccccccccccccccccccccccccccccccccccccc                     │┊
@@ -65,7 +65,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
  ↑↓ scroll   esc list   q leave                                                 ┊
 
- eft control   1 Conversations   2 Envs   3 Versions                            ┊
+ eft control › Versions                                                         ┊
 ╭ Add policy-no-rm ────────────────────────────────────────────────────────────╮┊
 │ version         bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb                     │┊
 │ tags            h/2026-12-02.1                                               │┊

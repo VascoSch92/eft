@@ -18,8 +18,8 @@ The design lives in the architecture repo:
 
 ## Control
 
-`eft control` shows the conversations, the envs and the versions of the
-agent on one screen. An env is a conversation whose task could be done
+`eft control` opens on a card for each of its pages: Archive, with the
+conversations, Envs, and Versions, with those of the agent. An env is a conversation whose task could be done
 again: `eft run` keeps the files each one starts from, in `snapshots.git`
 in the store. A check, which would say whether the task was done, can't be
 named yet. A conversation is shown in parts that open and close: what you
