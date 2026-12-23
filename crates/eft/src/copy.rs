@@ -1,4 +1,4 @@
-//! What a drag selects of the lines `eft control` shows: which columns of
+//! What a drag selects of the lines `eft` alone shows: which columns of
 //! each are text, and that text, without the frames around it.
 
 use tui::Selection;

@@ -1,8 +1,10 @@
 //! The `eft` command-line interface.
 
+use std::io::{self, IsTerminal};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 
 #[cfg(unix)]
 mod call;
@@ -53,14 +55,26 @@ pub(crate) use exit_codes;
 #[command(
     name = "eft",
     version,
+    args_conflicts_with_subcommands = true,
     after_help = concat!(
-        "Example:\n  eft log show conv_01JE7Q --inline-blobs\n\n",
+        "Examples:\n",
+        "  eft\n",
+        "  eft run 'Why does the build fail?'\n",
+        "  eft log show conv_01JE7Q --inline-blobs\n\n",
+        "With no command, in a terminal, eft opens its screen: a box to start a\n",
+        "conversation, and a card for each page. Archive has the conversations,\n",
+        "Envs those whose task could be done again, Versions the versions of the\n",
+        "agent, and Plugins those it runs with. The last row says what the keys\n",
+        "do. A click works too, and a drag over a conversation copies its text.\n\n",
         exit_codes!()
     )
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+    /// With no command: the store to show [default: ~/.eft/store].
+    #[arg(long, value_name = "DIR")]
+    store: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -69,9 +83,6 @@ enum Command {
     Bump(cand_cli::BumpArgs),
     /// Make, check and remove candidates: changes to the agent.
     Cand(cand_cli::CandArgs),
-    /// See the conversations, the envs and the versions of the agent.
-    #[cfg(unix)]
-    Control(control_cli::ControlArgs),
     /// Make the agent's source, ~/.eft/source, and the store.
     Init(init::InitArgs),
     /// List the conversations.
@@ -90,11 +101,12 @@ enum Command {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match cli.command {
+    let Some(command) = cli.command else {
+        return alone(cli.store);
+    };
+    match command {
         Command::Bump(args) => cand_cli::bump(args),
         Command::Cand(args) => cand_cli::run(args),
-        #[cfg(unix)]
-        Command::Control(args) => control_cli::run(args),
         Command::Init(args) => init::run(args),
         Command::List(args) => list_cli::run(args),
         Command::Log(args) => log_cli::run(args),
@@ -104,4 +116,16 @@ fn main() -> ExitCode {
         #[cfg(unix)]
         Command::Secret(args) => secret_cli::run(args),
     }
+}
+
+/// `eft` with no command: its screen, or its help where there is no
+/// terminal to show it on.
+fn alone(store: Option<PathBuf>) -> ExitCode {
+    #[cfg(unix)]
+    if store.is_some() || io::stdin().is_terminal() && io::stdout().is_terminal() {
+        return control_cli::run(store);
+    }
+    let _ = store;
+    eprint!("{}", Cli::command().render_help());
+    ExitCode::from(2)
 }

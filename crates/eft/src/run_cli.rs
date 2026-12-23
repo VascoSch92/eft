@@ -63,8 +63,8 @@ use crate::view::{Boxed, Kind, Show, View};
 /// The exit code when you leave with Ctrl-C.
 const STOPPED: i32 = 3;
 
-/// How a chat on the screen of `eft control` ends when you sent `/exit`:
-/// eft control leaves too. Any other end goes back to it.
+/// How a chat on the screen of `eft` alone ends when you sent `/exit`: that
+/// leaves too. Any other end goes back to it.
 pub(crate) const LEAVE_ALL: u8 = 10;
 
 /// How often a running command's output is shown, in milliseconds.
@@ -182,10 +182,10 @@ fn help(within: bool) -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
-/// What `/help` shows first on the screen of `eft control`.
+/// What `/help` shows first on the screen of `eft` alone.
 const BACK: (&str, &str) = (
     "Left, on an empty box",
-    "Go back to eft control, as Ctrl-D does; /exit leaves it too",
+    "Go back to where you were, as Ctrl-D does; /exit leaves eft",
 );
 
 /// What `/help` shows before the commands.
@@ -276,7 +276,7 @@ pub struct RunArgs {
     /// What the agent may do without asking you: ask (nothing), edits or all.
     #[arg(long, value_name = "WHAT", value_parser = allowed)]
     allow: Option<Allow>,
-    /// On the screen of `eft control`, which has it back after.
+    /// On the screen of `eft` alone, which has it back after.
     #[arg(long, hide = true)]
     within: bool,
 }
@@ -534,10 +534,10 @@ struct Chat {
     tty: bool,
     /// Stdin has ended.
     eof: bool,
-    /// On the screen of `eft control`, and `/exit` was sent.
+    /// On the screen of `eft` alone, and `/exit` was sent.
     within: bool,
     exit: bool,
-    /// Left was pressed: back to `eft control` once nothing runs or waits.
+    /// Left was pressed: back to `eft` alone once nothing runs or waits.
     back: bool,
     asking: Option<Ask>,
     view: Box<dyn View>,

@@ -13,7 +13,7 @@ pub(crate) const SUMMARY_CHARS: usize = 100;
 pub(crate) type Calls = HashMap<CallId, Call>;
 
 /// One tool call. `eft run` doesn't show the votes, your answer or the
-/// times, and `eft control` doesn't show the claims.
+/// times, and `eft` alone doesn't show the claims.
 #[derive(Default)]
 pub(crate) struct Call {
     pub tool: String,
