@@ -63,32 +63,32 @@ expression: "all.join(\"\\n\")"
 ↑↓ choose   enter open   esc home   r read a┊
 
  eft › Versions                                                                                               ┊
-╭ 2 versions, 1 candidate ─────────╮╭ cand/3f9a1c2e ─────────────────────────────────────────────────────────╮┊
-│▌ cand/3f9a1c2e                   ││ candidate       3f9a1c2e                                               │┊
-│▌ ✗ rejected · cccccccc           ││ commit          cccccccccccccccccccccccccccccccccccccccc               │┊
-│                                  ││ directory       /c/3f9a1c2e                                            │┊
-│  Add policy-no-rm                ││ rejected        it does not build                                      │┊
-│  bbbbbbbb · 2026-12-02 · ran 3 … ││                                                                        │┊
-│                                  ││ eft cand submit 3f9a1c2e                                               │┊
-│  eft init                        ││                                                                        │┊
-│  ● live · aaaaaaaa · 2026-12-01… ││                                                                        │┊
-│                                  ││                                                                        │┊
-│                                  ││                                                                        │┊
-│                                  ││                                                                        │┊
-│                                  ││                                                                        │┊
-╰──────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────╯┊
+╭ 2 versions on main, 1 fork ───────────────────╮╭ Not committed in cand/3f9a1c2e ───────────────────────────╮┊
+│▌   ○ Not committed in cand/3f9a1c2e           ││ directory       /c/3f9a1c2e                               │┊
+│▌   │ 2 files · eft uses only what is committ… ││ changed from    cccccccc                                  │┊
+│    │                                          ││                                                           │┊
+│    ● Try another policy                       ││ Files that are not committed                              │┊
+│    │ cand/3f9a1c2e rejected · cccccccc · 202… ││ eft.toml                                                  │┊
+│    │                                          ││ new \u{1b}[2J.md                                          │┊
+│  ● │ Add policy-no-rm                         ││                                                           │┊
+│  │ │ main · bbbbbbbb · 2026-12-02 · ran 3 ti… ││ To make a version of them                                 │┊
+│  │ │                                          ││ cd /c/3f9a1c2e && git add -A && git commit                │┊
+│  ●─╯ eft init                                 ││                                                           │┊
+│      live · aaaaaaaa · 2026-12-01 · ran 1 ti… ││                                                           │┊
+│                                               ││                                                           │┊
+╰───────────────────────────────────────────────╯╰───────────────────────────────────────────────────────────╯┊
                           ↑↓ choose   enter open   esc home   r read again   q leave                          ┊
 
  eft › Versions                             ┊
-╭ 2 versions, 1 candidate ─────────────────╮┊
-│▌ cand/3f9a1c2e                           │┊
-│▌ ✗ rejected · cccccccc                   │┊
-│                                          │┊
-│  Add policy-no-rm                        │┊
-│  bbbbbbbb · 2026-12-02 · ran 3 times     │┊
-│                                          │┊
-│  eft init                                │┊
-│  ● live · aaaaaaaa · 2026-12-01 · ran 1… │┊
+╭ 2 versions on main, 1 fork ──────────────╮┊
+│▌   ○ Not committed in cand/3f9a1c2e      ┃┊
+│▌   │ 2 files · eft uses only what is co… ┃┊
+│    │                                     ┃┊
+│    ● Try another policy                  ┃┊
+│    │ cand/3f9a1c2e rejected · cccccccc … ┃┊
+│    │                                     ┃┊
+│  ● │ Add policy-no-rm                    │┊
+│  │ │ main · bbbbbbbb · 2026-12-02 · ran… │┊
 ╰──────────────────────────────────────────╯┊
 ↑↓ choose   enter open   esc home   r read a┊
 

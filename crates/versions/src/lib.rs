@@ -24,6 +24,7 @@ use std::sync::{Mutex, PoisonError};
 
 use agent_loop::{LoadedPlugin, Plugins};
 use host::Host;
+use kernel::is_name;
 use serde::Deserialize;
 use types::{CandId, Commit, Digest, Timestamp};
 
@@ -31,11 +32,13 @@ mod build;
 mod bump;
 mod gate;
 mod ledger;
+mod plugin;
 
 pub use build::{Files, Shipped, component};
 pub use bump::{Bumped, Upstream};
-pub use gate::{Candidate, Passed, Rejected, SUPERSEDED, brief};
+pub use gate::{Candidate, Frozen, Passed, Rejected, SUPERSEDED, brief};
 pub use ledger::{Entry, Ledger};
+pub use plugin::PluginFile;
 
 /// What to do with an `eft.toml` made before eft built messages.
 const UPGRADE: &str = "[plugins] has no `messages`, the plugin that builds what the model sees. \
@@ -167,6 +170,10 @@ pub struct Version {
     pub tags: Vec<String>,
     /// The first line of its commit message.
     pub subject: String,
+    /// The commits it was made from: more than one if it is a merge.
+    pub parents: Vec<Commit>,
+    /// The branches it is the last commit of, as `main` or `cand/3f9a1c2e`.
+    pub branches: Vec<String>,
 }
 
 /// What git says of a name that is no commit, when it says no more.
@@ -248,15 +255,26 @@ impl Versions {
 
     /// Every version `main` has had, the latest first.
     pub fn history(&self) -> Result<Vec<Version>, Error> {
+        self.log(&["refs/heads/main"])
+    }
+
+    /// Every commit of every branch, and of the version that runs: the
+    /// latest first, and each before those it was made from.
+    pub fn graph(&self) -> Result<Vec<Version>, Error> {
+        self.log(&["--date-order", "--branches", "HEAD"])
+    }
+
+    /// The commits that `revs` name for `git log`.
+    fn log(&self, revs: &[&str]) -> Result<Vec<Version>, Error> {
         let mut log = git(&self.git_dir);
-        log.args([
-            "log",
-            "-z",
-            "--no-show-signature",
-            "--decorate-refs=refs/tags/h/*",
-        ])
-        .args(["--format=%H%n%ct%n%D%n%s"])
-        .arg("refs/heads/main");
+        log.args(["log", "-z", "--no-show-signature", "--decorate=full"])
+            .args([
+                "--decorate-refs=refs/tags/h/*",
+                "--decorate-refs=refs/heads/*",
+            ])
+            .args(["--format=%H%n%P%n%ct%n%D%n%s"])
+            .args(revs)
+            .arg("--");
         let out = log
             .output()
             .map_err(|e| Error::Source(format!("git: {e}")))?;
@@ -264,22 +282,48 @@ impl Versions {
             let said = String::from_utf8_lossy(&out.stderr);
             return Err(Error::Source(format!("git log: {}", said.trim())));
         }
-        // As `tag: h/2026-12-21.1, tag: h/2026-12-21.2`.
-        let tags = |names: &str| -> Vec<String> {
-            let names = names.split(", ").filter_map(|n| n.strip_prefix("tag: "));
+        // As `HEAD -> refs/heads/main, tag: refs/tags/h/2026-12-21.1`.
+        let named = |names: &str, of: &str| -> Vec<String> {
+            let names = names.split(", ");
+            let names = names.map(|n| n.strip_prefix("HEAD -> ").unwrap_or(n));
+            let names = names.filter_map(|n| n.strip_prefix(of));
             names.map(Into::into).collect()
         };
         let version = |entry: &str| {
-            let mut lines = entry.splitn(4, '\n');
+            let mut lines = entry.splitn(5, '\n');
+            let commit = Commit(lines.next()?.into());
+            let parents = lines.next()?.split_whitespace();
+            let parents = parents.map(|p| Commit(p.into())).collect();
+            let at = Timestamp::from_ms(lines.next()?.parse::<u64>().ok()? * 1000);
+            let names = lines.next()?;
             Some(Version {
-                commit: Commit(lines.next()?.into()),
-                at: Timestamp::from_ms(lines.next()?.parse::<u64>().ok()? * 1000),
-                tags: tags(lines.next()?),
+                commit,
+                at,
+                tags: named(names, "tag: refs/tags/"),
                 subject: lines.next()?.into(),
+                parents,
+                branches: named(names, "refs/heads/"),
             })
         };
         let out = String::from_utf8_lossy(&out.stdout);
         Ok(out.split('\0').filter_map(version).collect())
+    }
+
+    /// The files in `dir`, the source or the directory of a candidate, that
+    /// are not as its last commit has them.
+    pub fn changed(&self, dir: &Path) -> Result<Vec<String>, Error> {
+        let mut status = git(&self.git_dir);
+        // Of the repo that `dir` is of, and without a lock on it: something
+        // else may be at work there.
+        status.arg("--no-optional-locks").current_dir(dir);
+        status.arg("--git-dir").arg(dir.join(".git"));
+        status.arg("--work-tree").arg(dir);
+        status.args(["status", "--porcelain"]);
+        let out = gate::said(status, "status")?;
+        // Each after two letters that say how it changed. The first line
+        // may have lost a space at its start.
+        let file = |line: &str| line.trim_start().split_once(' ').map(|l| l.1.trim().into());
+        Ok(out.lines().filter_map(file).collect())
     }
 
     /// `eft.toml` at `commit`.
@@ -300,11 +344,11 @@ impl Versions {
         Ok(m)
     }
 
-    /// The recipe, and when it changed. It is read from `main`, which
-    /// keeps every commit: a rollback takes no change of it back.
-    pub fn recipe_file(&self) -> Result<RecipeFile, Error> {
-        let main = self.resolve(gate::MAIN)?;
-        let text = self.read(&main, RECIPE)?;
+    /// The recipe at `main`, a commit of `main`, and when it changed. It is
+    /// not read from the version that runs: `main` keeps every commit, so a
+    /// rollback takes no change of it back.
+    pub fn recipe_file(&self, main: &Commit) -> Result<RecipeFile, Error> {
+        let text = self.read(main, RECIPE)?;
         let text = String::from_utf8(text).map_err(|e| Error::Source(format!("{RECIPE}: {e}")))?;
         // Git has the time in whole seconds. What began in that second
         // was there when the file changed: the time is the second's end.
@@ -314,9 +358,9 @@ impl Versions {
             )),
             _ => Err(Error::Source(format!("git rev-list: `{line}` has no time"))),
         };
-        let changed = self.recipe_changes(&main)?;
+        let changed = self.recipe_changes(main)?;
         let last = changed.lines().last().and_then(|line| line.split_once(' '));
-        let commit = last.map_or(main, |(_, commit)| Commit(commit.into()));
+        let commit = last.map_or_else(|| main.clone(), |(_, commit)| Commit(commit.into()));
         let changed = changed.lines().map(time).collect::<Result<_, _>>()?;
         Ok(RecipeFile {
             text,
@@ -325,10 +369,14 @@ impl Versions {
         })
     }
 
-    /// Whether `commit` has a recipe: then a candidate goes through the
-    /// gate of training.
-    pub fn has_recipe(&self, commit: &Commit) -> Result<bool, Error> {
-        Ok(self.at(commit, RECIPE)?.is_some())
+    /// What the recipe of `commit` says, or `None` if it has no recipe.
+    pub fn recipe_text(&self, commit: &Commit) -> Result<Option<String>, Error> {
+        if self.at(commit, RECIPE)?.is_none() {
+            return Ok(None);
+        }
+        let text = self.read(commit, RECIPE)?;
+        let text = String::from_utf8(text).map_err(|e| Error::Source(format!("{RECIPE}: {e}")))?;
+        Ok(Some(text))
     }
 
     /// The commits that changed the recipe on the way to `tip`, oldest
@@ -516,13 +564,6 @@ impl Versions {
         }
         Err(Error::Source("git cat-file --batch stopped".into()))
     }
-}
-
-/// Whether `eft.toml` can name a plugin so. With a line's end in it, what
-/// git is asked would be two things.
-fn is_name(name: &str) -> bool {
-    let odd = |c: char| c == '/' || c == '\\' || c.is_control();
-    !name.is_empty() && !name.starts_with('.') && !name.contains(odd)
 }
 
 /// `git` on the repo at `git_dir`. It gets no `GIT_*` variable: in a git

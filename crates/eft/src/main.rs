@@ -15,6 +15,8 @@ mod control_cli;
 mod copy;
 #[cfg(unix)]
 mod ctrl_c;
+#[cfg(unix)]
+mod graph;
 mod init;
 #[cfg(unix)]
 mod latex;

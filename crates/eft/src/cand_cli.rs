@@ -157,6 +157,10 @@ fn cand(command: Cand) -> Result<(), String> {
             }
         }
         Cand::Submit { id } => {
+            // What makes this fail makes the submit fail, which says why.
+            for name in eft::unmatched_params(&source).unwrap_or_default() {
+                eprintln!("eft: train.toml: [params] names `{name}`, and main has no such plugin");
+            }
             let tag = eft::submit(&source, &CandId(id.clone())).map_err(|e| e.to_string())?;
             println!("Candidate {id} passed. It is on main, as {tag}.");
             if std::env::current_dir().is_err() {
@@ -201,7 +205,7 @@ fn cand(command: Cand) -> Result<(), String> {
 
 /// Where a candidate is, as `eft cand list` says it. How often `main`
 /// moved under it is said in any state: the others wait for it (W5).
-fn listed(state: CandState, rejected: Option<&str>, superseded: u32) -> String {
+pub(crate) fn listed(state: CandState, rejected: Option<&str>, superseded: u32) -> String {
     let at = match (state, rejected) {
         (CandState::Rejected, Some(why)) => format!("rejected: {why}"),
         (state, _) => state.name().to_string(),

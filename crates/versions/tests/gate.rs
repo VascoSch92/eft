@@ -13,10 +13,12 @@ use std::sync::Arc;
 
 use event_log::{EventDraft, Integrity, JsonlStore, LEDGER, LocalBlobStore, Log, LogStore};
 use host::{Host, Limits};
-use kernel::{CandStep, Verdict, cand_next};
+use kernel::{CandStep, Lists, Param, Verdict, cand_next};
 use types::CandState::{self, *};
 use types::{Body, By, CandId, CandStateChange, Commit, ConversationId, Timestamp};
-use versions::{Candidate, Error, Ledger, Rejected, SUPERSEDED, Shipped, Upstream, Versions};
+use versions::{
+    Candidate, Error, Frozen, Ledger, Rejected, SUPERSEDED, Shipped, Upstream, Versions,
+};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -187,8 +189,20 @@ impl World {
     }
 
     fn gate(&self, id: &CandId) -> Result<versions::Passed, Error> {
+        self.gate_with(id, Lists::default())
+    }
+
+    /// The gate, with these lists for `[params]` of the recipe.
+    fn gate_with(&self, id: &CandId, params: Lists<'_>) -> Result<versions::Passed, Error> {
+        let main = self.main();
+        let frozen = Frozen {
+            main: &main,
+            upstream: UPSTREAM,
+            params,
+        };
+        let (ledger, host) = (&self.ledger, &self.host);
         self.versions
-            .gate(id, &self.ledger, &self.host, &self.kept, &[], UPSTREAM)
+            .gate(id, ledger, host, &self.kept, &[], frozen)
     }
 
     /// Why the gate does not pass `id`.
@@ -257,6 +271,13 @@ fn krate(dir: &Path, name: &str, body: &str) {
     fs::write(dir.join("Cargo.lock"), lock).unwrap();
     let lib = format!("#[unsafe(no_mangle)]\npub extern \"C\" fn f() {{{body}}}\n");
     fs::write(dir.join("src/lib.rs"), lib).unwrap();
+}
+
+/// Writes the `plugin.toml` of the crate `plugins/<name>/` in `dir`: its
+/// kind, its tier, and whatever more `rest` has.
+fn says(dir: &Path, name: &str, kind: &str, tier: &str, rest: &str) {
+    let text = format!("kind = \"{kind}\"\ntier = \"{tier}\"\n{rest}");
+    fs::write(dir.join("plugins").join(name).join("plugin.toml"), text).unwrap();
 }
 
 /// Commits a file named `path` in `dir` without writing it there: the
@@ -569,7 +590,7 @@ fn no_commit_of_a_candidate_changes_the_recipe() {
     let recipe = "train.toml";
     fs::write(w.source.join(recipe), "yours\n").unwrap();
     commit(&w.source);
-    let yours = w.versions.recipe_file().unwrap().changed;
+    let yours = w.versions.recipe_file(&w.main()).unwrap().changed;
     // It writes another, or takes yours away, and then puts yours back.
     // Its files are main's with a crate more: only its commits tell.
     for theirs in [Some("theirs\n"), None] {
@@ -591,7 +612,7 @@ fn no_commit_of_a_candidate_changes_the_recipe() {
     krate(&dir, "mine", "");
     commit(&dir);
     assert_eq!(w.refused(&id), Rejected::Unbound("mine".into()));
-    assert_eq!(w.versions.recipe_file().unwrap().changed, yours);
+    assert_eq!(w.versions.recipe_file(&w.main()).unwrap().changed, yours);
 }
 
 #[test]
@@ -749,6 +770,7 @@ fn a_crate_of_a_candidate_builds_into_one_file() {
     let bound = BARE.replace("[\"p\"]", "[\"p\", \"mine\"]");
     fs::write(dir.join("eft.toml"), &bound).unwrap();
     krate(&dir, "mine", "nothing");
+    says(&dir, "mine", "policy", "free", "");
     commit(&dir);
     assert!(matches!(w.refused(&id), Rejected::Build(name, _) if name == "mine"));
     assert_eq!(kept(&w.kept), base);
@@ -1411,4 +1433,524 @@ fn only_an_accept_of_the_gate_of_training_lands_where_there_is_a_recipe() {
     promote(Some(Verdict::Accept)).unwrap();
     states.extend([Gating, Accepted]);
     assert_eq!((w.main(), w.states(&id)), (more, states));
+}
+
+/// [`BARE`] with its policies and `more` after them.
+fn binds(policies: &str, more: &str) -> String {
+    let all = format!("policies = [{policies}]\n{more}");
+    BARE.replace("policies = [\"p\"]\n", &all)
+}
+
+#[test]
+fn a_crate_is_bound_only_in_a_slot_of_its_kind_and_tier() {
+    let w = World::bare();
+    // What `plugin.toml` says of `mine`, which is bound as a policy or as
+    // a tool, and what is wrong with it.
+    let (policy, tool) = (
+        binds("\"p\", \"mine\"", ""),
+        binds("\"p\"", "tools = [\"mine\"]\n"),
+    );
+    let refusals = [
+        // Another kind.
+        (
+            &policy,
+            "kind = \"tool\"\ntier = \"free\"",
+            "`policies` binds it, which takes a plugin of the kind policy, and its plugin.toml says tool",
+        ),
+        (
+            &tool,
+            "kind = \"policy\"\ntier = \"free\"",
+            "takes a plugin of the kind tool, and its plugin.toml says policy",
+        ),
+        // Another tier.
+        (
+            &policy,
+            "kind = \"policy\"\ntier = \"gated\"",
+            "takes a plugin of the tier kernel or free, and its plugin.toml says gated",
+        ),
+        (
+            &tool,
+            "kind = \"tool\"\ntier = \"kernel\"",
+            "takes a plugin of the tier free, and its plugin.toml says kernel",
+        ),
+        // A file that says neither, or what eft does not read.
+        (&tool, "kind = \"tool\"", "missing field `tier`"),
+        (&tool, "tier = \"free\"", "missing field `kind`"),
+        (
+            &tool,
+            "kind = \"driver\"\ntier = \"free\"",
+            "unknown variant `driver`",
+        ),
+        (
+            &tool,
+            "kind = \"tool\"\ntier = \"free\"\nfills = []",
+            "unknown field `fills`",
+        ),
+        // A learned plugin names its conversations and says why.
+        (
+            &tool,
+            "kind = \"tool\"\ntier = \"free\"\nlearned_from = [\"conv_1\"]",
+            "no signal",
+        ),
+        (
+            &tool,
+            "kind = \"tool\"\ntier = \"free\"\nsignal = \"x\"",
+            "no learned_from",
+        ),
+        (
+            &tool,
+            "kind = \"tool\"\ntier = \"free\"\nlearned_from = [\" \"]\nsignal = \"x\"",
+            "with no id",
+        ),
+        (
+            &tool,
+            "kind = \"tool\"\ntier = \"free\"\nlearned_from = [\"conv_1\"]\nsignal = \" \"",
+            "signal says nothing",
+        ),
+    ];
+    for (manifest, says, what) in refusals {
+        let (id, dir) = w.candidate();
+        krate(&dir, "mine", "");
+        fs::write(dir.join("eft.toml"), manifest).unwrap();
+        fs::write(dir.join("plugins/mine/plugin.toml"), says).unwrap();
+        commit(&dir);
+        let why = w.refused(&id);
+        assert!(matches!(&why, Rejected::PluginFile(name, _) if name == "mine"));
+        assert!(why.to_string().contains(what), "{why}");
+        // It is refused before any build, and the ledger says why.
+        assert_eq!(w.states(&id), [Draft, Submitted, Building, Rejected]);
+        assert_eq!(w.found(&id).rejected, Some(why.to_string()));
+        w.versions.drop_candidate(&id, &w.ledger).unwrap();
+    }
+    assert!(kept(&w.kept).is_empty());
+}
+
+#[test]
+fn a_crate_with_no_plugin_toml_stays_and_is_not_changed_without_one() {
+    let w = World::bare();
+    // A source from before there was the file: a tool of yours that main
+    // binds, one that it does not, and the crate `bare` of eft's own.
+    krate(&w.source, "bound", "");
+    krate(&w.source, "spare", "");
+    let yours = binds("\"p\"", "tools = [\"bound\"]\n");
+    fs::write(w.source.join("eft.toml"), &yours).unwrap();
+    commit(&w.source);
+    let gate = |tools: &str, change: &dyn Fn(&Path)| {
+        let (id, dir) = w.candidate();
+        let manifest = binds("\"p\"", &format!("tools = [{tools}]\n"));
+        fs::write(dir.join("eft.toml"), manifest).unwrap();
+        change(&dir);
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "--allow-empty", "-m", "change"]);
+        let why = w.refused(&id);
+        w.versions.drop_candidate(&id, &w.ledger).unwrap();
+        why
+    };
+    let lacks = |why: &Rejected, name: &str| matches!(why, Rejected::PluginFile(of, why) if of == name && why.contains("no plugin.toml"));
+    // What a candidate leaves alone holds nothing up: it gets as far as
+    // loading, where `bare` fails.
+    let loads = |why: &Rejected| matches!(why, Rejected::Load(_));
+    let why = gate("\"bound\"", &|_| {});
+    assert!(loads(&why), "{why}");
+    // What it changes, or binds anew, needs one.
+    let why = gate("\"bound\"", &|dir| krate(dir, "bound", " "));
+    assert!(lacks(&why, "bound"), "{why}");
+    let why = gate("\"bound\", \"spare\"", &|_| {});
+    assert!(lacks(&why, "spare"), "{why}");
+    let why = gate("\"bound\", \"spare\"", &|dir| {
+        says(dir, "spare", "tool", "free", "")
+    });
+    assert!(loads(&why), "{why}");
+    // A policy that says no tier is the kernel's, as a built file is one.
+    fs::write(w.source.join("plugins/old.wasm"), "").unwrap();
+    commit(&w.source);
+    let why = gate("\"bound\"", &|dir| {
+        let more = yours.replace("[\"p\"]", "[\"p\", \"old\"]");
+        fs::write(dir.join("eft.toml"), more).unwrap();
+    });
+    let what = "the policy `old` of the kernel tier";
+    assert_eq!(why, Rejected::Frozen(what.into()));
+    // It may take one out.
+    let why = gate("", &|_| {});
+    assert!(loads(&why), "{why}");
+    // A candidate can't write the file of a crate that eft ships.
+    let why = gate("\"bound\", \"bare\"", &|_| {});
+    assert!(loads(&why), "{why}");
+}
+
+#[test]
+fn a_candidate_changes_nothing_that_is_frozen() {
+    let w = World::bare();
+    krate(&w.source, "mine", "");
+    says(&w.source, "mine", "tool", "free", "");
+    // A policy that no slot binds: one that says it is the kernel's.
+    krate(&w.source, "strict", "");
+    says(&w.source, "strict", "policy", "kernel", "");
+    let bound = binds("\"p\"", "tools = [\"mine\"]\n");
+    fs::write(w.source.join("eft.toml"), &bound).unwrap();
+    commit(&w.source);
+
+    let param = |text: &str| vec![Param::parse(text).unwrap()];
+    let gate = |lists: Lists<'_>, change: &dyn Fn(&Path)| {
+        let (id, dir) = w.candidate();
+        change(&dir);
+        commit(&dir);
+        let Err(Error::Rejected(_, why)) = w.gate_with(&id, lists) else {
+            panic!("it passed");
+        };
+        if matches!(why, Rejected::Frozen(_)) {
+            assert_eq!(w.states(&id), [Draft, Submitted, Building, Rejected]);
+        }
+        w.versions.drop_candidate(&id, &w.ledger).unwrap();
+        why
+    };
+    let lists = |trainable, frozen| Lists { trainable, frozen };
+    let free = Lists::default();
+    let changes = |dir: &Path| krate(dir, "mine", " ");
+    let removes = |dir: &Path| {
+        fs::remove_dir_all(dir.join("plugins/mine")).unwrap();
+        fs::write(dir.join("eft.toml"), BARE).unwrap();
+    };
+    let unbinds = |dir: &Path| fs::write(dir.join("eft.toml"), BARE).unwrap();
+    let (mine, tools, policies) = (param("tool.mine"), param("tool.*"), param("policy.*"));
+    let ways: [&dyn Fn(&Path); 3] = [&changes, &removes, &unbinds];
+    for change in ways {
+        // The recipe freezes it, by its name or its kind.
+        for frozen in [&mine, &tools] {
+            let why = gate(lists(Some(&tools), frozen), change);
+            let what = "the tool `mine`, frozen by train.toml";
+            assert_eq!(why, Rejected::Frozen(what.into()));
+        }
+        // Or it trains only others.
+        let why = gate(lists(Some(&policies), &[]), change);
+        let what = "the tool `mine`, not trainable by train.toml";
+        assert_eq!(why, Rejected::Frozen(what.into()));
+        // Not frozen, it gets as far as loading.
+        for lists in [free, lists(Some(&tools), &policies)] {
+            let why = gate(lists, change);
+            assert!(matches!(why, Rejected::Load(_)), "{why}");
+        }
+    }
+
+    // The kernel tier is no candidate's, whatever the recipe trains (T1),
+    // and a candidate that says otherwise of it frees nothing.
+    let trains = lists(Some(&policies), &[]);
+    let kernel = Rejected::Frozen("the policy `strict` of the kernel tier".into());
+    let strict = binds("\"p\", \"strict\"", "tools = [\"mine\"]\n");
+    let binds_it = |dir: &Path| fs::write(dir.join("eft.toml"), &strict).unwrap();
+    assert_eq!(gate(trains, &binds_it), kernel);
+    let frees = |dir: &Path| {
+        binds_it(dir);
+        says(dir, "strict", "policy", "free", "");
+    };
+    assert_eq!(gate(trains, &frees), kernel);
+    let new = |dir: &Path| {
+        krate(dir, "new", "");
+        says(dir, "new", "policy", "kernel", "");
+        fs::write(dir.join("eft.toml"), strict.replace("strict", "new")).unwrap();
+    };
+    let what = "the policy `new` of the kernel tier";
+    assert_eq!(gate(trains, &new), Rejected::Frozen(what.into()));
+    // What the gate keeps for you stays so, whatever the recipe trains.
+    let adapters = param("model-adapter.*");
+    let adapter = |dir: &Path| krate(dir, "m", "");
+    let what = "the model's adapter `m`";
+    let why = gate(lists(Some(&adapters), &[]), &adapter);
+    assert_eq!(why, Rejected::Frozen(what.into()));
+    let why = gate(trains, &|dir| krate(dir, "p", ""));
+    assert_eq!(why, Rejected::Frozen("the policy `p`".into()));
+}
+
+impl World {
+    /// What the gate says of a new candidate that `change` changed, with
+    /// these lists. A candidate here never loads, as `bare` fills no slot:
+    /// `None` is one that got that far.
+    fn tries(&self, params: Lists<'_>, change: impl Fn(&Path)) -> Option<Rejected> {
+        let (id, dir) = self.candidate();
+        change(&dir);
+        commit(&dir);
+        let Err(Error::Rejected(_, why)) = self.gate_with(&id, params) else {
+            panic!("it passed, or the gate failed");
+        };
+        self.versions.drop_candidate(&id, &self.ledger).unwrap();
+        (!matches!(why, Rejected::Load(_))).then_some(why)
+    }
+}
+
+fn param(text: &str) -> Param {
+    Param::parse(text).unwrap()
+}
+
+fn frozen_by(frozen: &[Param]) -> Lists<'_> {
+    Lists {
+        trainable: None,
+        frozen,
+    }
+}
+
+#[test]
+fn the_frozen_plugins_of_a_slot_stay_in_their_order() {
+    let w = World::bare();
+    for (name, kind, tier) in [
+        ("a", "tool", "free"),
+        ("b", "tool", "free"),
+        ("new", "tool", "free"),
+        ("k1", "policy", "kernel"),
+        ("k2", "policy", "kernel"),
+        ("more", "policy", "free"),
+    ] {
+        krate(&w.source, name, "");
+        says(&w.source, name, kind, tier, "");
+    }
+    let tools = |list: &str| binds("\"k1\", \"k2\"", &format!("tools = [{list}]\n"));
+    fs::write(w.source.join("eft.toml"), tools("\"a\", \"b\"")).unwrap();
+    commit(&w.source);
+    let writes = |text: String| move |dir: &Path| fs::write(dir.join("eft.toml"), &text).unwrap();
+
+    let held = [param("tool.a"), param("tool.b")];
+    let lists = frozen_by(&held);
+    let order = "the order of `tools`: it moves the tool `a`, frozen by train.toml";
+    let twice = "the tool `a`, frozen by train.toml";
+    for (list, what) in [
+        ("\"b\", \"a\"", order),
+        ("\"b\", \"new\", \"a\"", order),
+        ("\"a\", \"b\", \"a\"", twice),
+        ("\"b\"", twice),
+    ] {
+        let why = w.tries(lists, writes(tools(list)));
+        assert_eq!(why, Some(Rejected::Frozen(what.into())), "{list}");
+    }
+    // One that is not frozen comes in anywhere between them, and without
+    // lists all may move.
+    for list in [
+        "\"a\", \"b\", \"new\"",
+        "\"a\", \"new\", \"b\"",
+        "\"new\", \"a\", \"b\"",
+    ] {
+        assert_eq!(w.tries(lists, writes(tools(list))), None, "{list}");
+    }
+    let swapped = w.tries(Lists::default(), writes(tools("\"b\", \"a\"")));
+    assert_eq!(swapped, None);
+    // With one of the two frozen, the other may move around it.
+    let one = [param("tool.a")];
+    let moved = w.tries(frozen_by(&one), writes(tools("\"b\", \"a\"")));
+    assert_eq!(moved, None);
+
+    // A policy comes next to those of the kernel tier, which stay.
+    let policies = |list: &str| writes(binds(list, "tools = [\"a\", \"b\"]\n"));
+    for list in [
+        "\"k1\", \"k2\", \"more\"",
+        "\"more\", \"k1\", \"k2\"",
+        "\"k1\", \"more\", \"k2\"",
+    ] {
+        assert_eq!(w.tries(Lists::default(), policies(list)), None, "{list}");
+    }
+    let what = "the order of `policies`: it moves the policy `k1` of the kernel tier";
+    let why = w.tries(Lists::default(), policies("\"k2\", \"k1\""));
+    assert_eq!(why, Some(Rejected::Frozen(what.into())));
+}
+
+#[test]
+fn a_crate_whose_kind_main_does_not_say_is_frozen_if_it_may_be() {
+    let w = World::bare();
+    krate(&w.source, "strict", "");
+    commit(&w.source);
+    let as_policy = |name: &'static str| {
+        move |dir: &Path| {
+            krate(dir, name, " ");
+            says(dir, name, "policy", "free", "");
+            let bound = binds(&format!("\"p\", \"{name}\""), "");
+            fs::write(dir.join("eft.toml"), bound).unwrap();
+        }
+    };
+    let as_tool = |dir: &Path| {
+        says(dir, "strict", "tool", "free", "");
+        let bound = binds("\"p\"", "tools = [\"strict\"]\n");
+        fs::write(dir.join("eft.toml"), bound).unwrap();
+    };
+    let removes = |dir: &Path| fs::remove_dir_all(dir.join("plugins/strict")).unwrap();
+
+    // It may be a policy of yours, of the kernel tier. A new one is not.
+    let what = "the policy `strict` of the kernel tier";
+    let why = w.tries(Lists::default(), as_policy("strict"));
+    assert_eq!(why, Some(Rejected::Frozen(what.into())));
+    assert_eq!(w.tries(Lists::default(), as_policy("new")), None);
+    // Without lists it may go, or be a tool.
+    assert_eq!(w.tries(Lists::default(), removes), None);
+    assert_eq!(w.tries(Lists::default(), as_tool), None);
+    // The lists name it by its name, whatever kind they say.
+    let what = "the plugin `strict`, which says no kind on main, frozen by train.toml";
+    for name in ["policy.strict", "tool.strict"] {
+        let held = [param(name)];
+        let why = w.tries(frozen_by(&held), removes);
+        assert_eq!(why, Some(Rejected::Frozen(what.into())), "{name}");
+    }
+    // They hold no new crate that they do not name.
+    let held = [param("tool.*")];
+    assert_eq!(w.tries(frozen_by(&held), as_policy("new")), None);
+}
+
+#[test]
+fn a_plugin_toml_of_main_that_is_not_right_is_mains_to_fix() {
+    let w = World::bare();
+    krate(&w.source, "typo", "");
+    let bound = binds("\"p\"", "tools = [\"typo\"]\n");
+    fs::write(w.source.join("eft.toml"), &bound).unwrap();
+    let file = "plugins/typo/plugin.toml";
+    let good = "kind = \"tool\"\ntier = \"free\"\n";
+    for (text, what) in [
+        (
+            "kind = \"tool\"\ntier = \"gated\"\n",
+            "of the tier free, and its plugin.toml says gated",
+        ),
+        (
+            "kind = \"projection\"\ntier = \"gated\"\n",
+            "of the kind tool, and its plugin.toml says projection",
+        ),
+        (
+            "kind = \"tool\"\ntier = \"free\"\nfills = []\n",
+            "unknown field `fills`",
+        ),
+    ] {
+        fs::write(w.source.join(file), text).unwrap();
+        commit(&w.source);
+        // One that has nothing to do with it, and one that would fix it.
+        let other = |dir: &Path| krate(dir, "new", "");
+        let fixes = |dir: &Path| fs::write(dir.join(file), good).unwrap();
+        for why in [
+            w.tries(Lists::default(), other),
+            w.tries(Lists::default(), fixes),
+        ] {
+            let why = why.unwrap().to_string();
+            assert!(
+                why.starts_with("plugin `typo`: main has a plugin.toml"),
+                "{why}"
+            );
+            assert!(
+                why.contains(what) && why.ends_with("fix it with a commit on main"),
+                "{why}"
+            );
+        }
+    }
+
+    // A tool of main whose file says another kind is a tool too: the
+    // lists hold it as either.
+    fs::write(
+        w.source.join(file),
+        "kind = \"projection\"\ntier = \"gated\"\n",
+    )
+    .unwrap();
+    commit(&w.source);
+    let unbinds = |dir: &Path| fs::write(dir.join("eft.toml"), BARE).unwrap();
+    for kind in ["tool", "projection"] {
+        let held = [param(&format!("{kind}.typo"))];
+        let what = format!("the {kind} `typo`, frozen by train.toml");
+        assert_eq!(
+            w.tries(frozen_by(&held), unbinds),
+            Some(Rejected::Frozen(what))
+        );
+    }
+    assert_eq!(w.tries(Lists::default(), unbinds), None);
+
+    // What the candidate itself wrote is its own.
+    fs::write(w.source.join(file), good).unwrap();
+    commit(&w.source);
+    let breaks = |dir: &Path| fs::write(dir.join(file), "kind = \"tool\"\n").unwrap();
+    let why = w.tries(Lists::default(), breaks).unwrap().to_string();
+    assert!(
+        why.starts_with("plugin `typo`: its plugin.toml: missing field"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_plugin_toml_is_a_file_and_what_it_says_is_shown_in_one_line() {
+    let w = World::bare();
+    let binds_it = |dir: &Path| {
+        krate(dir, "mine", "");
+        let bound = binds("\"p\"", "tools = [\"mine\"]\n");
+        fs::write(dir.join("eft.toml"), bound).unwrap();
+    };
+    let why = w.tries(Lists::default(), |dir| {
+        binds_it(dir);
+        let key = "\"x\\nCandidate 1 passed.\\u001b[2K\" = 1\n";
+        says(dir, "mine", "tool", "free", key);
+    });
+    let why = why.unwrap().to_string();
+    assert!(!why.contains(char::is_control), "{why:?}");
+    assert!(
+        why.contains("Candidate 1 passed") && why.contains("`learned_from`"),
+        "{why}"
+    );
+    #[cfg(unix)]
+    {
+        let why = w.tries(Lists::default(), |dir| {
+            binds_it(dir);
+            let crate_dir = dir.join("plugins/mine");
+            fs::write(crate_dir.join("real"), "kind = \"tool\"\ntier = \"free\"\n").unwrap();
+            std::os::unix::fs::symlink("real", crate_dir.join("plugin.toml")).unwrap();
+        });
+        assert!(matches!(why, Some(Rejected::PluginFile(name, _)) if name == "mine"));
+    }
+}
+
+#[test]
+fn the_gate_checks_against_the_commit_that_the_recipe_was_read_at() {
+    let w = World::bare();
+    let main = w.main();
+    let (id, dir) = w.candidate();
+    fs::write(dir.join("eft.toml"), binds("\"p\", \"q\"", "")).unwrap();
+    commit(&dir);
+    w.you_commit(2);
+    let gate = |main: &Commit| {
+        let frozen = Frozen {
+            main,
+            upstream: UPSTREAM,
+            params: Lists::default(),
+        };
+        let (ledger, host) = (&w.ledger, &w.host);
+        match w.versions.gate(&id, ledger, host, &w.kept, &[], frozen) {
+            Err(Error::Rejected(_, why)) => why,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(matches!(gate(&main), Rejected::Load(_)));
+    assert_eq!(gate(&w.main()), Rejected::Superseded);
+}
+
+#[test]
+fn the_names_of_the_recipe_that_no_plugin_has_are_told() {
+    let w = World::bare();
+    for (name, file) in [("mine", true), ("spare", false)] {
+        krate(&w.source, name, "");
+        if file {
+            says(&w.source, name, "tool", "free", "");
+        }
+    }
+    commit(&w.source);
+    let names = [
+        "tool.mine",
+        "policy.mine",
+        "policy.later",
+        "tool.*",
+        "tool.spare",
+        "messages.bare",
+    ];
+    let names = names.map(param);
+    let none = |lists| w.versions.unmatched(&w.main(), lists).unwrap();
+    assert_eq!(none(frozen_by(&names)), ["policy.mine", "policy.later"]);
+    let trainable = Lists {
+        trainable: Some(&names),
+        frozen: &[],
+    };
+    assert_eq!(none(trainable), ["policy.mine", "policy.later"]);
+
+    // The text of the recipe: none, or one that is no text.
+    assert_eq!(w.versions.recipe_text(&w.main()).unwrap(), None);
+    fs::write(w.source.join("train.toml"), b"\xff").unwrap();
+    let e = w.versions.recipe_text(&commit(&w.source)).unwrap_err();
+    assert!(
+        matches!(&e, Error::Source(why) if why.starts_with("train.toml: ")),
+        "{e}"
+    );
 }

@@ -265,6 +265,62 @@ impl CandState {
     }
 }
 
+/// What a plugin is: the WIT world that its component fills (docs/17).
+/// These are the kinds that a slot of `eft.toml` takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginKind {
+    Messages,
+    Projection,
+    Policy,
+    Tool,
+    ModelAdapter,
+}
+
+impl PluginKind {
+    pub const ALL: [PluginKind; 5] = [
+        PluginKind::Messages,
+        PluginKind::Projection,
+        PluginKind::Policy,
+        PluginKind::Tool,
+        PluginKind::ModelAdapter,
+    ];
+
+    /// Its name, as a `plugin.toml` has it: that of its WIT world.
+    pub fn name(self) -> &'static str {
+        match self {
+            PluginKind::Messages => "messages",
+            PluginKind::Projection => "projection",
+            PluginKind::Policy => "policy",
+            PluginKind::Tool => "tool",
+            PluginKind::ModelAdapter => "model-adapter",
+        }
+    }
+}
+
+/// Who changes a plugin (docs/10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Tier {
+    /// Only you change it: no candidate does (T1).
+    Kernel,
+    /// A candidate changes it.
+    Gated,
+    /// A candidate changes it, and it can do less than a gated one.
+    Free,
+}
+
+impl Tier {
+    /// Its name, as a `plugin.toml` has it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Tier::Kernel => "kernel",
+            Tier::Gated => "gated",
+            Tier::Free => "free",
+        }
+    }
+}
+
 /// Why a turn, or the conversation, ended (docs/15, level 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EndReason {

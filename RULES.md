@@ -58,6 +58,7 @@ The architecture repo explains them at length.
 
 ## T: training
 
+- **T1** What is in the kernel tier is never trained: no candidate changes it, whatever your recipe says.
 - **T3** The search for a better agent learns one bit from the gate's conversations: accepted or not.
 - **T5** Every conversation is in one of four windows, in the order of time: train, dev, gate, and a test window of the newest that is never shown.
 

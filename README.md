@@ -15,14 +15,18 @@ The design lives in the architecture repo:
 - `RULES.md` — the rules that comments cite by a code, such as L2.
 - `plugins/` — the default plugins, each a crate of its own, built for
   `wasm32-unknown-unknown`. `eft init` writes them into the agent's source.
+  The `plugin.toml` of each says its kind and its tier.
 
 ## The screen
 
 `eft` with no command opens on a card for each of its pages: Archive has the
 conversations, Envs those whose task could be done again, Versions the
 versions of the agent, and Plugins those of the version that runs, on or
-off. `n` starts a conversation from there and `c` goes on with one: each
-opens the chat of `eft run`, and leaving it comes back.
+off. Versions draws the branches of the agent's source as git has them:
+`main`, the forks that `eft cand new` makes, and what is not committed.
+
+`n` starts a conversation from there and `c` goes on with one: each opens
+the chat of `eft run`, and leaving it comes back.
 
 An env needs the files its conversation started from: `eft run` keeps them,
 in `snapshots.git` in the store. A check, which would say whether the task

@@ -312,12 +312,14 @@ fn the_recipe_is_the_one_of_main_with_the_times_it_changed() {
     git(&source, &["symbolic-ref", "HEAD", "refs/heads/main"]);
     let versions = Versions::open(&source).unwrap();
     let recipe = source.join("train.toml");
-    // No commit yet, and then a commit with no recipe.
-    assert!(versions.recipe_file().is_err());
+    // A commit with no recipe.
     fs::write(source.join("eft.toml"), manifest("one", "")).unwrap();
     commit_at(&source, 1_000);
     let none = |versions: &Versions| {
-        let e = versions.recipe_file().err().unwrap();
+        let e = versions
+            .recipe_file(&versions.resolve("main").unwrap())
+            .err()
+            .unwrap();
         assert!(
             matches!(&e, Error::Source(why) if why.contains("has no train.toml")),
             "{e}"
@@ -336,7 +338,9 @@ fn the_recipe_is_the_one_of_main_with_the_times_it_changed() {
     fs::write(&recipe, "three").unwrap();
     // A time is the end of the second that git has for the commit.
     let read = |versions: &Versions| {
-        let file = versions.recipe_file().unwrap();
+        let file = versions
+            .recipe_file(&versions.resolve("main").unwrap())
+            .unwrap();
         let changed: Vec<_> = file.changed.iter().map(|t| t.as_ms()).collect();
         (file.text, changed)
     };
@@ -1243,4 +1247,39 @@ fn the_plugins_in_a_version_say_what_they_are() {
     fs::write(source.join("plugins"), "100644 a.wasm\0 not a tree").unwrap();
     let file = commit(&source, &manifest("three", ""));
     assert_eq!(versions.installed(&file).unwrap(), []);
+}
+
+#[test]
+fn the_graph_has_every_branch_with_what_each_commit_was_made_from() {
+    let (_tmp, source) = source();
+    let first = commit(&source, &manifest("one", ""));
+    git(&source, &["checkout", "-q", "-b", "cand/x,y"]);
+    let fork = commit(&source, &manifest("fork", ""));
+    git(&source, &["checkout", "-q", "main"]);
+    let second = commit(&source, &manifest("two", ""));
+    git(
+        &source,
+        &["-c", "tag.gpgSign=false", "tag", "h/1", &second.0],
+    );
+    let versions = Versions::open(&source).unwrap();
+    let all = versions.graph().unwrap();
+    let of = |c: &Commit| all.iter().find(|v| &v.commit == c).unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[2].commit, first);
+    assert_eq!(of(&second).branches, ["main"]);
+    assert_eq!(of(&second).tags, ["h/1"]);
+    assert_eq!(of(&fork).parents, std::slice::from_ref(&first));
+    assert_eq!(of(&fork).branches, ["cand/x,y"]);
+    assert_eq!(
+        (of(&first).parents.len(), of(&first).branches.len()),
+        (0, 0)
+    );
+
+    // What is not committed, new files too, and nothing after it is.
+    assert!(versions.changed(&source).unwrap().is_empty());
+    fs::write(source.join("eft.toml"), "x").unwrap();
+    fs::write(source.join("new.md"), "x").unwrap();
+    assert_eq!(versions.changed(&source).unwrap(), ["eft.toml", "new.md"]);
+    commit(&source, &manifest("three", ""));
+    assert!(versions.changed(&source).unwrap().is_empty());
 }

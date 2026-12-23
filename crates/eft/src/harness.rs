@@ -13,7 +13,7 @@ use host::Host;
 use kernel::{Budget, Verdict};
 use train::{Asked, Record};
 use types::{Body, By, CandId, Commit, ConversationId, ConversationStarted, Decision, Timestamp};
-use versions::{Bumped, Ledger, Passed, Upstream, Versions};
+use versions::{Bumped, Frozen, Ledger, Passed, RecipeFile, Upstream, Versions};
 
 use crate::{Conversation, Error, shipped, snapshot};
 
@@ -75,6 +75,22 @@ pub fn agent_store(source: &Path) -> Result<PathBuf, Error> {
     store(source, versions.manifest(&main)?.store)
 }
 
+/// `[params]` of the recipe of `main`, or none if it has no recipe.
+fn params(versions: &Versions, main: &Commit) -> Result<train::Params, Error> {
+    Ok(match versions.recipe_text(main)? {
+        Some(text) => train::Recipe::parse(&text)?.params,
+        None => train::Params::default(),
+    })
+}
+
+/// The names in `[params]` of the recipe that no plugin of `main` has.
+pub fn unmatched_params(source: &Path) -> Result<Vec<String>, Error> {
+    let versions = Versions::open(source)?;
+    let main = versions.resolve("refs/heads/main")?;
+    let params = params(&versions, &main)?;
+    Ok(versions.unmatched(&main, params.lists())?)
+}
+
 /// Checks the candidate `id` of the agent at `source` and, if it passes
 /// the gate, lands it on `main`. Returns the tag that it got.
 ///
@@ -82,14 +98,33 @@ pub fn agent_store(source: &Path) -> Result<PathBuf, Error> {
 /// gate of training too: it lands only if it is better on the gate window.
 pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
     let versions = Versions::open(source)?;
-    // A candidate may not change any plugin that eft ships.
+    // A candidate may not change any plugin that eft ships, nor what the
+    // recipe freezes (T1). Without a recipe, a plugin's tier says alone
+    // whether a candidate changes it.
     let upstream: Vec<&str> = own()?.iter().map(|plugin| plugin.0).collect();
+    let main = versions.resolve("refs/heads/main")?;
+    // Read once: what freezes and what the gate of training goes by are of
+    // one commit, the one that the candidate is checked against.
+    let recipe = match versions.recipe_text(&main)? {
+        Some(_) => {
+            let file = versions.recipe_file(&main)?;
+            Some((train::Recipe::parse(&file.text)?, file))
+        }
+        None => None,
+    };
+    let none = train::Params::default();
+    let params = recipe.as_ref().map_or(&none, |(recipe, _)| &recipe.params);
+    let frozen = Frozen {
+        main: &main,
+        upstream: &upstream,
+        params: params.lists(),
+    };
     let (host, kept) = loader(source, &versions)?;
     let ledger = ledger(source)?;
-    let passed = versions.gate(id, &ledger, &host, &kept, &shipped::built(), &upstream)?;
-    let verdict = match versions.has_recipe(passed.main())? {
-        true => Some(judge(source, &versions, id, &passed, &host, &kept)?),
-        false => None,
+    let passed = versions.gate(id, &ledger, &host, &kept, &shipped::built(), frozen)?;
+    let verdict = match &recipe {
+        Some(recipe) => Some(judge(source, &versions, recipe, id, &passed, &host, &kept)?),
+        None => None,
     };
     Ok(versions.promote(passed, verdict, &ledger)?)
 }
@@ -100,13 +135,12 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
 fn judge(
     source: &Path,
     versions: &Versions,
+    (recipe, file): &(train::Recipe, RecipeFile),
     id: &CandId,
     passed: &Passed,
     host: &Host,
     kept: &Path,
 ) -> Result<Verdict, Error> {
-    let file = versions.recipe_file()?;
-    let recipe = train::Recipe::parse(&file.text)?;
     let root = store(source, versions.manifest(passed.main())?.store)?;
     let (log, blobs) = (JsonlStore::new(&root), LocalBlobStore::new(&root));
     let policies = |commit| -> Result<_, Error> {
@@ -118,7 +152,7 @@ fn judge(
         record: &Record::open(&root),
         log: &log,
         ids: &log.conversations()?,
-        recipe: &recipe,
+        recipe,
         at: &file.commit,
         closed: file.changed.get(1..).unwrap_or_default(),
     };
@@ -144,7 +178,7 @@ fn judge(
 pub fn windows(source: &Path) -> Result<Vec<train::Placed>, Error> {
     let versions = Versions::open(source)?;
     let main = versions.resolve("refs/heads/main")?;
-    let file = versions.recipe_file()?;
+    let file = versions.recipe_file(&main)?;
     let recipe = train::Recipe::parse(&file.text)?;
     let root = store(source, versions.manifest(&main)?.store)?;
     let recorded = Record::open(&root).now(&recipe, &file.commit)?;
