@@ -10,13 +10,15 @@ use std::time::SystemTime;
 
 /// The default plugins, by name. Each is built as `<name>.wasm`, with `_`
 /// for `-`.
-const NAMES: [&str; 6] = [
+const NAMES: [&str; 8] = [
     "context-basic",
     "policy-base",
     "tool-fs",
     "tool-shell",
     "model-http",
     "model-responses",
+    "attrib-trace",
+    "search-policy",
 ];
 
 fn main() {
@@ -43,9 +45,12 @@ fn main() {
     let mut whole = began.is_some();
     for name in NAMES {
         let krate = plugins.join(name);
-        let mut files: Vec<PathBuf> = ["Cargo.toml", "Cargo.lock", "plugin.toml"]
+        let mut files: Vec<PathBuf> = ["Cargo.toml", "Cargo.lock"]
             .map(|file| krate.join(file))
             .into();
+        // A plugin that trains the agent has none: it is in no slot of
+        // `eft.toml`, and no candidate changes it.
+        files.extend(Some(krate.join("plugin.toml")).filter(|file| file.exists()));
         below(&krate.join("src"), &mut files);
         files.sort();
         let component = built.join(format!("{}.wasm", name.replace('-', "_")));

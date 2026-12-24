@@ -1117,6 +1117,127 @@ fn a_command_you_deny_never_runs() {
     assert!(bodies[1].contains(refused), "{}", bodies[1]);
 }
 
+/// You deny a command three times. One step of training makes a policy of
+/// it, which refuses the command and asks no more, until you roll it back.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn the_agent_learns_to_refuse_what_you_denied() {
+    let h = home();
+    let push = |to: &str| {
+        let calls = [shell(&h.work, &format!("git push --force {to}"))];
+        [now(reply("", &calls)), now(reply("Not pushed.", &[]))]
+    };
+    let rule = |text: &str| {
+        let rule = json!({"tool": "shell", "field": "command", "text": text});
+        now(reply(&rule.to_string(), &[]))
+    };
+    let mut steps: Vec<Step> = ["a", "b", "c"].into_iter().flat_map(push).collect();
+    // The first rule is about nothing that was denied, so it asks again.
+    steps.extend([rule("rm"), rule("git push --force")]);
+    steps.extend(push("d"));
+    let plain = [shell(&h.work, "git push nowhere")];
+    steps.extend([now(reply("", &plain)), now(reply("Done.", &[]))]);
+    steps.extend(push("e"));
+    let (port, _, server) = serve(steps);
+
+    let says = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
+        cmd.args(args).env("HOME", &h.home);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    says(&["init", "--model", "scripted", "--url", &url]);
+    let secrets = h.home.join(".eft/secrets.toml");
+    harness::FileSecrets::set(&secrets, "model", "test-key").unwrap();
+    let source = h.home.join(".eft/source");
+    let manifest = fs::read_to_string(source.join("eft.toml")).unwrap();
+    let key = "key = { secret = \"model\", header = \"authorization\", prefix = \"Bearer \" }";
+    let manifest = manifest.replace("[model]\n", &format!("[model]\n{key}\n"));
+    fs::write(source.join("eft.toml"), manifest).unwrap();
+    let recipe = r#"[objective]
+outcomes = ["denied_refused", "allowed_not_refused"]
+
+[windows]
+dev = 1
+gate = 1
+test = 1
+
+[gate]
+rule = "net_gain >= 1"
+regressions = 0
+reproduce = 2
+cap = 1
+queries = 5
+
+[plugins]
+attributor = "plugins/attrib-trace"
+search = "plugins/search-policy"
+
+[budget]
+model_calls = 3
+"#;
+    fs::write(source.join("train.toml"), recipe).unwrap();
+    git(&source, &["add", "-A"]);
+    git(&source, &["commit", "-q", "-m", "train"]);
+
+    // CI has no sandbox for a build.
+    let train = ["train", "--once", "--unconfined"];
+    let said = says(&train);
+    assert!(said.contains("has 0 of the 1 conversations"), "{said}");
+    let denies = || {
+        let mut s = Session::start(&h, &["-p", "Push it."]);
+        s.expect(CHOOSE);
+        s.send("deny\n");
+        s.expect("Not pushed.\n");
+        assert_eq!(s.end().0, 0);
+    };
+    (0..3).for_each(|_| denies());
+
+    let said = says(&train);
+    let learned = "Tried policy.no-git-push-force-";
+    assert!(said.starts_with(learned), "{said}");
+    let why = "You denied `git push --force` in `command` of shell, ";
+    assert!(said.contains(why), "{said}");
+    let (id, tag) = said
+        .split_once("Candidate ")
+        .and_then(|(_, rest)| rest.split_once(" passed. It is on main, as "))
+        .unwrap_or_else(|| panic!("{said}"));
+    let tag = tag.lines().next().unwrap().trim_end_matches('.');
+    // The ledger has it, with the bit of the gate.
+    let shown = says(&["cand", "show", id]);
+    let last = shown.lines().last().unwrap();
+    assert!(last.contains("  accepted "), "{shown}");
+
+    // It refuses the command, and asks nobody.
+    let out = piped(eft(&h, &["-p", "Push it."]), "");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("  refused: denied by policy\n"), "{stderr}");
+    let log = h.log(&["show", &resume_id(&stderr)]);
+    let why = "you denied `git push --force` before";
+    assert!(log.contains(why), "{log}");
+    assert!(!stderr.contains("ask"), "{stderr}");
+    // There is nothing more to learn from what you denied so far.
+    assert!(says(&train).contains("has 0 of the 1 conversations"));
+    // What you did not deny is asked about as before, and runs.
+    let mut s = Session::start(&h, &["-p", "Push it."]);
+    s.expect(CHOOSE);
+    s.send("allow\n");
+    s.expect("Done.\n");
+    assert_eq!(s.end().0, 0);
+
+    // The version before it asks you again.
+    says(&["rollback", &format!("{tag}^")]);
+    denies();
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies.len(), 14);
+    assert!(bodies[6].contains("git push --force a"), "{}", bodies[6]);
+    let again = "it refuses none of the calls that the user denied";
+    assert!(bodies[7].contains(again), "{}", bodies[7]);
+}
+
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
 fn edit_runs_the_call_with_the_arguments_you_type() {
@@ -4455,7 +4576,7 @@ fn a_setting_changed_in_control_is_a_commit() {
     s.shows("enter start");
     // A click on it, above the cards.
     s.shows("[⚙]");
-    s.send("\x1b[<0;88;1M\x1b[<0;88;1m");
+    s.send("\x1b[<0;88;2M\x1b[<0;88;2m");
     s.shows("› Settings");
     s.send("\r");
     s.shows("enter save");

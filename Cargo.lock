@@ -1028,6 +1028,7 @@ dependencies = [
  "host",
  "kernel",
  "libc",
+ "serde_json",
  "tempfile",
  "toml",
  "train",

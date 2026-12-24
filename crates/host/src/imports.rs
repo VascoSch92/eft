@@ -11,7 +11,7 @@ use wasmtime::component::{Resource, ResourceTable};
 
 use crate::bindings::tool::harness::api::gateway as wit_gateway;
 use crate::bindings::tool::harness::api::{log_read, plugin_types, types as wit, wire_types};
-use crate::{Clock, Grant, HttpRequest, HttpResponse, Memory};
+use crate::{Clock, Grant, HttpRequest, HttpResponse, Memory, Training};
 
 /// The state of one call: what its `log-read` import may see, for `invoke`
 /// where its `gateway` import goes, and what it has used.
@@ -23,6 +23,8 @@ pub struct Ctx {
     pub(crate) reads: Option<(ConversationId, Seq)>,
     /// The gateway, and the turn that says whether the grant is live.
     pub(crate) effects: Option<(Arc<Gateway>, Arc<dyn Live>)>,
+    /// What answers the imports of a training plugin.
+    pub(crate) training: Option<Arc<dyn Training>>,
     pub(crate) memory: Memory,
     pub(crate) clock: Clock,
     pub(crate) table: ResourceTable,

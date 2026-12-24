@@ -14,6 +14,7 @@
 
 mod bindings;
 mod imports;
+mod training;
 
 use std::fmt;
 use std::sync::Arc;
@@ -42,6 +43,10 @@ pub use bindings::tool::harness::api::plugin_types::ToolSpec;
 pub use bindings::tool::harness::api::wire_types::{
     HttpRequest, HttpResponse, ModelPiece, ModelRequest, ModelResponse,
 };
+pub use training::{
+    Attempt, Attributor, BuildReport, Critique, Outcome, ParamInfo, Rejection, Request, Search,
+    SearchOutcome, Training, Window,
+};
 
 /// How often the host checks the time limit.
 const TICK_MS: u64 = 10;
@@ -52,6 +57,11 @@ const WIRE_TYPES: &str = "harness:api/wire-types@0.1.0";
 const PLUGIN_TYPES: &str = "harness:api/plugin-types@0.1.0";
 const GATEWAY: &str = "harness:api/gateway@0.1.0";
 const CHECK: &str = "harness:api/check@0.1.0";
+const TRAIN_DATA: &str = "harness:api/train-data@0.1.0";
+const TRAIN_TYPES: &str = "harness:api/train-types@0.1.0";
+const LEDGER: &str = "harness:api/ledger@0.1.0";
+const CANDIDATES: &str = "harness:api/candidates@0.1.0";
+const PROPOSER_MODEL: &str = "harness:api/proposer-model@0.1.0";
 
 /// What one plugin call may use. A plugin gets its host's limits unless it
 /// is given its own with `with_limits` (W1).
@@ -431,6 +441,7 @@ impl Shared {
             blobs: self.blobs.clone(),
             reads,
             effects: None,
+            training: None,
             memory: Memory {
                 used: 0,
                 limit: limits.memory_bytes,

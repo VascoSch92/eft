@@ -25,7 +25,7 @@ const PLUGIN_LIMITS: host::Limits = host::Limits {
 };
 
 /// The kernel's own decision on a call, before any policy votes.
-const BASE: Decision = Decision::Allow;
+pub(crate) const BASE: Decision = Decision::Allow;
 
 /// How long an ask waits for you, unless `eft.toml` says otherwise.
 pub const ASK_MS: u64 = 5 * 60 * 1000;
@@ -43,7 +43,7 @@ pub fn default_source() -> Option<PathBuf> {
 }
 
 /// The log store that `eft.toml` names, or the default one.
-fn store(source: &Path, named: Option<PathBuf>) -> Result<PathBuf, Error> {
+pub(crate) fn store(source: &Path, named: Option<PathBuf>) -> Result<PathBuf, Error> {
     match named {
         Some(store) => Ok(source.join(store)),
         None => event_log::default_store()
@@ -53,14 +53,14 @@ fn store(source: &Path, named: Option<PathBuf>) -> Result<PathBuf, Error> {
 
 /// The plugins that eft ships: what is eft's in a source, and not the
 /// loop's.
-fn own() -> Result<&'static [shipped::Plugin], Error> {
+pub(crate) fn own() -> Result<&'static [shipped::Plugin], Error> {
     let why = "this eft was built without its plugins, and can't tell them from yours";
     shipped::PLUGINS.ok_or_else(|| Error::Source(why.into()))
 }
 
 /// A host to load the plugins of `main` with, and where their components
 /// are kept.
-fn loader(source: &Path, versions: &Versions) -> Result<(Host, PathBuf), Error> {
+pub(crate) fn loader(source: &Path, versions: &Versions) -> Result<(Host, PathBuf), Error> {
     let main = versions.resolve("refs/heads/main")?;
     let root = store(source, versions.manifest(&main)?.store)?;
     let log = Arc::new(Log::new(Arc::new(JsonlStore::new(&root))));
@@ -127,12 +127,15 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
     let extra = recipe
         .as_ref()
         .map_or(&[][..], |(r, _)| &r.validators.extra);
+    let trainers = recipe.as_ref().and_then(|(r, _)| r.plugins.clone());
+    let trainers = trainers.map_or(Vec::new(), |t| vec![t.attributor, t.search]);
     let validators = versions.validators(&main, extra, &host, &kept)?;
     let rules = Rules {
         main: &main,
         upstream: &upstream,
         params: params.lists(),
         validators: &validators,
+        trainers: &trainers,
     };
     let ledger = ledger(source)?;
     let passed = versions.gate(id, &ledger, &host, &kept, &shipped::built(), rules)?;

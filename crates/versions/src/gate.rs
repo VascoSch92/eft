@@ -54,7 +54,7 @@ use crate::{Error, Ledger, Shipped, Versions, git};
 pub(crate) const MAIN: &str = "refs/heads/main";
 
 /// The start of the name of a candidate's branch.
-const BRANCH: &str = "cand/";
+pub(crate) const BRANCH: &str = "cand/";
 
 /// How often `main` may move under a candidate before the other
 /// candidates wait for it (W5). Without that, others could land before it
@@ -145,6 +145,9 @@ pub struct Rules<'a> {
     pub params: Lists<'a>,
     /// Your validators, by name, from [`Versions::validators`].
     pub validators: &'a [(String, Validator)],
+    /// The plugins that train the agent, by the recipe: crates that no
+    /// candidate changes (C4).
+    pub trainers: &'a [String],
 }
 
 /// Why a candidate did not pass.
@@ -367,20 +370,25 @@ impl Versions {
     }
 
     /// Makes a candidate: a branch at the last commit of `main`, and a
-    /// directory in `dir` to change its files in. It is a draft.
-    pub fn new_candidate(&self, dir: &Path, ledger: &Ledger) -> Result<Candidate, Error> {
+    /// directory in `dir` to change its files in. It is a draft. With no
+    /// `dir` it is the branch alone, for [`learn`](Versions::learn).
+    pub fn new_candidate(&self, dir: Option<&Path>, ledger: &Ledger) -> Result<Candidate, Error> {
         let base = self.resolve(MAIN)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let seed = format!("{} {:?} {}", base.0, now, std::process::id());
         let id = event_log::line_digest(seed.as_bytes()).0;
         let id = id.trim_start_matches("sha256:")[..8].to_string();
-        let at = dir.join(&id);
+        let at = dir.map(|dir| dir.join(&id));
         let mut add = self.tree();
-        add.args(["worktree", "add", "-q", "-b"])
-            .arg(format!("{BRANCH}{id}"))
-            .arg(&at)
-            .arg(&base.0);
-        said(add, "worktree add")?;
+        match &at {
+            Some(at) => add
+                .args(["worktree", "add", "-q", "-b"])
+                .arg(format!("{BRANCH}{id}"))
+                .arg(at),
+            None => add.args(["branch", "-q", &format!("{BRANCH}{id}")]),
+        };
+        add.arg(&base.0);
+        said(add, "a new branch")?;
         let id = CandId(id);
         let made = At {
             commit: &base,
@@ -391,9 +399,11 @@ impl Versions {
             Ok(seq) => seq,
             // There is no candidate that the ledger does not have.
             Err(e) => {
-                let mut remove = self.tree();
-                remove.args(["worktree", "remove", "--force"]).arg(&at);
-                let _ = said(remove, "worktree remove");
+                if let Some(at) = &at {
+                    let mut remove = self.tree();
+                    remove.args(["worktree", "remove", "--force"]).arg(at);
+                    let _ = said(remove, "worktree remove");
+                }
                 let mut branch = git(&self.git_dir);
                 branch.args(["branch", "-q", "-D", &format!("{BRANCH}{}", id.0)]);
                 let _ = said(branch, "branch");
@@ -411,7 +421,7 @@ impl Versions {
             id,
             seen: Some(base.clone()),
             commit: base,
-            dir: Some(at),
+            dir: at,
             state: CandState::Draft,
             superseded: 0,
             rejected: None,
@@ -685,6 +695,10 @@ impl Versions {
         // that says where the model's key goes.
         let old = self.manifest(base)?;
         for name in &crates {
+            if rules.trainers.contains(name) {
+                let what = format!("`{name}`, which trains the agent");
+                return Ok(Err(Rejected::Frozen(what)));
+            }
             if old.plugins.policies.contains(name) {
                 return Ok(Err(Rejected::Frozen(format!("the policy `{name}`"))));
             }
