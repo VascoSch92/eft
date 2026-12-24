@@ -18,6 +18,7 @@ dependencies = [
  "event-log",
  "gateway",
  "host",
+ "httpdate",
  "kernel",
  "serde_json",
  "tempfile",
@@ -710,6 +711,7 @@ dependencies = [
  "tui",
  "types",
  "unicode-width",
+ "verify-tests",
  "versions",
  "vt100",
 ]
@@ -938,8 +940,11 @@ dependencies = [
  "libc",
  "reqwest",
  "rustix",
+ "serde",
+ "serde_json",
  "sha2 0.11.3",
  "tempfile",
+ "tokio",
  "types",
 ]
 
@@ -1026,6 +1031,7 @@ dependencies = [
  "host",
  "kernel",
  "libc",
+ "serde",
  "serde_json",
  "tempfile",
  "toml",
@@ -1113,6 +1119,12 @@ name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
+
+[[package]]
+name = "httpdate"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
 
 [[package]]
 name = "hybrid-array"
@@ -2127,9 +2139,7 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
- "futures-channel",
  "futures-core",
- "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -2764,6 +2774,7 @@ dependencies = [
  "host",
  "kernel",
  "serde",
+ "serde_json",
  "tempfile",
  "toml",
  "types",
@@ -2900,6 +2911,13 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "verify-tests"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "version_check"

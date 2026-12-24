@@ -87,6 +87,25 @@ pub mod attributor {
     });
 }
 
+pub mod resolver {
+    wasmtime::component::bindgen!({
+        path: "../../wit",
+        world: "harness:api/resolver",
+        with: { "harness:api/types": super::tool::harness::api::types },
+    });
+}
+
+pub mod task_verifier {
+    wasmtime::component::bindgen!({
+        path: "../../wit",
+        world: "harness:api/task-verifier",
+        with: {
+            "harness:api/types": super::tool::harness::api::types,
+            "harness:api/task-types": super::resolver::harness::api::task_types,
+        },
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::Grant;

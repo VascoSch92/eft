@@ -31,7 +31,7 @@ use crate::graph::{self, Node};
 use crate::list_cli::words;
 use crate::log_cli::clean;
 use crate::names;
-use crate::overview::{Agent, Candidate, Changes, Overview, Plugin, Talk, manifest};
+use crate::overview::{Agent, Candidate, Changes, Did, Overview, Plugin, Talk, manifest};
 use crate::recent::{self, Pins};
 use crate::rename::{Named, Rename};
 use crate::run_cli::LEAVE_ALL;
@@ -292,6 +292,41 @@ const TRAJECTORIES: usize = 0;
 const ENVS: usize = 1;
 const RL_ENVS: usize = 2;
 
+/// The steps on the page of plugins: those of a turn in the first row, those
+/// of training in the second, under it. Each has what its plugins are named
+/// for, and what happens in it. The last has those that are off.
+const STEPS: [(&str, &[&str], &str); 8] = [
+    (
+        "context",
+        &["messages", "context"],
+        "What the model gets to read.",
+    ),
+    ("model", &["model"], "Answers you, or calls a tool."),
+    (
+        "policies",
+        &["policy"],
+        "Allow the call, ask you, or deny it: the strictest vote wins.",
+    ),
+    ("tools", &["tool"], "Run the call. Then the model goes on."),
+    (
+        "attributor",
+        &["attributor"],
+        "Finds what is to blame in your conversations.",
+    ),
+    ("search", &["search"], "Tries a change that does better."),
+    (
+        "checks",
+        &["resolver", "validator"],
+        "Run a task again, and check the change before it can land.",
+    ),
+    ("off", &[], "eft uses these for nothing now."),
+];
+const ROW: usize = 4;
+const OFF: usize = 7;
+
+/// How high what is chosen under them is.
+const ABOUT: u16 = 8;
+
 /// What to do after a key.
 #[derive(Debug, PartialEq, Eq)]
 enum Then {
@@ -319,6 +354,10 @@ struct Control {
     column: usize,
     frames: [Rect; 3],
     columns: [(Rect, usize); 3],
+    /// The step of the page of plugins that the keys go to; and where the
+    /// plugins of each are, as last drawn, and the first one it shows.
+    step: usize,
+    steps: [(Rect, usize); 8],
     /// The keys go to what is chosen, not to the list.
     inside: bool,
     /// What is chosen, once it was read: of which page and place in it.
@@ -427,6 +466,8 @@ impl Control {
             column: 0,
             frames: [Rect::ZERO; 3],
             columns: [(Rect::ZERO, 0); 3],
+            step: 0,
+            steps: [(Rect::ZERO, 0); 8],
             inside: false,
             open: None,
             name: Rect::ZERO,
@@ -755,6 +796,9 @@ impl Control {
             Key::Right if self.page == Page::Data && !self.inside => {
                 self.go_to_column((self.column + 1).min(DATA.len() - 1));
             }
+            Key::Left | Key::Right | Key::Up | Key::Down if self.page == Page::Plugins => {
+                self.go_step(&key);
+            }
             Key::Escape | Key::Backspace | Key::Left => self.go_home(),
             key if self.inside => self.inside(key),
             Key::Enter | Key::Right => self.enter(),
@@ -890,6 +934,9 @@ impl Control {
                         self.chosen[self.page as usize] = row;
                         self.enter();
                     }
+                } else if let Some(k) = self.steps.iter().position(|s| s.0.contains(at)) {
+                    let (list, top) = self.steps[k];
+                    self.choose_in(k, top + usize::from(m.row - list.y));
                 } else if self.pane.contains(at) {
                     self.enter();
                     // It is a click if it goes up where it went down.
@@ -970,10 +1017,11 @@ impl Control {
         self.inside = false;
     }
 
-    /// The keys go to what is chosen, if anything is.
+    /// The keys go to what is chosen, if anything is. That of a plugin is
+    /// all in sight.
     fn enter(&mut self) {
         self.load();
-        self.inside = self.open.is_some();
+        self.inside = self.open.is_some() && self.page != Page::Plugins;
     }
 
     fn choose(&mut self, to: impl Fn(usize) -> usize) {
@@ -1016,6 +1064,66 @@ impl Control {
             self.column = column;
             self.open = None;
         }
+    }
+
+    /// The plugins of a step, in the order of `eft.toml`.
+    fn step(&self, step: usize) -> Vec<&Plugin> {
+        let all = self.plugins().unwrap_or_default().iter();
+        let uses = STEPS[step].1;
+        let is = |p: &&Plugin| match step {
+            OFF => p.on.is_empty(),
+            _ => p.on.iter().any(|on| uses.contains(on)),
+        };
+        all.filter(is).collect()
+    }
+
+    /// The keys go to the `k`th plugin of `step`, or its last one.
+    fn choose_in(&mut self, step: usize, k: usize) {
+        let last = self.step(step).len().saturating_sub(1);
+        self.chosen[Page::Plugins as usize] = k.min(last);
+        self.step = step;
+        self.open = None;
+    }
+
+    /// An arrow on the page of plugins. Up and down go on in the other row.
+    fn go_step(&mut self, key: &Key) {
+        let (step, k) = (self.step, self.chosen[Page::Plugins as usize]);
+        // With none off, there is no such step.
+        let end = OFF - usize::from(self.step(OFF).is_empty());
+        match key {
+            Key::Left if step == 0 => self.go_home(),
+            Key::Left => self.choose_in(step - 1, k),
+            Key::Right => self.choose_in((step + 1).min(end), k),
+            Key::Up if k > 0 => self.choose_in(step, k - 1),
+            Key::Up if step >= ROW => self.choose_in(step - ROW, usize::MAX),
+            Key::Down if k + 1 < self.step(step).len() => self.choose_in(step, k + 1),
+            Key::Down if step < ROW => self.choose_in((step + ROW).min(end), 0),
+            _ => {}
+        }
+    }
+
+    /// What `plugin` did in all the conversations, in a line, or nothing if
+    /// the log says nothing of it.
+    fn did(&self, plugin: &str) -> String {
+        let of = |t: &Talk| t.did.get(plugin).cloned();
+        let all: Vec<Did> = self.seen.conversations.iter().filter_map(of).collect();
+        let sum = |what: &str, of: fn(&Did) -> usize| match all.iter().map(of).sum() {
+            0 => None,
+            n => Some(format!("{what} {n}")),
+        };
+        let did = [
+            sum("replied", |d| d.replies),
+            sum("ran", |d| d.calls),
+            sum("allowed", |d| d.allowed),
+            sum("asked you", |d| d.asked),
+            sum("denied", |d| d.denied),
+        ];
+        let did: Vec<String> = did.into_iter().flatten().collect();
+        if did.is_empty() {
+            return String::new();
+        }
+        let talks = count(all.len(), "conversation");
+        format!("{}, in {talks}", did.join(" · "))
     }
 
     /// What a column of the page of data shows.
@@ -1128,12 +1236,13 @@ impl Control {
                 }
             }
             Page::Plugins => match self.plugins() {
-                Ok(all) => List {
-                    title: count(all.len(), "plugin"),
-                    note: unread,
-                    items: all
+                Ok(_) => List {
+                    title: String::new(),
+                    note: None,
+                    items: self
+                        .step(self.step)
                         .iter()
-                        .map(|p| Item::new(clean(&p.name), state(p)))
+                        .map(|p| Item::new(clean(&p.name), Vec::new()))
                         .collect(),
                 },
                 Err(e) => List {
@@ -1331,9 +1440,18 @@ impl Control {
             }
             Page::Plugins => {
                 let source = self.source.as_deref()?;
-                let live = &self.seen.agent.as_ref().ok()?.live;
-                let plugin = self.plugins().ok()?.get(k)?;
-                Some(Open::Lines(about_plugin(plugin, live, source), 0))
+                self.plugins().ok()?;
+                let mut lines = vec![vec![(Style::Dim, STEPS[self.step].2.into())], Vec::new()];
+                let untrained = self.seen.agent.as_ref().ok()?.untrained.as_ref();
+                if let Some(plugin) = self.step(self.step).get(k) {
+                    lines.extend(about_plugin(plugin, &self.did(&plugin.name), source));
+                } else if self.step >= ROW {
+                    lines.push(vec![match untrained {
+                        Some(e) => (Style::Error, clean(e)),
+                        None => (Style::Dim, "None yet: train.toml names them.".into()),
+                    }]);
+                }
+                Some(Open::Lines(lines, 0))
             }
         }
     }
@@ -1357,12 +1475,16 @@ impl Control {
         (self.list, self.pane, self.cards) = (Rect::ZERO, Rect::ZERO, [Rect::ZERO; 4]);
         self.lists = [(Rect::ZERO, 0); 3];
         self.frames = [Rect::ZERO; 3];
+        self.steps = [(Rect::ZERO, 0); 8];
         self.gear = Rect::ZERO;
         if self.settings.is_some() {
             return self.draw_settings(buffer);
         }
         if self.home {
             return self.draw_home(buffer);
+        }
+        if self.page == Page::Plugins && self.plugins().is_ok() {
+            return self.draw_plugins(buffer);
         }
         self.bar(bar, buffer);
         self.choose(|n| n);
@@ -1417,6 +1539,87 @@ impl Control {
                 (self.data(k), self.related(k))
             };
             self.columns[k] = self.draw_list(list, chosen, on, self.columns[k].1, area, buffer);
+        }
+    }
+
+    /// The steps of a turn and of training, and what is chosen, in the middle
+    /// of the screen, and the keys in its last row.
+    fn draw_plugins(&mut self, buffer: &mut Buffer) {
+        // There may be fewer since they were read again.
+        if self.step == OFF && self.step(OFF).is_empty() {
+            self.choose_in(0, 0);
+        }
+        self.choose(|n| n);
+        self.load();
+        let all = buffer.area;
+        let width = all.width.min(HOME);
+        let x = all.x + (all.width - width) / 2;
+        let [body, keys] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
+            .areas(Rect::new(x, all.y, width, all.height));
+        // A frame, the names of the steps, and a row for each plugin. If there
+        // is no room, those of a turn scroll.
+        let most = |steps: std::ops::Range<usize>| {
+            let most = steps.map(|k| self.step(k).len()).max().unwrap_or(0);
+            3 + most.max(1) as u16
+        };
+        let training = most(ROW..STEPS.len()).min(3 + LISTED as u16);
+        let rest = 2 + training + ABOUT;
+        let turn = most(0..ROW).min(body.height.saturating_sub(rest)).max(4);
+        let above = body.height.saturating_sub(rest + turn) / 2;
+        let mut y = body.y + above;
+        let mut row = |high: u16| {
+            let row = Rect::new(body.x, y, body.width, high).intersection(body);
+            y += high;
+            row
+        };
+        let (name, _) = (row(1), row(1));
+        self.bar(name, buffer);
+        self.draw_row("Chat", 0, row(turn), buffer);
+        self.draw_row("Training", ROW, row(training), buffer);
+        self.draw_pane(row(ABOUT), buffer);
+        self.keys(Rect::new(all.x, keys.y, all.width, keys.height), buffer);
+    }
+
+    /// The steps from `first` on, side by side in a frame, each with its
+    /// plugins under its name and an arrow to the next.
+    fn draw_row(&mut self, title: &str, first: usize, area: Rect, buffer: &mut Buffer) {
+        let lit = (first..first + ROW).contains(&self.step);
+        let inner = framed(title, lit, area, buffer);
+        let at: [Rect; ROW] = Layout::horizontal([Constraint::Fill(1); ROW]).areas(inner);
+        for (k, at) in (first..).zip(at) {
+            let plugins = self.step(k);
+            if at.height == 0 || (k == OFF && plugins.is_empty()) {
+                continue;
+            }
+            let room = usize::from(at.width).saturating_sub(3);
+            let here = k == self.step;
+            let style = if here { Style::Bold } else { Style::Dim };
+            buffer.set_stringn(at.x + 2, at.y, STEPS[k].0, room, look(style));
+            // The last of a turn, and what is off, are at the end.
+            if k + 1 < first + ROW && k + 1 != OFF {
+                buffer.set_string(at.right() - 1, at.y, "→", look(Style::Dim));
+            }
+            let list = Rect::new(at.x, at.y + 1, at.width, at.height - 1);
+            let chosen = here.then_some(self.chosen[Page::Plugins as usize]);
+            let top = chosen.map_or(0, |c| (c + 1).saturating_sub(list.height.into()));
+            if plugins.is_empty() {
+                let bar = if here { "▌ " } else { "  " };
+                buffer.set_stringn(list.x, list.y, bar, 2, look(Style::You));
+                buffer.set_stringn(list.x + 2, list.y, "none", room, look(Style::Border));
+            }
+            for (n, (p, y)) in plugins.iter().skip(top).zip(list.rows()).enumerate() {
+                let style = match p.is {
+                    Some(_) => Style::Plain,
+                    None => Style::Error,
+                };
+                let mut name = Line::from(spans(&one_row(&vec![(style, clean(&p.name))], room)));
+                if chosen == Some(top + n) {
+                    buffer.set_string(y.x, y.y, "▌", look(Style::You));
+                    name = name.style(Look::new().add_modifier(Modifier::BOLD));
+                }
+                buffer.set_line(y.x + 2, y.y, &name, room as u16);
+            }
+            self.steps[k] = (list, top);
         }
     }
 
@@ -1745,6 +1948,12 @@ impl Control {
                 ("r", "read again"),
                 ("q", "leave"),
             ],
+            _ if self.page == Page::Plugins => &[
+                ("←→↑↓", "choose"),
+                ("esc", "home"),
+                ("r", "read again"),
+                ("q", "leave"),
+            ],
             (true, true) if self.page == Page::Data => &[
                 ("↑↓", "part"),
                 ("space", "open or close"),
@@ -2062,41 +2271,25 @@ fn about_changes(c: &Changes) -> Vec<Spans> {
     out
 }
 
-/// Whether a plugin is on, and as what.
-fn state(p: &Plugin) -> Spans {
-    let (style, says) = match (&p.is, p.on.is_empty()) {
-        (None, _) => (Style::Error, "missing"),
-        (_, true) => return vec![(Style::Dim, "off".into())],
-        (_, false) => (Style::Math, "on"),
+/// What a plugin is, what it `did`, and where it is in `source`.
+fn about_plugin(p: &Plugin, did: &str, source: &Path) -> Vec<Spans> {
+    let Some(is) = &p.is else {
+        let why = match p.on.first() {
+            Some(&"attributor" | &"search" | &"resolver" | &"validator") => {
+                "train.toml names it, but it is not in the source."
+            }
+            _ => "eft.toml names it, but it is not in plugins/: eft can't start.",
+        };
+        return vec![vec![(Style::Error, why.into())]];
     };
-    let uses = (Style::Dim, format!(" · {}", p.on.join(", ")));
-    vec![(style, says.into()), uses]
-}
-
-/// What a plugin of the version `live` opens on: what it is, whether it is
-/// on, and where it is in `source`.
-fn about_plugin(p: &Plugin, live: &Commit, source: &Path) -> Vec<Spans> {
-    let mut out = Vec::new();
-    let says = match &p.is {
-        Some(is) => (Style::Plain, clean(&is.description)),
-        None => (
-            Style::Error,
-            "eft.toml names it, but it is not in plugins/: eft can't start.".into(),
-        ),
-    };
-    if !says.1.is_empty() {
-        out.extend([vec![says], Vec::new()]);
-    }
-    let mut row = field("state", "");
-    row.pop();
-    row.extend(state(p));
-    out.push(row);
-    out.push(field("version", &short(live)));
-    if let Some(is) = &p.is {
-        let source = source.join(&is.path).display().to_string();
-        out.push(field("source", &home_short(&source)));
-    }
-    out
+    let source = source.join(&is.path).display().to_string();
+    let rows = [
+        (Style::Plain, clean(&is.description)),
+        (Style::Plain, did.into()),
+        (Style::Dim, clean(&home_short(&source))),
+    ];
+    let rows = rows.into_iter().filter(|(_, text)| !text.is_empty());
+    rows.map(|row| vec![row]).collect()
 }
 
 /// What an env opens on: its files and how to get them, and what there is
@@ -2238,6 +2431,7 @@ mod tests {
             denied: 1,
             calls: 9,
             tokens: 1234,
+            did: Default::default(),
             live: false,
             size: 0,
         }
@@ -2315,6 +2509,7 @@ mod tests {
                     },
                     plugin("tool-old", "An old \x1b[2J tool.", &[]),
                 ]),
+                untrained: None,
             }),
             unread: Vec::new(),
         };
@@ -2392,12 +2587,19 @@ mod tests {
             vec![Key::Char('3'), Key::Enter],
             vec![Key::Char('3'), Key::Down, Key::Enter],
             vec![Key::Char('3'), Key::Down, Key::Down, Key::Enter],
-            // A plugin, one that says nothing, one that is missing, and one
-            // that is off.
-            vec![Key::Char('4'), Key::Enter],
-            vec![Key::Char('4'), Key::Down, Key::Down, Key::Enter],
-            vec![Key::Char('4'), Key::Down, Key::Enter],
-            vec![Key::Char('4'), Key::End, Key::Enter],
+            // A plugin, one that says nothing, one that is missing, one that
+            // is off, and a step with none.
+            vec![Key::Char('4'), Key::Right, Key::Right],
+            vec![Key::Char('4')],
+            vec![Key::Char('4'), Key::Right, Key::Right, Key::Right],
+            vec![
+                Key::Char('4'),
+                Key::Right,
+                Key::Right,
+                Key::Right,
+                Key::Down,
+            ],
+            vec![Key::Char('4'), Key::Down],
         ];
         let all = rows.map(|keys| after(&mut control(), &keys, 80, 20));
         insta::assert_snapshot!(all.join("\n"));
@@ -2460,6 +2662,72 @@ mod tests {
         assert_eq!((c.column, c.inside), (1, false));
         c.key(Key::Left);
         assert_eq!(c.column, 0);
+    }
+
+    #[test]
+    fn the_plugins_are_in_the_steps_of_a_turn_and_of_training() {
+        let mut c = control();
+        let policy = Did {
+            allowed: 2,
+            asked: 1,
+            ..Did::default()
+        };
+        for t in c.seen.conversations.iter_mut().take(2) {
+            t.did = [("policy-base".into(), policy.clone())].into();
+        }
+        let missing = Plugin {
+            is: None,
+            ..plugin("no-task-ids", "", &["validator"])
+        };
+        let agent = c.seen.agent.as_mut().ok().unwrap();
+        agent.plugins.as_mut().unwrap().extend([
+            plugin("tool-a", "", &["tool"]),
+            plugin("tool-b", "", &["tool"]),
+            plugin("attrib-trace", "Says why.", &["attributor"]),
+            plugin("search-policy", "", &["search"]),
+            missing,
+        ]);
+        let keys = [Key::Char('4'), Key::Right, Key::Right];
+        let mut all = vec![snapshot(&drawn(&mut c, &keys, 110, 24), true)];
+        // Up and down go through a step, then to the one in the other row.
+        let ways = [
+            (Key::Right, (3, 0)),
+            (Key::Down, (3, 1)),
+            (Key::Down, (3, 2)),
+            (Key::Down, (OFF, 0)),
+            (Key::Right, (OFF, 0)),
+            (Key::Left, (6, 0)),
+            (Key::Up, (2, 0)),
+            (Key::Up, (2, 0)),
+        ];
+        for (key, at) in ways {
+            c.key(key);
+            assert_eq!((c.step, c.chosen[3]), at);
+        }
+        // With less room, what is chosen is still in sight.
+        c.choose_in(3, 2);
+        all.push(after(&mut c, &[], 50, 18));
+        assert!(all[1].contains("▌ tool-b"));
+        // A click chooses.
+        let shown = after(&mut c, &[], 80, 24);
+        let row = shown.lines().position(|l| l.contains("search-policy"));
+        c.key(press(26, row.unwrap() as u16));
+        assert_eq!((c.step, c.inside), (5, false));
+        // With none off any more, the keys leave that step.
+        c.choose_in(OFF, 0);
+        let agent = c.seen.agent.as_mut().ok().unwrap();
+        agent.untrained = Some("train.toml: it lacks gate.cap".into());
+        agent.plugins = Ok(vec![plugin("chat", "", &["messages"])]);
+        after(&mut c, &[], 80, 24);
+        assert_eq!(c.step, 0);
+        all.push(after(&mut c, &[Key::Down], 80, 24));
+        for key in [Key::Escape, Key::Left] {
+            c.go(3);
+            c.choose_in(0, 0);
+            c.key(key);
+            assert!(c.home);
+        }
+        insta::assert_snapshot!(all.join("\n"));
     }
 
     #[test]
@@ -2558,12 +2826,15 @@ mod tests {
             assert!(page.contains(&format!(" eft › {name}")), "{page}");
             assert!(!c.home && c.at() == k);
             // Escape goes to the list, then to the cards, on the same one.
-            // In the data, right goes to the next column.
-            c.key(match PAGES[k].0 {
-                Page::Data => Key::Enter,
-                _ => Key::Right,
-            });
-            c.key(Key::Escape);
+            // In the data, right goes to the next column; and a plugin is all
+            // in sight, with nothing to go back from.
+            match PAGES[k].0 {
+                Page::Data => c.key(Key::Enter),
+                _ => c.key(Key::Right),
+            };
+            if PAGES[k].0 != Page::Plugins {
+                c.key(Key::Escape);
+            }
             assert!(!c.home && !c.inside);
             assert_eq!(
                 after(&mut c, &[Key::Escape], 88, 18).lines().nth(1),

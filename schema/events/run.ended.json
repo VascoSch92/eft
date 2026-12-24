@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "run.ended",
+  "description": "How a fresh run ended, and what it spent: its tokens, in and out, and its time. limit is a run that reached its limit of time or tokens. A run that could not be set up has no log.",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "run.ended" },
+    "body": {
+      "type": "object",
+      "required": ["end", "tokens", "wall_ms"],
+      "properties": {
+        "end": { "enum": ["finished", "limit"] },
+        "tokens": { "type": "integer", "minimum": 0 },
+        "wall_ms": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

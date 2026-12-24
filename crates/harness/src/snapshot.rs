@@ -265,7 +265,7 @@ fn files(
 }
 
 /// A git that takes nothing from the environment about which repo to use.
-fn git() -> Command {
+pub(crate) fn git() -> Command {
     let mut git = Command::new("git");
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("GIT_") {
@@ -277,7 +277,7 @@ fn git() -> Command {
 }
 
 /// What `git` puts out. It is killed at the deadline.
-fn output(mut git: Command, deadline: Instant) -> Result<Vec<u8>, String> {
+pub(crate) fn output(mut git: Command, deadline: Instant) -> Result<Vec<u8>, String> {
     let mut child = git
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -362,6 +362,15 @@ mod tests {
 
     fn snap(root: &Path, id: &str, work: &Path) -> Snapshot {
         take(root, &ConversationId(id.into()), work)
+    }
+
+    #[test]
+    fn what_takes_too_long_is_stopped() {
+        let mut hangs = Command::new("sleep");
+        hangs.arg("600");
+        let began = Instant::now();
+        assert!(output(hangs, began + Duration::from_millis(100)).is_err());
+        assert!(began.elapsed() < Duration::from_secs(300));
     }
 
     /// What the snapshot holds: mode and path.

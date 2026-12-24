@@ -87,85 +87,106 @@ expression: "all.join(\"\\n\")"
                          ↑↓ scroll   esc list   q leave                         ┊
 
  eft › Plugins                                                                  ┊
+                                                                                ┊
+╭ Chat ────────────────────────────────────────────────────────────────────────╮┊
+│  context          →  model           →  policies         →  tools            │┊
+│  model-http          model-http       ▌ policy-base         tool-typo        │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+╭ Training ────────────────────────────────────────────────────────────────────╮┊
+│  attributor       →  search          →  checks              off              │┊
+│  none                none               none                tool-old         │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
 ╭ policy-base ─────────────────────────────────────────────────────────────────╮┊
+│ Allow the call, ask you, or deny it: the strictest vote wins.                │┊
+│                                                                              │┊
 │ Allows reads in the workspace.                                               │┊
-│                                                                              │┊
-│ state           on · policy                                                  │┊
-│ version         aaaaaaaa                                                     │┊
-│ source          /no/source/plugins/policy-base                               │┊
+│ /no/source/plugins/policy-base                                               │┊
 │                                                                              │┊
 │                                                                              │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+                                                                                ┊
+                ←→↑↓ choose   esc home   r read again   q leave                 ┊
+
+ eft › Plugins                                                                  ┊
+                                                                                ┊
+╭ Chat ────────────────────────────────────────────────────────────────────────╮┊
+│  context          →  model           →  policies         →  tools            │┊
+│▌ model-http          model-http         policy-base         tool-typo        │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+╭ Training ────────────────────────────────────────────────────────────────────╮┊
+│  attributor       →  search          →  checks              off              │┊
+│  none                none               none                tool-old         │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+╭ model-http ──────────────────────────────────────────────────────────────────╮┊
+│ What the model gets to read.                                                 │┊
 │                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
+│ /no/source/plugins/model-http                                                │┊
 │                                                                              │┊
 │                                                                              │┊
 │                                                                              │┊
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
-                         ↑↓ scroll   esc list   q leave                         ┊
+                                                                                ┊
+                ←→↑↓ choose   esc home   r read again   q leave                 ┊
 
  eft › Plugins                                                                  ┊
+                                                                                ┊
+╭ Chat ────────────────────────────────────────────────────────────────────────╮┊
+│  context          →  model           →  policies         →  tools            │┊
+│  model-http          model-http         policy-base       ▌ tool-typo        │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+╭ Training ────────────────────────────────────────────────────────────────────╮┊
+│  attributor       →  search          →  checks              off              │┊
+│  none                none               none                tool-old         │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
 ╭ tool-typo ───────────────────────────────────────────────────────────────────╮┊
+│ Run the call. Then the model goes on.                                        │┊
+│                                                                              │┊
 │ eft.toml names it, but it is not in plugins/: eft can't start.               │┊
 │                                                                              │┊
-│ state           missing · tool                                               │┊
-│ version         aaaaaaaa                                                     │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
 │                                                                              │┊
 │                                                                              │┊
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
-                         ↑↓ scroll   esc list   q leave                         ┊
+                                                                                ┊
+                ←→↑↓ choose   esc home   r read again   q leave                 ┊
 
  eft › Plugins                                                                  ┊
-╭ model-http ──────────────────────────────────────────────────────────────────╮┊
-│ state           on · model, context                                          │┊
-│ version         aaaaaaaa                                                     │┊
-│ source          /no/source/plugins/model-http                                │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
+                                                                                ┊
+╭ Chat ────────────────────────────────────────────────────────────────────────╮┊
+│  context          →  model           →  policies         →  tools            │┊
+│  model-http          model-http         policy-base         tool-typo        │┊
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
-                         ↑↓ scroll   esc list   q leave                         ┊
-
- eft › Plugins                                                                  ┊
+╭ Training ────────────────────────────────────────────────────────────────────╮┊
+│  attributor       →  search          →  checks              off              │┊
+│  none                none               none              ▌ tool-old         │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
 ╭ tool-old ────────────────────────────────────────────────────────────────────╮┊
+│ eft uses these for nothing now.                                              │┊
+│                                                                              │┊
 │ An old \u{1b}[2J tool.                                                       │┊
-│                                                                              │┊
-│ state           off                                                          │┊
-│ version         aaaaaaaa                                                     │┊
-│ source          /no/source/plugins/tool-old                                  │┊
+│ /no/source/plugins/tool-old                                                  │┊
 │                                                                              │┊
 │                                                                              │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+                                                                                ┊
+                ←→↑↓ choose   esc home   r read again   q leave                 ┊
+
+ eft › Plugins                                                                  ┊
+                                                                                ┊
+╭ Chat ────────────────────────────────────────────────────────────────────────╮┊
+│  context          →  model           →  policies         →  tools            │┊
+│  model-http          model-http         policy-base         tool-typo        │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+╭ Training ────────────────────────────────────────────────────────────────────╮┊
+│  attributor       →  search          →  checks              off              │┊
+│▌ none                none               none                tool-old         │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+╭──────────────────────────────────────────────────────────────────────────────╮┊
+│ Finds what is to blame in your conversations.                                │┊
 │                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
+│ None yet: train.toml names them.                                             │┊
 │                                                                              │┊
 │                                                                              │┊
 │                                                                              │┊
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
-                         ↑↓ scroll   esc list   q leave                         ┊
+                                                                                ┊
+                ←→↑↓ choose   esc home   r read again   q leave                 ┊

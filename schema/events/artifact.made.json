@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "artifact.made",
+  "description": "What one call made for training, in the registry of artifacts. digest is the hash of an artifact's manifest, and content that of what it says, whatever it was made from. family is what they all come from: a conversation, with the time of its first event, or the first of the artifacts that you added, with the window you gave it.",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "artifact.made" },
+    "body": {
+      "type": "object",
+      "required": ["family", "artifacts"],
+      "properties": {
+        "family": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["conversation", "began"],
+              "properties": {
+                "conversation": { "type": "string", "minLength": 1 },
+                "began": { "$ref": "envelope.json#/$defs/ts" }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["added", "window"],
+              "properties": {
+                "added": { "$ref": "envelope.json#/$defs/digest" },
+                "window": { "enum": ["train", "dev", "gate", "test"] }
+              }
+            }
+          ]
+        },
+        "artifacts": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["kind", "digest", "content"],
+            "properties": {
+              "kind": { "enum": ["trajectory", "task", "environment", "verifier"] },
+              "digest": { "$ref": "envelope.json#/$defs/digest" },
+              "content": { "$ref": "envelope.json#/$defs/digest" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

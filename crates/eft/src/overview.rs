@@ -1,12 +1,17 @@
 //! What `eft` alone shows, read from the logs and the agent's source.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::cand_cli::listed;
 use crate::names;
+use agent_loop::is_model_call;
 use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore};
 use kernel::Said;
-use types::{Body, Commit, ConversationId, ConversationState, Event, Snapshot, Timestamp};
+use train::Recipe;
+use types::{
+    Body, By, Commit, ConversationId, ConversationState, Event, Snapshot, Timestamp, Vote,
+};
 use versions::{Installed, Ledger, Manifest, Version, Versions};
 
 /// Bytes read of one message.
@@ -34,6 +39,8 @@ pub struct Agent {
     pub changes: Vec<Changes>,
     /// The plugins of the version that runs: those that are on first.
     pub plugins: Result<Vec<Plugin>, String>,
+    /// Why `train.toml` can't be read, if it is there and can't.
+    pub untrained: Option<String>,
 }
 
 /// A plugin, and what its version uses it for: nothing if it is off.
@@ -85,10 +92,25 @@ pub struct Talk {
     pub calls: usize,
     /// In and out.
     pub tokens: u64,
+    /// What each plugin did in it, as far as the log says.
+    pub did: BTreeMap<String, Did>,
     /// An eft runs a turn of it now.
     pub live: bool,
     /// How long its log is, to tell whether there is more.
     pub size: u64,
+}
+
+/// How often a plugin did something.
+#[derive(Clone, Default)]
+pub struct Did {
+    /// Replies of a model.
+    pub replies: usize,
+    /// Tool calls it ran.
+    pub calls: usize,
+    /// Its votes on tool calls. One that failed is a no.
+    pub allowed: usize,
+    pub asked: usize,
+    pub denied: usize,
 }
 
 impl Talk {
@@ -161,8 +183,13 @@ fn agent(source: &Path, shown: &Path) -> Result<Agent, versions::Error> {
         .iter()
         .filter_map(|c| changes(c.dir.as_deref()?, &c.commit));
     let changes = changes(source, &live).into_iter().chain(of_cands).collect();
+    let (recipe, untrained) = match recipe(&versions, &live) {
+        Ok(recipe) => (recipe, None),
+        Err(e) => (None, Some(e)),
+    };
     Ok(Agent {
-        plugins: plugins(&versions, &live).map_err(|e| e.to_string()),
+        plugins: plugins(&versions, &live, recipe).map_err(|e| e.to_string()),
+        untrained,
         live,
         versions: versions.history()?,
         graph: versions.graph()?,
@@ -171,39 +198,62 @@ fn agent(source: &Path, shown: &Path) -> Result<Agent, versions::Error> {
     })
 }
 
-/// The plugins of `version`, in the order of its `eft.toml`, then those it
-/// does not name.
-fn plugins(versions: &Versions, version: &Commit) -> Result<Vec<Plugin>, versions::Error> {
+/// `train.toml` of `version`, if it has one.
+fn recipe(versions: &Versions, version: &Commit) -> Result<Option<Recipe>, String> {
+    let text = versions.recipe_text(version).map_err(|e| e.to_string())?;
+    text.map(|text| Recipe::parse(&text).map_err(|e| e.to_string()))
+        .transpose()
+}
+
+/// The plugins of `version`, in the order of its `eft.toml`, then those of
+/// `recipe`, then those that neither names.
+fn plugins(
+    versions: &Versions,
+    version: &Commit,
+    recipe: Option<Recipe>,
+) -> Result<Vec<Plugin>, versions::Error> {
     let slots = versions.manifest(version)?.plugins;
-    let messages = [slots.messages];
-    let named = [
-        ("messages", &messages[..]),
-        ("context", &slots.context),
-        ("policy", &slots.policies),
-        ("tool", &slots.tools),
-        ("model", &slots.models),
-    ];
-    let uses: Vec<(&'static str, &String)> = named
-        .iter()
-        .flat_map(|(what, names)| names.iter().map(move |name| (*what, name)))
-        .collect();
-    let on = |plugin: &str| -> Vec<&'static str> {
-        let uses = uses.iter().filter(|(_, name)| *name == plugin);
-        uses.map(|(what, _)| *what).collect()
-    };
+    let mut uses = vec![("messages", slots.messages)];
+    let mut name = |what, names: Vec<String>| uses.extend(names.into_iter().map(|n| (what, n)));
+    name("context", slots.context);
+    name("policy", slots.policies);
+    name("tool", slots.tools);
+    name("model", slots.models);
+    let mut validators = Vec::new();
+    if let Some(recipe) = recipe {
+        if let Some(trainers) = recipe.plugins {
+            name("attributor", vec![trainers.attributor]);
+            name("search", vec![trainers.search]);
+            name("resolver", trainers.resolver.into_iter().collect());
+        }
+        validators = recipe.validators.extra;
+    }
     let mut installed = versions.installed(version)?;
     let mut all: Vec<Plugin> = Vec::new();
-    for (_, name) in &uses {
-        if all.iter().any(|p| p.name == **name) {
+    for (what, name) in uses {
+        if let Some(p) = all.iter_mut().find(|p| p.name == name) {
+            p.on.push(what);
             continue;
         }
-        let at = installed.iter().position(|is| is.name == **name);
+        let at = installed.iter().position(|is| is.name == name);
         all.push(Plugin {
-            name: name.to_string(),
             is: at.map(|k| installed.remove(k)),
-            on: on(name),
+            name,
+            on: vec![what],
         });
     }
+    // They are in a place of their own.
+    let mut there = versions.installed_validators(version)?;
+    all.extend(validators.into_iter().map(|name| {
+        Plugin {
+            is: there
+                .iter()
+                .position(|is| is.name == name)
+                .map(|k| there.remove(k)),
+            name,
+            on: vec!["validator"],
+        }
+    }));
     all.extend(installed.into_iter().map(|is| Plugin {
         name: is.name.clone(),
         is: Some(is),
@@ -282,10 +332,27 @@ fn talk(id: &ConversationId, events: &[Event], blobs: &LocalBlobStore) -> Option
         denied: 0,
         calls: 0,
         tokens: 0,
+        did: BTreeMap::new(),
         live: false,
         size: 0,
     };
     for e in events {
+        if let By::Plugin { plugin, .. } = &e.by {
+            let did = t.did.entry(plugin.clone()).or_default();
+            match &e.body {
+                Body::ModelResponse(_) => did.replies += 1,
+                Body::CallResult(_) if !e.call.as_ref().is_some_and(is_model_call) => {
+                    did.calls += 1;
+                }
+                Body::CallVote(v) => match v.vote {
+                    Vote::Allow => did.allowed += 1,
+                    Vote::Ask => did.asked += 1,
+                    Vote::Deny | Vote::Failed => did.denied += 1,
+                    Vote::Abstain => {}
+                },
+                _ => {}
+            }
+        }
         match &e.body {
             Body::ConversationStarted(s) => {
                 (t.workspace, t.snapshot) = (Some(s.workspace.clone()), s.snapshot.clone());
@@ -394,6 +461,114 @@ mod tests {
     }
 
     #[test]
+    fn what_each_plugin_did_is_counted_and_a_model_call_is_no_tool_call() {
+        let plugin = |name: &str| serde_json::json!({"plugin": name, "artifact": "0".repeat(64)});
+        let blob = serde_json::json!({"blob": "0".repeat(64), "size": 0});
+        let result = serde_json::json!({"state": "Done", "output": blob, "retention": "pinned"});
+        let response = serde_json::json!({
+            "model": "m", "response": blob, "tokens": {"in": 1, "out": 1},
+        });
+        let vote = |vote: &str| serde_json::json!({ "vote": vote });
+        let rows = [
+            ("model.response", None, "http", response),
+            ("call.result", Some("t1.s1.model"), "http", result.clone()),
+            ("call.vote", Some("c1"), "p", vote("allow")),
+            ("call.vote", Some("c2"), "p", vote("ask")),
+            ("call.vote", Some("c3"), "p", vote("deny")),
+            ("call.vote", Some("c4"), "p", vote("failed")),
+            ("call.vote", Some("c5"), "p", vote("abstain")),
+            ("call.result", Some("c1"), "fs", result),
+        ];
+        let events = rows
+            .into_iter()
+            .enumerate()
+            .map(|(k, (kind, call, by, body))| {
+                let mut event = serde_json::json!({
+                    "v": 1, "seq": k + 1, "ts": "2026-12-04T10:15:02.123Z",
+                    "conversation": "conv_1", "kind": kind, "by": plugin(by), "body": body,
+                });
+                if let Some(call) = call {
+                    event["call"] = call.into();
+                }
+                serde_json::from_value(event).unwrap()
+            });
+        let events: Vec<Event> = events.collect();
+        let tmp = tempfile::tempdir().unwrap();
+        let id = ConversationId("conv_1".into());
+        let t = talk(&id, &events, &LocalBlobStore::new(tmp.path())).unwrap();
+        let did = |name: &str| {
+            let d = &t.did[name];
+            [d.replies, d.calls, d.allowed, d.asked, d.denied]
+        };
+        assert_eq!(did("http"), [1, 0, 0, 0, 0]);
+        assert_eq!(did("p"), [0, 0, 1, 1, 2]);
+        assert_eq!(did("fs"), [0, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_plugins_of_training_are_those_of_train_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, store) = (tmp.path().join("source"), tmp.path().join("store"));
+        for dir in ["source/plugins", "source/validators", "store"] {
+            fs::create_dir_all(tmp.path().join(dir)).unwrap();
+        }
+        git(&source, &["init", "-q", "-b", "main"]);
+        for file in [
+            "plugins/chat",
+            "plugins/m",
+            "plugins/blame",
+            "plugins/pick",
+            "validators/mine",
+        ] {
+            fs::write(source.join(format!("{file}.wasm")), "x").unwrap();
+        }
+        let toml = "[plugins]\nmessages = \"chat\"\nmodels = [\"m\"]\n[model]\nadapter = \"m\"\nname = \"m\"\n\
+                    max_tokens = 1\ncontext_tokens = 1000\n[budget]\nmodel_calls = 1\n";
+        fs::write(source.join("eft.toml"), toml).unwrap();
+        let recipe = "[objective]\noutcomes = [\"denied_not_allowed\"]\n\
+                      [windows]\ndev = 1\ngate = 1\ntest = 1\n\
+                      [gate]\nrule = \"net_gain >= 1\"\nregressions = 0\nreproduce = 1\n\
+                      cap = 1\nqueries = 1\n\
+                      [plugins]\nattributor = \"plugins/blame\"\nsearch = \"plugins/gone\"\n\
+                      resolver = \"plugins/pick\"\n\
+                      [validators]\nextra = [\"./validators/mine\"]\n";
+        fs::write(source.join("train.toml"), recipe).unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-q", "-m", "one"]);
+        let agent = Overview::read(&store, Some(&source))
+            .unwrap()
+            .agent
+            .unwrap();
+        assert_eq!(agent.untrained, None);
+        let all = agent.plugins.unwrap();
+        let seen: Vec<_> = all
+            .iter()
+            .map(|p| (p.name.as_str(), p.is.is_some(), p.on.join(" ")))
+            .collect();
+        let row = |name, is, on: &str| (name, is, on.to_string());
+        assert_eq!(
+            seen,
+            [
+                row("chat", true, "messages"),
+                row("m", true, "model"),
+                row("blame", true, "attributor"),
+                row("gone", false, "search"),
+                row("pick", true, "resolver"),
+                row("mine", true, "validator"),
+            ]
+        );
+        // One that can't be read leaves the plugins of a turn.
+        fs::write(source.join("train.toml"), "no").unwrap();
+        git(&source, &["commit", "-q", "-a", "-m", "two"]);
+        let agent = Overview::read(&store, Some(&source))
+            .unwrap()
+            .agent
+            .unwrap();
+        assert!(agent.untrained.is_some());
+        assert_eq!(agent.plugins.unwrap()[0].name, "chat");
+    }
+
+    #[test]
     fn the_plugins_are_in_the_order_of_eft_toml_with_what_is_off_or_missing() {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path();
@@ -411,7 +586,7 @@ mod tests {
         git(source, &["commit", "-q", "-m", "one"]);
         let versions = Versions::open(source).unwrap();
         let live = versions.head().unwrap();
-        let all = plugins(&versions, &live).unwrap();
+        let all = plugins(&versions, &live, None).unwrap();
         let seen: Vec<_> = all
             .iter()
             .map(|p| (p.name.as_str(), p.is.is_some(), p.on.join(" ")))

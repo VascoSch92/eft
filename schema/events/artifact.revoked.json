@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "artifact.revoked",
+  "description": "You delete this conversation, in the registry of artifacts. What was made from it for training is not read again, and nothing more is made from it. It is written before anything is deleted.",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "artifact.revoked" },
+    "body": {
+      "type": "object",
+      "required": ["conversation"],
+      "properties": {
+        "conversation": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}
