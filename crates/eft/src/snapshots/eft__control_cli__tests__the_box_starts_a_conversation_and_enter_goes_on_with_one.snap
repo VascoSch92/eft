@@ -10,8 +10,8 @@ expression: "all.join(\"\\n\")"
  │                                          ││ 0 RL envs                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
- │ 2 versions                               ││ context → model → policies → tools       │ ┊
- │ eft 0.1.0 · yours aaaaaaaa               ││    1        1        1         0         │ ┊
+ │ 2 versions                               ││ 3 plugins                                │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
  │ 1 fork · not all committed               ││ 1 missing                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
                                                                                           ┊
@@ -29,8 +29,8 @@ expression: "all.join(\"\\n\")"
  │                                          ││ 0 RL envs                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
- │ 2 versions                               ││ context → model → policies → tools       │ ┊
- │ eft 0.1.0 · yours aaaaaaaa               ││    1        1        1         0         │ ┊
+ │ 2 versions                               ││ 3 plugins                                │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
  │ 1 fork · not all committed               ││ 1 missing                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
                                                                                           ┊
@@ -71,12 +71,12 @@ expression: "all.join(\"\\n\")"
 8 border|│
 8 1|2 versions
 8 border|││
-8 1|context → model → policies → tools
+8 1|3 plugins
 8 border|│
 9 border|│
 9 dim|eft 0.1.0 · yours aaaaaaaa
 9 border|││
-9 dim|   1        1        1         0  
+9 dim|2 active
 9 border|│
 10 border|│
 10 ask|1 fork · not all committed
@@ -113,8 +113,8 @@ expression: "all.join(\"\\n\")"
  │                                          ││ 0 RL envs                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
- │ 2 versions                               ││ context → model → policies → tools       │ ┊
- │ eft 0.1.0 · yours aaaaaaaa               ││    1        1        1         0         │ ┊
+ │ 2 versions                               ││ 3 plugins                                │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
  │ 1 fork · not all committed               ││ 1 missing                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Folder ──────────────────────────────────────────────────────────────────────────────╮ ┊
@@ -132,8 +132,8 @@ expression: "all.join(\"\\n\")"
  │                                          ││ 0 RL envs                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
- │ 2 versions                               ││ context → model → policies → tools       │ ┊
- │ eft 0.1.0 · yours aaaaaaaa               ││    1        1        1         0         │ ┊
+ │ 2 versions                               ││ 3 plugins                                │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
  │ 1 fork · not all committed               ││ 1 missing                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
                                                                                           ┊
