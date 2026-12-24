@@ -3,9 +3,12 @@
 //! before these tests.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
 use gateway::{Gateway, Live, Secret, Secrets, UnconfinedBackend};
@@ -1017,6 +1020,106 @@ fn tool_shell_claims_to_write_the_workspace() {
         t.declare(&conv(), with_secret).unwrap(),
         claims(&["secret:api"], &["workspace:*"], Risk::Destructive)
     );
+}
+
+/// Serves each of `answers` to one request on 127.0.0.1, in order: a head
+/// without its length, and a body. Returns the port, and the requests' heads.
+fn serve(answers: Vec<(String, Vec<u8>)>) -> (u16, JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let answer = |(head, body): (String, Vec<u8>)| {
+            let mut stream = BufReader::new(listener.accept().unwrap().0);
+            let mut asked = String::new();
+            while !asked.ends_with("\r\n\r\n") {
+                assert!(stream.read_line(&mut asked).unwrap() > 0);
+            }
+            let head = format!(
+                "HTTP/1.1 {head}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let stream = stream.get_mut();
+            // The gateway may close before it has read all.
+            let _ = stream.write_all(&[head.as_bytes(), &body].concat());
+            asked
+        };
+        answers.into_iter().map(answer).collect()
+    });
+    (port, server)
+}
+
+const HTML: &str = "200 OK\r\ncontent-type: text/html";
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn tool_fetch_reads_a_page_and_follows_no_redirect_to_another_host() {
+    let (_d, _store, host) = host();
+    let t = host.tool(&wasm("tool_fetch")).unwrap();
+    assert_eq!(t.spec().name, "fetch");
+    let page = "<nav>Menu</nav><main><h1>Title</h1><p>Some <b>text</b>.</p></main>";
+    let (port, server) = serve(vec![
+        ("302 Found\r\nlocation: /new".into(), vec![]),
+        (HTML.into(), page.into()),
+        ("302 Found\r\nlocation: http://localhost:1/x".into(), vec![]),
+    ]);
+    let url = format!("http://127.0.0.1:{port}");
+    let args = json!({"url": format!("{url}/old")});
+    assert_eq!(
+        t.declare(&conv(), &args.to_string()).unwrap(),
+        claims(&["host:127.0.0.1"], &[], Risk::ReadOnly)
+    );
+    let shown = run(&t, &args).unwrap();
+    let (notes, text) = notes_and_text(&shown);
+    assert!(
+        notes.starts_with(&format!("{url}/new\nAll of it")),
+        "{notes}"
+    );
+    assert_eq!(text.trim_end(), "# Title\n\nSome **text**.");
+    // Another host was not allowed: the model is told where it leads.
+    let shown = run(&t, &json!({"url": url})).unwrap();
+    assert!(shown.contains("\nhttp://localhost:1/x\n"), "{shown}");
+
+    let heads = server.join().unwrap();
+    assert!(heads[0].starts_with("GET /old ") && heads[1].starts_with("GET /new "));
+    assert!(heads[0].contains("accept: text/markdown, text/html"));
+    // Refused before any request.
+    let e = run(&t, &json!({"url": "https://a.example@127.0.0.1/"})).unwrap_err();
+    assert!(e.contains("user name"), "{e}");
+}
+
+/// Within the limits that eft gives a plugin's call.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn tool_fetch_reads_a_large_page_and_a_hostile_one_only_ends_its_call() {
+    let (_d, _store, host) = host();
+    let limits = Limits {
+        fuel: 1_000_000_000,
+        time_ms: 5_000,
+        memory_bytes: 64 << 20,
+    };
+    let t = host.tool(&wasm("tool_fetch")).unwrap().with_limits(limits);
+    let large = "<p>A <a href='/x'>link</a> and some more words of text.</p>\n".repeat(40_000);
+    let large = (HTML.into(), large.into_bytes());
+    let (port, server) = serve(vec![large.clone(), large]);
+    let url = format!("http://127.0.0.1:{port}/");
+    let shown = run(&t, &json!({"url": url, "find": "not there"})).unwrap();
+    assert!(shown.contains("No \"not there\""), "{shown}");
+    let shown = run(&t, &json!({"url": url})).unwrap();
+    let (notes, text) = notes_and_text(&shown);
+    assert!(notes.contains("only its first 1 MB"), "{notes}");
+    assert!(notes.contains("To read on, use start"), "{notes}");
+    assert!(shown.len() < 32 << 10 && text.starts_with("A [link](/x) and"));
+    server.join().unwrap();
+
+    let deep = "<div>".repeat(200_000);
+    let (port, server) = serve(vec![(HTML.into(), deep.into())]);
+    let args = json!({"url": format!("http://127.0.0.1:{port}/")}).to_string();
+    let gateway = Gateway::new(Box::new(UnconfinedBackend), Box::new(NoSecrets)).unwrap();
+    let (turn, g) = grant(t.declare(&conv(), &args).unwrap());
+    let live = Arc::new(Mutex::new(turn));
+    let ended = t.invoke(&conv(), &args, &Arc::new(gateway), live, g);
+    assert!(ended.is_err(), "{ended:?}");
+    server.join().unwrap();
 }
 
 #[test]

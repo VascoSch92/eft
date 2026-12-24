@@ -52,6 +52,14 @@ ask: fs would search src for this text:
     fn main
   claims: none declared, so it may touch anything
 
+── a fetch ──
+ask: fetch would fetch https://docs.rs/serde?q=a\nYes
+  claims: reads host:docs.rs; read-only
+
+── a fetch that claims more than its host ──
+ask: fetch would fetch https://docs.rs/
+  claims: reads host:docs.rs; writes *; read-only
+
 ── an unknown tool ──
 ask: web would run with these arguments:
     {

@@ -25,7 +25,7 @@
 //! messages = "context-basic"     # builds the messages the model sees
 //! context = []                   # each adds text to the system prompt
 //! policies = ["policy-base"]
-//! tools = ["tool-fs", "tool-shell"]
+//! tools = ["tool-fs", "tool-shell", "tool-fetch"]
 //! models = ["model-http"]        # or "model-responses", OpenAI's Responses API
 //!
 //! [model]

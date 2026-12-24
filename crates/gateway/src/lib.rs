@@ -495,6 +495,10 @@ const EXEC_TIMEOUT: Duration = Duration::from_secs(600);
 /// a slow model completion is not cut short.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// The same for a tool's fetch, which you wait for: a server that doesn't
+/// answer must not hold the turn for as long as a model may.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Makes every effect, each one checked against its grant.
 pub struct Gateway {
     sandbox: Box<dyn SandboxBackend>,
@@ -687,11 +691,12 @@ impl Gateway {
         Ok(report)
     }
 
-    /// Sends `req` to a host the grant claims.
+    /// Sends `req` to a host the grant claims. It waits at most
+    /// [`FETCH_TIMEOUT`] for the response, and then for each read of it.
     pub fn fetch(&self, live: &dyn Live, g: &Grant, req: HttpRequest) -> Result<HttpResponse> {
         alive(live, g)?;
         covers(g, &host_key(&req.url)?, false)?;
-        self.send(req, None)
+        self.send(req, self.http_timeout.min(FETCH_TIMEOUT), None)
     }
 
     /// Sends a model request the adapter encoded, to a host the grant
@@ -750,7 +755,7 @@ impl Gateway {
             }
             Ok(piece.keep)
         };
-        let mut resp = self.send(req, Some(&events))?;
+        let mut resp = self.send(req, self.http_timeout, Some(&events))?;
         if values.is_empty() {
             return Ok(resp);
         }
@@ -768,7 +773,8 @@ impl Gateway {
             .ok_or_else(|| failed(format!("no secret named `{name}`")))
     }
 
-    /// Sends `req`. A `Host` header is refused: the host is the URL's, the
+    /// Sends `req`, and waits at most `timeout` for the response and for
+    /// each read of it. A `Host` header is refused: the host is the URL's, the
     /// one the grant was checked against. A body over [`OUTPUT_LIMIT`]
     /// bytes is cut there, and [`CUT_HEADER`] added.
     ///
@@ -778,6 +784,7 @@ impl Gateway {
     fn send(
         &self,
         req: HttpRequest,
+        timeout: Duration,
         events: Option<&dyn Fn(Vec<String>) -> Result<String>>,
     ) -> Result<HttpResponse> {
         if req
@@ -793,7 +800,7 @@ impl Gateway {
         let mut b = self
             .http
             .request(method, &req.url)
-            .timeout(self.http_timeout)
+            .timeout(timeout)
             .body(req.body);
         for (name, value) in &req.headers {
             b = b.header(name, value);

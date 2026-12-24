@@ -69,6 +69,13 @@ pub(crate) fn question(call: &Call, workspace: &str, more: Allow) -> Question {
             let text = one_line(s("text").unwrap_or_default());
             (format!("Search {path} for this text?"), plain(&text))
         }
+        // The whole URL: what it carries goes to that host. The host is the
+        // one claimed, which the gateway holds the call to.
+        ("fetch", ..) if v["url"].is_string() && host(call).is_some() => {
+            let host = one_line(clean(host(call).unwrap_or_default()));
+            let url = one_line(s("url").unwrap_or_default());
+            (format!("Fetch this from {host}?"), plain(&url))
+        }
         _ => {
             let args = match &v {
                 Value::Null => call.args.clone(),
@@ -100,6 +107,15 @@ pub(crate) fn question(call: &Call, workspace: &str, more: Allow) -> Question {
             (None, all.into()),
             (Some('n'), "No".into()),
         ],
+    }
+}
+
+/// The one host that `call` claims to read, if it claims nothing else.
+fn host(call: &Call) -> Option<&str> {
+    let claims = call.claims.as_ref()?;
+    match &claims.reads[..] {
+        [key] if claims.writes.is_empty() => key.strip_prefix("host:"),
+        _ => None,
     }
 }
 
@@ -251,6 +267,10 @@ pub(crate) fn describe(call: &Call) -> String {
                 indent(&shorten(&text))
             )
         }
+        ("fetch", ..) if v["url"].is_string() => {
+            let url = line("url").unwrap_or_default();
+            format!("ask: {tool} would fetch {url}\n")
+        }
         _ => {
             let args = match v {
                 Value::Null => call.args.clone(),
@@ -376,6 +396,30 @@ mod tests {
             (
                 "a search",
                 fs(json!({"op": "search_text", "path": "src", "text": "fn main"})),
+            ),
+            (
+                "a fetch",
+                call(
+                    "fetch",
+                    json!({"url": "https://docs.rs/serde?q=a\nYes", "find": "derive"}).to_string(),
+                    Some(Claims {
+                        reads: vec!["host:docs.rs".into()],
+                        writes: vec![],
+                        risk: Risk::ReadOnly,
+                    }),
+                ),
+            ),
+            (
+                "a fetch that claims more than its host",
+                call(
+                    "fetch",
+                    json!({"url": "https://docs.rs/"}).to_string(),
+                    Some(Claims {
+                        reads: vec!["host:docs.rs".into()],
+                        writes: vec!["*".into()],
+                        risk: Risk::ReadOnly,
+                    }),
+                ),
             ),
             (
                 "an unknown tool",
