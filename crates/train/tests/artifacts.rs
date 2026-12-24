@@ -829,9 +829,9 @@ fn a_short_draft_does_not_make_much() {
         let made = call.unwrap().finish(drafts.collect());
         made.map(|_| ()).map_err(|e| e.to_string())
     };
-    make(&[1000 << 10]).unwrap();
-    let why = make(&[600 << 10, 600 << 10]).unwrap_err();
-    assert!(why.contains("1 MiB"), "{why}");
+    make(&[2000 << 10]).unwrap();
+    let why = make(&[1200 << 10, 1200 << 10]).unwrap_err();
+    assert!(why.contains("2 MiB"), "{why}");
 }
 
 /// An event of a later eft can have anything next to a hash.

@@ -1118,7 +1118,7 @@ impl Making {
     /// conversation: such bytes are not kept again (F4).
     pub fn finish(self, drafts: Vec<Draft>) -> Result<Vec<ArtifactRef>> {
         if drafts.iter().map(|d| d.body.len()).sum::<usize>() > BODIES {
-            return Err(Refused("its bodies are more than 1 MiB".into()));
+            return Err(Refused("its bodies are more than 2 MiB".into()));
         }
         let registry = &self.registry;
         let lock = registry.lock()?;
