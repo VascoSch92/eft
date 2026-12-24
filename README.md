@@ -32,6 +32,13 @@ reads one instead. `D` in Archive deletes one for good, once you say yes: its
 log, its name, and the messages, outputs and files that no other
 conversation has too.
 
+`[⚙]` in the top right corner, or `s`, opens the settings: the model, its URL
+and the name of its key, how long a reply and the context may be, what a turn
+may spend, and how long a question waits for you. Each is changed in its place,
+and saved in `eft.toml` as a commit, so Versions has it and `eft rollback`
+takes it back. An open chat has it from its next turn. The plugins are changed
+in the file.
+
 Under the box are three lists of conversations: those you pinned with `p`,
 those that need you, as one that waits for an answer in another terminal,
 and the recent ones. Each is in one of them. Enter goes on with it. `R`

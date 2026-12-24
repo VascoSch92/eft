@@ -1,4 +1,5 @@
-//! A conversation's new name, typed in its place in a list of `eft` alone.
+//! A conversation's new name, typed in its place in a list of `eft` alone,
+//! or the new value of a setting.
 
 use tui::Style;
 use tui::buffer::spans;
@@ -8,7 +9,7 @@ use tui::keys::Key;
 use tui::ratatui::text::Line;
 
 pub struct Rename {
-    /// The conversation it names.
+    /// The conversation it names, or the setting.
     pub id: String,
     /// Empty at first: what it was called is gone from the list meanwhile.
     name: Input,
@@ -30,6 +31,13 @@ impl Rename {
             id,
             name: Input::default(),
         }
+    }
+
+    /// From what it was, to change a part of it.
+    pub fn from(id: String, was: &str) -> Rename {
+        let mut rename = Rename::new(id);
+        rename.name.set(was);
+        rename
     }
 
     pub fn key(&mut self, key: Key) -> Named {

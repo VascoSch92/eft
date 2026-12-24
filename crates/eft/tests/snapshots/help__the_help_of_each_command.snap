@@ -35,6 +35,7 @@ conversation, and a card for each page. Archive has the conversations,
 Envs those whose task could be done again, Versions the versions of the
 agent, and Plugins those it runs with. The last row says what the keys
 do. A click works too, and a drag over a conversation copies its text.
+[⚙] in the corner, or s, opens the agent's settings.
 
 Exit codes:
   0  ok

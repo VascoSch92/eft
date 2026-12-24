@@ -2,7 +2,7 @@
 source: crates/eft/src/control_cli.rs
 expression: "[list, asks].join(\"\\n\")"
 ---
- eft › Archive                                                                            ┊
+ eft › Archive                                                                        [⚙] ┊
 ╭ 4 conversations ───────────────╮╭ Write a parser for dates, with tests for leap yea… ──╮┊
 │  Sort the photos               ┃│ Workspace  /w/app                                    │┊
 │  2026-12-04 10:15 · 9 calls ·… ┃│                                                      │┊
@@ -12,7 +12,7 @@ expression: "[list, asks].join(\"\\n\")"
 ╰────────────────────────────────╯╰──────────────────────────────────────────────────────╯┊
   ↑↓ choose   enter continue   → read   p pin   R rename   D delete   esc home   q leave  ┊
 
- eft › Archive                                                                            ┊
+ eft › Archive                                                                        [⚙] ┊
 ╭ 4 conversations ───────────────╮╭ Write a parser for dates, with tests for leap yea… ──╮┊
 │  Sort the photos               ┃│ Workspace  /w/app                                    │┊
 │  2026-12-04 10:15 · 9 calls ·… ┃│                                                      │┊

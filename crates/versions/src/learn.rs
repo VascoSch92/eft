@@ -67,13 +67,8 @@ impl Versions {
     ) -> Result<Commit, Error> {
         let branch = format!("refs/heads/{BRANCH}{}", id.0);
         let was = self.resolve(&branch)?;
-        let index = Index {
-            versions: self,
-            file: self.git_dir.join(format!("learn.{}", id.0)),
-        };
-        let mut read = index.git();
-        read.args(["read-tree", &base.0]);
-        said(read, "read-tree")?;
+        let index = Index::new(self, &format!("learn.{}", id.0));
+        index.read(base)?;
         for (path, text) in files {
             index.add(&format!("plugins/{name}/{path}"), text.as_bytes())?;
         }
