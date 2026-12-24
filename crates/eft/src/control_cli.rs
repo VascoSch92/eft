@@ -292,34 +292,40 @@ const TRAJECTORIES: usize = 0;
 const ENVS: usize = 1;
 const RL_ENVS: usize = 2;
 
-/// The columns of the page of plugins: the steps of a turn, in order, each
-/// with what happens in it and what `eft.toml` uses its plugins for. The last
-/// is no step: it has those that are off.
-const STEPS: [(&str, &str, &[&str]); 5] = [
+/// The steps on the page of plugins: those of a turn in the first row, those
+/// of training in the second, under it. Each has what its plugins are named
+/// for, and what happens in it. The last has those that are off.
+const STEPS: [(&str, &[&str], &str); 8] = [
     (
-        "Context",
-        "What the model gets to read.",
+        "context",
         &["messages", "context"],
+        "What the model gets to read.",
     ),
-    ("Model", "Answers you, or calls a tool.", &["model"]),
+    ("model", &["model"], "Answers you, or calls a tool."),
     (
-        "Policies",
-        "Allow the call, ask you, or deny it: the strictest vote wins.",
+        "policies",
         &["policy"],
+        "Allow the call, ask you, or deny it: the strictest vote wins.",
     ),
-    ("Tools", "Run the call. Then the model goes on.", &["tool"]),
-    ("Off", "", &[]),
+    ("tools", &["tool"], "Run the call. Then the model goes on."),
+    (
+        "attributor",
+        &["attributor"],
+        "Finds what is to blame in your conversations.",
+    ),
+    ("search", &["search"], "Tries a change that does better."),
+    (
+        "checks",
+        &["resolver", "validator"],
+        "Run a task again, and check the change before it can land.",
+    ),
+    ("off", &[], "eft uses these for nothing now."),
 ];
-const CONTEXT: usize = 0;
-const MODEL: usize = 1;
-const POLICIES: usize = 2;
-const TOOLS: usize = 3;
-const OFF: usize = 4;
+const ROW: usize = 4;
+const OFF: usize = 7;
 
-/// How high what is under the steps is, and from which height of the page on
-/// there is room for both.
-const UNDER: u16 = 8;
-const BOTH: u16 = 17;
+/// How high what is chosen under them is.
+const ABOUT: u16 = 8;
 
 /// What to do after a key.
 #[derive(Debug, PartialEq, Eq)]
@@ -343,11 +349,15 @@ struct Control {
     home: bool,
     /// The one chosen in each page.
     chosen: [usize; 4],
-    /// The column that the keys go to in each page, if it has some; and where
-    /// each is, as last drawn, and its list, with the first one it shows.
-    column: [usize; 4],
-    frames: [Rect; 5],
-    columns: [(Rect, usize); 5],
+    /// The column of the page of data that the keys go to; and where each is,
+    /// as last drawn, and its list, with the first one it shows.
+    column: usize,
+    frames: [Rect; 3],
+    columns: [(Rect, usize); 3],
+    /// The step of the page of plugins that the keys go to; and where the
+    /// plugins of each are, as last drawn, and the first one it shows.
+    step: usize,
+    steps: [(Rect, usize); 8],
     /// The keys go to what is chosen, not to the list.
     inside: bool,
     /// What is chosen, once it was read: of which page and place in it.
@@ -453,9 +463,11 @@ impl Control {
             page: Page::Archive,
             home: true,
             chosen: [0; 4],
-            column: [0; 4],
-            frames: [Rect::ZERO; 5],
-            columns: [(Rect::ZERO, 0); 5],
+            column: 0,
+            frames: [Rect::ZERO; 3],
+            columns: [(Rect::ZERO, 0); 3],
+            step: 0,
+            steps: [(Rect::ZERO, 0); 8],
             inside: false,
             open: None,
             name: Rect::ZERO,
@@ -778,11 +790,14 @@ impl Control {
             Key::Mouse(m) => return self.mouse(m),
             key if self.home => self.card(key),
             Key::Escape | Key::Backspace | Key::Left if self.inside => self.inside = false,
-            Key::Left if self.has_columns() && self.column[self.at()] > 0 => {
-                self.go_to_column(self.column[self.at()] - 1);
+            Key::Left if self.page == Page::Data && self.column > 0 => {
+                self.go_to_column(self.column - 1);
             }
-            Key::Right if self.has_columns() && !self.inside => {
-                self.go_to_column(self.column[self.at()] + 1);
+            Key::Right if self.page == Page::Data && !self.inside => {
+                self.go_to_column((self.column + 1).min(DATA.len() - 1));
+            }
+            Key::Left | Key::Right | Key::Up | Key::Down if self.page == Page::Plugins => {
+                self.go_step(&key);
             }
             Key::Escape | Key::Backspace | Key::Left => self.go_home(),
             key if self.inside => self.inside(key),
@@ -915,10 +930,13 @@ impl Control {
                     self.go_to_column(k);
                     let (list, top) = self.columns[k];
                     let row = top + usize::from(m.row.saturating_sub(list.y)) / TALL;
-                    if list.contains(at) && row < self.ids_in(k).len() {
+                    if list.contains(at) && row < self.column(k).len() {
                         self.chosen[self.page as usize] = row;
                         self.enter();
                     }
+                } else if let Some(k) = self.steps.iter().position(|s| s.0.contains(at)) {
+                    let (list, top) = self.steps[k];
+                    self.choose_in(k, top + usize::from(m.row - list.y));
                 } else if self.pane.contains(at) {
                     self.enter();
                     // It is a click if it goes up where it went down.
@@ -994,16 +1012,16 @@ impl Control {
     /// Goes to a page, on its list.
     fn go(&mut self, page: usize) {
         self.page = PAGES[page].0;
-        self.columns = [(Rect::ZERO, 0); 5];
         self.home = false;
         self.listed = None;
         self.inside = false;
     }
 
-    /// The keys go to what is chosen, if anything is.
+    /// The keys go to what is chosen, if anything is. That of a plugin is
+    /// all in sight.
     fn enter(&mut self) {
         self.load();
-        self.inside = self.open.is_some();
+        self.inside = self.open.is_some() && self.page != Page::Plugins;
     }
 
     fn choose(&mut self, to: impl Fn(usize) -> usize) {
@@ -1032,99 +1050,80 @@ impl Control {
         }
     }
 
-    /// The plugins in a column of their page, in the order of `eft.toml`.
-    fn step(&self, column: usize) -> Vec<&Plugin> {
+    /// Where the chosen conversation is in another column, if it is there.
+    fn related(&self, column: usize) -> Option<usize> {
+        let of = self.column(self.column);
+        let id = &of.get(self.chosen[Page::Data as usize])?.id;
+        self.column(column).iter().position(|t| t.id == *id)
+    }
+
+    /// The keys go to `column`, to the same conversation if it is there.
+    fn go_to_column(&mut self, column: usize) {
+        if column != self.column {
+            self.chosen[Page::Data as usize] = self.related(column).unwrap_or(0);
+            self.column = column;
+            self.open = None;
+        }
+    }
+
+    /// The plugins of a step, in the order of `eft.toml`.
+    fn step(&self, step: usize) -> Vec<&Plugin> {
         let all = self.plugins().unwrap_or_default().iter();
-        let (.., uses) = STEPS[column];
-        let is = |p: &&Plugin| match column {
+        let uses = STEPS[step].1;
+        let is = |p: &&Plugin| match step {
             OFF => p.on.is_empty(),
             _ => p.on.iter().any(|on| uses.contains(on)),
         };
         all.filter(is).collect()
     }
 
-    /// Whether the page is columns now.
-    fn has_columns(&self) -> bool {
-        match self.page {
-            Page::Data => true,
-            Page::Plugins => self.plugins().is_ok(),
-            _ => false,
+    /// The keys go to the `k`th plugin of `step`, or its last one.
+    fn choose_in(&mut self, step: usize, k: usize) {
+        let last = self.step(step).len().saturating_sub(1);
+        self.chosen[Page::Plugins as usize] = k.min(last);
+        self.step = step;
+        self.open = None;
+    }
+
+    /// An arrow on the page of plugins. Up and down go on in the other row.
+    fn go_step(&mut self, key: &Key) {
+        let (step, k) = (self.step, self.chosen[Page::Plugins as usize]);
+        // With none off, there is no such step.
+        let end = OFF - usize::from(self.step(OFF).is_empty());
+        match key {
+            Key::Left if step == 0 => self.go_home(),
+            Key::Left => self.choose_in(step - 1, k),
+            Key::Right => self.choose_in((step + 1).min(end), k),
+            Key::Up if k > 0 => self.choose_in(step, k - 1),
+            Key::Up if step >= ROW => self.choose_in(step - ROW, usize::MAX),
+            Key::Down if k + 1 < self.step(step).len() => self.choose_in(step, k + 1),
+            Key::Down if step < ROW => self.choose_in((step + ROW).min(end), 0),
+            _ => {}
         }
     }
 
-    /// What tells apart those in a column of this page.
-    fn ids_in(&self, column: usize) -> Vec<&str> {
-        match self.page {
-            Page::Plugins => self.step(column).iter().map(|p| p.name.as_str()).collect(),
-            _ => self.column(column).iter().map(|t| t.id.as_str()).collect(),
-        }
-    }
-
-    /// Where the chosen one is in another column, if it is there.
-    fn related(&self, column: usize) -> Option<usize> {
-        let of = self.ids_in(self.column[self.at()]);
-        let id = of.get(self.chosen[self.at()])?;
-        self.ids_in(column).iter().position(|other| other == id)
-    }
-
-    /// The keys go to `column`, or the last one, to the same one if it is
-    /// there.
-    fn go_to_column(&mut self, column: usize) {
-        let last = match self.page {
-            Page::Plugins if self.step(OFF).is_empty() => TOOLS,
-            Page::Plugins => OFF,
-            _ => RL_ENVS,
+    /// What `plugin` did in all the conversations, in a line, or nothing if
+    /// the log says nothing of it.
+    fn did(&self, plugin: &str) -> String {
+        let of = |t: &Talk| t.did.get(plugin).cloned();
+        let all: Vec<Did> = self.seen.conversations.iter().filter_map(of).collect();
+        let sum = |what: &str, of: fn(&Did) -> usize| match all.iter().map(of).sum() {
+            0 => None,
+            n => Some(format!("{what} {n}")),
         };
-        let (page, column) = (self.at(), column.min(last));
-        if column != self.column[page] {
-            self.chosen[page] = self.related(column).unwrap_or(0);
-            self.column[page] = column;
-            self.open = None;
+        let did = [
+            sum("replied", |d| d.replies),
+            sum("ran", |d| d.calls),
+            sum("allowed", |d| d.allowed),
+            sum("asked you", |d| d.asked),
+            sum("denied", |d| d.denied),
+        ];
+        let did: Vec<String> = did.into_iter().flatten().collect();
+        if did.is_empty() {
+            return String::new();
         }
-    }
-
-    /// What `plugin` did in all the conversations, in how many, and when it
-    /// last did.
-    fn did(&self, plugin: &str) -> (Did, usize, Option<Timestamp>) {
-        let (mut all, mut talks, mut last) = (Did::default(), 0, None);
-        for t in &self.seen.conversations {
-            if let Some(did) = t.did.get(plugin) {
-                all.replies += did.replies;
-                all.calls += did.calls;
-                all.allowed += did.allowed;
-                all.asked += did.asked;
-                all.denied += did.denied;
-                talks += 1;
-                last = last.max(Some(t.last));
-            }
-        }
-        (all, talks, last)
-    }
-
-    /// What a column of the page of plugins shows.
-    fn plugins_in(&self, column: usize) -> List {
-        let (title, note, _) = STEPS[column];
-        let item = |p: &Plugin| {
-            let (did, ..) = self.did(&p.name);
-            let about = match (&p.is, column) {
-                (None, _) => {
-                    return Item::new(clean(&p.name), vec![(Style::Error, "missing".into())]);
-                }
-                (_, CONTEXT) if p.on.contains(&"messages") => "the chat".into(),
-                (_, CONTEXT) => "the system prompt".into(),
-                (_, MODEL) if did.replies == 1 => "1 reply".into(),
-                (_, MODEL) => format!("{} replies", did.replies),
-                (_, POLICIES) => count(did.allowed + did.asked + did.denied, "vote"),
-                (_, TOOLS) => count(did.calls, "call"),
-                (Some(is), _) => clean(&is.description),
-            };
-            Item::new(clean(&p.name), vec![(Style::Dim, about)])
-        };
-        List {
-            title: title.into(),
-            note: (!note.is_empty()).then(|| (Style::Dim, note.into())),
-            items: self.step(column).into_iter().map(item).collect(),
-        }
+        let talks = count(all.len(), "conversation");
+        format!("{}, in {talks}", did.join(" · "))
     }
 
     /// What a column of the page of data shows.
@@ -1205,7 +1204,7 @@ impl Control {
                     .collect(),
             },
             Page::Data => {
-                let data = self.data(self.column[self.at()]);
+                let data = self.data(self.column);
                 List {
                     note: unread.or(data.note),
                     ..data
@@ -1237,13 +1236,15 @@ impl Control {
                 }
             }
             Page::Plugins => match self.plugins() {
-                Ok(_) => {
-                    let step = self.plugins_in(self.column[self.at()]);
-                    List {
-                        note: unread.or(step.note),
-                        ..step
-                    }
-                }
+                Ok(_) => List {
+                    title: String::new(),
+                    note: None,
+                    items: self
+                        .step(self.step)
+                        .iter()
+                        .map(|p| Item::new(clean(&p.name), Vec::new()))
+                        .collect(),
+                },
                 Err(e) => List {
                     title: "plugins".into(),
                     note: Some((
@@ -1421,9 +1422,8 @@ impl Control {
                 Some(self.story(t))
             }
             Page::Data => {
-                let column = self.column[self.at()];
-                let t = *self.column(column).get(k)?;
-                Some(match column {
+                let t = *self.column(self.column).get(k)?;
+                Some(match self.column {
                     TRAJECTORIES => self.story(t),
                     _ => Open::Lines(env(t, &self.store), 0),
                 })
@@ -1440,9 +1440,18 @@ impl Control {
             }
             Page::Plugins => {
                 let source = self.source.as_deref()?;
-                let plugin = *self.step(self.column[self.at()]).get(k)?;
-                let did = self.did(&plugin.name);
-                Some(Open::Lines(about_plugin(plugin, did, source), 0))
+                self.plugins().ok()?;
+                let mut lines = vec![vec![(Style::Dim, STEPS[self.step].2.into())], Vec::new()];
+                let untrained = self.seen.agent.as_ref().ok()?.untrained.as_ref();
+                if let Some(plugin) = self.step(self.step).get(k) {
+                    lines.extend(about_plugin(plugin, &self.did(&plugin.name), source));
+                } else if self.step >= ROW {
+                    lines.push(vec![match untrained {
+                        Some(e) => (Style::Error, clean(e)),
+                        None => (Style::Dim, "None yet: train.toml names them.".into()),
+                    }]);
+                }
+                Some(Open::Lines(lines, 0))
             }
         }
     }
@@ -1465,7 +1474,8 @@ impl Control {
         .areas(buffer.area);
         (self.list, self.pane, self.cards) = (Rect::ZERO, Rect::ZERO, [Rect::ZERO; 4]);
         self.lists = [(Rect::ZERO, 0); 3];
-        self.frames = [Rect::ZERO; 5];
+        self.frames = [Rect::ZERO; 3];
+        self.steps = [(Rect::ZERO, 0); 8];
         self.gear = Rect::ZERO;
         if self.settings.is_some() {
             return self.draw_settings(buffer);
@@ -1473,9 +1483,10 @@ impl Control {
         if self.home {
             return self.draw_home(buffer);
         }
+        if self.page == Page::Plugins && self.plugins().is_ok() {
+            return self.draw_plugins(buffer);
+        }
         self.bar(bar, buffer);
-        // There may be fewer since they were read again.
-        self.go_to_column(self.column[self.at()]);
         self.choose(|n| n);
         if self.page == Page::Data && !self.inside {
             self.draw_columns(body, buffer);
@@ -1483,12 +1494,7 @@ impl Control {
         }
         self.load();
         self.inside &= self.open.is_some();
-        let room = body.width >= COLUMNS && body.height >= BOTH;
-        if self.page == Page::Plugins && self.has_columns() && (room || !self.inside) {
-            self.draw_steps(body, room, buffer);
-            return self.keys(keys, buffer);
-        }
-        let [list, pane] = if self.has_columns() {
+        let [list, pane] = if self.page == Page::Data {
             [Rect::ZERO, body]
         } else if body.width >= WIDE {
             // The graph of the versions has more to show.
@@ -1509,55 +1515,111 @@ impl Control {
         self.keys(keys, buffer);
     }
 
-    /// The columns of the page of data, or only the one that the keys go to if
-    /// there is no room.
+    /// The columns of the page of data, each with an arrow to the next, or
+    /// only the one that the keys go to if there is no room.
     fn draw_columns(&mut self, area: Rect, buffer: &mut Buffer) {
+        let mut at = [Rect::ZERO; 3];
         if area.width >= COLUMNS {
-            let at: [Rect; 3] = in_a_row(area, buffer);
-            self.frames[..3].copy_from_slice(&at);
+            at = Layout::horizontal([Constraint::Fill(1); 3])
+                .spacing(BETWEEN)
+                .areas(area);
+            for column in &at[1..] {
+                let y = area.y + area.height / 2;
+                buffer.set_string(column.x - 2, y, "→", look(Style::Dim));
+            }
         } else {
-            self.frames[self.column[self.at()]] = area;
+            at[self.column] = area;
         }
-        self.draw_frames(buffer);
+        self.frames = at;
+        for (k, area) in at.into_iter().enumerate() {
+            let on = k == self.column;
+            let (list, chosen) = if on {
+                (self.items(), Some(self.chosen[self.at()]))
+            } else {
+                (self.data(k), self.related(k))
+            };
+            self.columns[k] = self.draw_list(list, chosen, on, self.columns[k].1, area, buffer);
+        }
     }
 
-    /// The steps of a turn with their plugins, and under them what is chosen
-    /// and what is off; or only the one that the keys go to if there is no
-    /// `room`.
-    fn draw_steps(&mut self, area: Rect, room: bool, buffer: &mut Buffer) {
-        if !room {
-            self.frames[self.column[self.at()]] = area;
-            return self.draw_frames(buffer);
+    /// The steps of a turn and of training, and what is chosen, in the middle
+    /// of the screen, and the keys in its last row.
+    fn draw_plugins(&mut self, buffer: &mut Buffer) {
+        // There may be fewer since they were read again.
+        if self.step == OFF && self.step(OFF).is_empty() {
+            self.choose_in(0, 0);
         }
-        let [steps, mut under] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(UNDER)]).areas(area);
-        let at: [Rect; 4] = in_a_row(steps, buffer);
-        self.frames[..4].copy_from_slice(&at);
-        if !self.step(OFF).is_empty() {
-            // Under the last step, and in no row with them.
-            let last = at[TOOLS];
-            self.frames[OFF] = Rect::new(last.x, under.y, last.width, UNDER);
-            under.width = last.x - under.x - BETWEEN;
-        }
-        self.draw_frames(buffer);
-        self.draw_pane(under, buffer);
+        self.choose(|n| n);
+        self.load();
+        let all = buffer.area;
+        let width = all.width.min(HOME);
+        let x = all.x + (all.width - width) / 2;
+        let [body, keys] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
+            .areas(Rect::new(x, all.y, width, all.height));
+        // A frame, the names of the steps, and a row for each plugin. If there
+        // is no room, those of a turn scroll.
+        let most = |steps: std::ops::Range<usize>| {
+            let most = steps.map(|k| self.step(k).len()).max().unwrap_or(0);
+            3 + most.max(1) as u16
+        };
+        let training = most(ROW..STEPS.len()).min(3 + LISTED as u16);
+        let rest = 2 + training + ABOUT;
+        let turn = most(0..ROW).min(body.height.saturating_sub(rest)).max(4);
+        let above = body.height.saturating_sub(rest + turn) / 2;
+        let mut y = body.y + above;
+        let mut row = |high: u16| {
+            let row = Rect::new(body.x, y, body.width, high).intersection(body);
+            y += high;
+            row
+        };
+        let (name, _) = (row(1), row(1));
+        self.bar(name, buffer);
+        self.draw_row("Chat", 0, row(turn), buffer);
+        self.draw_row("Training", ROW, row(training), buffer);
+        self.draw_pane(row(ABOUT), buffer);
+        self.keys(Rect::new(all.x, keys.y, all.width, keys.height), buffer);
     }
 
-    /// The columns that have a place.
-    fn draw_frames(&mut self, buffer: &mut Buffer) {
-        let column = self.column[self.at()];
-        for (k, area) in self.frames.into_iter().enumerate() {
-            if area.is_empty() {
+    /// The steps from `first` on, side by side in a frame, each with its
+    /// plugins under its name and an arrow to the next.
+    fn draw_row(&mut self, title: &str, first: usize, area: Rect, buffer: &mut Buffer) {
+        let lit = (first..first + ROW).contains(&self.step);
+        let inner = framed(title, lit, area, buffer);
+        let at: [Rect; ROW] = Layout::horizontal([Constraint::Fill(1); ROW]).areas(inner);
+        for (k, at) in (first..).zip(at) {
+            let plugins = self.step(k);
+            if at.height == 0 || (k == OFF && plugins.is_empty()) {
                 continue;
             }
-            let on = k == column;
-            let (list, chosen) = match self.page {
-                _ if on => (self.items(), Some(self.chosen[self.at()])),
-                Page::Plugins => (self.plugins_in(k), self.related(k)),
-                _ => (self.data(k), self.related(k)),
-            };
-            let (lit, top) = (on && !self.inside, self.columns[k].1);
-            self.columns[k] = self.draw_list(list, chosen, lit, top, area, buffer);
+            let room = usize::from(at.width).saturating_sub(3);
+            let here = k == self.step;
+            let style = if here { Style::Bold } else { Style::Dim };
+            buffer.set_stringn(at.x + 2, at.y, STEPS[k].0, room, look(style));
+            // The last of a turn, and what is off, are at the end.
+            if k + 1 < first + ROW && k + 1 != OFF {
+                buffer.set_string(at.right() - 1, at.y, "→", look(Style::Dim));
+            }
+            let list = Rect::new(at.x, at.y + 1, at.width, at.height - 1);
+            let chosen = here.then_some(self.chosen[Page::Plugins as usize]);
+            let top = chosen.map_or(0, |c| (c + 1).saturating_sub(list.height.into()));
+            if plugins.is_empty() {
+                let bar = if here { "▌ " } else { "  " };
+                buffer.set_stringn(list.x, list.y, bar, 2, look(Style::You));
+                buffer.set_stringn(list.x + 2, list.y, "none", room, look(Style::Border));
+            }
+            for (n, (p, y)) in plugins.iter().skip(top).zip(list.rows()).enumerate() {
+                let style = match p.is {
+                    Some(_) => Style::Plain,
+                    None => Style::Error,
+                };
+                let mut name = Line::from(spans(&one_row(&vec![(style, clean(&p.name))], room)));
+                if chosen == Some(top + n) {
+                    buffer.set_string(y.x, y.y, "▌", look(Style::You));
+                    name = name.style(Look::new().add_modifier(Modifier::BOLD));
+                }
+                buffer.set_line(y.x + 2, y.y, &name, room as u16);
+            }
+            self.steps[k] = (list, top);
         }
     }
 
@@ -1677,8 +1739,7 @@ impl Control {
             let width = usize::from(inner.width).saturating_sub(2);
             let mut about = self.about(page);
             // With no room for all, what needs you is the last to go.
-            let needs = |(style, _): &(Style, String)| matches!(style, Style::Error | Style::Ask);
-            if inner.height < 3 && about[2].iter().any(needs) {
+            if inner.height < 3 && page != Page::Data && !about[2].is_empty() {
                 about.swap(1, 2);
             }
             for (row, y) in about.iter().zip(inner.top()..inner.bottom()) {
@@ -1820,21 +1881,16 @@ impl Control {
             }
             Page::Plugins => match self.plugins() {
                 Ok(all) => {
-                    let steps = &STEPS[..OFF];
-                    let names: Vec<String> = steps.iter().map(|s| s.0.to_lowercase()).collect();
-                    // How many are in each step, under its name.
-                    let many = names.iter().enumerate().map(|(k, name)| {
-                        let there = self.step(k).iter().filter(|p| p.is.is_some()).count();
-                        format!("{there:^0$}", name.len())
-                    });
                     let missing = all.iter().filter(|p| p.is.is_none()).count();
+                    let off = all.iter().filter(|p| p.on.is_empty()).count();
+                    let have = all.len() - missing;
                     [
-                        bold(names.join(" → ")),
-                        dim(many.collect::<Vec<_>>().join("   ")),
-                        match (missing, self.step(OFF).len()) {
-                            (0, 0) => Vec::new(),
-                            (0, off) => dim(format!("{off} off")),
-                            _ => error(format!("{missing} missing")),
+                        bold(count(have, "plugin")),
+                        dim(format!("{} active", have - off)),
+                        if missing > 0 {
+                            error(format!("{missing} missing"))
+                        } else {
+                            Vec::new()
                         },
                     ]
                 }
@@ -1884,10 +1940,16 @@ impl Control {
                 ("r", "read again"),
                 ("q", "leave"),
             ],
-            (false, _) if self.has_columns() => &[
+            (false, _) if self.page == Page::Data => &[
                 ("←→", "column"),
                 ("↑↓", "choose"),
                 ("enter", "open"),
+                ("esc", "home"),
+                ("r", "read again"),
+                ("q", "leave"),
+            ],
+            _ if self.page == Page::Plugins => &[
+                ("←→↑↓", "choose"),
                 ("esc", "home"),
                 ("r", "read again"),
                 ("q", "leave"),
@@ -2079,19 +2141,6 @@ fn line(text: &Spans) -> Vec<Span<'static>> {
     text.iter().map(span).collect()
 }
 
-/// Places for columns side by side in `area`, with an arrow from each to the
-/// next.
-fn in_a_row<const N: usize>(area: Rect, buffer: &mut Buffer) -> [Rect; N] {
-    let at: [Rect; N] = Layout::horizontal([Constraint::Fill(1); N])
-        .spacing(BETWEEN)
-        .areas(area);
-    for column in &at[1..] {
-        let y = area.y + area.height / 2;
-        buffer.set_string(column.x - 2, y, "→", look(Style::Dim));
-    }
-    at
-}
-
 /// Draws `line` in the middle of `area`, or from its start if it is wider.
 fn in_the_middle(line: Vec<Span>, area: Rect, buffer: &mut Buffer) {
     let line = Line::from(line);
@@ -2222,38 +2271,25 @@ fn about_changes(c: &Changes) -> Vec<Spans> {
     out
 }
 
-/// What a plugin opens on: what it is, what it did, and where it is in
-/// `source`.
-fn about_plugin(
-    p: &Plugin,
-    (did, talks, last): (Did, usize, Option<Timestamp>),
-    source: &Path,
-) -> Vec<Spans> {
+/// What a plugin is, what it `did`, and where it is in `source`.
+fn about_plugin(p: &Plugin, did: &str, source: &Path) -> Vec<Spans> {
     let Some(is) = &p.is else {
-        let why = "eft.toml names it, but it is not in plugins/: eft can't start.";
+        let why = match p.on.first() {
+            Some(&"attributor" | &"search" | &"resolver" | &"validator") => {
+                "train.toml names it, but it is not in the source."
+            }
+            _ => "eft.toml names it, but it is not in plugins/: eft can't start.",
+        };
         return vec![vec![(Style::Error, why.into())]];
     };
-    let mut out = Vec::new();
-    if !is.description.is_empty() {
-        out.extend([vec![(Style::Plain, clean(&is.description))], Vec::new()]);
-    }
-    let all = [
-        (did.replies, "replied"),
-        (did.calls, "ran"),
-        (did.allowed, "allowed"),
-        (did.asked, "asked you"),
-        (did.denied, "denied"),
-    ];
-    let all = all.iter().filter(|(n, _)| *n > 0);
-    let all: Vec<String> = all.map(|(n, what)| format!("{what} {n}")).collect();
-    if let (false, Some(last)) = (all.is_empty(), last) {
-        out.push(field("did", &all.join(" · ")));
-        let talks = count(talks, "conversation");
-        out.push(field("used in", &format!("{talks}, last {}", day(last))));
-    }
     let source = source.join(&is.path).display().to_string();
-    out.push(field("source", &home_short(&source)));
-    out
+    let rows = [
+        (Style::Plain, clean(&is.description)),
+        (Style::Plain, did.into()),
+        (Style::Dim, clean(&home_short(&source))),
+    ];
+    let rows = rows.into_iter().filter(|(_, text)| !text.is_empty());
+    rows.map(|row| vec![row]).collect()
 }
 
 /// What an env opens on: its files and how to get them, and what there is
@@ -2473,6 +2509,7 @@ mod tests {
                     },
                     plugin("tool-old", "An old \x1b[2J tool.", &[]),
                 ]),
+                untrained: None,
             }),
             unread: Vec::new(),
         };
@@ -2550,19 +2587,19 @@ mod tests {
             vec![Key::Char('3'), Key::Enter],
             vec![Key::Char('3'), Key::Down, Key::Enter],
             vec![Key::Char('3'), Key::Down, Key::Down, Key::Enter],
-            // A plugin, one that says nothing, one that is missing, and one
-            // that is off.
-            vec![Key::Char('4'), Key::Right, Key::Right, Key::Enter],
-            vec![Key::Char('4'), Key::Enter],
+            // A plugin, one that says nothing, one that is missing, one that
+            // is off, and a step with none.
+            vec![Key::Char('4'), Key::Right, Key::Right],
+            vec![Key::Char('4')],
             vec![Key::Char('4'), Key::Right, Key::Right, Key::Right],
             vec![
                 Key::Char('4'),
                 Key::Right,
                 Key::Right,
                 Key::Right,
-                Key::Right,
-                Key::Enter,
+                Key::Down,
             ],
+            vec![Key::Char('4'), Key::Down],
         ];
         let all = rows.map(|keys| after(&mut control(), &keys, 80, 20));
         insta::assert_snapshot!(all.join("\n"));
@@ -2577,16 +2614,16 @@ mod tests {
             true,
         )];
         c.key(Key::Right);
-        assert_eq!((c.column[1], c.chosen[1]), (1, 0));
+        assert_eq!((c.column, c.chosen[1]), (1, 0));
         // Back on the same one, and not on the first.
         c.key(Key::Left);
-        assert_eq!((c.column[1], c.chosen[1]), (0, 1));
+        assert_eq!((c.column, c.chosen[1]), (0, 1));
         // Right stops at the last, which is empty: nothing opens.
         for _ in 0..3 {
             c.key(Key::Right);
         }
         c.key(Key::Enter);
-        assert_eq!((c.column[1], c.inside), (2, false));
+        assert_eq!((c.column, c.inside), (2, false));
         // From the first, left goes home, and Escape does from any.
         c.key(Key::Escape);
         assert!(c.home);
@@ -2611,61 +2648,85 @@ mod tests {
         let row = row.unwrap() as u16;
         // In the empty column nothing opens, but the keys go there.
         after(&mut c, &[press(80, row)], 110, 16);
-        assert_eq!((c.column[1], c.inside), (2, false));
+        assert_eq!((c.column, c.inside), (2, false));
         // The env is the first of its column.
         let env = shown.lines().position(|l| {
             let cells: Vec<char> = l.chars().collect();
             cells[40..].iter().collect::<String>().contains("Write")
         });
         let shown = after(&mut c, &[press(45, env.unwrap() as u16)], 110, 16);
-        assert!(c.inside && c.column[1] == 1);
+        assert!(c.inside && c.column == 1);
         assert!(shown.contains(&"5".repeat(40)), "{shown}");
         // Left goes back to the column, and then to the one before.
         c.key(Key::Left);
-        assert_eq!((c.column[1], c.inside), (1, false));
+        assert_eq!((c.column, c.inside), (1, false));
         c.key(Key::Left);
-        assert_eq!(c.column[1], 0);
+        assert_eq!(c.column, 0);
     }
 
     #[test]
-    fn the_steps_of_a_turn_have_their_plugins_and_what_they_did() {
+    fn the_plugins_are_in_the_steps_of_a_turn_and_of_training() {
         let mut c = control();
-        for (k, t) in c.seen.conversations.iter_mut().take(2).enumerate() {
-            let policy = Did {
-                allowed: 2 + k,
-                asked: 1,
-                ..Did::default()
-            };
-            let model = Did {
-                replies: 1 - k,
-                ..Did::default()
-            };
-            t.did = [("policy-base".into(), policy), ("model-http".into(), model)].into();
+        let policy = Did {
+            allowed: 2,
+            asked: 1,
+            ..Did::default()
+        };
+        for t in c.seen.conversations.iter_mut().take(2) {
+            t.did = [("policy-base".into(), policy.clone())].into();
         }
-        // model-http is in two steps, so it is marked in both.
-        let keys = [Key::Char('4'), Key::Right];
+        let missing = Plugin {
+            is: None,
+            ..plugin("no-task-ids", "", &["validator"])
+        };
+        let agent = c.seen.agent.as_mut().ok().unwrap();
+        agent.plugins.as_mut().unwrap().extend([
+            plugin("tool-a", "", &["tool"]),
+            plugin("tool-b", "", &["tool"]),
+            plugin("attrib-trace", "Says why.", &["attributor"]),
+            plugin("search-policy", "", &["search"]),
+            missing,
+        ]);
+        let keys = [Key::Char('4'), Key::Right, Key::Right];
         let mut all = vec![snapshot(&drawn(&mut c, &keys, 110, 24), true)];
-        all.push(after(&mut c, &[Key::Right], 80, 24));
-        // Past the last step are those that are off, and no further.
-        for _ in 0..3 {
-            c.key(Key::Right);
+        // Up and down go through a step, then to the one in the other row.
+        let ways = [
+            (Key::Right, (3, 0)),
+            (Key::Down, (3, 1)),
+            (Key::Down, (3, 2)),
+            (Key::Down, (OFF, 0)),
+            (Key::Right, (OFF, 0)),
+            (Key::Left, (6, 0)),
+            (Key::Up, (2, 0)),
+            (Key::Up, (2, 0)),
+        ];
+        for (key, at) in ways {
+            c.key(key);
+            assert_eq!((c.step, c.chosen[3]), at);
         }
-        assert_eq!((c.column[3], c.inside), (OFF, false));
-        // With none of them the last step is the last, also if they are gone
-        // while the keys are there.
-        if let Ok(Agent {
-            plugins: Ok(all), ..
-        }) = &mut c.seen.agent
-        {
-            all.retain(|p| !p.on.is_empty());
-        }
-        all.push(after(&mut c, &[], 80, 24));
-        assert_eq!(c.column[3], TOOLS);
-        // A click opens one in its column.
+        // With less room, what is chosen is still in sight.
+        c.choose_in(3, 2);
+        all.push(after(&mut c, &[], 50, 18));
+        assert!(all[1].contains("▌ tool-b"));
+        // A click chooses.
         let shown = after(&mut c, &[], 80, 24);
-        let row = shown.lines().position(|l| l.contains("model-http"));
-        c.key(press(24, row.unwrap() as u16));
-        assert_eq!((c.column[3], c.chosen[3], c.inside), (MODEL, 0, true));
+        let row = shown.lines().position(|l| l.contains("search-policy"));
+        c.key(press(26, row.unwrap() as u16));
+        assert_eq!((c.step, c.inside), (5, false));
+        // With none off any more, the keys leave that step.
+        c.choose_in(OFF, 0);
+        let agent = c.seen.agent.as_mut().ok().unwrap();
+        agent.untrained = Some("train.toml: it lacks gate.cap".into());
+        agent.plugins = Ok(vec![plugin("chat", "", &["messages"])]);
+        after(&mut c, &[], 80, 24);
+        assert_eq!(c.step, 0);
+        all.push(after(&mut c, &[Key::Down], 80, 24));
+        for key in [Key::Escape, Key::Left] {
+            c.go(3);
+            c.choose_in(0, 0);
+            c.key(key);
+            assert!(c.home);
+        }
         insta::assert_snapshot!(all.join("\n"));
     }
 
@@ -2765,12 +2826,15 @@ mod tests {
             assert!(page.contains(&format!(" eft › {name}")), "{page}");
             assert!(!c.home && c.at() == k);
             // Escape goes to the list, then to the cards, on the same one.
-            // Where there are columns, right goes to the next column.
-            c.key(match PAGES[k].0 {
-                Page::Data | Page::Plugins => Key::Enter,
-                _ => Key::Right,
-            });
-            c.key(Key::Escape);
+            // In the data, right goes to the next column; and a plugin is all
+            // in sight, with nothing to go back from.
+            match PAGES[k].0 {
+                Page::Data => c.key(Key::Enter),
+                _ => c.key(Key::Right),
+            };
+            if PAGES[k].0 != Page::Plugins {
+                c.key(Key::Escape);
+            }
             assert!(!c.home && !c.inside);
             assert_eq!(
                 after(&mut c, &[Key::Escape], 88, 18).lines().nth(1),

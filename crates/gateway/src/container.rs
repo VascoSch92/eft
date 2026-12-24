@@ -11,6 +11,7 @@
 //! workspace and `/tmp`, no capability of the kernel, and your user, so that
 //! what it writes can be removed. It gets no variable of your environment.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::process;
 use std::time::{Duration, Instant};
@@ -27,6 +28,9 @@ use crate::{
 /// image (W1).
 const ANSWERS: Duration = Duration::from_secs(60);
 const FETCHES: Duration = Duration::from_secs(600);
+
+/// How often the engine is asked whether a program runs yet.
+const ASKS: Duration = Duration::from_millis(200);
 
 /// How many processes and threads a container may have at once. Without a
 /// bound a command could take all that this machine has.
@@ -178,11 +182,7 @@ impl Provider for Container {
             image: image.into(),
             platform,
             memory_mb: spec.memory_mb,
-            dir: Dir::new(
-                &self.root,
-                spec.files,
-                Box::new(move |name| engine.reap(name)),
-            )?,
+            dir: Dir::new(&self.root, spec, Box::new(move |name| engine.reap(name)))?,
         });
         opened.check()?;
         Ok(opened)
@@ -293,12 +293,36 @@ impl Opened {
         let id = made.lines().last().unwrap_or_default();
         let mut c = process::Command::new(self.engine.program());
         c.args(["start", "--attach", "--interactive", id]);
-        let ran = run(c, program, &cmd.stdin, stop, out).and_then(|report| {
+        let state = || {
+            let format = "--format={{.State.StartedAt}} {{.State.Error}}";
+            self.engine.ask(&["inspect", format, id], ANSWERS)
+        };
+        let not_started = |state: &str| state.starts_with("0001-");
+        // `stop` is asked once the program runs, so that whoever counts its
+        // time does not count the engine's. Most programs end before the
+        // engine is asked whether it does.
+        let (began, asked, runs) = (Instant::now(), Cell::new(Instant::now()), Cell::new(false));
+        let stop = || {
+            if !runs.get() {
+                if asked.get().elapsed() < ASKS {
+                    return None;
+                }
+                match state() {
+                    Err(why) => return Some(why.to_string()),
+                    Ok(state) => runs.set(!not_started(&state)),
+                }
+                asked.set(Instant::now());
+            }
+            match runs.get() {
+                true => stop(),
+                false => (began.elapsed() >= ANSWERS).then(|| "it did not start".into()),
+            }
+        };
+        let ran = run(c, program, &cmd.stdin, &stop, out).and_then(|report| {
             if report.exit_code != 0 {
-                let format = "--format={{.State.StartedAt}} {{.State.Error}}";
-                let state = self.engine.ask(&["inspect", format, id], ANSWERS)?;
+                let state = state()?;
                 // The engine's failure, and no answer of the command.
-                if state.starts_with("0001-") {
+                if not_started(&state) {
                     return Err(failed(format!("{program} did not start: {state}")));
                 }
             }

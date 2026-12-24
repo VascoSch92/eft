@@ -158,6 +158,9 @@ pub struct Trainers {
     /// The name of the one that picks the runtime of a fresh run.
     #[serde(default, deserialize_with = "some_plugin")]
     pub resolver: Option<String>,
+    /// The name of the one that grades what a fresh run left.
+    #[serde(default, deserialize_with = "some_plugin")]
+    pub task_verifier: Option<String>,
     /// The names of those that make trajectories from a trajectory, in the
     /// order that they are called.
     #[serde(default, deserialize_with = "plugins")]
@@ -174,6 +177,7 @@ impl Trainers {
         [&self.attributor, &self.search]
             .into_iter()
             .chain(&self.resolver)
+            .chain(&self.task_verifier)
             .chain(&self.transformers)
             .chain(&self.generators)
     }

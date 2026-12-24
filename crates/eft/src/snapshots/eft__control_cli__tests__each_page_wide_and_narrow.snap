@@ -92,35 +92,35 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────╯┊
 ↑↓ choose   enter open   esc home   r read a┊
 
- eft › Plugins                                                                                                ┊
-╭ Context ───────────────────────────────────────────────────────────────────────────────────────────────────╮┊
-│ What the model gets to read.                                                                               │┊
-│                                                                                                            │┊
-│▌ model-http                                                                                                │┊
-│▌ the system prompt                                                                                         │┊
-│                                                                                                            │┊
-│                                                                                                            │┊
-│                                                                                                            │┊
-│                                                                                                            │┊
-│                                                                                                            │┊
-│                                                                                                            │┊
-│                                                                                                            │┊
-│                                                                                                            │┊
-╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯┊
-                    ←→ column   ↑↓ choose   enter open   esc home   r read again   q leave                    ┊
+            eft › Plugins                                                                                     ┊
+                                                                                                              ┊
+           ╭ Chat ────────────────────────────────────────────────────────────────────────────────╮           ┊
+           │  context            →  model             →  policies           →  tools              │           ┊
+           │▌ model-http            model-http           policy-base           tool-typo          │           ┊
+           ╰──────────────────────────────────────────────────────────────────────────────────────╯           ┊
+           ╭ Training ────────────────────────────────────────────────────────────────────────────╮           ┊
+           │  attributor         →  search            →  checks                off                │           ┊
+           │  none                  none                 none                  tool-old           │           ┊
+           ╰──────────────────────────────────────────────────────────────────────────────────────╯           ┊
+           ╭ model-http ──────────────────────────────────────────────────────────────────────────╮           ┊
+           │ What the model gets to read.                                                         │           ┊
+           │                                                                                      │           ┊
+           │ /no/source/plugins/model-http                                                        │           ┊
+           ╰──────────────────────────────────────────────────────────────────────────────────────╯           ┊
+                               ←→↑↓ choose   esc home   r read again   q leave                                ┊
 
  eft › Plugins                              ┊
-╭ Context ─────────────────────────────────╮┊
-│ What the model gets to read.             │┊
-│                                          │┊
-│▌ model-http                              │┊
-│▌ the system prompt                       │┊
-│                                          │┊
-│                                          │┊
-│                                          │┊
-│                                          │┊
+                                            ┊
+╭ Chat ────────────────────────────────────╮┊
+│  context →  model  →  policies→  tools   │┊
+│▌ model-h…   model-…   policy-…   tool-t… │┊
 ╰──────────────────────────────────────────╯┊
-←→ column   ↑↓ choose   enter open   esc hom┊
+╭ Training ────────────────────────────────╮┊
+│  attribut→  search →  checks     off     │┊
+│  none       none      none       tool-o… │┊
+╰──────────────────────────────────────────╯┊
+╭ model-http ──────────────────────────────╮┊
+←→↑↓ choose   esc home   r read again   q le┊
 
  eft › Data                                                                                         ┊
 ╭ Trajectories 3 ─────────────╮   ╭ Envs 1 ──────────────────────╮   ╭ RL envs 0 ──────────────────╮┊
