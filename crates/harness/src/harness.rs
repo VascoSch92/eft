@@ -548,28 +548,44 @@ mod tests {
     }
 
     /// eft may make the first artifact of a store while its conversation is
-    /// being deleted. Whichever is first, nothing of it is left.
+    /// being deleted: once the files that it started from go, and before its
+    /// log does.
     #[test]
     fn what_is_made_during_a_deletion_is_deleted_too() {
-        for _ in 0..20 {
+        for _ in 0..5 {
             let dir = tempfile::tempdir().unwrap();
-            let root = dir.path();
-            let (log, id) = (JsonlStore::new(root), ConversationId("c".into()));
+            let (root, work) = (dir.path().join("store"), dir.path().join("work"));
+            fs::create_dir_all(&work).unwrap();
+            fs::write(work.join("a.txt"), "a").unwrap();
+            let (log, id) = (JsonlStore::new(&root), ConversationId("c".into()));
             let fence = log.acquire(&id).unwrap();
+            let snapshot = snapshot::take(&root, &id, &work);
+            assert_eq!(snapshot.error, None);
+            let started = ConversationStarted {
+                workspace: "/w".into(),
+                snapshot: Some(snapshot),
+            };
             let draft = EventDraft {
                 ts: Timestamp::from_ms(1),
                 call: None,
                 cand: None,
                 by: By::Kernel,
-                body: Body::ConversationState(types::ConversationState::Idle),
+                body: Body::ConversationStarted(started),
             };
             log.append(&id, draft, fence).unwrap();
             log.release(&id, fence).unwrap();
+            let files = root.join("snapshots.git/refs/snapshots/c");
+            assert!(files.exists());
             let made = std::thread::scope(|scope| {
-                let made = scope.spawn(|| train::Registry::open(root).record(&id, 1, 1));
-                delete(root, &id).unwrap();
-                made.join().unwrap()
+                let deleted = scope.spawn(|| delete(&root, &id));
+                while files.exists() && !deleted.is_finished() {
+                    std::thread::yield_now();
+                }
+                let made = train::Registry::open(&root).record(&id, 1, 1);
+                deleted.join().unwrap().unwrap();
+                made
             });
+            // Else the log was gone first.
             if let Ok(made) = made {
                 let kept = LocalBlobStore::new(root.join(event_log::REGISTRY));
                 assert!(!kept.path(&made.digest).unwrap().exists());

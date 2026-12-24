@@ -379,11 +379,18 @@ impl Registry {
         };
         let events = lines.iter().map(parse).collect::<Result<Vec<_>>>()?;
         let redacted = redactions(&events);
-        let mut gone = Vec::new();
+        let (mut gone, mut asked) = (Vec::new(), HashMap::new());
         for event in &events {
             let mut any = false;
             for blob in blobs_of(std::slice::from_ref(event)) {
-                any |= redacted.contains_key(&blob) || self.redacted(&blob)?;
+                any |= match asked.get(&blob) {
+                    Some(gone) => *gone,
+                    None => {
+                        let gone = redacted.contains_key(&blob) || self.redacted(&blob)?;
+                        asked.insert(blob, gone);
+                        gone
+                    }
+                };
             }
             gone.push(any);
         }
