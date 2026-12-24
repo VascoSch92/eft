@@ -439,6 +439,33 @@ fn stop_cancels_an_asking_call_and_a_stop_while_idle_stops_nothing() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn dropping_a_conversation_ends_the_request_to_the_model() {
+    let d = dirs();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (arrived, arrival) = std::sync::mpsc::channel();
+    // It never answers, and reads until the connection ends.
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(stream.read(&mut [0; 1]).unwrap() > 0);
+        arrived.send(()).unwrap();
+        let wait = Some(Duration::from_secs(30));
+        stream.set_read_timeout(wait).unwrap();
+        stream.read_to_end(&mut Vec::new()).map(drop)
+    });
+    let h = harness(&d, port);
+    let c = h.start(ConversationSpec::new(&d.work)).unwrap();
+    c.send("Take your time.").unwrap();
+    arrival.recv_timeout(Duration::from_secs(30)).unwrap();
+    let mut sub = c.subscribe(1).unwrap();
+    drop(c);
+    let events = until_ended(&mut sub, |e| panic!("asked {e:?}"));
+    assert_eq!(ended(&events), [EndReason::StoppedByYou]);
+    server.join().unwrap().unwrap();
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn a_read_inside_the_workspace_does_not_ask() {
     let d = dirs();
     let read = |path: &Path| ("fs", json!({"op": "read_file", "path": path}));

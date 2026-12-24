@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "model.retry",
+  "description": "The model call just before it failed, as its final state says, and the model is called again after wait_ms milliseconds, as a new call. status is the HTTP status it failed with, left out if the connection failed before a response came.",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "model.retry" },
+    "body": {
+      "type": "object",
+      "required": ["wait_ms"],
+      "properties": {
+        "status": { "type": "integer", "minimum": 0 },
+        "wait_ms": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

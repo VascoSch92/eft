@@ -11,7 +11,10 @@
 //!   with the context plugins' views in the system message, and the loop
 //!   checks that every call in them is answered once, right after it;
 //! - **call model**: a call like any other, logged and gated, whose grant
-//!   claims to read the provider's host;
+//!   claims to read the provider's host. After a rate limit, a server error
+//!   or a connection that failed, the kernel says how long to wait, and the
+//!   next step calls the model again: each attempt is a call of its own,
+//!   with its own grant, and spends a model call of the budget;
 //! - **parse**: the model's calls, each with the claims its tool declares;
 //! - **schedule, gate, execute, commit**: the kernel runs the calls one at
 //!   a time in model order, and the loop collects votes, asks and runs as
@@ -29,14 +32,16 @@ mod inbox;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use event_log::{BlobStore, EventDraft, Fence, LogStore};
-use gateway::{Gateway, HttpRequest, Live, ModelKey, Piece};
+use gateway::{Gateway, GatewayError, HttpRequest, Live, ModelKey, Piece};
 use host::{Messages, ModelAdapter, ModelRequest, Policy, Projection, Tool};
 use kernel::{
-    Action, Answer, Budget, Grant, Next, Proposal, State, ToolOutput, Turn, TurnInput, Vetoes,
+    Action, Answer, Budget, Failure, Grant, Next, Proposal, RetrySettings, State, ToolOutput, Turn,
+    TurnInput, Vetoes,
 };
 use serde_json::{Value, json};
 use types::{
@@ -135,6 +140,8 @@ pub struct Config {
     pub gate: kernel::GateSettings,
     /// What one turn may spend.
     pub budget: Budget,
+    /// How a failed model call is tried again.
+    pub retry: RetrySettings,
     /// The token budget of the messages.
     pub context_tokens: u32,
     pub model: Model,
@@ -143,12 +150,14 @@ pub struct Config {
 }
 
 /// A turn in progress: the seq and time of its first event, its last
-/// step, and what it spent apart from time.
+/// step, what it spent apart from time, and how many model calls failed in
+/// a row and were to be tried again.
 struct Open {
     start: Seq,
     started_ms: u64,
     step: u32,
     used: Budget,
+    retries: u32,
 }
 
 impl Open {
@@ -158,6 +167,7 @@ impl Open {
             started_ms: e.ts.as_ms(),
             step: 0,
             used: NOTHING,
+            retries: 0,
         }
     }
 
@@ -168,7 +178,11 @@ impl Open {
     fn observe(&mut self, e: &Event) {
         match (&e.body, &e.call) {
             (Body::ConversationState(ConversationState::Running { step }), _) => self.step = *step,
-            (Body::ModelResponse(r), _) => self.used.tokens += r.tokens.input + r.tokens.output,
+            (Body::ModelResponse(r), _) => {
+                self.used.tokens += r.tokens.input + r.tokens.output;
+                self.retries = 0;
+            }
+            (Body::ModelRetry(_), _) => self.retries += 1,
             // A model call is spent once it may run.
             (Body::CallState(s), Some(call))
                 if s.state == CallState::Enforcing && *call == self.call_id("model") =>
@@ -208,9 +222,9 @@ struct Call {
     claims: Claims,
 }
 
-/// What a running tool's effects check: its grant is live in the turn,
-/// and no stop is waiting. So a stop kills a running command, which the
-/// gateway checks while it runs.
+/// What a running call's effects check: its grant is live in the turn,
+/// and no stop is waiting. So a stop kills a running command and ends a
+/// request, which the gateway checks while they run.
 struct Running {
     turn: Arc<Mutex<Turn>>,
     inbox: Inbox,
@@ -233,6 +247,8 @@ struct Run<'a> {
     /// The model's reply in this step, once its call is done: its
     /// `model.response` body, and each call's tool and arguments.
     reply: Option<(types::ModelResponse, Vec<(String, String)>)>,
+    /// How the model call of this step failed, if the model did not answer.
+    failure: Option<Failure>,
 }
 
 impl Run<'_> {
@@ -246,6 +262,8 @@ impl Run<'_> {
 enum StepStart {
     /// The calls the model proposed, in its order.
     Calls(Vec<Proposal>),
+    /// The model call failed, and the next step tries again after this wait.
+    Retry(Duration),
     /// The turn ends, with why it failed if no call's final state says it.
     End(EndReason, Option<String>),
 }
@@ -325,8 +343,8 @@ impl AgentLoop {
     /// was nothing to do. Takes the conversation's lease, and recovers it
     /// first, on first use.
     ///
-    /// It blocks until the turn ends: the gateway's HTTP client is blocking
-    /// and an ask waits for your answer. From async code, call it on a
+    /// It blocks until the turn ends: it waits for the model's reply, and an
+    /// ask waits for your answer. From async code, call it on a
     /// blocking thread (`tokio::task::spawn_blocking`), never in a task.
     ///
     /// On an error the lease is dropped, as in a crash, and the next call
@@ -545,6 +563,7 @@ impl AgentLoop {
             checks: Checks::default(),
             open,
             reply: None,
+            failure: None,
         };
         loop {
             // A step boundary: a stop ends the turn, and steers land (L5).
@@ -574,6 +593,12 @@ impl AgentLoop {
             self.log(c, &mut run.open, None, By::Kernel, body)?;
             let proposals = match self.start_step(&mut run)? {
                 StepStart::Calls(proposals) => proposals,
+                StepStart::Retry(wait) => {
+                    if inbox.stopped(Instant::now() + wait) {
+                        return Ok((EndReason::StoppedByYou, None));
+                    }
+                    continue;
+                }
                 StepStart::End(reason, error) => return Ok((reason, error)),
             };
             // Schedule, gate, execute, commit: the kernel says what to do.
@@ -620,13 +645,34 @@ impl AgentLoop {
             return Ok(StepStart::End(EndReason::StoppedByYou, None));
         }
         // The model call's final state says why it did not end Done.
+        let failure = run.failure.take();
         let Some((response, calls)) = run.reply.take() else {
-            return Ok(StepStart::End(EndReason::Failed, None));
+            return match failure {
+                Some(failure) => self.retry(run, failure),
+                None => Ok(StepStart::End(EndReason::Failed, None)),
+            };
         };
         let by = self.adapter().by();
         let body = Body::ModelResponse(response);
         self.log(run.c, &mut run.open, None, by, body)?;
         Ok(StepStart::Calls(self.propose(run, calls)?))
+    }
+
+    /// Asks the kernel whether the model is called again after `failure`,
+    /// and logs the wait before it starts.
+    fn retry(&self, run: &mut Run, failure: Failure) -> Result<StepStart, Error> {
+        let (settings, tried) = (&self.config.retry, run.open.retries + 1);
+        let random = RandomState::new().hash_one(tried);
+        let wait = kernel::retry(settings, &failure, tried, &self.left(run), random);
+        let Some(wait_ms) = wait else {
+            return Ok(StepStart::End(EndReason::Failed, None));
+        };
+        let body = Body::ModelRetry(types::ModelRetry {
+            status: failure.status,
+            wait_ms,
+        });
+        self.log(run.c, &mut run.open, None, By::Kernel, body)?;
+        Ok(StepStart::Retry(Duration::from_millis(wait_ms)))
     }
 
     /// Builds the messages of a model request, with the context plugins'
@@ -807,11 +853,10 @@ impl AgentLoop {
                     run.checks.may_run(&id)?;
                     let result = self.execute(run, grant)?;
                     run.checks.ran(&id);
-                    // A stop that came while a tool ran killed what it ran:
+                    // A stop that came while a call ran ended what it ran:
                     // take it, so the call ends Cancelled, not Failed.
                     let mut out = Vec::new();
-                    let tool = matches!(run.calls[&id].target, Target::Tool(_));
-                    if tool && !run.inbox.take(|i| *i == InboxItem::Stop).is_empty() {
+                    if !run.inbox.take(|i| *i == InboxItem::Stop).is_empty() {
                         stopped = true;
                         out = run.on(TurnInput::Stop)?;
                     }
@@ -919,13 +964,13 @@ impl AgentLoop {
     /// Runs a granted call: a tool through the gateway, or the model call.
     fn execute(&self, run: &mut Run, grant: Grant) -> Result<Result<ToolOutput, String>, Error> {
         let call = &run.calls[grant.call()];
+        let live = Arc::new(Running {
+            turn: run.turn.clone(),
+            inbox: run.inbox.clone(),
+        });
         match &call.target {
             Target::Tool(i) => {
                 let tool = &self.plugins.tools[*i];
-                let live: Arc<dyn Live> = Arc::new(Running {
-                    turn: run.turn.clone(),
-                    inbox: run.inbox.clone(),
-                });
                 let ran = tool
                     .plugin
                     .invoke(run.c, &call.args, &self.gateway, live, grant);
@@ -954,13 +999,24 @@ impl AgentLoop {
                     Ok(Err(e)) => Err(e),
                     Err(crash) => Err(format!("the model adapter crashed: {crash}")),
                 };
-                let resp = match self
-                    .gateway
-                    .model(&*run.turn, &grant, &left, req, key, &read)
-                {
+                let resp = match self.gateway.model(&*live, &grant, &left, req, key, &read) {
                     Ok(resp) => resp,
-                    Err(e) => return Ok(Err(e.to_string())),
+                    Err(e) => {
+                        if matches!(e, GatewayError::NoResponse(_)) {
+                            run.failure = Some(Failure {
+                                status: None,
+                                retry_after_ms: None,
+                            });
+                        }
+                        return Ok(Err(e.to_string()));
+                    }
                 };
+                if !(200..300).contains(&resp.status) {
+                    run.failure = Some(Failure {
+                        status: Some(resp.status),
+                        retry_after_ms: retry_after_ms(&resp.headers, SystemTime::now()),
+                    });
+                }
                 let reply = match adapter.decode(&resp.into()) {
                     Ok(Ok(reply)) => reply,
                     Ok(Err(e)) => return Ok(Err(e)),
@@ -1062,6 +1118,18 @@ fn now_ms() -> u64 {
     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// How long after `now` a `Retry-After` header says to wait: it has a number
+/// of seconds or a date.
+fn retry_after_ms(headers: &[(String, String)], now: SystemTime) -> Option<u64> {
+    let (_, value) = headers.iter().find(|(name, _)| name == "retry-after")?;
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(seconds.saturating_mul(1000));
+    }
+    let at = httpdate::parse_http_date(value).ok()?;
+    let wait = at.duration_since(now).unwrap_or_default();
+    u64::try_from(wait.as_millis()).ok()
+}
+
 /// An adapter's `tool_calls`, `[{"tool", "args"}, ..]` with the arguments
 /// as a string: the JSON as it came, and each call's tool and arguments.
 fn parse_calls(tool_calls: &str) -> Result<(Value, Vec<(String, String)>), String> {
@@ -1082,7 +1150,24 @@ fn parse_calls(tool_calls: &str) -> Result<(Value, Vec<(String, String)>), Strin
 
 #[cfg(test)]
 mod tests {
-    use super::parse_calls;
+    use std::time::{Duration, SystemTime};
+
+    use super::{parse_calls, retry_after_ms};
+
+    #[test]
+    fn retry_after_is_a_number_of_seconds_or_a_date() {
+        // A second before the date below.
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_445_412_479);
+        let wait = |value: &str| retry_after_ms(&[("retry-after".into(), value.into())], now);
+        assert_eq!(wait("8"), Some(8000));
+        assert_eq!(wait("0"), Some(0));
+        assert_eq!(wait(&u64::MAX.to_string()), Some(u64::MAX));
+        assert_eq!(wait("Wed, 21 Oct 2015 07:28:00 GMT"), Some(1000));
+        // One that has passed.
+        assert_eq!(wait("Wed, 21 Oct 2015 07:00:00 GMT"), Some(0));
+        assert_eq!(wait("soon"), None);
+        assert_eq!(retry_after_ms(&[], now), None);
+    }
 
     #[test]
     fn parse_calls_reads_each_call_or_says_why_it_cant() {

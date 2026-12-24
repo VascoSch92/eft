@@ -30,6 +30,13 @@ pub(crate) const BASE: Decision = Decision::Allow;
 /// How long an ask waits for you, unless `eft.toml` says otherwise.
 pub const ASK_MS: u64 = 5 * 60 * 1000;
 
+/// A failed model call is tried again after about 1, 2, 4, 8 and 16 s: long
+/// enough for a short failure to pass, and then the turn fails.
+const RETRY: kernel::RetrySettings = kernel::RetrySettings {
+    attempts: 6,
+    first_ms: 1000,
+};
+
 /// `~/.eft/source`, or `None` if `HOME` is not set.
 pub fn default_source() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".eft").join("source"))
@@ -336,6 +343,7 @@ impl Harness {
                 ask_ms: m.ask_ms.unwrap_or(ASK_MS),
             },
             budget,
+            retry: RETRY,
             context_tokens: m.model.context_tokens,
             model: Model {
                 adapter: m.model.adapter,

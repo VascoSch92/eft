@@ -1063,6 +1063,16 @@ impl Chat {
                         self.model_text(&r.response);
                     }
                 }
+                Body::ModelRetry(r) => {
+                    let why = match r.status {
+                        Some(429) => "rate limited".to_string(),
+                        Some(status) => format!("the model's server failed with status {status}"),
+                        None => "the connection to the model failed".to_string(),
+                    };
+                    let wait = took(Duration::from_secs(r.wait_ms.div_ceil(1000)));
+                    let text = format!("{why}, trying again in {wait}");
+                    self.view.say_line(Kind::Doing, &text);
+                }
                 Body::TurnEnded(t) => {
                     let failure = self.log.failure.take();
                     let s = &mut self.view;
