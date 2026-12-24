@@ -26,6 +26,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use event_log::{
     BlobStore, Content, EventDraft, Fence, Integrity, JsonlStore, LocalBlobStore, LogStore,
@@ -39,10 +40,14 @@ use types::{
 };
 
 use crate::artifact::{
-    MAKES, Read, SCHEMA, TOO_LARGE, blobs_of, checked, content, events_in, show, sizes_in,
+    BODIES, MAKES, Read, SCHEMA, TOO_LARGE, blobs_of, checked, content, events_in, show, sizes_in,
 };
 use crate::gate::{lease, now};
 use crate::{Draft, Held, Maker, Manifest, Parent, Placed, SourceFile, Span};
+
+/// How long to wait for another writer. One call can make 1,000 files, and
+/// each is flushed to the disk: that took 9 s.
+const WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub enum ArtifactError {
@@ -284,7 +289,7 @@ impl Registry {
     }
 
     fn lock(&self) -> Result<Lock<'_>> {
-        Ok(Lock(self, lease(&self.log, &self.stream)?))
+        Ok(Lock(self, lease(&self.log, &self.stream, WAIT)?))
     }
 
     fn state(&self) -> Result<State> {
@@ -1112,6 +1117,9 @@ impl Making {
     /// body is, byte for byte, something that was redacted in any
     /// conversation: such bytes are not kept again (F4).
     pub fn finish(self, drafts: Vec<Draft>) -> Result<Vec<ArtifactRef>> {
+        if drafts.iter().map(|d| d.body.len()).sum::<usize>() > BODIES {
+            return Err(Refused("its bodies are more than 1 MiB".into()));
+        }
         let registry = &self.registry;
         let lock = registry.lock()?;
         let state = registry.state()?;

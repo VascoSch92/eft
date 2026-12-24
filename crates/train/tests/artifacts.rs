@@ -822,6 +822,39 @@ fn a_short_draft_does_not_make_much() {
     // Refused by its order, before a second one is filled in.
     let often = json!(vec![json!({"seq": 2}); 1000]);
     assert!(make(&[often], &[]).unwrap_err().contains("the order"));
+    // Refused by its length, before it is parsed. All bodies count.
+    let make = |prompts: &[usize]| {
+        let call = r.making(host.clone(), maker(1), std::slice::from_ref(&input));
+        let drafts = prompts.iter().map(|n| task(&"x".repeat(*n)));
+        let made = call.unwrap().finish(drafts.collect());
+        made.map(|_| ()).map_err(|e| e.to_string())
+    };
+    make(&[1000 << 10]).unwrap();
+    let why = make(&[600 << 10, 600 << 10]).unwrap_err();
+    assert!(why.contains("1 MiB"), "{why}");
+}
+
+/// An event of a later eft can have anything next to a hash.
+#[test]
+fn an_event_that_is_not_known_is_kept_as_it_is() {
+    let s = Store::new();
+    let [text, other] = ["text", "other"].map(|t| s.blobs().put(t.as_bytes()).unwrap().blob);
+    let odd = json!({"a": {"blob": text, "size": "L"}, "b": {"blob": text, "size": 4},
+                     "c": {"blob": other, "size": "M"}});
+    let body = Body::Unknown {
+        kind: "later.kind".into(),
+        body: odd,
+    };
+    s.append("c", 100, body);
+    let host = s.host(&[("c", 100, Train)]);
+    let r = s.registry();
+    let input = r.record(&id("c"), 1, 1).unwrap();
+    let call = r.making(host.clone(), maker(1), std::slice::from_ref(&input));
+    let call = call.unwrap();
+    let own = call.events(&input, 1, 9).unwrap();
+    let body = json!({"source": "derived", "events": [{"seq": 1}]});
+    let made = call.finish(vec![draft(Trajectory, body, &[])]).unwrap();
+    assert_eq!(r.events(&host, &made[0], 1, 9).unwrap(), own);
 }
 
 /// Whoever reads it sees by its size whether a text was cut.

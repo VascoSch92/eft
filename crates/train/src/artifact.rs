@@ -19,6 +19,10 @@ pub(crate) const SCHEMA: u32 = 1;
 /// and its files.
 pub const MAKES: u64 = 16 << 20;
 
+/// The most that the bodies of one call may have, in bytes, as the plugin
+/// gives them. Once parsed, small objects take some hundred times that.
+pub(crate) const BODIES: usize = 1 << 20;
+
 /// What [`MAKES`] is counted for.
 pub(crate) const TOO_LARGE: &str = "it makes too much, with what eft fills in";
 
@@ -174,7 +178,8 @@ pub(crate) struct Read {
     pub(crate) sizes: HashMap<Digest, u64>,
 }
 
-/// Calls `f` with each blob in `value` and the size that is next to it.
+/// Calls `f` with each blob in `value` and the size that is next to it. An
+/// event of a kind that this eft does not know can have something else there.
 pub(crate) fn sizes_in(
     value: &mut Value,
     f: &mut impl FnMut(Digest, &mut Value) -> Result<(), String>,
@@ -185,7 +190,7 @@ pub(crate) fn sizes_in(
                 && is_digest(blob)
             {
                 let blob = Digest(blob.clone());
-                if let Some(size) = fields.get_mut("size") {
+                if let Some(size) = fields.get_mut("size").filter(|s| s.is_number()) {
                     f(blob, size)?;
                 }
             }
