@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use event_log::{EventDraft, Fence, JsonlStore, LocalBlobStore, LogStore};
 use gateway::{Gateway, Secret, Secrets, UnconfinedBackend};
-use host::{Crash, CrashKind, Grant, Host, Limits, LoadError, ModelRequest, Tool, ToolOutput};
+use host::{
+    Crash, CrashKind, Grant, Host, Limits, LoadError, ModelRequest, SideModel, Tool, ToolOutput,
+};
 use kernel::{Action, Proposal, Turn, TurnInput};
 use types::{
     BlobRef, Body, By, CallId, Claims, ConversationId, ConversationState, Decision, Digest,
@@ -345,11 +347,20 @@ impl Secrets for NoSecrets {
     }
 }
 
+struct NoModel;
+
+impl SideModel for NoModel {
+    fn ask(&self, _g: &Grant, _instructions: &str, _text: &str) -> Result<String, String> {
+        unreachable!("the tool asks no model")
+    }
+}
+
 /// Invokes `t` with `args`, on a fresh grant for `claims`.
 fn invoke(t: &Tool, args: &str, claims: Claims) -> Result<Result<ToolOutput, String>, Crash> {
     let gateway = Arc::new(Gateway::new(Box::new(UnconfinedBackend), Box::new(NoSecrets)).unwrap());
     let (turn, g) = grant(claims);
-    t.invoke(&conv(), args, &gateway, Arc::new(Mutex::new(turn)), g)
+    let live = Arc::new(Mutex::new(turn));
+    t.invoke(&conv(), args, &gateway, live, Arc::new(NoModel), g)
 }
 
 #[test]

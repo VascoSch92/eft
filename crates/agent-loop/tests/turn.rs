@@ -1749,3 +1749,135 @@ fn a_turn_resumed_after_a_crash_counts_the_attempts_before_it() {
         verifies(&store);
     }
 }
+
+/// A page on `localhost`, which is not the name of the model's host.
+fn serve_page() -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let page = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        assert!(!head.contains("test-key"), "{head}");
+        let body = "The page says 42.";
+        let out = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(out.as_bytes()).unwrap();
+    });
+    (format!("http://localhost:{port}/"), page)
+}
+
+/// A turn that fetches a page, in `d`: how it ended, its log, and the
+/// bodies of the requests the model got. The model has `replies` replies.
+fn fetch_turn(
+    d: &Dirs,
+    setup: Setup,
+    replies: usize,
+    hook: Hook,
+) -> (EndReason, Vec<Event>, Vec<String>) {
+    let (url, page) = serve_page();
+    let call = ("fetch", json!({"url": url, "question": "Which number?"}));
+    let mut all = vec![
+        reply("", &[call]),
+        reply("It is 42.", &[]),
+        reply("done", &[]),
+    ];
+    all.truncate(replies);
+    let server = serve(all, hook);
+    let setup = Setup {
+        tools: vec!["tool-fetch"],
+        ..setup
+    };
+    let (mut agent, store, _) = agent(&d.root, server.port, setup);
+    let inbox = Inbox::default();
+    inbox.send(InboxItem::Message("Look it up, secretly.".into()));
+    inbox.send(InboxItem::Answer(id("1.1.1"), UserAnswer::Allow));
+    let end = agent.turn(&conv(), &inbox).unwrap().unwrap();
+    page.join().unwrap();
+    (end, events(&*store), server.bodies.join().unwrap())
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_tools_question_to_the_model_is_logged_and_only_its_answer_reaches_the_agent() {
+    let d = dirs();
+    let (end, log, bodies) = fetch_turn(&d, Setup::default(), 3, Box::new(|_, _| {}));
+    assert_eq!(end, EndReason::Completed);
+    // The question has the page, and nothing of the conversation.
+    let asked: Value = serde_json::from_str(&bodies[1]).unwrap();
+    assert_eq!(asked["messages"][1]["content"], "The page says 42.");
+    assert!(bodies[1].contains("Which number?") && !bodies[1].contains("secretly"));
+    assert!(asked["tools"].as_array().is_none_or(Vec::is_empty));
+    // The agent gets the answer, and not the page.
+    assert!(bodies[2].contains("It is 42.") && !bodies[2].contains("The page says"));
+
+    let of_call = |kind: &str| position(&log, |e| e.kind() == kind && e.call == Some(id("1.1.1")));
+    assert!(of_call("model.request") < of_call("model.answer"));
+    assert!(of_call("model.answer") < of_call("call.result"));
+    let replies = log.iter().filter(|e| e.kind() == "model.response").count();
+    assert_eq!(replies, 2);
+    final_states(&log);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_tools_question_to_the_model_spends_the_turns_budget() {
+    // Each reply is 15 tokens: the agent's call and the question spend 30.
+    for (model_calls, tokens, requests, state) in [
+        (2, Budget::UNLIMITED, 2, CallState::Done),
+        (10, 30, 2, CallState::Done),
+        // The agent's call spent it all, so the question is not sent.
+        (1, Budget::UNLIMITED, 1, CallState::Failed),
+        (10, 15, 1, CallState::Failed),
+    ] {
+        let d = dirs();
+        let setup = Setup {
+            model_calls,
+            tokens,
+            ..Setup::default()
+        };
+        let (end, log, bodies) = fetch_turn(&d, setup, requests, Box::new(|_, _| {}));
+        assert_eq!(end, EndReason::BudgetExhausted);
+        assert_eq!(bodies.len(), requests);
+        assert_eq!(final_states(&log)[&id("1.1.1")], state);
+        let asked = log.iter().filter(|e| e.kind() == "model.request").count();
+        assert_eq!(asked, requests - 1);
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_resumed_turn_keeps_what_a_tools_question_spent() {
+    let d = dirs();
+    // As a crash leaves it while the model answers the question.
+    let crashed = d.root.with_file_name("crashed");
+    let (root, to) = (d.root.clone(), crashed.clone());
+    let copy = move |k, _: &str| {
+        if k == 1 {
+            copy_dir(&root, &to);
+        }
+    };
+    fetch_turn(&d, Setup::default(), 3, Box::new(copy));
+
+    let server = serve(vec![], Box::new(|_, _| {}));
+    let setup = Setup {
+        model_calls: 2,
+        tools: vec!["tool-fetch"],
+        ..Setup::default()
+    };
+    let (mut resumed, store, _) = agent(&crashed, server.port, setup);
+    assert_eq!(
+        resumed.turn(&conv(), &Inbox::default()).unwrap(),
+        Some(EndReason::BudgetExhausted)
+    );
+    assert!(server.bodies.join().unwrap().is_empty());
+    let states = final_states(&events(&*store));
+    assert_eq!(states[&id("1.1.1")], CallState::Cancelled);
+}

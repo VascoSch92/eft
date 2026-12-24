@@ -1,0 +1,24 @@
+[package]
+name = "tool-fetch"
+description = "Fetch tool: answers a question about one web page or text file, claiming exactly its host: key."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+htmd = "0.8.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+url = "2.5.9"
+wit-bindgen = "0.64.1"
+
+[profile.release]
+opt-level = "s"
+strip = true
+
+# A crate of its own, as `eft init` writes it into the agent's source.
+[workspace]
