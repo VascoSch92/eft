@@ -75,6 +75,10 @@ const LOOP: &str = "(loop $l (br $l)) unreachable";
 /// Wraps a core module, written in WAT before the prelude, as a component
 /// of `world`.
 fn component(world: &str, body: &str) -> Vec<u8> {
+    component_with(world, body, PRELUDE)
+}
+
+fn component_with(world: &str, body: &str, prelude: &str) -> Vec<u8> {
     let mut resolve = Resolve::default();
     resolve
         .push_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../wit"))
@@ -84,7 +88,7 @@ fn component(world: &str, body: &str) -> Vec<u8> {
     }
     let pkg = resolve.push_str("worlds.wit", WORLDS).unwrap();
     let world = resolve.select_world(&[pkg], Some(world)).unwrap();
-    let mut module = wat::parse_str(format!("(module {body} {PRELUDE})")).unwrap();
+    let mut module = wat::parse_str(format!("(module {body} {prelude})")).unwrap();
     wit_component::embed_component_metadata(
         &mut module,
         &resolve,
@@ -757,6 +761,7 @@ impl LogStore for SlowLog {
         start: u64,
         limit: u32,
     ) -> event_log::Result<Vec<types::Event>> {
+        thread::sleep(Duration::from_millis(300));
         self.0.read(c, start, limit)
     }
     fn head(&self, c: &ConversationId) -> event_log::Result<u64> {
@@ -784,6 +789,38 @@ fn time_in_host_calls_does_not_count_against_the_time_limit() {
         .projection(&component("projection", &projection_of(imports, count)))
         .unwrap();
     assert_eq!(p.view(&conv(), 0, 100).unwrap(), "");
+}
+
+/// What a host call returns goes into the plugin's memory, so the plugin's
+/// allocator runs before the call is over.
+#[test]
+fn time_in_a_host_call_that_returns_a_list_does_not_count_either() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = JsonlStore::new(dir.path());
+    append(&store, &conv(), 1);
+    let blobs = Arc::new(LocalBlobStore::new(dir.path()));
+    let host = Host::new(Arc::new(SlowLog(store)), blobs, limits(10_000_000_000, 100)).unwrap();
+    let read = r#"(import "harness:api/log-read@0.1.0" "read"
+        (func $read (param i64 i32 i32)))"#;
+    // How many events it got, and then a loop: its own time still counts.
+    let count = |after: &str| {
+        format!(
+            "(call $read (i64.const 1) (i32.const 1) (i32.const 128)) {after} (i32.load (i32.const 132))"
+        )
+    };
+    let load = |after| {
+        let body = projection_of(read, &count(after));
+        host.projection(&component("projection", &body)).unwrap()
+    };
+    assert_eq!(load("").view(&conv(), 1, 100).unwrap(), "x");
+    let e = load("(loop $l (br $l))").view(&conv(), 1, 100).unwrap_err();
+    assert_eq!(e.kind, CrashKind::Timeout);
+    // So does that of an allocator that does not end.
+    let looping = PRELUDE.replace("(local $p i32)", "(local $p i32) (loop $l (br $l))");
+    let body = projection_of(read, &count(""));
+    let p = host.projection(&component_with("projection", &body, &looping));
+    let e = p.unwrap().view(&conv(), 1, 100).unwrap_err();
+    assert_eq!(e.kind, CrashKind::Timeout);
 }
 
 #[test]
