@@ -1,0 +1,951 @@
+//! The registry of training artifacts: what was made from which
+//! conversation, and who may read it now (docs/17).
+//!
+//! ```text
+//! <store>/registry/log/…            what was made, and what was revoked: a stream
+//! <store>/registry/blobs/sha256/…   manifests, bodies and files
+//! ```
+//!
+//! The blobs are not among those of the conversations, which a plugin of
+//! the agent reads by their digest.
+//!
+//! All that is made from one conversation is a family. It lies in the window
+//! that the conversation is in when it is read, so nothing here says a
+//! window but for what you added yourself. The kernel says who may read what
+//! ([`kernel::may_read`]).
+//!
+//! What a redaction or a deletion took a part of is revoked, with all that
+//! was made from it. That is worked out from the conversation at each read:
+//! there is no moment between the two.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use event_log::{
+    BlobStore, Content, EventDraft, Fence, Integrity, JsonlStore, LocalBlobStore, LogStore,
+    REGISTRY, line_digest, redactions,
+};
+use kernel::Reader;
+use serde_json::{Value, json};
+use types::{
+    ArtifactKind, ArtifactMade, ArtifactRef, ArtifactRevoked, BlobRef, Body, By, ConversationId,
+    Digest, Event, Family, Made, Seq, Timestamp, Window,
+};
+
+use crate::artifact::{SCHEMA, blobs_in, checked, content, events_in};
+use crate::gate::{lease, now};
+use crate::{Draft, Held, Maker, Manifest, Parent, Placed, SourceFile, Span};
+
+#[derive(Debug)]
+pub enum ArtifactError {
+    /// It is not there, it is held back, or it was revoked. The three are
+    /// not told apart: a digest is no permission.
+    Unavailable,
+    /// What was asked can't be, by what the caller gave: why.
+    Refused(String),
+    /// Bytes are not what this digest says, or are gone. A search does not
+    /// learn it.
+    Changed(Digest),
+    /// The store can't be read or written.
+    Store(event_log::Error),
+}
+
+type Result<T> = std::result::Result<T, ArtifactError>;
+
+use ArtifactError::{Changed, Refused, Unavailable};
+
+impl fmt::Display for ArtifactError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unavailable => f.write_str("there is no such artifact to read"),
+            Refused(why) => f.write_str(why),
+            Changed(digest) => write!(f, "`{}` is not as it was written", digest.0),
+            ArtifactError::Store(event_log::Error::Leased) => {
+                f.write_str("another eft writes to the registry of artifacts: try it again")
+            }
+            ArtifactError::Store(e) => write!(f, "the store: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ArtifactError {}
+
+impl From<event_log::Error> for ArtifactError {
+    fn from(e: event_log::Error) -> ArtifactError {
+        ArtifactError::Store(e)
+    }
+}
+
+impl From<io::Error> for ArtifactError {
+    fn from(e: io::Error) -> ArtifactError {
+        ArtifactError::Store(e.into())
+    }
+}
+
+/// Who reads, and where each conversation is now. The windows move, so
+/// whoever reads later makes another one.
+#[derive(Clone, Debug)]
+pub struct Access {
+    reader: Reader,
+    windows: HashMap<ConversationId, Window>,
+    /// The newest conversation that training could read, and when it began.
+    shown: Option<(Timestamp, ConversationId)>,
+}
+
+impl Access {
+    /// For a search, or what chooses for it. The gate's record says first
+    /// that all in train and dev is shown, so that none of it is held back
+    /// again. `placed` are the windows as they are with `held` held.
+    pub fn search(held: &Held, placed: &[Placed]) -> std::result::Result<Access, crate::Error> {
+        if let Some(newest) = placed.iter().rfind(|p| p.window < Window::Gate) {
+            held.shows(newest)?;
+        }
+        Access::of(Reader::Search, held, placed)
+    }
+
+    /// For eft itself, to make and run what the recipe says, in any window.
+    pub fn host(held: &Held, placed: &[Placed]) -> std::result::Result<Access, crate::Error> {
+        Access::of(Reader::Host, held, placed)
+    }
+
+    fn of(
+        reader: Reader,
+        held: &Held,
+        placed: &[Placed],
+    ) -> std::result::Result<Access, crate::Error> {
+        Ok(Access {
+            reader,
+            windows: placed.iter().map(|p| (p.id.clone(), p.window)).collect(),
+            shown: held.shown()?,
+        })
+    }
+
+    fn window(&self, family: &Family) -> Option<Window> {
+        match family {
+            Family::Conversation { conversation, .. } => self.windows.get(conversation).copied(),
+            Family::Added { window, .. } => Some(*window),
+        }
+    }
+
+    /// Whether a search can have read this family, also if it is gone.
+    fn seen(&self, family: &Family) -> bool {
+        let before = match family {
+            Family::Conversation {
+                conversation,
+                began,
+            } => {
+                let shown = self.shown.as_ref();
+                shown.is_some_and(|last| (*began, conversation) <= (last.0, &last.1))
+            }
+            Family::Added { .. } => false,
+        };
+        before || self.window(family).is_some_and(|w| w < Window::Gate)
+    }
+
+    /// `e`, as this reader may learn it.
+    fn hide(&self, e: ArtifactError) -> ArtifactError {
+        match e {
+            Changed(_) if self.reader == Reader::Search => Unavailable,
+            e => e,
+        }
+    }
+}
+
+/// What the stream says, read at once.
+#[derive(Default)]
+struct State {
+    made: Vec<(Made, Family)>,
+    revoked: HashSet<ConversationId>,
+}
+
+impl State {
+    fn find(&self, digest: &Digest) -> Option<&(Made, Family)> {
+        self.made.iter().find(|m| m.0.artifact.digest == *digest)
+    }
+
+    fn revoked(&self, family: &Family) -> bool {
+        matches!(family, Family::Conversation { conversation, .. }
+            if self.revoked.contains(conversation))
+    }
+}
+
+/// An artifact, read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Artifact {
+    pub manifest: Manifest,
+    /// JSON.
+    pub body: String,
+}
+
+/// Where something that you add belongs.
+#[derive(Clone, Debug)]
+pub enum Origin {
+    /// It has no source here: it starts a family of its own, in this window
+    /// for good.
+    Window(Window),
+    /// The family of these.
+    Parents(Vec<ArtifactRef>),
+}
+
+/// The registry of one store.
+pub struct Registry {
+    root: PathBuf,
+    stream: ConversationId,
+    log: JsonlStore,
+    blobs: LocalBlobStore,
+    /// The conversations, and their blobs.
+    conversations: JsonlStore,
+    payloads: LocalBlobStore,
+}
+
+/// The registry, held to write in it.
+struct Lock<'a>(&'a Registry, Fence);
+
+impl Drop for Lock<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.log.release(&self.0.stream, self.1);
+    }
+}
+
+impl Lock<'_> {
+    fn write(&self, by: By, body: Body) -> Result<()> {
+        let draft = EventDraft {
+            ts: now(),
+            call: None,
+            cand: None,
+            by,
+            body,
+        };
+        self.0.log.append(&self.0.stream, draft, self.1)?;
+        Ok(())
+    }
+}
+
+impl Registry {
+    /// The registry of the store at `root`.
+    pub fn open(root: &Path) -> Registry {
+        Registry {
+            root: root.into(),
+            stream: ConversationId(REGISTRY.into()),
+            log: JsonlStore::registry(root),
+            blobs: LocalBlobStore::new(root.join(REGISTRY)),
+            conversations: JsonlStore::new(root),
+            payloads: LocalBlobStore::new(root),
+        }
+    }
+
+    fn lock(&self) -> Result<Lock<'_>> {
+        Ok(Lock(self, lease(&self.log, &self.stream)?))
+    }
+
+    fn state(&self) -> Result<State> {
+        let mut state = State::default();
+        for event in self.log.read(&self.stream, 1, u32::MAX)? {
+            match event.body {
+                Body::ArtifactMade(ArtifactMade { family, artifacts }) => {
+                    let of = artifacts.into_iter().map(|made| (made, family.clone()));
+                    state.made.extend(of);
+                }
+                Body::ArtifactRevoked(r) => {
+                    state.revoked.insert(r.conversation);
+                }
+                _ => {}
+            }
+        }
+        Ok(state)
+    }
+
+    /// The bytes that `blob` names.
+    fn bytes(&self, blobs: &LocalBlobStore, blob: &Digest) -> Result<Vec<u8>> {
+        match blobs.get(blob)? {
+            Content::Present(bytes) if line_digest(&bytes) == *blob => Ok(bytes),
+            _ => Err(Changed(blob.clone())),
+        }
+    }
+
+    /// `None` if it was deleted.
+    fn manifest(&self, digest: &Digest) -> Result<Option<Manifest>> {
+        if self.blobs.get_prefix(digest, 0)? == Content::Missing {
+            return Ok(None);
+        }
+        let bytes = self.bytes(&self.blobs, digest)?;
+        let manifest = serde_json::from_slice(&bytes);
+        manifest.map(Some).map_err(|_| Changed(digest.clone()))
+    }
+
+    fn redacted(&self, blob: &Digest) -> Result<bool> {
+        let there = self.payloads.get_prefix(blob, 0)?;
+        Ok(matches!(there, Content::Redacted { .. }))
+    }
+
+    /// Whether it may be read as far as redactions and deletions go: its
+    /// own, and those of all that it was made from. `known` has what was
+    /// worked out so far.
+    fn alive(
+        &self,
+        state: &State,
+        digest: &Digest,
+        known: &mut HashMap<Digest, bool>,
+    ) -> Result<bool> {
+        if let Some(alive) = known.get(digest) {
+            return Ok(*alive);
+        }
+        let alive = self.is_alive(state, digest, known)?;
+        known.insert(digest.clone(), alive);
+        Ok(alive)
+    }
+
+    fn is_alive(
+        &self,
+        state: &State,
+        digest: &Digest,
+        known: &mut HashMap<Digest, bool>,
+    ) -> Result<bool> {
+        if state.find(digest).is_none_or(|m| state.revoked(&m.1)) {
+            return Ok(false);
+        }
+        let Some(manifest) = self.manifest(digest)? else {
+            return Ok(false);
+        };
+        for blob in manifest.blobs() {
+            if self.redacted(&blob.blob)? {
+                return Ok(false);
+            }
+        }
+        if let Some(span) = &manifest.recorded {
+            match self.span(&span.conversation, span.first, span.last)? {
+                None => return Ok(false),
+                Some((now, _)) if now.lines != span.lines => return Err(Changed(digest.clone())),
+                Some(_) => {}
+            }
+        }
+        for parent in &manifest.parents {
+            if !self.alive(state, &parent.artifact.digest, known)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The events `first` to `last` of a conversation, as its log has them
+    /// now. `None` if it is not there, or if a blob of these was redacted:
+    /// by an event of this log, also if the blob is there still, or by
+    /// another conversation that has the same.
+    fn span(
+        &self,
+        c: &ConversationId,
+        first: Seq,
+        last: Seq,
+    ) -> Result<Option<(Span, Vec<Event>)>> {
+        let lines = self.conversations.read_raw(c, 1, u32::MAX)?;
+        let parse = |line: &Vec<u8>| serde_json::from_slice::<Event>(line);
+        let events = lines
+            .iter()
+            .map(parse)
+            .collect::<std::result::Result<Vec<_>, _>>();
+        let part = usize::try_from(first.saturating_sub(1)).unwrap_or(usize::MAX)
+            ..usize::try_from(last).unwrap_or(usize::MAX);
+        let digest = line_digest(&lines.get(part).unwrap_or_default().join(&b'\n'));
+        let mut events = events.map_err(|_| Changed(digest.clone()))?;
+        let redacted = redactions(&events);
+        let snapshot = match events.first().map(|e| &e.body) {
+            Some(Body::ConversationStarted(s)) => s.snapshot.as_ref(),
+            _ => None,
+        };
+        let snapshot = snapshot.and_then(|s| s.commit.clone());
+        if events.is_empty() {
+            return Ok(None);
+        }
+        events.retain(|e| (first..=last).contains(&e.seq));
+        for blob in blobs_of(&events) {
+            if redacted.contains_key(&blob) || self.redacted(&blob)? {
+                return Ok(None);
+            }
+        }
+        let span = Span {
+            conversation: c.clone(),
+            first,
+            last,
+            lines: digest,
+            snapshot,
+        };
+        Ok(Some((span, events)))
+    }
+
+    /// Whether the reader may name `r` now, and its manifest.
+    fn named(&self, state: &State, access: &Access, r: &ArtifactRef) -> Result<Manifest> {
+        // Nothing is read of one that is held back: that an error came up
+        // would say that it is there.
+        let (made, family) = state.find(&r.digest).ok_or(Unavailable)?;
+        if made.artifact != *r || !kernel::may_name(access.reader, access.window(family)) {
+            return Err(Unavailable);
+        }
+        self.living(state, r).map_err(|e| access.hide(e))
+    }
+
+    /// The manifest of `r`, if it was not revoked.
+    fn living(&self, state: &State, r: &ArtifactRef) -> Result<Manifest> {
+        let there = state.find(&r.digest).is_some_and(|m| m.0.artifact == *r);
+        if !there || !self.alive(state, &r.digest, &mut HashMap::new())? {
+            return Err(Unavailable);
+        }
+        self.manifest(&r.digest)?.ok_or(Unavailable)
+    }
+
+    /// The same if it may also see what is in it.
+    fn readable(&self, access: &Access, r: &ArtifactRef) -> Result<Manifest> {
+        let state = self.state()?;
+        let window = state.find(&r.digest).and_then(|m| access.window(&m.1));
+        if !kernel::may_read(access.reader, window, r.kind == ArtifactKind::Verifier) {
+            return Err(Unavailable);
+        }
+        self.named(&state, access, r)
+    }
+
+    /// The artifacts of `kind` that are in `window` now, in the order they
+    /// were made. One that is not as it was written is left out.
+    pub fn find(
+        &self,
+        access: &Access,
+        window: Window,
+        kind: ArtifactKind,
+    ) -> Result<Vec<ArtifactRef>> {
+        let state = self.state()?;
+        let mut known = HashMap::new();
+        let mut found = Vec::new();
+        for (made, family) in &state.made {
+            let now = access.window(family);
+            if made.artifact.kind != kind
+                || now != Some(window)
+                || !kernel::may_name(access.reader, now)
+            {
+                continue;
+            }
+            match self.alive(&state, &made.artifact.digest, &mut known) {
+                Ok(true) => found.push(made.artifact.clone()),
+                Ok(false) | Err(Changed(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn get(&self, access: &Access, r: &ArtifactRef) -> Result<Artifact> {
+        let manifest = self.readable(access, r)?;
+        self.artifact(manifest).map_err(|e| access.hide(e))
+    }
+
+    fn artifact(&self, manifest: Manifest) -> Result<Artifact> {
+        let body = self.bytes(&self.blobs, &manifest.body.blob)?;
+        let body = String::from_utf8(body).map_err(|_| Changed(manifest.body.blob.clone()))?;
+        Ok(Artifact { manifest, body })
+    }
+
+    /// The events of the trajectory `r` from number `start` on, `limit` at
+    /// most. The blobs that they refer to are as they were written.
+    pub fn events(
+        &self,
+        access: &Access,
+        r: &ArtifactRef,
+        start: Seq,
+        limit: u32,
+    ) -> Result<Vec<Event>> {
+        let manifest = self.readable(access, r)?;
+        self.events_of(manifest, start, limit)
+            .map_err(|e| access.hide(e))
+    }
+
+    fn events_of(&self, manifest: Manifest, start: Seq, limit: u32) -> Result<Vec<Event>> {
+        let mut events = match &manifest.recorded {
+            Some(span) => {
+                let span = self.span(&span.conversation, span.first, span.last)?;
+                span.ok_or(Unavailable)?.1
+            }
+            None => {
+                let body = self.artifact(manifest)?.body;
+                let body: Value = serde_json::from_str(&body).unwrap_or_default();
+                events_in(&body).map_err(Refused)?
+            }
+        };
+        events.retain(|e| e.seq >= start);
+        events.truncate(limit as usize);
+        for blob in blobs_of(&events) {
+            self.bytes(&self.payloads, &blob)?;
+        }
+        Ok(events)
+    }
+
+    /// Bytes of a file of `r`, from byte `start` on, `max` at most. Which
+    /// files there are is in its manifest.
+    pub fn read_file(
+        &self,
+        access: &Access,
+        r: &ArtifactRef,
+        path: &str,
+        start: u64,
+        max: usize,
+    ) -> Result<Vec<u8>> {
+        let manifest = self.readable(access, r)?;
+        self.file(&manifest, path, start, max)
+            .map_err(|e| access.hide(e))
+    }
+
+    fn file(&self, manifest: &Manifest, path: &str, start: u64, max: usize) -> Result<Vec<u8>> {
+        let file = manifest.files.iter().find(|f| f.path == path);
+        let file = file.ok_or_else(|| Refused(format!("it has no file `{path}`")))?;
+        let bytes = self.bytes(&self.blobs, &file.data.blob)?;
+        let start = usize::try_from(start).unwrap_or(usize::MAX);
+        Ok(bytes.into_iter().skip(start).take(max).collect())
+    }
+
+    /// The window that a case, a task with an environment and a verifier, is
+    /// in now. It is there only if the three are of one family. Where it is
+    /// held back, it is not there either once a search has seen the same
+    /// three in another family.
+    pub fn case(&self, access: &Access, case: [&ArtifactRef; 3]) -> Result<Window> {
+        use ArtifactKind::*;
+        if case.map(|r| r.kind) != [Task, Environment, Verifier] {
+            let why = "a case is a task, an environment and a verifier";
+            return Err(Refused(why.into()));
+        }
+        let state = self.state()?;
+        for r in case {
+            self.named(&state, access, r)?;
+        }
+        let all: Vec<_> = case.iter().filter_map(|r| state.find(&r.digest)).collect();
+        let family = &all[0].1;
+        if all.iter().any(|m| m.1 != *family) {
+            return Err(Refused("they are not made from one source".into()));
+        }
+        let window = access.window(family).ok_or(Unavailable)?;
+        let has = |family: &Family, content: &Digest| {
+            let mut made = state.made.iter();
+            made.any(|m| m.1 == *family && m.0.content == *content)
+        };
+        let mut others = state.made.iter().map(|m| &m.1);
+        let seen = others.any(|f| access.seen(f) && all.iter().all(|m| has(f, &m.0.content)));
+        match kernel::may_enter(window, seen) {
+            true => Ok(window),
+            false => Err(Unavailable),
+        }
+    }
+
+    /// Checks every byte of `r` and of all that it was made from, and that
+    /// no line of the registry was changed.
+    pub fn verify(&self, r: &ArtifactRef) -> Result<()> {
+        if !matches!(self.log.verify(&self.stream)?, Integrity::Intact { .. }) {
+            return Err(Changed(r.digest.clone()));
+        }
+        let state = self.state()?;
+        let mut left = vec![r.clone()];
+        while let Some(r) = left.pop() {
+            let manifest = self.living(&state, &r)?;
+            for blob in manifest.blobs() {
+                self.bytes(&self.blobs, &blob.blob)?;
+            }
+            left.extend(manifest.parents.iter().map(|p| p.artifact.clone()));
+            if manifest.recorded.is_some() {
+                self.events_of(manifest, 1, u32::MAX)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Events `first` to `last` of a conversation, as a trajectory. That is
+    /// what all else is made from. It is not there if a part of it was
+    /// redacted.
+    pub fn record(&self, c: &ConversationId, first: Seq, last: Seq) -> Result<ArtifactRef> {
+        let lock = self.lock()?;
+        let state = self.state()?;
+        let began = self.conversations.read(c, 1, 1)?;
+        let began = began.first().ok_or(Unavailable)?.ts;
+        let family = Family::Conversation {
+            conversation: c.clone(),
+            began,
+        };
+        if state.revoked(&family) {
+            return Err(Unavailable);
+        }
+        let (span, events) = self.span(c, first, last)?.ok_or(Unavailable)?;
+        if events.first().is_none_or(|e| e.seq != first)
+            || events.last().is_none_or(|e| e.seq != last)
+        {
+            return Err(Refused("the conversation has no such events".into()));
+        }
+        let body = json!({
+            "source": "recorded",
+            "conversation": c,
+            "first": first,
+            "last": last,
+        });
+        let draft = Draft {
+            kind: ArtifactKind::Trajectory,
+            schema: SCHEMA,
+            body: body.to_string(),
+            files: vec![],
+        };
+        let how = How {
+            of: Of::Family(family),
+            recorded: Some(span),
+            parents: vec![],
+            maker: None,
+        };
+        let made = self.make(&lock, &state, how, vec![(draft, body)])?;
+        Ok(made[0].clone())
+    }
+
+    /// What you add yourself, such as a fixture, or what a run left.
+    pub fn add(&self, draft: Draft, origin: Origin) -> Result<ArtifactRef> {
+        let lock = self.lock()?;
+        let state = self.state()?;
+        let (of, parents) = match origin {
+            Origin::Window(window) => (Of::Itself(window), vec![]),
+            Origin::Parents(parents) => (Of::Family(one_family(&state, &parents)?), parents),
+        };
+        for r in &parents {
+            self.living(&state, r)?;
+        }
+        let body = checked(&draft, false, &parents, &HashSet::new()).map_err(Refused)?;
+        let parent = |artifact| Parent {
+            artifact,
+            events: None,
+        };
+        let how = How {
+            of,
+            recorded: None,
+            parents: parents.into_iter().map(parent).collect(),
+            maker: None,
+        };
+        let made = self.make(&lock, &state, how, vec![(draft, body)])?;
+        Ok(made[0].clone())
+    }
+
+    /// Begins one call of the plugin `maker`, which gets `inputs`. They are
+    /// of one family, and `access` may name them all.
+    pub fn making(
+        self: &Arc<Self>,
+        access: Access,
+        maker: Maker,
+        inputs: &[ArtifactRef],
+    ) -> Result<Making> {
+        let state = self.state()?;
+        for r in inputs {
+            self.named(&state, &access, r)?;
+        }
+        one_family(&state, inputs)?;
+        Ok(Making {
+            registry: self.clone(),
+            access,
+            maker,
+            inputs: inputs.to_vec(),
+            read: Mutex::default(),
+        })
+    }
+
+    /// Writes what `drafts` say, and then one line that has them all: if
+    /// eft is stopped before that, none of them is there.
+    fn make(
+        &self,
+        lock: &Lock,
+        state: &State,
+        how: How,
+        drafts: Vec<(Draft, Value)>,
+    ) -> Result<Vec<ArtifactRef>> {
+        let How {
+            of,
+            recorded,
+            parents,
+            maker,
+        } = how;
+        // What an artifact that a body names says itself. The files that a
+        // conversation started from are the same if their commit is.
+        let says = |named: &str| {
+            let digest = Digest(named.into());
+            let content = state.find(&digest)?.0.content.0.clone();
+            let recorded = self.manifest(&digest).ok()??.recorded;
+            let files = recorded.and_then(|span| span.snapshot);
+            Some(files.map_or(content, |commit| commit.0))
+        };
+        let mut family = match &of {
+            Of::Family(family) => Some(family.clone()),
+            Of::Itself(_) => None,
+        };
+        let mut all = Vec::new();
+        let mut new: Vec<Made> = Vec::new();
+        for (draft, body) in drafts {
+            let mut files = Vec::new();
+            for file in draft.files {
+                files.push(SourceFile {
+                    path: file.path,
+                    data: self.put(&file.data)?,
+                    executable: file.executable,
+                });
+            }
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            let content = content((draft.kind, draft.schema), &body, &files, says);
+            let manifest = Manifest {
+                v: 1,
+                kind: draft.kind,
+                schema: draft.schema,
+                body: self.put(draft.body.as_bytes())?,
+                files,
+                recorded: recorded.clone(),
+                parents: parents.clone(),
+                maker: maker.clone(),
+                eft: env!("CARGO_PKG_VERSION").into(),
+            };
+            let bytes = serde_json::to_vec(&manifest);
+            let bytes = bytes.map_err(|e| event_log::Error::Corrupt(e.to_string()))?;
+            let artifact = ArtifactRef {
+                kind: draft.kind,
+                digest: self.put(&bytes)?.blob,
+            };
+            if let Of::Itself(window) = of {
+                let digest = &artifact.digest;
+                family = Some(Family::Added {
+                    added: digest.clone(),
+                    window,
+                });
+                let there = state.find(digest).map(|m| &m.1);
+                if there.is_some_and(|there| Some(there) != family.as_ref()) {
+                    let why = "it is there, in another window, and stays in that";
+                    return Err(Refused(why.into()));
+                }
+            }
+            all.push(artifact.clone());
+            let there = state.find(&artifact.digest).is_some()
+                || new.iter().any(|made| made.artifact == artifact);
+            if !there {
+                new.push(Made { artifact, content });
+            }
+        }
+        if let (Some(family), false) = (family, new.is_empty()) {
+            let by = maker.map_or(By::Kernel, |m| By::Plugin {
+                plugin: m.plugin,
+                artifact: m.artifact,
+            });
+            let made = ArtifactMade {
+                family,
+                artifacts: new,
+            };
+            lock.write(by, Body::ArtifactMade(made))?;
+        }
+        Ok(all)
+    }
+
+    /// Bytes that a conversation had and that were redacted are not kept
+    /// here either.
+    fn put(&self, bytes: &[u8]) -> Result<BlobRef> {
+        if self.redacted(&line_digest(bytes))? {
+            return Err(Unavailable);
+        }
+        Ok(self.blobs.put(bytes)?)
+    }
+
+    /// Revokes all that was made from the conversation `c`, and deletes it.
+    /// Nothing more is made from it. Call it before the conversation itself
+    /// is deleted: from its line on, none of it is read, and to call it
+    /// again finishes what was cut short.
+    pub fn revoke(&self, c: &ConversationId) -> Result<()> {
+        // In most stores nothing was ever made.
+        if !self.log.exists(&self.stream)? {
+            return Ok(());
+        }
+        let lock = self.lock()?;
+        let mut state = self.state()?;
+        if state.revoked.insert(c.clone()) {
+            let revoked = ArtifactRevoked {
+                conversation: c.clone(),
+            };
+            lock.write(By::Kernel, Body::ArtifactRevoked(revoked))?;
+        }
+        self.sweep(&state)
+    }
+
+    /// Deletes every blob that no artifact has which may still be read: also
+    /// those of one that a redaction revoked, and of a call that was cut
+    /// short. The caller holds the registry.
+    fn sweep(&self, state: &State) -> Result<()> {
+        let mut known = HashMap::new();
+        let mut keep = HashSet::new();
+        for (made, _) in &state.made {
+            let digest = &made.artifact.digest;
+            match self.alive(state, digest, &mut known) {
+                Ok(false) => continue,
+                // One that was changed is not revoked: what it names stays.
+                Ok(true) | Err(Changed(_)) => {}
+                Err(e) => return Err(e),
+            }
+            keep.insert(digest.clone());
+            if let Ok(Some(manifest)) = self.manifest(digest) {
+                keep.extend(manifest.blobs().map(|blob| blob.blob.clone()));
+            }
+        }
+        let mut dirs = vec![self.root.join(REGISTRY).join("blobs")];
+        while let Some(dir) = dirs.pop() {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if entry.file_type()?.is_dir() {
+                    dirs.push(entry.path());
+                } else if !keep.contains(&Digest(format!("sha256:{name}"))) {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where what is made comes from.
+struct How {
+    of: Of,
+    recorded: Option<Span>,
+    parents: Vec<Parent>,
+    maker: Option<Maker>,
+}
+
+enum Of {
+    Family(Family),
+    /// It starts a family of its own, in this window.
+    Itself(Window),
+}
+
+/// The family that they are all of.
+fn one_family(state: &State, all: &[ArtifactRef]) -> Result<Family> {
+    let of = |r: &ArtifactRef| state.find(&r.digest).map(|m| m.1.clone());
+    let family = all.first().ok_or_else(|| {
+        let why = "it is made from nothing";
+        Refused(why.into())
+    })?;
+    let family = of(family).ok_or(Unavailable)?;
+    match all.iter().all(|r| of(r).as_ref() == Some(&family)) {
+        true => Ok(family),
+        false => Err(Refused("they are not made from one source".into())),
+    }
+}
+
+/// The blobs that the bodies of `events` refer to.
+fn blobs_of(events: &[Event]) -> Vec<Digest> {
+    let mut all = Vec::new();
+    for body in events.iter().filter_map(|e| e.body.to_json().ok()) {
+        blobs_in(&body, &mut all);
+    }
+    all
+}
+
+/// One call of a plugin that makes artifacts. It reads its inputs through
+/// this and nothing else, so eft knows what it read.
+pub struct Making {
+    registry: Arc<Registry>,
+    access: Access,
+    maker: Maker,
+    inputs: Vec<ArtifactRef>,
+    read: Mutex<Read>,
+}
+
+#[derive(Default)]
+struct Read {
+    /// The first and the last event that was read of an input.
+    events: HashMap<Digest, (Seq, Seq)>,
+    /// The blobs that those events refer to.
+    blobs: HashSet<Digest>,
+}
+
+impl Making {
+    /// The manifest of an input. A generator reads a verifier too, also if a
+    /// search asked for the call.
+    fn input(&self, r: &ArtifactRef) -> Result<Manifest> {
+        if !self.inputs.contains(r) {
+            return Err(Unavailable);
+        }
+        self.registry
+            .named(&self.registry.state()?, &self.access, r)
+    }
+
+    fn read(&self) -> MutexGuard<'_, Read> {
+        self.read.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// As [`Registry::get`].
+    pub fn get(&self, r: &ArtifactRef) -> Result<Artifact> {
+        let artifact = self.registry.artifact(self.input(r)?);
+        let artifact = artifact.map_err(|e| self.access.hide(e))?;
+        // It may have the events in it.
+        if let Ok(body) = serde_json::from_str(&artifact.body)
+            && let Ok(events) = events_in(&body)
+        {
+            self.reads(r, &events);
+        }
+        Ok(artifact)
+    }
+
+    /// As [`Registry::events`].
+    pub fn events(&self, r: &ArtifactRef, start: Seq, limit: u32) -> Result<Vec<Event>> {
+        let events = self.registry.events_of(self.input(r)?, start, limit);
+        let events = events.map_err(|e| self.access.hide(e))?;
+        self.reads(r, &events);
+        Ok(events)
+    }
+
+    fn reads(&self, r: &ArtifactRef, events: &[Event]) {
+        let (Some(first), Some(last)) = (events.first(), events.last()) else {
+            return;
+        };
+        let mut read = self.read();
+        let all = read.events.entry(r.digest.clone());
+        let all = all.or_insert((first.seq, last.seq));
+        *all = (all.0.min(first.seq), all.1.max(last.seq));
+        read.blobs.extend(blobs_of(events));
+    }
+
+    /// As [`Registry::read_file`].
+    pub fn read_file(
+        &self,
+        r: &ArtifactRef,
+        path: &str,
+        start: u64,
+        max: usize,
+    ) -> Result<Vec<u8>> {
+        let file = self.registry.file(&self.input(r)?, path, start, max);
+        file.map_err(|e| self.access.hide(e))
+    }
+
+    /// Makes what the plugin proposes: all of it, or nothing if one draft is
+    /// wrong or an input was revoked since. One that is there already is the
+    /// same artifact, and nothing says that it was.
+    pub fn finish(self, drafts: Vec<Draft>) -> Result<Vec<ArtifactRef>> {
+        let registry = &self.registry;
+        let lock = registry.lock()?;
+        let state = registry.state()?;
+        for r in &self.inputs {
+            registry.named(&state, &self.access, r)?;
+        }
+        let read = std::mem::take(&mut *self.read());
+        let checked = |draft: Draft| {
+            let body = checked(&draft, true, &self.inputs, &read.blobs).map_err(Refused)?;
+            Ok((draft, body))
+        };
+        let drafts = drafts.into_iter().map(checked).collect::<Result<_>>()?;
+        let parent = |r: &ArtifactRef| Parent {
+            artifact: r.clone(),
+            events: read.events.get(&r.digest).copied(),
+        };
+        let how = How {
+            of: Of::Family(one_family(&state, &self.inputs)?),
+            recorded: None,
+            parents: self.inputs.iter().map(parent).collect(),
+            maker: Some(self.maker.clone()),
+        };
+        registry.make(&lock, &state, how, drafts)
+    }
+}

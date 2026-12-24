@@ -6,6 +6,8 @@
 //!   which are held back from it (T5).
 //! - [`Gate`] says whether a candidate lands, from what [`measure`] gives
 //!   on the gate window.
+//! - [`Registry`] has what is made from conversations to train on, and says
+//!   who may read it.
 //!
 //! A policy is a pure function of a call and the log before it. So its
 //! vote on a call that is in a log can be taken again, with no model and no
@@ -20,8 +22,10 @@
 //! A vote is taken on the log as it was when the call began to be decided:
 //! the policy reads no event after that.
 
+mod artifact;
 mod gate;
 mod recipe;
+mod registry;
 mod windows;
 
 use std::collections::HashMap;
@@ -36,10 +40,12 @@ use types::{
     ConversationState, Decision, Event, Seq,
 };
 
+pub use artifact::{Draft, Maker, Manifest, NewFile, Parent, SourceFile, Span};
 pub use gate::{Asked, Gate, Held, Measure, Record, Recorded};
 pub use recipe::{
     GateLimits, NetGain, Objective, Params, Recipe, TrainBudget, Trainers, Validators, WindowSizes,
 };
+pub use registry::{Access, Artifact, ArtifactError, Making, Origin, Registry};
 pub use windows::{Placed, windows};
 
 #[derive(Debug)]

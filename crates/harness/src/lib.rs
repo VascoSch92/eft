@@ -125,6 +125,8 @@ pub enum Error {
     Workspace(PathBuf, io::Error),
     /// The files kept for a conversation can't be deleted.
     Snapshot(String),
+    /// What was made from a conversation to train on can't be deleted.
+    Artifacts(String),
     /// The secrets file can't be used. Never names a value.
     Secrets(String),
 }
@@ -186,6 +188,7 @@ impl fmt::Display for Error {
             }
             Error::Workspace(path, e) => write!(f, "workspace {}: {e}", path.display()),
             Error::Snapshot(why) => write!(f, "the files it started from: {why}"),
+            Error::Artifacts(why) => write!(f, "what was made from it to train on: {why}"),
             Error::Secrets(why) => write!(f, "secrets: {why}"),
         }
     }
