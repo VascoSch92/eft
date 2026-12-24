@@ -27,6 +27,8 @@ use bindings::policy::{Policy as PolicyWorld, PolicyPre};
 use bindings::projection::{Projection as ProjectionWorld, ProjectionPre};
 use bindings::tool::harness::api::types as wit;
 use bindings::tool::{Tool as ToolWorld, ToolPre};
+use bindings::validator::ValidatorPre;
+use bindings::validator::exports::harness::api::check::{CheckRequest, Verdict};
 use event_log::{BlobStore, LogStore};
 use gateway::{Gateway, Live};
 use imports::{Ctx, from_wit, to_wit};
@@ -49,6 +51,7 @@ const LOG_READ: &str = "harness:api/log-read@0.1.0";
 const WIRE_TYPES: &str = "harness:api/wire-types@0.1.0";
 const PLUGIN_TYPES: &str = "harness:api/plugin-types@0.1.0";
 const GATEWAY: &str = "harness:api/gateway@0.1.0";
+const CHECK: &str = "harness:api/check@0.1.0";
 
 /// What one plugin call may use. A plugin gets its host's limits unless it
 /// is given its own with `with_limits` (W1).
@@ -358,6 +361,11 @@ impl Host {
         )
     }
 
+    /// Loads a validator. Its world imports nothing.
+    pub fn validator(&self, wasm: &[u8]) -> Result<Validator, LoadError> {
+        self.load(wasm, &[], &[CHECK], |_| Ok(()), ValidatorPre::new)
+    }
+
     /// Checks `wasm` against a world, whose interfaces `add` puts in the
     /// linker, and makes the world's `P` from it with `pre`.
     fn load<P>(
@@ -531,6 +539,29 @@ impl Messages {
                     .instantiate(&mut *store)?
                     .call_build(store, at, budget_tokens, system)
             })
+    }
+}
+
+/// A validator: a check of yours on a candidate (C2).
+pub type Validator = Plugin<ValidatorPre<Ctx>>;
+
+impl Validator {
+    /// What it says of the candidate that `payload` describes, as JSON.
+    /// `Ok(Err(..))` is why it refuses it; `Err` is a crash or a timeout,
+    /// which counts as a failed check (C2).
+    pub fn check(&self, payload: &str) -> Result<Result<(), String>, Crash> {
+        let request = CheckRequest {
+            subject: "candidate".into(),
+            payload: payload.into(),
+        };
+        let verdict = self.shared.run(&self.limits, None, |store| {
+            let validator = self.pre.instantiate(&mut *store)?;
+            validator.harness_api_check().call_check(store, &request)
+        })?;
+        Ok(match verdict {
+            Verdict::Pass => Ok(()),
+            Verdict::Fail(why) => Err(why),
+        })
     }
 }
 

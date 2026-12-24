@@ -17,7 +17,7 @@ use kernel::{CandStep, Judged, Lists, Param, Verdict, cand_next};
 use types::CandState::{self, *};
 use types::{Body, By, CandId, CandStateChange, Commit, ConversationId, Timestamp};
 use versions::{
-    Candidate, Error, Frozen, Ledger, Rejected, SUPERSEDED, Shipped, Upstream, Versions,
+    Candidate, Error, Ledger, Rejected, Rules, SUPERSEDED, Shipped, Upstream, Versions,
 };
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -84,6 +84,11 @@ impl Drop for World {
             S::Stop,
             S::Defer,
             S::Resume,
+            S::Ask,
+            S::Allow,
+            S::Deny,
+            S::Edit,
+            S::Expire,
         ];
         let lines = self.ledger.entries().unwrap();
         let head = lines.len() as u64;
@@ -97,9 +102,10 @@ impl Drop for World {
             let now = line.change.state;
             let over = |was: CandState| was.is_final() || was == Accepted;
             let step = match at.insert(line.id.clone(), now) {
-                // A run starts as a draft, once the one before is over.
+                // A run starts as a draft, once the one before is over. One
+                // that is changed during your review is a draft again (V3).
                 None => now == Draft,
-                Some(was) if now == Draft => over(was),
+                Some(was) if now == Draft => over(was) || was == Asking,
                 Some(was) => steps.iter().any(|step| cand_next(was, *step) == Some(now)),
             };
             assert!(step, "{}: a step to {now:?} that there is not", line.id.0);
@@ -194,15 +200,28 @@ impl World {
 
     /// The gate, with these lists for `[params]` of the recipe.
     fn gate_with(&self, id: &CandId, params: Lists<'_>) -> Result<versions::Passed, Error> {
+        self.gate_by(id, params, &[])
+    }
+
+    /// The gate, with the validators of `main` that have these names.
+    fn gate_by(
+        &self,
+        id: &CandId,
+        params: Lists<'_>,
+        validators: &[&str],
+    ) -> Result<versions::Passed, Error> {
         let main = self.main();
-        let frozen = Frozen {
+        let names: Vec<String> = validators.iter().map(|n| n.to_string()).collect();
+        let (host, kept) = (&self.host, &self.kept);
+        let validators = self.versions.validators(&main, &names, host, kept)?;
+        let rules = Rules {
             main: &main,
             upstream: UPSTREAM,
             params,
+            validators: &validators,
         };
         let (ledger, host) = (&self.ledger, &self.host);
-        self.versions
-            .gate(id, ledger, host, &self.kept, &[], frozen)
+        self.versions.gate(id, ledger, host, &self.kept, &[], rules)
     }
 
     /// Why the gate does not pass `id`.
@@ -526,6 +545,7 @@ fn a_stop_is_of_where_a_submit_that_runs_has_the_candidate() {
             commit: Some(tip.clone()),
             main: Some(w.main()),
             reason: None,
+            deadline: None,
         };
         let draft = EventDraft {
             ts: Timestamp::from_ms(0),
@@ -2010,13 +2030,14 @@ fn the_gate_checks_against_the_commit_that_the_recipe_was_read_at() {
     commit(&dir);
     w.you_commit(2);
     let gate = |main: &Commit| {
-        let frozen = Frozen {
+        let rules = Rules {
             main,
             upstream: UPSTREAM,
             params: Lists::default(),
+            validators: &[],
         };
         let (ledger, host) = (&w.ledger, &w.host);
-        match w.versions.gate(&id, ledger, host, &w.kept, &[], frozen) {
+        match w.versions.gate(&id, ledger, host, &w.kept, &[], rules) {
             Err(Error::Rejected(_, why)) => why,
             other => panic!("{other:?}"),
         }
@@ -2060,4 +2081,355 @@ fn the_names_of_the_recipe_that_no_plugin_has_are_told() {
         matches!(&e, Error::Source(why) if why.starts_with("train.toml: ")),
         "{e}"
     );
+}
+
+/// A validator that runs `run`, which leaves a verdict: the one at 32 is a
+/// pass, and the one at 48 refuses with "no keys here", in two lines.
+fn validator(run: &str) -> Vec<u8> {
+    let mut resolve = wit_parser::Resolve::default();
+    let wit = concat!(env!("CARGO_MANIFEST_DIR"), "/../../wit");
+    let (pkg, _) = resolve.push_dir(wit).unwrap();
+    let world = resolve.select_world(&[pkg], Some("validator")).unwrap();
+    let module = format!(
+        r#"(module (memory (export "memory") 1)
+        (global $bump (mut i32) (i32.const 4096))
+        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+          (local $p i32)
+          (local.set $p (global.get $bump))
+          (global.set $bump (i32.add (global.get $bump) (local.get 3)))
+          (local.get $p))
+        (data (i32.const 48) "\01\00\00\00\40\00\00\00\0c\00\00\00")
+        (data (i32.const 64) "no keys\0ahere")
+        (func (export "harness:api/check@0.1.0#check")
+          (param i32 i32 i32 i32) (result i32) {run}))"#
+    );
+    let mut module = wat::parse_str(module).unwrap();
+    let utf8 = wit_component::StringEncoding::UTF8;
+    wit_component::embed_component_metadata(&mut module, &resolve, world, utf8, false).unwrap();
+    versions::component(&module).unwrap()
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_validator_of_yours_refuses_a_candidate_and_so_does_one_that_does_not_answer() {
+    let w = World::built();
+    fs::create_dir_all(w.source.join("validators")).unwrap();
+    for (name, run) in [
+        ("yes", "(i32.const 32)"),
+        ("no", "(i32.const 48)"),
+        ("never", "(loop $l (br $l)) unreachable"),
+    ] {
+        let file = w.source.join(format!("validators/{name}.wasm"));
+        fs::write(file, validator(run)).unwrap();
+    }
+    commit(&w.source);
+    let run = [Draft, Submitted, Building, Mechanical, Validating];
+    let by = |id: &CandId, names: &[&str]| w.gate_by(id, Lists::default(), names);
+    // Refused, it says why in full, and so do the ledger and the list: it
+    // read nothing that the search may not see (V6).
+    for (names, why) in [
+        (&["yes", "no"][..], "validator `no`: no keys\\nhere"),
+        (&["never", "yes"], "validator `never`: it did not answer"),
+    ] {
+        let (id, _) = w.binds_tools();
+        let e = by(&id, names).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+        assert_eq!(w.states(&id), [&run[..], &[Rejected]].concat());
+        assert!(w.found(&id).rejected.unwrap().starts_with(why));
+    }
+    // Passed by all, it is at the gate of training.
+    let (id, _) = w.binds_tools();
+    by(&id, &["yes"]).unwrap();
+    assert_eq!(w.states(&id), [&run[..], &[Gating]].concat());
+
+    // One that `main` does not have is `main`'s to fix: no step is taken.
+    let (id, dir) = w.candidate();
+    let e = by(&id, &["gone"]).unwrap_err();
+    assert!(matches!(e, Error::Source(_)), "{e}");
+    assert_eq!(w.states(&id), [Draft]);
+    // No candidate changes one (C4).
+    fs::remove_file(dir.join("validators/no.wasm")).unwrap();
+    commit(&dir);
+    assert_eq!(w.refused(&id), Rejected::Path("validators/no.wasm".into()));
+}
+
+impl World {
+    /// [`World::built`], with another model's adapter that is not bound.
+    fn two_models() -> World {
+        let w = World::built();
+        let plugins = w.source.join("plugins");
+        fs::copy(plugins.join("model-http.wasm"), plugins.join("other.wasm")).unwrap();
+        commit(&w.source);
+        w
+    }
+
+    /// A candidate that binds it, which changes a gated slot, and that
+    /// came as far as your review.
+    fn asks(&self) -> (CandId, PathBuf, Commit) {
+        let (id, dir) = self.candidate();
+        let now = fs::read_to_string(dir.join("eft.toml")).unwrap();
+        let two = now.replace("[\"model-http\"]", "[\"model-http\", \"other\"]");
+        assert_ne!(two, now);
+        fs::write(dir.join("eft.toml"), two).unwrap();
+        let tip = commit(&dir);
+        self.to_review(&id);
+        (id, dir, tip)
+    }
+
+    /// Brings a candidate to your review.
+    fn to_review(&self, id: &CandId) {
+        let main = self.main();
+        let passed = self.gate(id).unwrap();
+        let e = self.versions.promote(passed, None, &self.ledger);
+        assert!(matches!(e, Err(Error::Rejected(_, Rejected::Review))));
+        assert_eq!((self.main(), self.found(id).state), (main, Asking));
+    }
+
+    /// Writes that the candidate, which is at the gate of training, asks
+    /// for your review, until `deadline`.
+    fn asks_until(&self, id: &CandId, tip: &Commit, deadline: Timestamp) {
+        self.writes(id, tip, &[Asking], deadline);
+    }
+
+    /// Writes that the candidate came to these states.
+    fn writes(&self, id: &CandId, tip: &Commit, states: &[CandState], deadline: Timestamp) {
+        let store = JsonlStore::ledger(self._tmp.path().join("store"));
+        let stream = ConversationId(LEDGER.into());
+        let fence = store.acquire(&stream).unwrap();
+        for state in states {
+            let change = CandStateChange {
+                state: *state,
+                commit: Some(tip.clone()),
+                main: Some(self.main()),
+                reason: None,
+                deadline: (*state == Asking).then_some(deadline),
+            };
+            let draft = EventDraft {
+                ts: Timestamp::from_ms(0),
+                call: None,
+                cand: Some(id.clone()),
+                by: By::Kernel,
+                body: Body::CandidateState(change),
+            };
+            store.append(&stream, draft, fence).unwrap();
+        }
+        store.release(&stream, fence).unwrap();
+    }
+}
+
+/// The time now, and `ms` more.
+fn in_ms(ms: u64) -> Timestamp {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    Timestamp::from_ms(now.unwrap().as_millis() as u64 + ms)
+}
+
+const TO_REVIEW: [CandState; 7] = [
+    Draft, Submitted, Building, Mechanical, Validating, Gating, Asking,
+];
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_change_to_a_gated_plugin_lands_only_with_your_yes() {
+    let w = World::two_models();
+    let (id, _, tip) = w.asks();
+    assert_eq!(w.states(&id), TO_REVIEW);
+    let asked = w.ledger.history(&id).unwrap().pop().unwrap();
+    let week = 7 * 24 * 60 * 60 * 1000;
+    let deadline = asked.change.deadline.unwrap().as_ms();
+    assert_eq!(deadline, asked.at.as_ms() + week);
+    // Submitted again it waits as it does, and no line is written.
+    assert_eq!(w.refused(&id), Rejected::Review);
+    assert_eq!(w.states(&id), TO_REVIEW);
+
+    let review = w.versions.review(&id, &w.ledger).unwrap();
+    assert!(
+        review
+            .diff
+            .contains("\n+models = [\"model-http\", \"other\"]\n")
+    );
+    let again = w.versions.review(&id, &w.ledger).unwrap();
+    let tag = w.versions.answer(review, true, &w.ledger).unwrap();
+    assert_eq!(w.versions.resolve(&tag.unwrap()).unwrap(), tip);
+    assert_eq!((w.main(), w.states(&id).pop()), (tip, Some(Accepted)));
+    // One answer: the candidate waits no more.
+    let e = w.versions.answer(again, false, &w.ledger).unwrap_err();
+    assert!(matches!(e, Error::Ledger(_)), "{e}");
+
+    // A no rejects it, with nothing said of why (V6).
+    let (id, dir) = w.candidate();
+    fs::write(dir.join("eft.toml"), manifest("")).unwrap();
+    commit(&dir);
+    // Also one that was at the gate already, and goes on from there.
+    w.gate(&id).unwrap();
+    w.to_review(&id);
+    let main = w.main();
+    let review = w.versions.review(&id, &w.ledger).unwrap();
+    assert_eq!(w.versions.answer(review, false, &w.ledger).unwrap(), None);
+    assert_eq!(w.states(&id), [&TO_REVIEW[..], &[Rejected]].concat());
+    assert_eq!((w.main(), w.found(&id).rejected), (main, None));
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn an_answer_for_a_candidate_that_is_not_asking_is_an_error() {
+    let w = World::two_models();
+    let not = |id: &CandId, state: &str| {
+        let lines = w.states(id);
+        let e = w.versions.review(id, &w.ledger).unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("does not wait for your review: it is {state}")),
+            "{e}"
+        );
+        assert_eq!(w.states(id), lines);
+    };
+    let (id, _) = w.binds_tools();
+    not(&id, "draft");
+    w.gate(&id).unwrap();
+    not(&id, "gating");
+    let gone = CandId("gone".into());
+    assert!(w.versions.review(&gone, &w.ledger).is_err());
+
+    // What you were shown is not what waits any more: it was removed, or
+    // it changed.
+    let (id, _, _) = w.asks();
+    let review = w.versions.review(&id, &w.ledger).unwrap();
+    w.versions.drop_candidate(&id, &w.ledger).unwrap();
+    let main = w.main();
+    assert!(w.versions.answer(review, true, &w.ledger).is_err());
+    assert_eq!(w.states(&id), [&TO_REVIEW[..], &[Cancelled]].concat());
+
+    let (id, dir, _) = w.asks();
+    let review = w.versions.review(&id, &w.ledger).unwrap();
+    git(&dir, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    let e = w.versions.review(&id, &w.ledger).unwrap_err().to_string();
+    assert!(e.contains("has changed since"), "{e}");
+    // Submitted again it is a draft once more, of the same run (V3).
+    w.to_review(&id);
+    assert_eq!(w.states(&id), [&TO_REVIEW[..], &TO_REVIEW[..]].concat());
+    assert!(w.versions.answer(review, true, &w.ledger).is_err());
+    assert_eq!(w.main(), main);
+
+    // `main` moved under it: there is nothing to answer, and the next
+    // submit says so.
+    let review = w.versions.review(&id, &w.ledger).unwrap();
+    w.you_commit(9);
+    let e = w.versions.review(&id, &w.ledger).unwrap_err().to_string();
+    assert!(e.contains("main moved"), "{e}");
+    let e = w.versions.answer(review, true, &w.ledger).unwrap_err();
+    assert!(matches!(e, Error::Rejected(_, Rejected::Superseded)), "{e}");
+    assert_eq!(
+        (w.states(&id).pop(), w.found(&id).superseded),
+        (Some(Superseded), 1)
+    );
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_review_that_nobody_answers_ends_as_rejected() {
+    let w = World::two_models();
+    let main = w.main();
+    let gating = |tools: &str| {
+        let (id, dir) = w.candidate();
+        fs::write(dir.join("eft.toml"), manifest(tools)).unwrap();
+        git(
+            &dir,
+            &["commit", "-q", "--allow-empty", "-a", "-m", "change"],
+        );
+        w.gate(&id).unwrap();
+        (id.clone(), w.found(&id).commit)
+    };
+    // Nobody looked at it in time. It ends once, when eft next looks.
+    let (id, tip) = gating("");
+    w.asks_until(&id, &tip, in_ms(0));
+    let ended = [&TO_REVIEW[..], &[Rejected]].concat();
+    for _ in 0..2 {
+        w.versions.expire(&w.ledger).unwrap();
+        assert_eq!(w.states(&id), ended);
+    }
+    let e = w.versions.review(&id, &w.ledger).unwrap_err().to_string();
+    assert!(e.contains("it is rejected"), "{e}");
+
+    // The answer came too late: a yes lands nothing.
+    let (id, tip) = gating("\"tool-fs\"");
+    w.asks_until(&id, &tip, in_ms(1_500));
+    let late = [(); 2].map(|()| w.versions.review(&id, &w.ledger).unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(1_600));
+    for (review, yes) in late.into_iter().zip([true, false]) {
+        let e = w.versions.answer(review, yes, &w.ledger).unwrap_err();
+        assert!(matches!(e, Error::Rejected(_, Rejected::Expired)), "{e}");
+    }
+    w.versions.expire(&w.ledger).unwrap();
+    assert_eq!((w.main(), w.states(&id)), (main, ended));
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_yes_that_landed_without_its_line_is_accepted() {
+    let w = World::two_models();
+    let (id, _, tip) = w.asks();
+    git(&w.source, &["merge", "-q", "--ff-only", &tip.0]);
+    assert_eq!(w.refused(&id), Rejected::Empty);
+    assert_eq!(w.states(&id), [&TO_REVIEW[..], &[Accepted]].concat());
+
+    // Also if the time for the review is over by then: it is on main.
+    let (id, dir) = w.candidate();
+    fs::write(dir.join("eft.toml"), manifest("")).unwrap();
+    let tip = commit(&dir);
+    w.gate(&id).unwrap();
+    w.asks_until(&id, &tip, in_ms(0));
+    git(&w.source, &["merge", "-q", "--ff-only", &tip.0]);
+    assert_eq!(w.refused(&id), Rejected::Empty);
+    assert_eq!(w.states(&id), [&TO_REVIEW[..], &[Accepted]].concat());
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_review_that_ended_holds_no_other_candidate_up() {
+    let w = World::two_models();
+    // Main moved under it three times, so the others wait for it (W5).
+    let (first, dir) = w.candidate();
+    let now = fs::read_to_string(dir.join("eft.toml")).unwrap();
+    let two = now.replace("[\"model-http\"]", "[\"model-http\", \"other\"]");
+    fs::write(dir.join("eft.toml"), two).unwrap();
+    commit(&dir);
+    for n in 0..3 {
+        w.you_commit(n);
+        assert_eq!(w.refused(&first), Rejected::Superseded);
+    }
+    git(&dir, &["rebase", "-q", "main"]);
+    w.to_review(&first);
+    let (other, _) = w.binds_tools();
+    assert_eq!(w.refused(&other), Rejected::Waits(first.clone()));
+    let review = w.versions.review(&first, &w.ledger).unwrap();
+    w.versions.answer(review, false, &w.ledger).unwrap();
+    w.gate(&other).unwrap();
+}
+
+#[test]
+fn a_review_shows_every_file_as_text() {
+    let w = World::bare();
+    let (id, dir) = w.candidate();
+    // What would make git say no more than that the file differs.
+    krate(&dir, "mine", "");
+    fs::write(dir.join("plugins/mine/.gitattributes"), "* -diff\n").unwrap();
+    fs::write(
+        dir.join("plugins/mine/src/lib.rs"),
+        "// \u{1b}[2J hidden\0\n",
+    )
+    .unwrap();
+    fs::write(dir.join("plugins/mine/data"), [0xff, b'\n']).unwrap();
+    fs::write(w.source.join(".git/info/attributes"), "* -diff\n").unwrap();
+    git(&w.source, &["config", "diff.external", "false"]);
+    git(&w.source, &["config", "color.diff", "always"]);
+    git(&w.source, &["config", "diff.noprefix", "true"]);
+    let tip = commit(&dir);
+    w.writes(&id, &tip, &TO_REVIEW[1..], in_ms(60_000));
+    let review = w.versions.review(&id, &w.ledger).unwrap();
+    assert!(review.files.contains("A  plugins/mine/src/lib.rs"));
+    let diff = review.diff;
+    assert!(diff.contains("\n+++ b/plugins/mine/src/lib.rs\n"));
+    assert!(diff.contains("\n+\\xff\n"), "{diff}");
+    assert!(diff.contains("\n+// \\u{1b}[2J hidden\\u{0}\n"), "{diff}");
+    assert!(!diff.contains('\u{1b}'));
+    w.versions.drop_candidate(&id, &w.ledger).unwrap();
 }

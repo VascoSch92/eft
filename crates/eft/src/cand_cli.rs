@@ -1,13 +1,14 @@
 //! `eft cand`, `eft rollback` and `eft bump`: the changes that wait for the
 //! gate, the version of the agent that runs, and what a new eft ships.
 
+use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
 use event_log::Integrity;
 use types::{CandId, CandState};
-use versions::Versions;
+use versions::{Ledger, Versions};
 
 use crate::exit_codes;
 
@@ -27,6 +28,9 @@ use crate::exit_codes;
     "that are held back. If not, all it says is `rejected`. What was measured is\n",
     "in the store, in gate/log. A candidate that is deferred waits for more\n",
     "conversations: submit it again.\n\n",
+    "A candidate that changes a gated plugin lands only with your yes: `review`\n",
+    "shows what it changes and asks you. With no answer in a week, it is\n",
+    "rejected.\n\n",
     exit_codes!()
 ))]
 pub struct CandArgs {
@@ -48,6 +52,11 @@ enum Cand {
     /// Show what happened to a candidate: each state it came to.
     Show {
         /// The candidate's id. One that landed or was removed is still shown.
+        id: String,
+    },
+    /// Show what a candidate changes, and answer whether it lands.
+    Review {
+        /// The id of a candidate that is asking, as `eft cand list` shows it.
         id: String,
     },
     /// Remove a candidate: its branch and its directory.
@@ -149,6 +158,7 @@ fn cand(command: Cand) -> Result<(), String> {
             println!("Then:\n  eft cand submit {id}");
         }
         Cand::List => {
+            versions.expire(&ledger).map_err(said)?;
             for cand in versions.candidates(&ledger).map_err(said)? {
                 let state = listed(cand.state, cand.rejected.as_deref(), cand.superseded);
                 let dir = cand.dir.unwrap_or_default();
@@ -162,18 +172,34 @@ fn cand(command: Cand) -> Result<(), String> {
                 eprintln!("eft: train.toml: [params] names `{name}`, and main has no such plugin");
             }
             let tag = harness::submit(&source, &CandId(id.clone())).map_err(|e| e.to_string())?;
-            println!("Candidate {id} passed. It is on main, as {tag}.");
-            if std::env::current_dir().is_err() {
-                println!("You are in its directory, which is gone now: `cd` out of it.");
+            landed(&versions, &ledger, &id, &tag)?;
+        }
+        Cand::Review { id } => {
+            // The answer is yours: what the agent runs has no terminal.
+            if !stdin().is_terminal() || !stdout().is_terminal() {
+                return Err("a review needs a terminal: the answer is yours to type".into());
             }
-            let all = versions.candidates(&ledger).map_err(said)?;
-            if let Some(dir) = all.into_iter().find(|c| c.id.0 == id).and_then(|c| c.dir) {
-                let dir = dir.display();
-                println!("Its directory holds more than what landed, and stays:\n  {dir}");
+            let review = harness::review(&source, &CandId(id.clone()));
+            let review = review.map_err(|e| e.to_string())?;
+            println!("{}\n{}\n", review.diff, review.files);
+            // Nothing typed before the question answers it.
+            #[cfg(unix)]
+            // SAFETY: tcflush takes no pointers.
+            unsafe {
+                libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
             }
-            let main = versions.resolve("refs/heads/main").map_err(said)?;
-            if versions.head().map_err(said)? != main {
-                println!("The agent is rolled back: `eft rollback main` runs the latest.");
+            print!("Candidate {id} passed the gate. Land this on main? [y/n] ");
+            stdout().flush().map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+            let yes = match line.trim() {
+                "y" | "yes" => true,
+                "n" | "no" => false,
+                _ => return Err("that is no answer: the candidate still waits for one".into()),
+            };
+            match harness::answer(&source, review, yes).map_err(|e| e.to_string())? {
+                Some(tag) => landed(&versions, &ledger, &id, &tag)?,
+                None => println!("Candidate {id} is rejected."),
             }
         }
         Cand::Show { id } => {
@@ -182,6 +208,7 @@ fn cand(command: Cand) -> Result<(), String> {
                 let why = format!("the ledger was changed, at its line {}", at.seq);
                 return Err(why);
             }
+            versions.expire(&ledger).map_err(said)?;
             let history = ledger.history(&CandId(id.clone())).map_err(said)?;
             if history.is_empty() {
                 return Err(format!("the ledger has no candidate `{id}`"));
@@ -199,6 +226,25 @@ fn cand(command: Cand) -> Result<(), String> {
             versions.drop_candidate(&id, &ledger).map_err(said)?;
             println!("Removed candidate {}.", id.0);
         }
+    }
+    Ok(())
+}
+
+/// Says that a candidate landed, and what is left to know.
+fn landed(versions: &Versions, ledger: &Ledger, id: &str, tag: &str) -> Result<(), String> {
+    let said = |e: versions::Error| e.to_string();
+    println!("Candidate {id} passed. It is on main, as {tag}.");
+    if std::env::current_dir().is_err() {
+        println!("You are in its directory, which is gone now: `cd` out of it.");
+    }
+    let all = versions.candidates(ledger).map_err(said)?;
+    if let Some(dir) = all.into_iter().find(|c| c.id.0 == id).and_then(|c| c.dir) {
+        let dir = dir.display();
+        println!("Its directory holds more than what landed, and stays:\n  {dir}");
+    }
+    let main = versions.resolve("refs/heads/main").map_err(said)?;
+    if versions.head().map_err(said)? != main {
+        println!("The agent is rolled back: `eft rollback main` runs the latest.");
     }
     Ok(())
 }

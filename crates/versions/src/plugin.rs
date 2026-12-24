@@ -7,11 +7,11 @@
 
 use std::collections::BTreeSet;
 
-use kernel::{FrozenBy, Lists, frozen_unknown, is_name, tiers};
+use kernel::{FrozenBy, Lists, frozen_unknown, is_name, reviewed, tiers};
 use serde::Deserialize;
 use types::{Commit, ConversationId, PluginKind, Tier};
 
-use crate::gate::{Frozen, Rejected};
+use crate::gate::{Rejected, Rules};
 use crate::{Error, Slots, Versions};
 
 /// The `plugin.toml` of a crate.
@@ -202,6 +202,54 @@ impl Versions {
         Ok(none)
     }
 
+    /// Whether what `tip` changes of the plugins of `base` needs your
+    /// review: it changes a plugin of the gated tier, by its crate or by the
+    /// slots that bind it. A plugin whose `plugin.toml` is not valid needs
+    /// it too.
+    pub(crate) fn needs_review(&self, base: &Commit, tip: &Commit) -> Result<bool, Error> {
+        let (old, new) = (self.manifest(base)?.plugins, self.manifest(tip)?.plugins);
+        let (was, now) = (old.bound(), new.bound());
+        let gated = |name: &str| -> Result<bool, Error> {
+            let (Ok(main), Ok(own)) = (self.is(base, &was, name)?, self.is(tip, &now, name)?)
+            else {
+                return Ok(true);
+            };
+            let of = |kinds: &[(PluginKind, Tier)], kind| {
+                let found = kinds.iter().find(|(of, _)| *of == kind);
+                found.map(|(_, tier)| *tier)
+            };
+            let mut kinds = main.kinds.iter().chain(&own.kinds);
+            Ok(kinds
+                .any(|(kind, _)| reviewed(*kind, of(&main.kinds, *kind), of(&own.kinds, *kind))))
+        };
+        for name in self.crates_changed(base, tip)? {
+            if gated(&name)? {
+                return Ok(true);
+            }
+        }
+        // The order of a slot counts, so the gated plugins of each are
+        // compared as a list.
+        for slot in ["messages", "context", "policies", "tools", "models"] {
+            let mut lists = [names(&was, slot), names(&now, slot)];
+            if lists[0] == lists[1] {
+                continue;
+            }
+            for list in &mut lists {
+                let mut of = Vec::new();
+                for name in std::mem::take(list) {
+                    if gated(name)? {
+                        of.push(name);
+                    }
+                }
+                *list = of;
+            }
+            if lists[0] != lists[1] {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether a candidate's plugins say what they are, and whether what
     /// it changes of them is a candidate's to change (T1). `base` is the
     /// commit of `main` that it starts at, with `old` for its `[plugins]`,
@@ -221,9 +269,9 @@ impl Versions {
         (base, old): (&Commit, &Slots),
         (tip, new): (&Commit, &Slots),
         crates: &BTreeSet<String>,
-        Frozen {
+        Rules {
             upstream, params, ..
-        }: Frozen<'_>,
+        }: Rules<'_>,
     ) -> Result<Result<(), Rejected>, Error> {
         let refused = |name: &str, why: String| Ok(Err(Rejected::PluginFile(name.into(), why)));
         let (was, now) = (old.bound(), new.bound());
@@ -330,5 +378,119 @@ impl Versions {
             }
         }
         Ok(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::*;
+
+    fn commit(dir: &Path) -> Commit {
+        let git = |args: &[&str]| {
+            let mut git = Command::new("git");
+            git.arg("-C").arg(dir);
+            git.args(["-c", "user.name=t", "-c", "user.email=t@t", "-c"]);
+            let out = git.arg("commit.gpgsign=false").args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "change"]);
+        Commit(git(&["rev-parse", "HEAD"]))
+    }
+
+    /// Writes the crate of a plugin, with a `plugin.toml` if it says one.
+    fn krate(dir: &Path, name: &str, says: Option<(&str, &str)>, text: &str) {
+        let dir = dir.join("plugins").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lib.rs"), text).unwrap();
+        if let Some((kind, tier)) = says {
+            let text = format!("kind = \"{kind}\"\ntier = \"{tier}\"\n");
+            fs::write(dir.join("plugin.toml"), text).unwrap();
+        }
+    }
+
+    const MAIN: &str = "[plugins]\nmessages = \"m\"\ncontext = [\"a\", \"free\", \"b\"]\n\
+        policies = [\"p\"]\ntools = [\"t\"]\nmodels = [\"x\"]\n\n[model]\nadapter = \"x\"\n\
+        name = \"n\"\nmax_tokens = 1\ncontext_tokens = 1\n\n[budget]\nmodel_calls = 1\n";
+
+    #[test]
+    fn what_changes_a_gated_plugin_needs_your_review_and_nothing_else_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let init = Command::new("git").arg("init").arg("-q").arg(dir).output();
+        assert!(init.unwrap().status.success());
+        fs::write(dir.join("eft.toml"), MAIN).unwrap();
+        // `a` and `b` say no tier: they have the strictest of their kind.
+        for (name, says) in [
+            ("m", Some(("messages", "gated"))),
+            ("a", None),
+            ("free", Some(("projection", "free"))),
+            ("b", None),
+            ("t", Some(("tool", "free"))),
+        ] {
+            krate(dir, name, says, "1");
+        }
+        let base = commit(dir);
+        let versions = Versions::open(dir).unwrap();
+        let context = |list: &str| {
+            let text = MAIN.replace("[\"a\", \"free\", \"b\"]", list);
+            assert_ne!(text, MAIN);
+            fs::write(dir.join("eft.toml"), text).unwrap();
+        };
+        type Change<'a> = &'a dyn Fn();
+        let cases: [(&str, bool, Change); 13] = [
+            ("nothing", false, &|| {}),
+            ("a tool", false, &|| krate(dir, "t", None, "2")),
+            ("a new tool", false, &|| {
+                krate(dir, "u", Some(("tool", "free")), "1");
+                let two = MAIN.replace("[\"t\"]", "[\"u\", \"t\"]");
+                fs::write(dir.join("eft.toml"), two).unwrap();
+            }),
+            ("a new policy", false, &|| {
+                krate(dir, "q", Some(("policy", "free")), "1");
+                let two = MAIN.replace("[\"p\"]", "[\"p\", \"q\"]");
+                fs::write(dir.join("eft.toml"), two).unwrap();
+            }),
+            ("a free projection", false, &|| {
+                krate(dir, "free", None, "2")
+            }),
+            ("a free one that moves", false, &|| {
+                context("[\"free\", \"a\", \"b\"]")
+            }),
+            ("the messages", true, &|| krate(dir, "m", None, "2")),
+            ("a gated projection", true, &|| krate(dir, "a", None, "2")),
+            // It says that it is free, and `main` does not.
+            ("one that calls itself free", true, &|| {
+                krate(dir, "a", Some(("projection", "free")), "1")
+            }),
+            ("a new one that calls itself free", true, &|| {
+                krate(dir, "new", Some(("projection", "free")), "1");
+                context("[\"a\", \"free\", \"b\", \"new\"]");
+            }),
+            ("one that is bound no more", true, &|| {
+                context("[\"a\", \"free\"]")
+            }),
+            ("the order of two", true, &|| {
+                context("[\"b\", \"free\", \"a\"]")
+            }),
+            ("one that is not valid", true, &|| {
+                krate(dir, "t", Some(("tool", "free of charge")), "1")
+            }),
+        ];
+        for (what, needs, change) in cases {
+            change();
+            let tip = commit(dir);
+            assert_eq!(versions.needs_review(&base, &tip).unwrap(), needs, "{what}");
+            let mut back = Command::new("git");
+            back.arg("-C")
+                .arg(dir)
+                .args(["reset", "-q", "--hard", &base.0]);
+            assert!(back.status().unwrap().success());
+        }
     }
 }

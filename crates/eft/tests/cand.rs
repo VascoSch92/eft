@@ -13,8 +13,8 @@ use std::process::{Command, Output, Stdio};
 
 use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
 use types::{
-    Body, By, CallDeclared, CallId, CallState, CallStateChange, Claims, Commit, ConversationId,
-    ConversationStarted, Decision, GateOpened, Risk, Timestamp,
+    Body, By, CallDeclared, CallId, CallState, CallStateChange, CandId, CandStateChange, Claims,
+    Commit, ConversationId, ConversationStarted, Decision, GateOpened, Risk, Timestamp,
 };
 
 /// Runs eft with `home` as its home, and this machine's compiler.
@@ -842,4 +842,183 @@ fn a_source_from_before_plugin_toml_runs_and_takes_candidates_and_a_bump() {
     assert!(said.contains(told), "{said}");
     let said = submits(binds_shell);
     assert!(said.contains(" passed."), "{said}");
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_validator_in_the_source_reads_what_a_candidate_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let (source, store) = with_a_recipe(home);
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/no-keys");
+    copy(&fixture, &source.join("validators/no-keys"));
+    let extra = "\n[validators]\nextra = [\"./validators/no-keys\"]\n";
+    fs::write(source.join("train.toml"), format!("{RECIPE}{extra}")).unwrap();
+    git(&source, &["add", "validators", "train.toml"]);
+    git(&source, &["commit", "-q", "-m", "a validator"]);
+
+    let add = |key: &str| {
+        candidate(home, |dir, manifest| {
+            let manifest = adds(dir, manifest, &dir.join("plugins/policy-base"), "mine");
+            fs::write(dir.join("plugins/mine/notes.txt"), format!("{key}\n")).unwrap();
+            manifest
+        })
+        .0
+    };
+    let bad = add("sk-1234");
+    let why = "validator `no-keys`: a candidate adds a key";
+    let e = fails(home, &["cand", "submit", &bad]);
+    assert_eq!(e, format!("eft: candidate `{bad}`: {why}\n"));
+    assert!(says(home, &["cand", "list"]).contains(&format!("rejected: {why}")));
+    let refused = "draft submitted building mechanical validating rejected";
+    assert_eq!(states(home, &bad), refused);
+    // It never came to the gate of training.
+    assert_eq!(recorded(&store, "gate.query"), 0);
+    // One with no key does: that gate has no window yet.
+    let good = add("no key");
+    fails(home, &["cand", "submit", &good]);
+    assert_eq!(states(home, &good), format!("{GATING} deferred"));
+}
+
+/// Runs `eft cand review ID` on a terminal, types `answer` once it is
+/// asked, and returns what the terminal showed and the exit code.
+fn reviewed(home: &Path, id: &str, answer: &str) -> (String, Option<i32>) {
+    use std::io::{Read, Write};
+    use std::os::fd::FromRawFd;
+    let (mut controller, mut terminal) = (0, 0);
+    use std::ptr::null_mut;
+    // SAFETY: two out-pointers; no name, settings or window size.
+    let made = unsafe {
+        libc::openpty(
+            &mut controller,
+            &mut terminal,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        )
+    };
+    assert_eq!(made, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: openpty opened both, and nothing else owns them.
+    let (mut controller, terminal) = unsafe {
+        libc::fcntl(controller, libc::F_SETFD, libc::FD_CLOEXEC);
+        (
+            fs::File::from_raw_fd(controller),
+            fs::File::from_raw_fd(terminal),
+        )
+    };
+    let mut review = command(home, home, &["cand", "review", id]);
+    review.stdin(terminal.try_clone().unwrap());
+    review
+        .stdout(terminal.try_clone().unwrap())
+        .stderr(terminal);
+    // A yes that is there before there is anything to answer.
+    controller.write_all(b"y\n").unwrap();
+    let mut child = review.spawn().unwrap();
+    // It holds the terminal's end too, and the read would not end.
+    drop(review);
+    let (mut shown, mut buf, mut asked) = (Vec::new(), [0; 1024], false);
+    // On Linux a terminal that nobody holds any more is an error.
+    while let Ok(n @ 1..) = controller.read(&mut buf) {
+        shown.extend_from_slice(&buf[..n]);
+        if !asked && text(&shown).contains("[y/n] ") {
+            asked = true;
+            controller
+                .write_all(format!("{answer}\n").as_bytes())
+                .unwrap();
+        }
+    }
+    (text(&shown), child.wait().unwrap().code())
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_review_is_answered_on_a_terminal_and_a_yes_lands_the_candidate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    says(home, &["init"]);
+    let source = home.join(".eft/source");
+    let first = git(&source, &["rev-parse", "main"]);
+    // Another model's adapter, which eft ships: a gated slot.
+    let asks = || {
+        let (id, dir) = candidate(home, |_, manifest| {
+            let models = manifest
+                .lines()
+                .find(|l| l.starts_with("models = ["))
+                .unwrap();
+            let both = "models = [\"model-http\", \"model-responses\"]";
+            assert_ne!(models, both);
+            manifest.replace(models, both)
+        });
+        let e = fails(home, &["cand", "submit", &id]);
+        assert!(
+            e.contains("waits for your review") && e.contains("eft cand review"),
+            "{e}"
+        );
+        assert_eq!(states(home, &id), format!("{GATING} asking"));
+        (id, git(&dir, &["rev-parse", "HEAD"]))
+    };
+    let (id, tip) = asks();
+    assert!(says(home, &["cand", "list"]).contains("  asking  "));
+    // The agent's shell has no terminal: it can't say yes to itself.
+    let e = fails(home, &["cand", "review", &id]);
+    assert!(e.contains("a review needs a terminal"), "{e}");
+    // Neither a yes nor a no.
+    let (shown, code) = reviewed(home, &id, "");
+    assert!(shown.contains("still waits") && code == Some(1), "{shown}");
+    assert!(
+        shown.contains("+models = [\"model-http\", \"model-responses\"]"),
+        "{shown}"
+    );
+    assert_eq!(states(home, &id), format!("{GATING} asking"));
+    assert_eq!(git(&source, &["rev-parse", "main"]), first);
+
+    // One that nobody answered in a week is rejected when eft next looks.
+    let ledger = versions::Ledger::open(&home.join(".eft/store"));
+    let change = ledger.entries().unwrap().pop().unwrap().change;
+    let late = CandStateChange {
+        deadline: Some(Timestamp::from_ms(1)),
+        ..change
+    };
+    let (store, stream) = (
+        JsonlStore::ledger(home.join(".eft/store")),
+        ConversationId("ledger".into()),
+    );
+    let fence = store.acquire(&stream).unwrap();
+    let draft = EventDraft {
+        ts: Timestamp::from_ms(0),
+        call: None,
+        cand: Some(CandId(id.clone())),
+        by: By::Kernel,
+        body: Body::CandidateState(late),
+    };
+    store.append(&stream, draft, fence).unwrap();
+    store.release(&stream, fence).unwrap();
+    assert!(says(home, &["cand", "list"]).contains("  rejected  "));
+    assert_eq!(
+        states(home, &id),
+        format!("{GATING} asking asking rejected")
+    );
+    let e = fails(home, &["cand", "submit", &id]);
+    assert!(e.contains("waits for your review"), "{e}");
+    let was = states(home, &id);
+
+    let (no, _) = asks();
+    let (shown, code) = reviewed(home, &no, "n");
+    assert!(
+        shown.contains(&format!("Candidate {no} is rejected.")),
+        "{shown}"
+    );
+    assert_eq!(
+        (states(home, &no), code),
+        (format!("{GATING} asking rejected"), Some(0))
+    );
+    assert_eq!(git(&source, &["rev-parse", "main"]), first);
+
+    let (shown, code) = reviewed(home, &id, "y");
+    assert!(
+        shown.contains("It is on main, as h/") && code == Some(0),
+        "{shown}"
+    );
+    assert_eq!(git(&source, &["rev-parse", "main"]), tip);
+    assert_eq!(states(home, &id), format!("{was} accepted"));
 }

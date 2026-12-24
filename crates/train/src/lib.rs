@@ -37,7 +37,7 @@ use types::{
 };
 
 pub use gate::{Asked, Gate, Held, Measure, Record, Recorded};
-pub use recipe::{GateLimits, NetGain, Objective, Params, Recipe, WindowSizes};
+pub use recipe::{GateLimits, NetGain, Objective, Params, Recipe, Validators, WindowSizes};
 pub use windows::{Placed, windows};
 
 #[derive(Debug)]

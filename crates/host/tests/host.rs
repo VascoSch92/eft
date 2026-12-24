@@ -29,6 +29,11 @@ world projection { include harness:api/projection@0.1.0; }
 world policy { include harness:api/policy@0.1.0; }
 world tool { include harness:api/tool@0.1.0; }
 world model-adapter { include harness:api/model-adapter@0.1.0; }
+world validator { include harness:api/validator@0.1.0; }
+world validator-with-log {
+    include harness:api/validator@0.1.0;
+    import harness:api/log-read@0.1.0;
+}
 
 world projection-with-gateway {
     include harness:api/projection@0.1.0;
@@ -141,6 +146,23 @@ fn policy(looping: bool) -> Vec<u8> {
           (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32) {run})"#
     );
     component("policy", &body)
+}
+
+/// A validator of `world` that runs `run`, which leaves a verdict: the one
+/// at 32 is a pass, and the one at 48 refuses with "no".
+fn validator(world: &str, run: &str) -> Vec<u8> {
+    let import = match world {
+        "validator" => "",
+        _ => r#"(import "harness:api/log-read@0.1.0" "head" (func (result i64)))"#,
+    };
+    let body = format!(
+        r#"{import}
+        (data (i32.const 48) "\01\00\00\00\40\00\00\00\02\00\00\00")
+        (data (i32.const 64) "no")
+        (func (export "harness:api/check@0.1.0#check")
+          (param i32 i32 i32 i32) (result i32) {run})"#
+    );
+    component(world, &body)
 }
 
 /// A tool named `t` that claims to read `file:/a` and returns "done", or
@@ -834,4 +856,29 @@ fn a_plugin_runs_within_its_own_limits() {
         p.view(&conv(), 0, 100).unwrap_err().kind,
         CrashKind::Timeout
     );
+}
+
+#[test]
+fn a_validator_answers_and_one_that_does_not_is_a_crash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(JsonlStore::new(tmp.path()));
+    let blobs = Arc::new(LocalBlobStore::new(tmp.path()));
+    let limits = Limits {
+        fuel: u64::MAX,
+        time_ms: 200,
+        memory_bytes: 1 << 20,
+    };
+    let host = Host::new(store, blobs, limits).unwrap();
+    let check = |run: &str| {
+        let loaded = host.validator(&validator("validator", run)).unwrap();
+        loaded.check("{}")
+    };
+    assert_eq!(check("(i32.const 32)").unwrap(), Ok(()));
+    assert_eq!(check("(i32.const 48)").unwrap(), Err("no".to_string()));
+    // C2: the time is the host's, and past it there is no verdict.
+    assert_eq!(check(LOOP).unwrap_err().kind, CrashKind::Timeout);
+    assert_eq!(check("unreachable").unwrap_err().kind, CrashKind::Trap);
+    // It sees what the kernel sends it, and nothing else.
+    let e = host.validator(&validator("validator-with-log", "(i32.const 32)"));
+    assert!(matches!(e, Err(LoadError::Import(_))));
 }

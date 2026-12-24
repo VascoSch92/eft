@@ -25,6 +25,15 @@ use crate::Error;
 /// How long a write waits for another eft that writes the ledger.
 const WAIT: Duration = Duration::from_secs(10);
 
+/// How long a candidate waits for your review: a week.
+const REVIEW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// The time now.
+pub(crate) fn now() -> Timestamp {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    Timestamp::from_ms(now.map_or(0, |d| d.as_millis() as u64))
+}
+
 /// The ledger of one store.
 pub struct Ledger {
     store: JsonlStore,
@@ -45,8 +54,8 @@ pub struct Entry {
 pub(crate) struct Record {
     /// Its last line.
     pub last: Option<Entry>,
-    /// How often `main` moved under it since it was made, landed or was
-    /// stopped: once for each commit it moved to.
+    /// How often `main` moved under it since it was made, landed, was
+    /// stopped or its review ended: once for each commit it moved to.
     pub superseded: u32,
     /// The last commit of `main` that was counted for that, or that it
     /// was made at.
@@ -110,6 +119,7 @@ impl Ledger {
         for entry in self.entries()? {
             let record = all.entry(entry.id.clone()).or_default();
             let change = &entry.change;
+            let was = record.last.as_ref().map(|last| last.change.state);
             match change.state {
                 // It was made here, with no commit of its own: `main` has
                 // not moved under it.
@@ -121,8 +131,12 @@ impl Ledger {
                     record.seen = change.main.clone();
                 }
                 // The others wait for it until it lands or is stopped
-                // (W5).
+                // (W5), or until its review ends.
                 CandState::Accepted | CandState::Cancelled => {
+                    record.superseded = 0;
+                    record.seen = None;
+                }
+                CandState::Rejected if was == Some(CandState::Asking) => {
                     record.superseded = 0;
                     record.seen = None;
                 }
@@ -171,6 +185,11 @@ impl Ledger {
     ) -> Result<Seq, Error> {
         self.hold()?.step(id, last, step, at)
     }
+}
+
+/// Whether a candidate waits for your review, and the time for it is over.
+pub(crate) fn too_late(change: &CandStateChange) -> bool {
+    change.state == CandState::Asking && change.deadline.is_some_and(|until| until <= now())
 }
 
 /// What a line says besides the state.
@@ -252,9 +271,12 @@ impl Held<'_> {
     }
 
     fn write(&self, id: &CandId, state: CandState, at: At) -> Result<Seq, Error> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let ts = now();
+        // Every ask has a time by which it is answered (V2).
+        let until = ts.as_ms() + REVIEW.as_millis() as u64;
+        let deadline = (state == CandState::Asking).then(|| Timestamp::from_ms(until));
         let draft = EventDraft {
-            ts: Timestamp::from_ms(now.map_or(0, |d| d.as_millis() as u64)),
+            ts,
             call: None,
             cand: Some(id.clone()),
             by: By::Kernel,
@@ -263,6 +285,7 @@ impl Held<'_> {
                 commit: Some(at.commit.clone()),
                 main: Some(at.main.clone()),
                 reason: at.reason,
+                deadline,
             }),
         };
         let stream = &self.ledger.stream;
