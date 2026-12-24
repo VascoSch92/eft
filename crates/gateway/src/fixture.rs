@@ -11,7 +11,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use types::Claims;
 
-use crate::provider::{Dir, Provider, Workspace, WorkspaceSpec, inside, starts_in};
+use crate::provider::{Dir, Provider, Workspace, WorkspaceSpec, clean, inside, starts_in};
 use crate::{
     Command, ExecReport, GatewayError, Out, POLL, Pipe, Result, SandboxBackend, Secret, Stop,
     failed,
@@ -108,6 +108,10 @@ impl Provider for Fixture {
             dir: Dir::new(&self.root, spec, Box::new(|_| Ok(())))?,
             answers,
         }))
+    }
+
+    fn clean(&self) -> Result<()> {
+        clean(&self.root, &|_| Ok(()))
     }
 }
 

@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use agent_loop::{AgentLoop, Inbox, InboxItem};
-use event_log::{BlobStore, EventDraft, LogStore, line_digest};
+use event_log::{BlobStore, EventDraft, JsonlStore, LogStore, line_digest};
 use gateway::{
     Command, Container, Engine, ExecReport, File, Fixture, Gateway, Out, Provider, SandboxBackend,
     Secret, Secrets, Stop, Workspace, WorkspaceSpec,
@@ -195,6 +195,8 @@ pub struct Runs {
     source: PathBuf,
     /// The store of their logs.
     root: PathBuf,
+    /// Says whether what a run is of may still be read.
+    registry: Registry,
     recipe: train::Fresh,
     /// How often the recipe has each conversation measured.
     reproduce: u32,
@@ -208,6 +210,79 @@ pub struct Runs {
 /// The store of the runs of the agent whose store is `store`.
 fn runs(store: PathBuf) -> PathBuf {
     store.join("runs")
+}
+
+/// The provider `name`, with its workspaces in the store of the runs at
+/// `root`. The answers of a fixture are in `source`.
+fn provider(name: ProviderName, root: &Path, source: &Path) -> Box<dyn Provider> {
+    let workspaces = root.join("workspaces").join(name.name());
+    match name {
+        ProviderName::Container => Box::new(Container::new(Engine::Docker, workspaces)),
+        ProviderName::Podman => Box::new(Container::new(Engine::Podman, workspaces)),
+        ProviderName::Fixture => Box::new(Fixture::new(workspaces, source)),
+    }
+}
+
+/// The runs in `log` of an artifact that may not be read any more, or would
+/// not be without the conversation `deleted`.
+fn gone(
+    log: &JsonlStore,
+    registry: &Registry,
+    deleted: Option<&ConversationId>,
+) -> Result<Vec<ConversationId>, Error> {
+    let (mut runs, mut of) = (Vec::new(), Vec::new());
+    for id in log.conversations()? {
+        // A log that can't be read says not what it is of. It stands in the
+        // way of no other.
+        for event in log.read(&id, 1, 2).into_iter().flatten() {
+            // One that has not written this yet looks itself, after that.
+            if let Body::RunStarted(run) = event.body {
+                runs.push(id.clone());
+                of.extend([run.task, run.environment]);
+            }
+        }
+    }
+    let gone = registry.gone(&of, deleted);
+    let gone = gone.map_err(|e| Error::Artifacts(e.to_string()))?;
+    let runs = runs.into_iter().zip(gone.chunks(2));
+    let runs = runs.filter(|(_, gone)| gone.contains(&true));
+    Ok(runs.map(|(id, _)| id).collect())
+}
+
+/// Fails while a run is under way of something that was made from the
+/// conversation `id` of the store at `store`.
+pub(crate) fn idle(store: &Path, registry: &Registry, id: &ConversationId) -> Result<(), Error> {
+    let log = JsonlStore::new(runs(store.into()));
+    for run in gone(&log, registry, Some(id))? {
+        if log.held(&run)? {
+            return Err(under_way());
+        }
+    }
+    Ok(())
+}
+
+fn under_way() -> Error {
+    let why = "a fresh run of a task that was made from it is under way: try it again after that";
+    Error::Refused(why.into())
+}
+
+/// Deletes the runs in the store at `store` of what may not be read any more,
+/// since its conversation is deleted or a part of it was redacted, and the
+/// workspaces that a run left when its eft was stopped. If this is cut short,
+/// the next call goes on.
+pub(crate) fn sweep(store: &Path, registry: &Registry) -> Result<(), Error> {
+    let root = runs(store.into());
+    let log = JsonlStore::new(&root);
+    for run in gone(&log, registry, None)? {
+        log.delete(&run).map_err(|e| match e {
+            event_log::Error::Leased => under_way(),
+            e => e.into(),
+        })?;
+    }
+    for name in ProviderName::ALL {
+        provider(name, &root, store).clean()?;
+    }
+    Ok(())
 }
 
 fn other_plan() -> Error {
@@ -252,15 +327,13 @@ impl Runs {
             }
             None => None,
         };
-        let root = runs(store(source, versions.manifest(&main)?.store)?);
-        let workspaces = root.join("workspaces").join(fresh.provider.name());
-        let provider: Box<dyn Provider> = match fresh.provider {
-            ProviderName::Container => Box::new(Container::new(Engine::Docker, workspaces)),
-            ProviderName::Podman => Box::new(Container::new(Engine::Podman, workspaces)),
-            ProviderName::Fixture => Box::new(Fixture::new(workspaces, source)),
-        };
+        let store = store(source, versions.manifest(&main)?.store)?;
+        let registry = Registry::open(&store);
+        let root = runs(store);
+        let provider = provider(fresh.provider, &root, source);
         Ok(Runs {
             source: source.into(),
+            registry,
             root,
             recipe: fresh,
             reproduce: recipe.gate.reproduce.get(),
@@ -283,6 +356,21 @@ impl Runs {
         secrets: Arc<dyn Secrets>,
     ) -> Result<Agent, Error> {
         Harness::load_in(&self.source, version, secrets, runs).map(Agent)
+    }
+
+    /// Refuses an artifact that was revoked since it was read.
+    fn readable(&self, all: &[&Input]) -> Result<(), Error> {
+        let digests: Vec<_> = all.iter().map(|input| input.digest.clone()).collect();
+        let gone = self.registry.gone(&digests, None);
+        let gone = gone.map_err(|e| Error::Artifacts(e.to_string()))?;
+        match gone.iter().position(|gone| *gone) {
+            None => Ok(()),
+            Some(i) => Err(Error::Refused(format!(
+                "the artifact {}: {}",
+                digests[i].0,
+                ArtifactError::Unavailable
+            ))),
+        }
     }
 
     /// The runtimes that the recipe allows and the provider can open.
@@ -368,6 +456,7 @@ impl Runs {
     ) -> Result<Run, Error> {
         let body: TaskBody = task.read("task")?;
         fits("task", &body.needs, environment)?;
+        self.readable(&[task, environment])?;
         let not_set_up = |why: gateway::GatewayError| Run {
             report: Report {
                 end: RunEnd::SetupFailed,
@@ -459,6 +548,15 @@ impl Runs {
             Arc::new(gateway),
             config,
         )?;
+        // It takes the lease. From here on a deletion sees that the run goes
+        // on. One that came before is seen here, and then no text of the task
+        // was written yet.
+        agent.recover(&id)?;
+        if let Err(gone) = self.readable(&[task, environment]) {
+            drop(agent);
+            JsonlStore::new(&self.root).delete(&id)?;
+            return Err(gone);
+        }
         let inbox = Inbox::default();
         inbox.send(InboxItem::Allow(self.recipe.allow));
         inbox.send(InboxItem::Message(prompt.into()));

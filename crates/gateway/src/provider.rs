@@ -55,6 +55,10 @@ pub trait Provider: Send + Sync {
     /// error means that it could not be set up, and then nothing is left.
     /// Whoever asks has checked that the provider can keep to the plan.
     fn open(&self, spec: &WorkspaceSpec) -> Result<Box<dyn Workspace>>;
+
+    /// Removes the workspaces whose eft was stopped before it could. One that
+    /// is open stays.
+    fn clean(&self) -> Result<()>;
 }
 
 /// The workspace of one run: a directory of its own, and what runs its
@@ -69,6 +73,50 @@ pub trait Workspace: SandboxBackend {
 }
 
 pub(crate) type Reap = Box<dyn Fn(&str) -> Result<()> + Send + Sync>;
+
+/// Takes the lock of all workspaces in `root`. While it is held, nobody takes
+/// a lock that is not locked yet for one whose eft is gone.
+fn all(root: &Path) -> Result<fs::File> {
+    let at = root.join("lock");
+    let open = OpenOptions::new().append(true).create(true).open(&at);
+    let turn = open.and_then(|turn| turn.lock().map(|()| turn));
+    turn.map_err(|e| failed(format!("{}: {e}", at.display())))
+}
+
+/// The names of those in `root` whose eft was stopped before it could remove
+/// them, and the lock of each.
+fn dead(root: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut dead = Vec::new();
+    for entry in fs::read_dir(root)?.flatten() {
+        let (lock, name) = (entry.path(), entry.file_name());
+        let name = name.to_string_lossy();
+        if let Some(name) = name.strip_suffix(".lock")
+            && fs::File::open(&lock).is_ok_and(|held| held.try_lock().is_ok())
+        {
+            dead.push((name.to_string(), lock));
+        }
+    }
+    Ok(dead)
+}
+
+/// Removes the workspaces in `root` whose eft was stopped before it could.
+/// `reap` stops what runs in one. If it can't, the files go all the same, and
+/// the lock stays: the next one to open tries again.
+pub(crate) fn clean(root: &Path, reap: &dyn Fn(&str) -> Result<()>) -> Result<()> {
+    if !root.exists() {
+        return Ok(());
+    }
+    let at = |e: io::Error| failed(format!("{}: {e}", root.display()));
+    let _turn = all(root)?;
+    for (name, lock) in dead(root).map_err(at)? {
+        let dir = root.join(&name);
+        match reap(&name) {
+            Ok(()) => remove(&dir, &lock)?,
+            Err(_) => clear(&dir).map_err(at)?,
+        }
+    }
+    Ok(())
+}
 
 /// The directory of an open workspace, `<root>/<name>/`. A lock on
 /// `<root>/<name>.lock` says that its eft is alive.
@@ -90,23 +138,11 @@ impl Dir {
         let at = |path: &Path, e: io::Error| failed(format!("{}: {e}", path.display()));
         fs::create_dir_all(root).map_err(|e| at(root, e))?;
         let root = fs::canonicalize(root).map_err(|e| at(root, e))?;
-        // Held so that nobody takes a lock that is not locked yet for one
-        // whose eft is gone.
-        let all = root.join("lock");
-        let open = OpenOptions::new().append(true).create(true).open(&all);
-        let turn = open.map_err(|e| at(&all, e))?;
-        turn.lock().map_err(|e| at(&all, e))?;
-        for entry in fs::read_dir(&root).map_err(|e| at(&root, e))?.flatten() {
-            let lock = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(name) = name.strip_suffix(".lock") else {
-                continue;
-            };
-            if fs::File::open(&lock).is_ok_and(|held| held.try_lock().is_ok()) {
-                // One that can't be removed keeps its lock, for the next to
-                // open. It is in nobody's way.
-                let _ = reap(name).and_then(|()| remove(&root.join(name), &lock));
-            }
+        let _turn = all(&root)?;
+        for (name, lock) in dead(&root).map_err(|e| at(&root, e))? {
+            // One that can't be removed keeps its lock, for the next to
+            // open. It is in nobody's way.
+            let _ = reap(&name).and_then(|()| remove(&root.join(&name), &lock));
         }
 
         static NEXT: AtomicU64 = AtomicU64::new(0);

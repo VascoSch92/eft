@@ -485,10 +485,18 @@ fn a_container_that_was_not_removed_is_not_forgotten() {
         assert!(one.close().is_err());
         drop(two);
         assert_eq!(left(), 5);
+        // Its files can go before the container does.
+        provider.clean().unwrap();
+        assert_eq!(left(), 3);
         fs::remove_file(bin.join("down")).unwrap();
         drop(open(&plain).unwrap());
         assert!(!bin.join("made").exists());
         assert_eq!(left(), 1);
+
+        let ws = open(&plain).unwrap();
+        provider.clean().unwrap();
+        assert!(Path::new(ws.dir()).exists());
+        drop(ws);
 
         // The engine gets the directory itself, and reads no link or `..`.
         let ws = open(&plain).unwrap();

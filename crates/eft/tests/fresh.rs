@@ -16,12 +16,17 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore, line_digest};
+use event_log::{
+    BlobStore, Content, EventDraft, JsonlStore, LocalBlobStore, LogStore, line_digest,
+};
 use gateway::{Command, File, Secret, Secrets};
 use harness::{Case, Error, Exclusion, ExecutionPlan, Input, Report, Run, Runs};
 use serde_json::{Value, json};
 use train::{Access, Draft, NewFile, Origin, Record, Registry};
-use types::{ArtifactKind, Body, CallState, Commit, Event, RunEnd};
+use types::{
+    ArtifactKind, ArtifactRef, Body, By, CallState, Commit, ConversationId, ConversationStarted,
+    Event, InputBody, RunEnd, Timestamp,
+};
 use verify_tests::{Selected, Test, package};
 
 struct Vault;
@@ -1220,4 +1225,242 @@ fn a_slow_engine_does_not_fail_a_right_program() {
     let plan = runs.plan(&environment).unwrap();
     let admission = runs.admit(&plan, &task, &environment, &check(from));
     admission.unwrap().case.unwrap();
+}
+
+impl World {
+    /// The conversation `c`, whose one message is `text`, and a task and an
+    /// environment that were made from it, each with that text too.
+    fn made_from(&self, c: &str, text: &str) -> [ArtifactRef; 2] {
+        let (id, log) = (ConversationId(c.into()), JsonlStore::new(&self.store));
+        let message = LocalBlobStore::new(&self.store)
+            .put(text.as_bytes())
+            .unwrap();
+        let fence = log.acquire(&id).unwrap();
+        for body in [
+            Body::ConversationStarted(ConversationStarted {
+                workspace: "/w".into(),
+                snapshot: None,
+            }),
+            Body::InputUser(InputBody { message }),
+        ] {
+            let draft = EventDraft {
+                ts: Timestamp::from_ms(1),
+                call: None,
+                cand: None,
+                by: By::Kernel,
+                body,
+            };
+            log.append(&id, draft, fence).unwrap();
+        }
+        log.release(&id, fence).unwrap();
+        let registry = Registry::open(&self.store);
+        let from = registry.record(&id, 1, 2).unwrap();
+        let limits = json!({"seconds": 300, "memory_mb": 64});
+        let bodies = [
+            (
+                ArtifactKind::Task,
+                json!({"prompt": format!("do: {text}"), "needs": ["scripted"]}),
+            ),
+            (
+                ArtifactKind::Environment,
+                json!({"requires": ["scripted"], "limits": limits}),
+            ),
+        ];
+        bodies.map(|(kind, body)| {
+            let files = (kind == ArtifactKind::Environment).then(|| NewFile {
+                path: "notes.txt".into(),
+                data: format!("about: {text}").into(),
+                executable: false,
+            });
+            let draft = Draft {
+                kind,
+                schema: 1,
+                body: body.to_string(),
+                files: files.into_iter().collect(),
+            };
+            let origin = Origin::Parents(vec![from.clone()]);
+            registry.add(draft, origin).unwrap()
+        })
+    }
+
+    fn stored(&self, all: &[ArtifactRef; 2]) -> [Input; 2] {
+        let placed = ["c", "other"].map(|c| train::Placed {
+            id: ConversationId(c.into()),
+            counts: true,
+            window: kernel::Window::Train,
+            began: Timestamp::from_ms(1),
+        });
+        let access = Access::host(&Record::open(&self.store).hold().unwrap(), &placed).unwrap();
+        let registry = Registry::open(&self.store);
+        [&all[0], &all[1]].map(|r| Input::stored(&registry, &access, r).unwrap())
+    }
+
+    /// How many files of the store have `text` in them.
+    fn hold(&self, text: &str) -> usize {
+        let out = process::Command::new("grep")
+            .args(["-rlF", text])
+            .arg(&self.store)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().lines().count()
+    }
+
+    fn delete(&self, c: &str) -> Result<(), Error> {
+        harness::delete(&self.store, &ConversationId(c.into()))
+    }
+}
+
+/// Runs each of these pairs once.
+fn ran(w: &World, all: &[&[Input; 2]]) -> Vec<ConversationId> {
+    let (port, model) = serve("200 OK", vec![reply(&[]); all.len()]);
+    let version = w.commit(port, &w.scripted("all", "scripted", &json!([])));
+    let runs = Runs::open(&w.source).unwrap();
+    let agent = runs.agent(Some(&version), Arc::new(Vault)).unwrap();
+    let run = |[task, environment]: &&[Input; 2]| {
+        let plan = runs.plan(environment).unwrap();
+        let run = runs.run(&agent, &plan, task, environment).unwrap();
+        run.report.trajectory.unwrap()
+    };
+    let ids = all.iter().map(run).collect();
+    model.join().unwrap();
+    ids
+}
+
+/// The text of a conversation is in its runs too: in the message to the
+/// agent, in what the model was sent, and in the files.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_deletion_reaches_the_runs_of_what_was_made_from_a_conversation() {
+    let (c, other) = ("the first secret", "the second secret");
+    for cut_short in [false, true] {
+        let w = World::new();
+        let first = w.stored(&w.made_from("c", c));
+        let second = w.stored(&w.made_from("other", other));
+        // Neither was ever in the registry.
+        let given = [task(&["scripted"]), environment(&["scripted"], 60)];
+        // One of the two is enough.
+        let mixed = [given[0].clone(), first[1].clone()];
+        let ids = ran(&w, &[&first, &mixed, &second, &given]);
+        // A run whose eft was killed left its workspace.
+        let left = w.store.join("runs/workspaces/fixture/run-dead");
+        fs::create_dir_all(&left).unwrap();
+        fs::write(left.join("notes.txt"), c).unwrap();
+        fs::write(left.with_file_name("run-dead.lock"), "").unwrap();
+        let log = JsonlStore::new(w.store.join("runs"));
+        assert_eq!(log.conversations().unwrap().len(), 4);
+
+        if cut_short {
+            let registry = Registry::open(&w.store);
+            registry.revoke(&ConversationId("c".into())).unwrap();
+            assert!(w.hold(c) > 0);
+        }
+        w.delete("c").unwrap();
+        assert_eq!(w.hold(c), 0);
+        assert_eq!(w.left(), Vec::<PathBuf>::new());
+        let stay = |all: &[ConversationId]| {
+            let mut all = all.to_vec();
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(log.conversations().unwrap(), all);
+        };
+        stay(&ids[2..]);
+
+        // What a redaction revoked goes with the next deletion.
+        assert!(w.hold(other) > 0);
+        let (id, store) = (ConversationId("other".into()), JsonlStore::new(&w.store));
+        let fence = store.acquire(&id).unwrap();
+        let blob = line_digest(other.as_bytes());
+        LocalBlobStore::new(&w.store)
+            .redact(&store, &id, fence, Timestamp::from_ms(2), &blob, "test")
+            .unwrap();
+        store.release(&id, fence).unwrap();
+        w.made_from("third", "nothing");
+        w.delete("third").unwrap();
+        assert_eq!(w.hold(other), 0);
+        stay(&ids[3..]);
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_conversation_is_not_deleted_while_a_run_of_it_goes_on() {
+    let w = World::new();
+    let made = w.made_from("c", "the secret");
+    let [task, environment] = w.stored(&made);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let version = w.commit(port, &w.scripted("all", "scripted", &json!([])));
+    let runs = Runs::open(&w.source).unwrap();
+    let agent = runs.agent(Some(&version), Arc::new(Vault)).unwrap();
+    let plan = runs.plan(&environment).unwrap();
+    thread::scope(|s| {
+        let run = s.spawn(|| runs.run(&agent, &plan, &task, &environment).unwrap().report);
+        // The model does not answer before the deletion was refused.
+        let mut stream = accept(&listener);
+        let deleted = w.delete("c");
+        let mut some = [0; 1];
+        stream.read_exact(&mut some).unwrap();
+        stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .unwrap();
+        drop(stream);
+        run.join().unwrap();
+        let why = deleted.unwrap_err();
+        assert!(why.to_string().contains("under way"), "{why}");
+    });
+    // And nothing was deleted, nor revoked.
+    w.stored(&made);
+    w.delete("c").unwrap();
+    assert_eq!(w.hold("the secret"), 0);
+}
+
+/// The inputs of a run were read before their conversation was deleted. It
+/// may be deleted before the run starts, or while its workspace is opened.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_run_of_what_was_deleted_meanwhile_writes_nothing() {
+    for late in [false, true] {
+        let w = World::new();
+        let [task, environment] = w.stored(&w.made_from("c", "the secret"));
+        let version = w.commit(9, &w.scripted("all", "scripted", &json!([])));
+        let runs = Runs::open(&w.source).unwrap();
+        let agent = runs.agent(Some(&version), Arc::new(Vault)).unwrap();
+        let plan = runs.plan(&environment).unwrap();
+        let run = || match runs.run(&agent, &plan, &task, &environment) {
+            Err(Error::Refused(why)) => why,
+            Err(why) => panic!("{why}"),
+            Ok(run) => panic!("{:?}", run.report),
+        };
+        let why = if late {
+            // The fixture reads its answers when it opens a workspace: here
+            // it waits for them.
+            let answers = w.source.join("answers.json");
+            fs::remove_file(&answers).unwrap();
+            let made = process::Command::new("mkfifo").arg(&answers).status();
+            assert!(made.unwrap().success());
+            thread::scope(|s| {
+                let run = s.spawn(run);
+                let mut to = fs::File::options().write(true).open(&answers).unwrap();
+                w.delete("c").unwrap();
+                to.write_all(b"[]").unwrap();
+                drop(to);
+                run.join().unwrap()
+            })
+        } else {
+            w.delete("c").unwrap();
+            // A workspace can't be opened now, and none is.
+            fs::remove_file(w.source.join("answers.json")).unwrap();
+            let verifier = check(selected(&task, "scripted"));
+            let admitted = runs.admit(&plan, &task, &environment, &verifier);
+            let why = admitted.unwrap_err().to_string();
+            assert!(why.contains("there is no such artifact"), "{why}");
+            run()
+        };
+        assert!(why.contains("there is no such artifact"), "{why}");
+        assert_eq!(w.hold("the secret"), 0);
+        let log = JsonlStore::new(w.store.join("runs"));
+        assert!(log.conversations().unwrap().is_empty());
+        assert!(w.left().is_empty());
+    }
 }

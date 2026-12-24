@@ -416,6 +416,21 @@ impl Registry {
         Ok(log)
     }
 
+    /// Of each artifact that `all` names, whether it may not be read any more:
+    /// it was revoked, or something that it was made from was, or would be
+    /// with the conversation `deleted`. One that was never here is not gone,
+    /// nor is one that can't be read now, since that says nothing of it.
+    pub fn gone(&self, all: &[Digest], deleted: Option<&ConversationId>) -> Result<Vec<bool>> {
+        let mut state = self.state()?;
+        state.revoked.extend(deleted.cloned());
+        let mut known = Known::default();
+        let mut gone = |digest| {
+            state.find(digest).is_some()
+                && matches!(self.alive(&state, digest, &mut known), Ok(false))
+        };
+        Ok(all.iter().map(&mut gone).collect())
+    }
+
     /// Whether the reader may name `r` now, and its manifest.
     fn named(
         &self,

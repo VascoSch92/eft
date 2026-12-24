@@ -15,7 +15,7 @@ use train::{Asked, Held, Record};
 use types::{Body, By, CandId, Commit, ConversationId, ConversationStarted, Decision, Timestamp};
 use versions::{Bumped, Ledger, Passed, RecipeFile, Review, Rules, Upstream, Versions};
 
-use crate::{Conversation, Error, shipped, snapshot};
+use crate::{Conversation, Error, fresh, shipped, snapshot};
 
 /// What each plugin call may use (W1).
 const PLUGIN_LIMITS: host::Limits = host::Limits {
@@ -250,8 +250,10 @@ pub fn bump(source: &Path) -> Result<Option<Bumped>, Error> {
 
 /// Deletes the conversation `id` of the store at `root` for good: its log,
 /// the messages, outputs and files that no other conversation has too, and
-/// all that was made from it to train on.
-/// Fails with [`Error::Leased`] while a turn of it runs.
+/// all that was made from it to train on, with the fresh runs of that. A
+/// workspace that is open now goes when its run ends.
+/// Fails with [`Error::Leased`] while a turn of it runs, and with
+/// [`Error::Refused`] while a fresh run of it does.
 pub fn delete(root: &Path, id: &ConversationId) -> Result<(), Error> {
     let log = JsonlStore::new(root);
     if !log.exists(id)? {
@@ -264,9 +266,12 @@ pub fn delete(root: &Path, id: &ConversationId) -> Result<(), Error> {
     // What was made from it to train on goes first. From then on none of
     // that is read, also if this is cut short.
     let registry = train::Registry::open(root);
+    fresh::idle(root, &registry, id)?;
     let revoke = || {
         let revoked = registry.revoke(id);
-        revoked.map_err(|e| Error::Artifacts(e.to_string()))
+        let revoked = revoked.map_err(|e| Error::Artifacts(e.to_string()))?;
+        fresh::sweep(root, &registry)?;
+        Ok::<_, Error>(revoked)
     };
     let revoked = revoke()?;
     snapshot::forget(root, id).map_err(Error::Snapshot)?;
