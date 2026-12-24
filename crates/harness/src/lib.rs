@@ -61,12 +61,13 @@ mod harness;
 mod secrets;
 pub mod shipped;
 mod snapshot;
+mod trainer;
 
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-use types::{CallId, ConversationId};
+use types::{CallId, CandId, ConversationId};
 
 pub use agent_loop::{Model, UserAnswer};
 pub use conversation::{Chunk, Conversation, Watch};
@@ -77,6 +78,7 @@ pub use harness::{
 };
 #[cfg(unix)]
 pub use secrets::{FileSecrets, default_secrets};
+pub use trainer::{Trained, Tried, train};
 
 #[derive(Debug)]
 pub enum Error {
@@ -94,7 +96,13 @@ pub enum Error {
     /// The plugin with this name is a crate, and it was not built.
     Build(String, String),
     /// The gate did not pass a candidate: which, and why.
-    Rejected(String),
+    Rejected(CandId, versions::Rejected),
+    /// The plugin with this name, which trains the agent, crashed.
+    Trainer(String, String),
+    /// The model did not answer what trains the agent: why.
+    Unanswered(String),
+    /// This system has no sandbox for the build of what a search writes.
+    Unconfined,
     /// The ledger can't be read or written, or it refused a step.
     Ledger(String),
     /// Another eft is at the gate of training.
@@ -153,7 +161,13 @@ impl fmt::Display for Error {
                 }
             }
             Error::Build(name, why) => write!(f, "plugin `{name}` was not built: {why}"),
-            Error::Rejected(why) => f.write_str(why),
+            Error::Rejected(id, why) => write!(f, "candidate `{}`: {why}", id.0),
+            Error::Trainer(name, why) => write!(f, "the plugin `{name}` crashed: {why}"),
+            Error::Unanswered(why) => write!(f, "the model did not answer: {why}"),
+            Error::Unconfined => f.write_str(
+                "training builds code that no one looked at, and eft has no sandbox for a \
+                 build on this system yet",
+            ),
             Error::Ledger(why) => write!(f, "the ledger: {why}"),
             Error::GateBusy => write!(f, "{}", train::Error::Busy),
             Error::GateUnread => write!(f, "{}", train::Error::Unread),
@@ -215,7 +229,7 @@ impl From<versions::Error> for Error {
             versions::Error::Manifest(why) => Error::Manifest(why),
             versions::Error::Plugin(name, e) => Error::Plugin(name, e),
             versions::Error::Build(name, why) => Error::Build(name, why),
-            e @ versions::Error::Rejected(..) => Error::Rejected(e.to_string()),
+            versions::Error::Rejected(id, why) => Error::Rejected(id, why),
             versions::Error::Ledger(why) => Error::Ledger(why),
         }
     }

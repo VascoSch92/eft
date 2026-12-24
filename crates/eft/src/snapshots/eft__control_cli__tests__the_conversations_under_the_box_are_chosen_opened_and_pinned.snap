@@ -4,8 +4,8 @@ expression: "all.join(\"\\n\")"
 ---
                                                                                           ┊
                                                                                           ┊
-  eft                                                                                 [⚙] ┊
-                                                                                          ┊
+  eft                                                                                     ┊
+                                                                                     [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊
@@ -31,7 +31,7 @@ expression: "all.join(\"\\n\")"
 2 #d65480+1|e
 2 #e288a4+1|f
 2 #fab2c8+1|t
-2 dim|[⚙]
+3 dim|[⚙]
 4 border|╭
 4 dim| Archive 
 4 border|─────────────────────────────────╮╭
@@ -108,8 +108,8 @@ expression: "all.join(\"\\n\")"
                                                                                           ┊
                                                                                           ┊
                                                                                           ┊
-  eft                                                                                 [⚙] ┊
-                                                                                          ┊
+  eft                                                                                     ┊
+                                                                                     [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊

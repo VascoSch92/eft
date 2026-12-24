@@ -17,6 +17,7 @@ Commands:
   rollback  Run an earlier version of the agent, or the latest again
   run       Chat with the agent in the terminal
   secret    Set, list and delete secrets
+  train     Have the agent change itself, from what you allowed and denied
   help      Print this message or the help of the given subcommand(s)
 
 Options:
@@ -434,3 +435,13 @@ Arguments:
 
 Options:
   -h, --help  Print help
+
+── eft train --help ──
+Have the agent change itself, from what you allowed and denied
+
+Usage: eft train [OPTIONS] --once
+
+Options:
+      --once        Train one step, and end
+      --unconfined  Build what the agent wrote without a sandbox, where eft has none for a build: on every system but macOS
+  -h, --help        Print help

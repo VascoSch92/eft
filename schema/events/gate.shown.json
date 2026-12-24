@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gate.shown",
+  "description": "Training began to read, in the gate's record. conversation is the newest that it may see, and began the time of its first event. It and all that began before are never held back again.",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "gate.shown" },
+    "body": {
+      "type": "object",
+      "required": ["began", "conversation"],
+      "properties": {
+        "began": { "$ref": "envelope.json#/$defs/ts" },
+        "conversation": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}
