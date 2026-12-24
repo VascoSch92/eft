@@ -548,6 +548,15 @@ pub struct GateClosed {
     pub shown: Vec<ConversationId>,
 }
 
+/// Body of `gate.shown`: training began to read, up to this conversation and
+/// the time it began. It and all that began before are never held back again,
+/// also if it is no longer in the store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateShown {
+    pub began: Timestamp,
+    pub conversation: ConversationId,
+}
+
 /// Body of `call.result`: the call's final state and its output.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallResult {
@@ -639,5 +648,6 @@ kinds! {
     "gate.opened" => GateOpened(GateOpened),
     "gate.query" => GateQuery(GateQuery),
     "gate.closed" => GateClosed(GateClosed),
+    "gate.shown" => GateShown(GateShown),
     "redacted" => Redacted(Redacted),
 }

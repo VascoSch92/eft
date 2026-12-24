@@ -31,8 +31,8 @@ pub struct Sizes {
 /// sizes and the conversations are now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fixed {
-    /// How many of the oldest conversations were shown when a gate window
-    /// closed. They are never held back again.
+    /// How many of the oldest conversations were shown, when a gate window
+    /// closed or when training read them. They are never held back again.
     pub shown: usize,
     /// The gate window that the gate reads now: where it begins, and
     /// where it ends. It stays as it is until it closes.

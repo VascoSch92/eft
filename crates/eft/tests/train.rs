@@ -70,6 +70,11 @@ fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{name}"))
 }
 
+/// The arguments of the call in the conversation `id`. No two share a blob.
+fn args(id: &str) -> String {
+    json!({"command": "rm x", "in": id}).to_string()
+}
+
 impl World {
     fn new() -> World {
         World::with(&format!("{RECIPE}{TRAINS}"))
@@ -130,7 +135,7 @@ impl World {
     fn denied(&self, id: &str, at: u64) {
         let (c, call) = (ConversationId(id.into()), CallId("1.1.1".into()));
         let store = self.tmp.path().join(".eft/store");
-        let args = LocalBlobStore::new(&store).put(br#"{"command":"rm x"}"#);
+        let args = LocalBlobStore::new(&store).put(args(id).as_bytes());
         let store = JsonlStore::new(&store);
         let fence = store.acquire(&c).unwrap();
         let state = |state, verdict, reason: Option<&str>| {
@@ -173,6 +178,22 @@ impl World {
             store.append(&c, draft, fence).unwrap();
         }
         store.release(&c, fence).unwrap();
+    }
+
+    /// Takes the arguments of the call in `id` out of the store.
+    fn redact(&self, id: &str) {
+        let (c, root) = (
+            ConversationId(id.into()),
+            self.tmp.path().join(".eft/store"),
+        );
+        let (log, blobs) = (JsonlStore::new(&root), LocalBlobStore::new(&root));
+        let args = blobs.put(args(id).as_bytes()).unwrap();
+        let fence = log.acquire(&c).unwrap();
+        let ts = Timestamp::from_ms(2_000);
+        blobs
+            .redact(&log, &c, fence, ts, &args.blob, "test")
+            .unwrap();
+        log.release(&c, fence).unwrap();
     }
 
     /// One step of training, in which `script` is the model: it is given
@@ -485,6 +506,7 @@ fn what_is_held_back_looks_like_what_is_not_there() {
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_rejection_is_one_bit_and_a_draft_ends_with_its_step() {
     let w = World::new();
+    w.redact("old");
     let first = w.main();
     // A policy that denies all is no better: it is rejected, and that is
     // all. The gate broke nothing here, so it is one that catches none.
@@ -501,6 +523,12 @@ fn a_rejection_is_one_bit_and_a_draft_ends_with_its_step() {
     ops.extend([
         submit("none"),
         json!({"do": "attempts"}),
+        // What it writes there after that does not make it a draft.
+        json!({"do": "write", "cand": "$cand", "param": "policy.none", "path": "x", "data": "x"}),
+        json!({"do": "write", "cand": "$cand", "param": "policy.none", "path": "x/y", "data": "x"}),
+        json!({"do": "build", "cand": "$cand"}),
+        // One whose arguments are gone says nothing.
+        json!({"do": "score", "c": "old", "at": "main"}),
         // A draft that is not submitted is gone when the step ends.
         new(),
     ]);
@@ -510,6 +538,8 @@ fn a_rejection_is_one_bit_and_a_draft_ends_with_its_step() {
     };
     assert!(crash.is_none(), "{crash:?} after {}", told.len());
     assert_eq!(told[5], json!({"ok": false}));
+    assert!(told[9]["ok"].is_string(), "{}", told[9]);
+    assert_eq!(told[10], json!({"checks": [], "tokens": 0}));
     let attempts = told[6].as_array().unwrap();
     let rejected = attempts.last().unwrap().as_array().unwrap();
     assert_eq!(
@@ -523,7 +553,7 @@ fn a_rejection_is_one_bit_and_a_draft_ends_with_its_step() {
     );
     assert_eq!((tried.len(), tried[0].state), (1, CandState::Rejected));
     assert_eq!((&tried[0].reason, &tried[0].tag), (&None, &None));
-    assert_eq!(w.candidates(), [CandState::Rejected]);
+    assert_eq!(w.candidates(), []);
     let moved = git(&w.source(), &["diff", "--name-only", &first, "main"]);
     assert_eq!(moved, "eft.toml");
 }
@@ -539,6 +569,13 @@ fn the_calls_of_the_model_stop_at_the_budget() {
         "{trained:?}"
     );
     assert_eq!(asked, 3);
+    // It could read `dev`, which is not measured on after that, also if the
+    // newest conversation is deleted and the others move up.
+    let store = w.tmp.path().join(".eft/store");
+    harness::delete(&store, &ConversationId("sealed".into())).unwrap();
+    let placed = harness::windows(&w.source()).unwrap();
+    let dev = placed.iter().find(|p| p.id.0 == "dev").unwrap();
+    assert_eq!(dev.window, kernel::Window::Dev);
 
     // A recipe that names no plugin trains nothing.
     let w = World::with(RECIPE);

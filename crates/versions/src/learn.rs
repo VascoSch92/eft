@@ -9,7 +9,7 @@ use types::{CandId, Commit, PluginKind};
 
 use crate::bump::Index;
 use crate::gate::{BRANCH, said};
-use crate::{Error, Versions, git};
+use crate::{Error, Manifest, Versions, git};
 
 /// The list in `[plugins]` of `eft.toml` that a new plugin of `kind` goes
 /// into. The messages and the model's adapter have none: one plugin has
@@ -55,8 +55,8 @@ impl Versions {
 
     /// Makes the candidate `id` one commit after `base` that writes `files`
     /// into the crate `plugins/<name>/`, and returns it. The rest of a crate
-    /// that `base` has stays, and one that is new is bound to the slot of
-    /// its kind.
+    /// that `base` has stays, and one that `base` does not bind is bound to
+    /// the slot of its kind.
     pub fn learn(
         &self,
         id: &CandId,
@@ -72,7 +72,20 @@ impl Versions {
         for (path, text) in files {
             index.add(&format!("plugins/{name}/{path}"), text.as_bytes())?;
         }
-        if self.at(base, &format!("plugins/{name}"))?.is_none() {
+        let Manifest { plugins, model, .. } = self.manifest(base)?;
+        let lists = [
+            plugins.context,
+            plugins.policies,
+            plugins.tools,
+            plugins.models,
+        ];
+        let single = [plugins.messages, model.adapter];
+        if !lists
+            .concat()
+            .iter()
+            .chain(&single)
+            .any(|bound| bound == name)
+        {
             let text = self.read(base, "eft.toml")?;
             let invalid = |e: String| Error::Manifest(e);
             let mut all: DocumentMut = String::from_utf8_lossy(&text)

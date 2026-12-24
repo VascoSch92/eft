@@ -81,7 +81,13 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
     let budget = recipe.budget;
     let budget = budget.ok_or_else(|| lacks("[budget], with model_calls"))?;
 
-    // Without a window to measure on, all that is tried would be deferred.
+    let manifest = versions.manifest(&main)?;
+    let root = store(source, manifest.store.clone())?;
+    // Held, so that no gate window opens before the record says what is
+    // shown. Without a window to measure on, all that is tried would be
+    // deferred.
+    let record = train::Record::open(&root);
+    let held = record.hold()?;
     let placed = windows(source)?;
     let gate = |p: &&train::Placed| p.counts && p.window == kernel::Window::Gate;
     let (has, needs) = (
@@ -91,9 +97,16 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
     if has < needs {
         return Ok(Trained::Waits { has, needs });
     }
+    // The windows move as conversations come and go, and with the recipe.
+    // What a search has seen is never measured on (T3).
+    let shown = placed.iter().rfind(|p| p.window < kernel::Window::Gate);
+    if let Some(newest) = shown {
+        held.shows(newest)?;
+    }
+    drop(held);
 
     let (host, kept) = loader(source, &versions)?;
-    let (built, manifest) = (shipped::built(), versions.manifest(&main)?);
+    let built = shipped::built();
     let load = |name: &str| {
         let (_, bytes) = versions.plugin(&main, name, &kept, &built)?;
         Ok::<_, Error>(bytes)
@@ -111,7 +124,6 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
         .map_err(|e| bad(adapter, e))?;
     let policies = versions.plugins(&main, &host, &kept, &built)?.policies;
 
-    let root = store(source, manifest.store)?;
     let seen = placed.into_iter().filter_map(|p| match p.window {
         kernel::Window::Train => Some((p.id.0, host::Window::Train)),
         kernel::Window::Dev => Some((p.id.0, host::Window::Dev)),
@@ -225,6 +237,26 @@ impl Step {
         Ok(replay.outcome())
     }
 
+    /// The same for a plugin. One whose arguments were redacted has no
+    /// checks: it says nothing, and does not end the step.
+    fn scored(
+        &self,
+        c: &ConversationId,
+        policies: &[LoadedPlugin<Policy>],
+    ) -> Result<Outcome, String> {
+        match self.outcome(c, policies) {
+            Ok(outcome) => Ok(Outcome {
+                checks: outcome.checks,
+                tokens: outcome.tokens,
+            }),
+            Err(train::Error::Args(_)) => Ok(Outcome {
+                checks: vec![],
+                tokens: 0,
+            }),
+            Err(e) => Err(text(e)),
+        }
+    }
+
     /// The conversations that a plugin may see and that fail with the
     /// policies of `main`, by the outcomes of the recipe.
     fn failures(&self) -> Result<Vec<String>, Error> {
@@ -320,28 +352,19 @@ impl Step {
     }
 
     /// Ends the step: a candidate that was not submitted, or that `main`
-    /// moved under, is removed. The next step starts anew.
+    /// moved under, is removed. Those of a step that was stopped stay.
     fn end(&self) -> Result<Vec<Tried>, Error> {
         let mut state = self.state();
-        let mut tried = std::mem::take(&mut state.tried);
         for cand in self.versions.candidates(&self.ledger)? {
             if !state.drafts.contains_key(&cand.id.0) {
                 continue;
             }
             use CandState::*;
-            if let Some(tried) = tried.iter_mut().find(|t| t.id == cand.id) {
-                tried.state = cand.state;
-                tried.reason = cand.rejected.clone();
-            }
             if !matches!(cand.state, Accepted | Rejected | Deferred | Asking) {
                 self.versions.drop_candidate(&cand.id, &self.ledger)?;
             }
         }
-        // The branch of one that landed is gone.
-        for tried in tried.iter_mut().filter(|t| t.tag.is_some()) {
-            tried.state = CandState::Accepted;
-        }
-        Ok(tried)
+        Ok(std::mem::take(&mut state.tried))
     }
 
     /// Puts the text of each blob that `value` refers to next to its hash.
@@ -449,10 +472,12 @@ impl Step {
 }
 
 /// Whether `path` is a file inside a crate, by its name alone. Cargo reads
-/// a `.cargo` as its settings.
+/// a `.cargo` as its settings, and git keeps no `.git`.
 fn inside(path: &str) -> bool {
     let plain = |c: Component| match c {
-        Component::Normal(name) => !name.eq_ignore_ascii_case(".cargo"),
+        Component::Normal(name) => ![".cargo", ".git"]
+            .iter()
+            .any(|own| name.eq_ignore_ascii_case(own)),
         _ => false,
     };
     !path.is_empty()
@@ -483,11 +508,7 @@ impl Training for Step {
         if at != "main" && at != self.main.0 {
             return Err(format!("`{at}` is not main, which this step started at"));
         }
-        let outcome = self.outcome(&id, &self.policies).map_err(text)?;
-        Ok(Outcome {
-            checks: outcome.checks,
-            tokens: outcome.tokens,
-        })
+        self.scored(&id, &self.policies)
     }
 
     fn params(&self) -> Result<Vec<ParamInfo>, String> {
@@ -527,6 +548,8 @@ impl Training for Step {
 
     fn attempts(&self) -> Result<Vec<Attempt>, String> {
         let mut all: Vec<Attempt> = Vec::new();
+        // What each was last, and the main it was checked against.
+        let mut last = HashMap::new();
         for entry in self.ledger.entries().map_err(text)? {
             let i = match all.iter().position(|a| a.id == entry.id.0) {
                 Some(i) => i,
@@ -554,9 +577,14 @@ impl Training for Step {
             a.reason = change.reason;
             if let (Some(main), Some(commit)) = (change.main, change.commit)
                 && main != commit
-                && let Some((kind, name)) = self.versions.changes(&main, &commit)
             {
-                a.param = format!("{}.{name}", kind.name());
+                last.insert(i, (main, commit));
+            }
+        }
+        // Once for each: it asks git.
+        for (i, (main, commit)) in last {
+            if let Some((kind, name)) = self.versions.changes(&main, &commit) {
+                all[i].param = format!("{}.{name}", kind.name());
             }
         }
         Ok(all)
@@ -653,11 +681,7 @@ impl Training for Step {
             if window != host::Window::Dev {
                 return Err(format!("`{id}` is not of the dev window"));
             }
-            let outcome = self.outcome(&c, &policies).map_err(text)?;
-            Ok(Outcome {
-                checks: outcome.checks,
-                tokens: outcome.tokens,
-            })
+            self.scored(&c, &policies)
         };
         on.iter().map(score).collect()
     }
@@ -676,13 +700,18 @@ impl Training for Step {
         }
         let id = CandId(cand.into());
         let submitted = submit(&self.source, &id);
+        // What became of it is read now: the search may write in it again.
+        // The branch of one that landed is gone.
+        let all = self.versions.candidates(&self.ledger).map_err(text)?;
+        let now = all.into_iter().find(|c| c.id == id);
+        let (now, reason) = now.map_or((CandState::Accepted, None), |c| (c.state, c.rejected));
         let mut state = self.state();
         state.tried.retain(|t| t.id != id);
         state.tried.push(Tried {
             id,
             param: own,
-            state: CandState::Submitted,
-            reason: None,
+            state: now,
+            reason,
             tag: submitted.as_ref().ok().cloned(),
         });
         match submitted {
@@ -733,6 +762,7 @@ mod tests {
             "src/",
             ".cargo/config.toml",
             ".Cargo/config.toml",
+            ".git/x",
             "src\\lib.rs",
             "src/a\nb.rs",
         ] {

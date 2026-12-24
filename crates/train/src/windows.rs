@@ -16,6 +16,8 @@ pub struct Placed {
     /// count for the size of a window.
     pub counts: bool,
     pub window: Window,
+    /// The time of its first event.
+    pub began: Timestamp,
 }
 
 /// The conversations `ids` of `log`, each in its window by `recipe`,
@@ -26,8 +28,8 @@ pub struct Placed {
 /// and can't get into a window that is held back.
 ///
 /// `recorded` is what the gate has on record: what a window showed when
-/// it closed is not held back again, and the window that the gate reads
-/// stays as it is.
+/// it closed, and what training read, is not held back again, and the
+/// window that the gate reads stays as it is.
 ///
 /// It is a function of the store, the recipe, those times and that record
 /// alone: the same give the same windows.
@@ -69,6 +71,12 @@ pub fn windows(
     let place = |id: &ConversationId| all.iter().position(|c| c.1 == *id);
     let shown = recorded.shown.iter().filter_map(place).max();
     let shown = shown.map_or(0, |last| last + 1);
+    // By its time: also if that conversation is no longer in the store.
+    let read = recorded.read.as_ref();
+    let read = read.map_or(0, |(began, id)| {
+        all.partition_point(|c| (c.0, &c.1.0) <= (*began, &id.0))
+    });
+    let shown = shown.max(read);
     let open = recorded.open.as_ref().map(|open| {
         let ids = open.conversations.iter().map(|c| &c.conversation);
         let places: Vec<usize> = ids.filter_map(place).collect();
@@ -76,6 +84,11 @@ pub fn windows(
         (from, places.iter().max().map_or(shown, |last| last + 1))
     });
     let windows = kernel::windows(&counts, sizes, &closed, Fixed { shown, open });
-    let placed = |((_, id, counts), window)| Placed { id, counts, window };
+    let placed = |((began, id, counts), window)| Placed {
+        id,
+        counts,
+        window,
+        began,
+    };
     Ok(all.into_iter().zip(windows).map(placed).collect())
 }
