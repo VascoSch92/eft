@@ -1,0 +1,21 @@
+[package]
+name = "resolve-first"
+description = "Trainer: picks the first runtime that has what an environment requires."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde_json = "1.0.157"
+wit-bindgen = "0.64.1"
+
+[profile.release]
+opt-level = "s"
+strip = true
+
+# A crate of its own, as `eft init` writes it into the agent's source.
+[workspace]

@@ -47,10 +47,22 @@ mod secret_names;
 
 pub mod confine;
 #[cfg(unix)]
+mod container;
+#[cfg(unix)]
+mod fixture;
+#[cfg(unix)]
 mod ignore;
+#[cfg(unix)]
+mod provider;
 #[cfg(unix)]
 mod walk;
 
+#[cfg(unix)]
+pub use container::{Container, Engine};
+#[cfg(unix)]
+pub use fixture::Fixture;
+#[cfg(unix)]
+pub use provider::{File, Provider, Workspace, WorkspaceSpec};
 #[cfg(unix)]
 pub use walk::files_in;
 
@@ -273,7 +285,8 @@ pub struct Piece {
 pub type Reader<'a> = &'a dyn Fn(Vec<String>) -> std::result::Result<Piece, String>;
 
 /// Runs the gateway's commands. A kernel-tier slot that only you fill
-/// (docs/14).
+/// (docs/14). The commands of a fresh run go to the workspace that a
+/// [`Provider`] opened for it.
 pub trait SandboxBackend: Send + Sync {
     /// Runs `cmd` with `env` set, confined to `claims` as far as the
     /// backend can. Kills it, and everything it started, as soon as `stop`
@@ -319,6 +332,10 @@ pub const LINE_LIMIT: usize = 4 << 10;
 pub const ENTRY_LIMIT: u32 = 10_000;
 pub const MATCH_LIMIT: u32 = 1_000;
 
+/// How large a file may be that a fresh run reads or writes through the
+/// gateway. A command can make one of any size.
+pub const FILE_LIMIT: u64 = 64 << 20;
+
 /// How many bytes the text of a search has at most. A search checks its
 /// grant once for each megabyte it reads, and matching a megabyte takes
 /// time in proportion to the text's length: with this limit a stop is
@@ -350,12 +367,7 @@ impl SandboxBackend for UnconfinedBackend {
             .split_first()
             .ok_or_else(|| failed("empty command"))?;
         let mut c = process::Command::new(program);
-        c.args(args)
-            .current_dir(&cmd.cwd)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        c.args(args).current_dir(&cmd.cwd).env_clear();
         for var in ["PATH", "HOME"] {
             if let Some(v) = std::env::var_os(var) {
                 c.env(var, v);
@@ -364,48 +376,64 @@ impl SandboxBackend for UnconfinedBackend {
         for (var, secret) in env {
             c.env(var, secret.expose());
         }
-        #[cfg(unix)]
-        c.process_group(0);
-        let mut child = c.spawn().map_err(|e| failed(format!("{program}: {e}")))?;
-        let mut stdin = child.stdin.take().expect("stdin is piped");
-        let input = cmd.stdin.clone();
-        // A command may exit without reading its input, and a process that
-        // left its group may keep the pipe open: never waited for.
-        thread::spawn(move || stdin.write_all(&input));
-        let stdout = drain(child.stdout.take().expect("stdout is piped"));
-        let stderr = drain(child.stderr.take().expect("stderr is piped"));
-        let (mut stdout_kept, mut stderr_kept) = (Vec::new(), Vec::new());
-        let status = loop {
-            pump(&stdout, &mut stdout_kept, Pipe::Stdout, out, None);
-            pump(&stderr, &mut stderr_kept, Pipe::Stderr, out, None);
-            if let Some(status) = child.try_wait().map_err(failed)? {
-                break Ok(status);
-            }
-            if let Some(why) = stop() {
-                break Err(why);
-            }
-            thread::sleep(POLL);
-        };
-        #[cfg(unix)]
-        kill_group(&child);
-        #[cfg(not(unix))]
-        let _ = child.kill();
-        let status = match status {
-            Ok(status) => status,
-            Err(why) => {
-                let _ = child.wait();
-                return Err(failed(format!("{program} was killed: {why}")));
-            }
-        };
-        let deadline = Some(Instant::now() + GRACE);
-        pump(&stdout, &mut stdout_kept, Pipe::Stdout, out, deadline);
-        pump(&stderr, &mut stderr_kept, Pipe::Stderr, out, deadline);
-        Ok(ExecReport {
-            exit_code: status.code().unwrap_or(-1),
-            stdout: stdout_kept,
-            stderr: stderr_kept,
-        })
+        run(c, program, &cmd.stdin, stop, out)
     }
+}
+
+/// Runs `c`, the command that is shown as `program`, on `input`, until it
+/// exits or `stop` gives a reason. Then nothing of its process group is
+/// left.
+fn run(
+    mut c: process::Command,
+    program: &str,
+    input: &[u8],
+    stop: Stop,
+    out: Out,
+) -> Result<ExecReport> {
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    c.process_group(0);
+    let mut child = c.spawn().map_err(|e| failed(format!("{program}: {e}")))?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let input = input.to_vec();
+    // A command may exit without reading its input, and a process that
+    // left its group may keep the pipe open: never waited for.
+    thread::spawn(move || stdin.write_all(&input));
+    let stdout = drain(child.stdout.take().expect("stdout is piped"));
+    let stderr = drain(child.stderr.take().expect("stderr is piped"));
+    let (mut stdout_kept, mut stderr_kept) = (Vec::new(), Vec::new());
+    let status = loop {
+        pump(&stdout, &mut stdout_kept, Pipe::Stdout, out, None);
+        pump(&stderr, &mut stderr_kept, Pipe::Stderr, out, None);
+        if let Some(status) = child.try_wait().map_err(failed)? {
+            break Ok(status);
+        }
+        if let Some(why) = stop() {
+            break Err(why);
+        }
+        thread::sleep(POLL);
+    };
+    #[cfg(unix)]
+    kill_group(&child);
+    #[cfg(not(unix))]
+    let _ = child.kill();
+    let status = match status {
+        Ok(status) => status,
+        Err(why) => {
+            let _ = child.wait();
+            return Err(failed(format!("{program} was killed: {why}")));
+        }
+    };
+    let deadline = Some(Instant::now() + GRACE);
+    pump(&stdout, &mut stdout_kept, Pipe::Stdout, out, deadline);
+    pump(&stderr, &mut stderr_kept, Pipe::Stderr, out, deadline);
+    Ok(ExecReport {
+        exit_code: status.code().unwrap_or(-1),
+        stdout: stdout_kept,
+        stderr: stderr_kept,
+    })
 }
 
 /// Reads `r` on another thread, sending on what it reads up to
@@ -524,6 +552,16 @@ pub struct Gateway {
     net: &'static Runtime,
     exec_timeout: Duration,
     http_timeout: Duration,
+    bounds: Option<Bounds>,
+}
+
+/// What the effects of a fresh run may touch, whatever their grant says:
+/// what the recipe allows without asking may be everything, and the files
+/// and the secrets are yours.
+struct Bounds {
+    /// The workspace, an absolute, canonical path.
+    dir: String,
+    hosts: Vec<String>,
 }
 
 impl Gateway {
@@ -542,7 +580,46 @@ impl Gateway {
             net,
             exec_timeout: EXEC_TIMEOUT,
             http_timeout: HTTP_TIMEOUT,
+            bounds: None,
         })
+    }
+
+    /// The same gateway for a fresh run: it touches only files below `dir`,
+    /// fetches only from `hosts`, and gives no command a secret. The model
+    /// is still called where you set it, with its key.
+    pub fn with_bounds(mut self, dir: &str, hosts: &[String]) -> Gateway {
+        self.bounds = Some(Bounds {
+            dir: dir.into(),
+            hosts: hosts.to_vec(),
+        });
+        self
+    }
+
+    /// Whether the bounds, if any, let an effect touch the file or
+    /// directory at `path`. Whoever asks checks that `path` is canonical,
+    /// so that it is where it says. What is neither a file nor a directory,
+    /// such as a pipe that a program of the run made, is refused: to open
+    /// it may wait forever.
+    fn in_bounds(&self, path: &str) -> Result<()> {
+        let Some(Bounds { dir, .. }) = &self.bounds else {
+            return Ok(());
+        };
+        let below = path.strip_prefix(dir.as_str());
+        if !below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) {
+            return Err(GatewayError::NotGranted(format!(
+                "{path} is outside the workspace of the run"
+            )));
+        }
+        match fs::symlink_metadata(path) {
+            // eft would have it all in memory.
+            Ok(m) if m.is_file() && m.len() > FILE_LIMIT => Err(GatewayError::NotGranted(format!(
+                "{path} is larger than {FILE_LIMIT} bytes"
+            ))),
+            Ok(m) if !m.is_file() && !m.is_dir() => Err(GatewayError::NotGranted(format!(
+                "{path} is neither a file nor a directory"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// The same gateway, killing a command after `timeout`.
@@ -567,6 +644,7 @@ impl Gateway {
     /// The file at `path` and its version.
     pub fn read_file(&self, live: &dyn Live, g: &Grant, path: &str) -> Result<(Vec<u8>, u64)> {
         alive(live, g)?;
+        self.in_bounds(path)?;
         reads(g, &file_key(path)?, path)?;
         let data = fs::read(path).map_err(failed)?;
         let v = version(&data);
@@ -579,6 +657,7 @@ impl Gateway {
     /// followed.
     pub fn list_dir(&self, live: &dyn Live, g: &Grant, path: &str, limit: u32) -> Result<Listing> {
         alive(live, g)?;
+        self.in_bounds(path)?;
         reads_dir(g, path)?;
         #[cfg(unix)]
         return walk::list(path, limit.min(ENTRY_LIMIT) as usize);
@@ -604,6 +683,7 @@ impl Gateway {
         limit: u32,
     ) -> Result<Matches> {
         alive(live, g)?;
+        self.in_bounds(path)?;
         reads_dir(g, path)?;
         if text.is_empty() || text.contains('\n') || text.len() > TEXT_LIMIT {
             return Err(failed(format!(
@@ -638,6 +718,7 @@ impl Gateway {
         read: Option<u64>,
     ) -> Result<u64> {
         alive(live, g)?;
+        self.in_bounds(path)?;
         covers(g, &file_key(path)?, true)?;
         let now = match fs::read(path) {
             Ok(old) => Some(version(&old)),
@@ -671,6 +752,11 @@ impl Gateway {
         covers(g, "workspace:*", true)?;
         for (_, name) in &cmd.secrets {
             covers(g, &format!("secret:{name}"), false)?;
+        }
+        if self.bounds.is_some() && !cmd.secrets.is_empty() {
+            return Err(GatewayError::SandboxRefused(
+                "a fresh run gets no secret".into(),
+            ));
         }
         if !Path::new(&cmd.cwd).is_absolute() {
             return Err(failed(format!("cwd `{}` is not absolute", cmd.cwd)));
@@ -712,7 +798,15 @@ impl Gateway {
     /// grant is no longer live, as when its call is stopped.
     pub fn fetch(&self, live: &dyn Live, g: &Grant, req: HttpRequest) -> Result<HttpResponse> {
         alive(live, g)?;
-        covers(g, &host_key(&req.url)?, false)?;
+        let key = host_key(&req.url)?;
+        covers(g, &key, false)?;
+        if let Some(Bounds { hosts, .. }) = &self.bounds
+            && !hosts.iter().any(|host| key == format!("host:{host}"))
+        {
+            return Err(GatewayError::NotGranted(format!(
+                "{key} is none that the run may reach"
+            )));
+        }
         self.send(live, g, req, None)
     }
 

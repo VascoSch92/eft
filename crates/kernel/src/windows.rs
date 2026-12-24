@@ -6,18 +6,7 @@
 //! is train. A size counts only the conversations that have an outcome to
 //! check. One that has none is in the window of its time.
 
-/// One of the four windows, oldest first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Window {
-    /// The search reads its traces.
-    Train,
-    /// The search sees its scores.
-    Dev,
-    /// The gate decides on it, and the search learns one bit (T3).
-    Gate,
-    /// The newest. Nothing of it is shown while the agent trains.
-    Test,
-}
+pub use types::Window;
 
 /// How many conversations with an outcome a window holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

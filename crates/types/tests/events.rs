@@ -292,6 +292,54 @@ fn examples() -> Vec<Event> {
                 conversation: ConversationId("conv_01JE7Q".into()),
             }),
         ),
+        event(
+            27,
+            None,
+            plugin("task-original"),
+            Body::ArtifactMade(ArtifactMade {
+                family: Family::Conversation {
+                    conversation: ConversationId("conv_01JE7Q".into()),
+                    began: Timestamp::from_ms(1_764_842_400_000),
+                },
+                artifacts: vec![Made {
+                    artifact: ArtifactRef {
+                        kind: ArtifactKind::Task,
+                        digest: digest('c'),
+                    },
+                    content: digest('d'),
+                }],
+            }),
+        ),
+        event(
+            28,
+            None,
+            By::Kernel,
+            Body::ArtifactRevoked(ArtifactRevoked {
+                conversation: ConversationId("conv_01JE7Q".into()),
+            }),
+        ),
+        event(
+            29,
+            None,
+            By::Kernel,
+            Body::RunStarted(RunStarted {
+                task: digest('2'),
+                environment: digest('3'),
+                plan: blob('5', 412),
+                commit: Commit("6".repeat(40)),
+                allow: Allow::All,
+            }),
+        ),
+        event(
+            30,
+            None,
+            By::Kernel,
+            Body::RunEnded(RunEnded {
+                end: RunEnd::Limit,
+                tokens: 4214,
+                wall_ms: 900_012,
+            }),
+        ),
     ]
 }
 
@@ -329,6 +377,22 @@ fn every_kind_round_trips_and_matches_its_schema() {
         let back: Event = serde_json::from_str(&line).unwrap();
         assert_eq!(&back, ev, "{line}");
     }
+}
+
+/// What you added has no conversation, and a window that you gave it.
+#[test]
+fn a_family_that_you_added_reads_as_one() {
+    let family = Family::Added {
+        added: digest('c'),
+        window: Window::Gate,
+    };
+    let made = examples().into_iter().find(|e| e.kind() == "artifact.made");
+    let mut line = serde_json::to_value(made.unwrap()).unwrap();
+    line["body"]["family"] = json!({"added": digest('c'), "window": "gate"});
+    assert_valid("artifact.made", &line);
+    let ev: Event = serde_json::from_value(line.clone()).unwrap();
+    assert!(matches!(&ev.body, Body::ArtifactMade(m) if m.family == family));
+    assert_eq!(serde_json::to_value(&ev).unwrap(), line);
 }
 
 #[test]

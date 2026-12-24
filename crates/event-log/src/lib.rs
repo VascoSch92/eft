@@ -30,6 +30,11 @@ pub const LEDGER: &str = "ledger";
 /// showed when a window closed (docs/19). See [`JsonlStore::gate`].
 pub const GATE: &str = "gate";
 
+/// The name of the stream that has what was made from conversations to
+/// train on, and what may not be read any more. See
+/// [`JsonlStore::registry`].
+pub const REGISTRY: &str = "registry";
+
 /// Storage for conversation logs: append-only, durable, read by seq.
 ///
 /// Sequence numbers start at 1 and have no gaps (O2). `head` is 0 for a

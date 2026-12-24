@@ -56,6 +56,8 @@
 //! git repo is refused.
 
 mod conversation;
+#[cfg(unix)]
+mod fresh;
 mod harness;
 #[cfg(unix)]
 mod secrets;
@@ -71,6 +73,8 @@ use types::{CallId, CandId, ConversationId};
 
 pub use agent_loop::{Model, UserAnswer};
 pub use conversation::{Chunk, Conversation, Watch};
+#[cfg(unix)]
+pub use fresh::{Agent, ExecutionPlan, Input, Limits, ProviderVersion, Report, Run, Runs};
 pub use gateway::Pipe;
 pub use harness::{
     ASK_MS, ConversationSpec, Harness, agent_store, answer, bump, default_source, delete, ledger,
@@ -103,6 +107,9 @@ pub enum Error {
     Unanswered(String),
     /// This system has no sandbox for the build of what a search writes.
     Unconfined,
+    /// A fresh run may not start: which requirement is not met, or what
+    /// does not fit. Nothing was opened.
+    Refused(String),
     /// The ledger can't be read or written, or it refused a step.
     Ledger(String),
     /// Another eft is at the gate of training.
@@ -125,6 +132,8 @@ pub enum Error {
     Workspace(PathBuf, io::Error),
     /// The files kept for a conversation can't be deleted.
     Snapshot(String),
+    /// What was made from a conversation to train on can't be deleted.
+    Artifacts(String),
     /// The secrets file can't be used. Never names a value.
     Secrets(String),
 }
@@ -168,6 +177,7 @@ impl fmt::Display for Error {
                 "training builds code that no one looked at, and eft has no sandbox for a \
                  build on this system yet",
             ),
+            Error::Refused(why) => write!(f, "the run was refused: {why}"),
             Error::Ledger(why) => write!(f, "the ledger: {why}"),
             Error::GateBusy => write!(f, "{}", train::Error::Busy),
             Error::GateUnread => write!(f, "{}", train::Error::Unread),
@@ -186,6 +196,7 @@ impl fmt::Display for Error {
             }
             Error::Workspace(path, e) => write!(f, "workspace {}: {e}", path.display()),
             Error::Snapshot(why) => write!(f, "the files it started from: {why}"),
+            Error::Artifacts(why) => write!(f, "what was made from it to train on: {why}"),
             Error::Secrets(why) => write!(f, "secrets: {why}"),
         }
     }

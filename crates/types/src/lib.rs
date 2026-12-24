@@ -348,7 +348,7 @@ pub enum ConversationState {
 pub struct ConversationStarted {
     pub workspace: String,
     /// The files the workspace held. `None` in a log from before they were
-    /// kept.
+    /// kept, and in a fresh run, whose `run.started` names its environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Snapshot>,
 }
@@ -568,6 +568,81 @@ pub struct GateShown {
     pub conversation: ConversationId,
 }
 
+/// One of the four windows of training, oldest first (docs/11, T5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Window {
+    /// The search reads its traces.
+    Train,
+    /// The search sees its scores.
+    Dev,
+    /// The gate decides on it, and the search learns one bit (T3).
+    Gate,
+    /// The newest. Nothing of it is shown while the agent trains.
+    Test,
+}
+
+/// What a training artifact is (docs/17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArtifactKind {
+    /// What one attempt did.
+    Trajectory,
+    /// What the agent is asked to do.
+    Task,
+    /// What a workspace starts from, and what it has to offer.
+    Environment,
+    /// How the result of a task is checked.
+    Verifier,
+}
+
+/// Names one version of a training artifact for good: `digest` is that of
+/// the manifest that eft wrote. It is no permission to read it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ArtifactRef {
+    pub kind: ArtifactKind,
+    pub digest: Digest,
+}
+
+/// All that is made from one source. It lies in one window as a whole.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Family {
+    /// A conversation, and when it began: its window is worked out each
+    /// time, as windows move.
+    Conversation {
+        conversation: ConversationId,
+        began: Timestamp,
+    },
+    /// What you added yourself, by its first artifact. You said its window.
+    Added { added: Digest, window: Window },
+}
+
+/// An artifact that was made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Made {
+    #[serde(flatten)]
+    pub artifact: ArtifactRef,
+    /// The hash of what it says, wherever it came from: two families can
+    /// have the same.
+    pub content: Digest,
+}
+
+/// Body of `artifact.made`: all that one call made, so that there is all of
+/// it or nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactMade {
+    pub family: Family,
+    pub artifacts: Vec<Made>,
+}
+
+/// Body of `artifact.revoked`: what was made from this conversation is not
+/// read again, and nothing more is made from it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRevoked {
+    pub conversation: ConversationId,
+}
+
 /// Body of `call.result`: the call's final state and its output.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallResult {
@@ -584,6 +659,42 @@ pub struct TurnEnded {
     /// Why the turn failed, when no call's final state says it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// How a fresh run ended (docs/17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunEnd {
+    /// The agent's turn ended, also if it failed.
+    Finished,
+    /// The run reached its limit of time or tokens.
+    Limit,
+    /// The workspace could not be set up. The agent did nothing, so this
+    /// is in a report and in no log.
+    SetupFailed,
+}
+
+/// Body of `run.started`: the conversation is a fresh run of a task, in a
+/// workspace of its own (docs/17).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunStarted {
+    pub task: Digest,
+    pub environment: Digest,
+    /// The execution plan. Its digest is that of the blob.
+    pub plan: BlobRef,
+    /// The version of the agent.
+    pub commit: Commit,
+    /// The recipe's answer to every ask: nobody is there to give one.
+    pub allow: Allow,
+}
+
+/// Body of `run.ended`: how a fresh run ended, and what it spent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunEnded {
+    pub end: RunEnd,
+    /// In and out.
+    pub tokens: u64,
+    pub wall_ms: u64,
 }
 
 /// Body of `redacted`: a blob was deleted (F4).
@@ -661,5 +772,9 @@ kinds! {
     "gate.query" => GateQuery(GateQuery),
     "gate.closed" => GateClosed(GateClosed),
     "gate.shown" => GateShown(GateShown),
+    "artifact.made" => ArtifactMade(ArtifactMade),
+    "artifact.revoked" => ArtifactRevoked(ArtifactRevoked),
+    "run.started" => RunStarted(RunStarted),
+    "run.ended" => RunEnded(RunEnded),
     "redacted" => Redacted(Redacted),
 }
