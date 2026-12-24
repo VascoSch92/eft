@@ -127,13 +127,8 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
     let extra = recipe
         .as_ref()
         .map_or(&[][..], |(r, _)| &r.validators.extra);
-    let trainers = recipe.as_ref().and_then(|(r, _)| r.plugins.clone());
-    let trainers = trainers.map_or(Vec::new(), |t| {
-        [t.attributor, t.search]
-            .into_iter()
-            .chain(t.resolver)
-            .collect()
-    });
+    let trainers = recipe.as_ref().and_then(|(r, _)| r.plugins.as_ref());
+    let trainers = trainers.map_or(Vec::new(), |t| t.names().cloned().collect());
     let validators = versions.validators(&main, extra, &host, &kept)?;
     let rules = Rules {
         main: &main,

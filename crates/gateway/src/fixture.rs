@@ -29,7 +29,8 @@ use crate::{
 /// ```
 ///
 /// All but `argv` may be left out. One that hangs goes on until it is
-/// stopped, after it wrote.
+/// stopped, after it wrote. One with `when`, such as `{"in.txt": "a"}`, is
+/// for a workspace whose files have this text, and is passed over elsewhere.
 pub struct Fixture {
     /// Where the workspaces are.
     root: PathBuf,
@@ -41,6 +42,9 @@ pub struct Fixture {
 #[serde(deny_unknown_fields)]
 struct Answer {
     argv: Vec<String>,
+    /// The files, by their path, that have to have this text.
+    #[serde(default)]
+    when: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     exit_code: i32,
     #[serde(default)]
@@ -101,7 +105,7 @@ impl Provider for Fixture {
         }
         let answers = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
         Ok(Box::new(Played {
-            dir: Dir::new(&self.root, spec.files, Box::new(|_| Ok(())))?,
+            dir: Dir::new(&self.root, spec, Box::new(|_| Ok(())))?,
             answers,
         }))
     }
@@ -122,7 +126,11 @@ impl SandboxBackend for Played {
         out: Out,
     ) -> Result<ExecReport> {
         starts_in(&self.dir.path, &cmd.cwd)?;
-        let answer = self.answers.iter().find(|a| a.argv == cmd.argv);
+        let has = |(path, text): (&String, &String)| {
+            fs::read(Path::new(&self.dir.path).join(path)).is_ok_and(|is| is == text.as_bytes())
+        };
+        let fits = |a: &&Answer| a.argv == cmd.argv && a.when.iter().all(has);
+        let answer = self.answers.iter().find(fits);
         let answer = answer.ok_or_else(|| {
             GatewayError::SandboxRefused(format!("the fixture has no answer to {:?}", cmd.argv))
         })?;
