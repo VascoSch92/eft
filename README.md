@@ -22,9 +22,11 @@ The design lives in the architecture repo:
 
 `eft` with no command opens on a card for each of its pages: Archive has the
 conversations, Data what they give to train the agent on, Versions the
-versions of the agent, and Plugins those of the version that runs, on or
-off. Versions draws the branches of the agent's source as git has them:
-`main`, the forks that `eft cand new` makes, and what is not committed.
+versions of the agent, and Plugins those of the version that runs. Plugins is
+a turn from left to right: what the model reads, the model, the policies and
+the tools, each with its plugins and how much they did. Versions draws the
+branches of the agent's source as git has them: `main`, the forks that
+`eft cand new` makes, and what is not committed.
 
 `n` starts a conversation from there, and Enter in Archive goes on with one:
 each opens the chat of `eft run`, and leaving it comes back. The right arrow

@@ -4,16 +4,16 @@ expression: "all.join(\"\\n\")"
 ---
                                                                                           ┊
                                                                                           ┊
-  eft                                                                                 [⚙] ┊
-                                                                                          ┊
+  eft                                                                                     ┊
+                                                                                     [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊
  │                                          ││ 0 RL envs                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
- │ 2 versions                               ││ 3 plugins                                │ ┊
- │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
+ │ 2 versions                               ││ context → model → policies → tools       │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││    1        1        1         0         │ ┊
  │ 1 fork · not all committed               ││ 1 missing                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
                                                                                           ┊
@@ -31,16 +31,16 @@ expression: "all.join(\"\\n\")"
 
                                                                                           ┊
                                                                                           ┊
-  eft                                                                                 [⚙] ┊
-                                                                                          ┊
+  eft                                                                                     ┊
+                                                                                     [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊
  │                                          ││ 0 RL envs                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
- │ 2 versions                               ││ 3 plugins                                │ ┊
- │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
+ │ 2 versions                               ││ context → model → policies → tools       │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││    1        1        1         0         │ ┊
  │ 1 fork · not all committed               ││ 1 missing                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
                                                                                           ┊
@@ -58,16 +58,16 @@ expression: "all.join(\"\\n\")"
 
                                                                                           ┊
                                                                                           ┊
-  eft                                                                                 [⚙] ┊
-                                                                                          ┊
+  eft                                                                                     ┊
+                                                                                     [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊
  │                                          ││ 0 RL envs                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
- │ 2 versions                               ││ 3 plugins                                │ ┊
- │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
+ │ 2 versions                               ││ context → model → policies → tools       │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││    1        1        1         0         │ ┊
  │ 1 fork · not all committed               ││ 1 missing                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
                                                                                           ┊

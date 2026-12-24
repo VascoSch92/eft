@@ -926,6 +926,7 @@ mod tests {
                 denied: 1,
                 calls: 5,
                 tokens: 360,
+                did: Default::default(),
                 live: false,
                 size: 0,
             };

@@ -4,16 +4,16 @@ expression: "all.join(\"\\n\")"
 ---
                                                                                           ┊
                                                                                           ┊
-  eft                                                                                 [⚙] ┊
-                                                                                          ┊
+  eft                                                                                     ┊
+                                                                                     [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊
  │                                          ││ 0 RL envs                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
- │ 2 versions                               ││ 3 plugins                                │ ┊
- │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
+ │ 2 versions                               ││ context → model → policies → tools       │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││    1        1        1         0         │ ┊
  │ 1 fork · not all committed               ││ 1 missing                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
                                                                                           ┊
@@ -31,7 +31,7 @@ expression: "all.join(\"\\n\")"
 2 #d65480+1|e
 2 #e288a4+1|f
 2 #fab2c8+1|t
-2 dim|[⚙]
+3 dim|[⚙]
 4 border|╭
 4 dim| Archive 
 4 border|─────────────────────────────────╮╭
@@ -60,12 +60,12 @@ expression: "all.join(\"\\n\")"
 10 border|│
 10 1|2 versions
 10 border|││
-10 1|3 plugins
+10 1|context → model → policies → tools
 10 border|│
 11 border|│
 11 dim|eft 0.1.0 · yours aaaaaaaa
 11 border|││
-11 dim|2 active
+11 dim|   1        1        1         0  
 11 border|│
 12 border|│
 12 ask|1 fork · not all committed
@@ -108,16 +108,16 @@ expression: "all.join(\"\\n\")"
                                                                                           ┊
                                                                                           ┊
                                                                                           ┊
-  eft                                                                                 [⚙] ┊
-                                                                                          ┊
+  eft                                                                                     ┊
+                                                                                     [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊
  │                                          ││ 0 RL envs                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
- │ 2 versions                               ││ 3 plugins                                │ ┊
- │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
+ │ 2 versions                               ││ context → model → policies → tools       │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││    1        1        1         0         │ ┊
  │ 1 fork · not all committed               ││ 1 missing                                │ ┊
  ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
                                                                                           ┊
