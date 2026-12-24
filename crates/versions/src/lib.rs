@@ -33,12 +33,14 @@ mod bump;
 mod gate;
 mod ledger;
 mod plugin;
+mod settings;
 
 pub use build::{Files, Shipped, component};
 pub use bump::{Bumped, Upstream};
 pub use gate::{Candidate, Frozen, Passed, Rejected, SUPERSEDED, brief};
 pub use ledger::{Entry, Ledger};
 pub use plugin::PluginFile;
+pub use settings::Setting;
 
 /// What to do with an `eft.toml` made before eft built messages.
 const UPGRADE: &str = "[plugins] has no `messages`, the plugin that builds what the model sees. \

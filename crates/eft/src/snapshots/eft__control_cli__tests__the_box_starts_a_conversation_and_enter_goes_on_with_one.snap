@@ -2,7 +2,7 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
-  eft                                                                                     ┊
+  eft                                                                                 [⚙] ┊
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 2 envs                                   │ ┊
@@ -21,7 +21,7 @@ expression: "all.join(\"\\n\")"
                                                                                           ┊
             enter start   tab folder   ↑ cards   ↓ conversations   /exit leave            ┊
 
-  eft                                                                                     ┊
+  eft                                                                                 [⚙] ┊
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 2 envs                                   │ ┊
@@ -42,6 +42,7 @@ expression: "all.join(\"\\n\")"
 0 #d65480+1|e
 0 #e288a4+1|f
 0 #fab2c8+1|t
+0 dim|[⚙]
 2 border|╭
 2 dim| Archive 
 2 border|─────────────────────────────────╮╭
@@ -103,7 +104,7 @@ expression: "all.join(\"\\n\")"
 17 1|/exit
 17 dim| leave
 
-  eft                                                                                     ┊
+  eft                                                                                 [⚙] ┊
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 2 envs                                   │ ┊
@@ -122,7 +123,7 @@ expression: "all.join(\"\\n\")"
  ╰──────────────────────────────────────────────────────────────────────────────────────╯ ┊
                       ↑↓ choose   enter take   tab go in   esc back                       ┊
 
-  eft                                                                                     ┊
+  eft                                                                                 [⚙] ┊
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 2 envs                                   │ ┊

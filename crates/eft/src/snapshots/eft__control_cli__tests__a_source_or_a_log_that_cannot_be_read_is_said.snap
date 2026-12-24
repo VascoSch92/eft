@@ -2,7 +2,7 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
- eft › Archive                                              ┊
+ eft › Archive                                          [⚙] ┊
 ╭ 4 conversations ─────────────────────────────────────────╮┊
 │ 1 log can't be read: conv_x: corrupt                     ┃┊
 │                                                          │┊
@@ -12,7 +12,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────╯┊
 ↑↓ choose   enter continue   → read   p pin   R rename   D d┊
 
- eft › Versions                                             ┊
+ eft › Versions                                         [⚙] ┊
 ╭ versions ────────────────────────────────────────────────╮┊
 │ The agent's source can't be read: /no/source is not a git│┊
 │ repo                                                     │┊
@@ -22,7 +22,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────╯┊
  ↑↓ choose   enter open   esc home   r read again   q leave ┊
 
- eft › Plugins                                              ┊
+ eft › Plugins                                          [⚙] ┊
 ╭ plugins ─────────────────────────────────────────────────╮┊
 │ The plugins can't be read: /no/source is not a git repo  │┊
 │                                                          │┊

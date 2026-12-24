@@ -2,7 +2,7 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
-                                                                                                                        ┊
+                                                                                                                    [⚙] ┊
                  eft                                                                                                    ┊
                                                                                                                         ┊
             ▀▄█ ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮                ┊
@@ -25,7 +25,8 @@ expression: "all.join(\"\\n\")"
                                                                               Write a parser for da…  1d                ┊
                                                                               Fix the \u{1b}[2J bui…  3d                ┊
                                                                                                                         ┊
-                         n new conversation   ←→↑↓ choose   enter open   r read again   q leave                         ┊
+                      n new chat   ←→↑↓ choose   enter open   s settings   r read again   q leave                       ┊
+0 dim|[⚙]
 1 #d65480+1|e
 1 #e288a4+1|f
 1 #fab2c8+1|t
@@ -102,17 +103,19 @@ expression: "all.join(\"\\n\")"
 21 dim|…
 21 dim|3d
 23 1|n
-23 dim| new conversation
+23 dim| new chat
 23 1|←→↑↓
 23 dim| choose
 23 1|enter
 23 dim| open
+23 1|s
+23 dim| settings
 23 1|r
 23 dim| read again
 23 1|q
 23 dim| leave
 
- eft                                                                            ┊
+ eft                                                                        [⚙] ┊
 ╭ Archive ─────────────────────────────╮╭ Envs ────────────────────────────────╮┊
 │ 4 conversations                      ││ 2 envs                               │┊
 │ 4 this week                          ││ from 1 folder                        │┊
@@ -124,9 +127,9 @@ expression: "all.join(\"\\n\")"
 ╭ New conversation ────────────────────────────────────────────────────────────╮┊
 │ ❯ What should eft do?                                                        │┊
 ╰ /w/app ──────────────────────────────────────────────────────────────────────╯┊
-     n new conversation   ←→↑↓ choose   enter open   r read again   q leave     ┊
+  n new chat   ←→↑↓ choose   enter open   s settings   r read again   q leave   ┊
 
- eft                                        ┊
+ eft                                    [⚙] ┊
 ╭ Archive ─────────────────────────────────╮┊
 │ 4 conversations                          │┊
 │ 4 this week                              │┊
@@ -147,9 +150,9 @@ expression: "all.join(\"\\n\")"
 ╭ New conversation ────────────────────────╮┊
 │ ❯ What should eft do?                    │┊
 ╰ /w/app ──────────────────────────────────╯┊
-n new conversation   ←→↑↓ choose   enter ope┊
+n new chat   ←→↑↓ choose   enter open   s se┊
 
- eft                                        ┊
+ eft                                    [⚙] ┊
 ╭ Archive ─────────────────────────────────╮┊
 ╰──────────────────────────────────────────╯┊
 ╭ Envs ────────────────────────────────────╮┊
@@ -160,9 +163,9 @@ n new conversation   ←→↑↓ choose   enter ope┊
 ╭ New conversation ────────────────────────╮┊
 │ ❯ What should eft do?                    │┊
 ╰ /w/app ──────────────────────────────────╯┊
-n new conversation   ←→↑↓ choose   enter ope┊
+n new chat   ←→↑↓ choose   enter open   s se┊
 
- eft                                                                                    ┊
+ eft                                                                                [⚙] ┊
 ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮┊
 │ 4 conversations                          ││ 2 envs                                   │┊
 │ 4 this week                              ││ from 1 folder                            │┊
@@ -177,9 +180,9 @@ n new conversation   ←→↑↓ choose   enter ope┊
 ╭ New conversation ────────────────────────────────────────────────────────────────────╮┊
 │ ❯ What should eft do?                                                                │┊
 ╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯┊
-         n new conversation   ←→↑↓ choose   enter open   r read again   q leave         ┊
+      n new chat   ←→↑↓ choose   enter open   s settings   r read again   q leave       ┊
 
- eft                                                                                    ┊
+ eft                                                                                [⚙] ┊
 ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮┊
 │ 0 conversations                          ││ 0 envs                                   │┊
 │ 0 this week                              ││                                          │┊
@@ -194,4 +197,4 @@ n new conversation   ←→↑↓ choose   enter ope┊
 ╭ New conversation ────────────────────────────────────────────────────────────────────╮┊
 │ ❯ What should eft do?                                                                │┊
 ╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯┊
-         n new conversation   ←→↑↓ choose   enter open   r read again   q leave         ┊
+      n new chat   ←→↑↓ choose   enter open   s settings   r read again   q leave       ┊

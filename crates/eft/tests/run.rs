@@ -4369,7 +4369,7 @@ fn control_goes_through_its_pages_and_gives_the_terminal_back() {
     s.send("\x1b[<0;5;1M");
     s.shows("0 envs");
     s.send("\x1b[<0;5;3M");
-    s.until("the list", |screen| rows(screen)[0].ends_with("› Archive"));
+    s.until("the list", |screen| rows(screen)[0].contains("› Archive"));
     s.send("\x1b[<0;5;3M");
     s.shows("▸ User");
     s.send("\x1b[<0;5;6M\x1b[<0;5;6m");
@@ -4390,6 +4390,54 @@ fn control_goes_through_its_pages_and_gives_the_terminal_back() {
     assert_eq!(s.mode(), s.before);
     // Nothing is left on the screen it had.
     assert!(s.history().is_empty(), "{:?}", s.history());
+}
+
+#[test]
+fn a_setting_changed_in_control_is_a_commit() {
+    let h = home();
+    let source = h.home.join(".eft/source");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(h.home.join(".eft/store")).unwrap();
+    let toml = "[plugins]\nmessages = \"m\"\nmodels = [\"a\"]\n\n[model]\nadapter = \"a\"\n\
+                name = \"small\" # the name\nmax_tokens = 1000\ncontext_tokens = 64000\n\n\
+                [budget]\nmodel_calls = 50\n";
+    let file = source.join("eft.toml");
+    fs::write(&file, toml).unwrap();
+    git(&source, &["init", "-q", "-b", "main"]);
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-q", "-m", "The first version"]);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
+    cmd.env("HOME", &h.home).current_dir(&h.work);
+    let mut s = Session::spawn(cmd, Some((20, 90)), false);
+    s.shows("enter start");
+    // A click on it, in the corner.
+    s.send("\x1b[<0;88;1M\x1b[<0;88;1m");
+    s.shows("› Settings");
+    s.send("\r");
+    s.shows("enter save");
+    s.send("er\r");
+    s.shows("Saved");
+    s.shows("smaller");
+    let now = toml.replace("small", "smaller");
+    assert_eq!(fs::read_to_string(&file).unwrap(), now);
+    // What can't be is said, and stays to be changed.
+    s.send("\x1b[B\x1b[B\r\x15many\r");
+    s.shows("That is not a number");
+    s.shows("many");
+    s.send("\x152k\r");
+    s.shows("2,000 tokens");
+    s.shows("Saved");
+    // Each is a version.
+    s.send("\x1b");
+    s.shows("What should eft do?");
+    s.send("\x1b[A");
+    s.shows("s settings");
+    s.send("3");
+    s.shows("Set model.max_tokens to 2,000");
+    s.shows("Set model.name to smaller");
+    s.send("q");
+    assert_eq!(s.end().0, 0);
+    assert_eq!(s.mode(), s.before);
 }
 
 #[test]

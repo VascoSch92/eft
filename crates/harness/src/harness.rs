@@ -28,7 +28,7 @@ const PLUGIN_LIMITS: host::Limits = host::Limits {
 const BASE: Decision = Decision::Allow;
 
 /// How long an ask waits for you, unless `eft.toml` says otherwise.
-const ASK_MS: u64 = 5 * 60 * 1000;
+pub const ASK_MS: u64 = 5 * 60 * 1000;
 
 /// `~/.eft/source`, or `None` if `HOME` is not set.
 pub fn default_source() -> Option<PathBuf> {

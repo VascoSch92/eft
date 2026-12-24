@@ -20,7 +20,7 @@ use host::{Host, Limits};
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use types::Commit;
-use versions::{Error, Files, Shipped, Versions};
+use versions::{Error, Files, Setting, Shipped, Versions};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -1282,4 +1282,62 @@ fn the_graph_has_every_branch_with_what_each_commit_was_made_from() {
     assert_eq!(versions.changed(&source).unwrap(), ["eft.toml", "new.md"]);
     commit(&source, &manifest("three", ""));
     assert!(versions.changed(&source).unwrap().is_empty());
+}
+
+#[test]
+fn a_setting_is_one_commit_on_main_and_touches_nothing_else() {
+    let (_tmp, source) = source();
+    fs::write(source.join("notes.md"), "one").unwrap();
+    let first = commit(&source, &manifest("small", ""));
+    // Other files that are not committed, one of them staged.
+    fs::write(source.join("notes.md"), "two").unwrap();
+    fs::write(source.join("new.md"), "new").unwrap();
+    git(&source, &["add", "new.md"]);
+    let versions = Versions::open(&source).unwrap();
+    let name = |to: &str| Setting::Text(to.into());
+
+    let set = versions.set(&["model", "name"], &name("large"), "Set the model");
+    let set = set.unwrap().unwrap();
+    assert_eq!(versions.head().unwrap(), set);
+    assert_eq!(versions.manifest(&set).unwrap().model.name, "large");
+    let latest = &versions.history().unwrap()[0];
+    assert_eq!(latest.subject, "Set the model");
+    assert_eq!(latest.parents, [first]);
+    let files = git(&source, &["show", "--format=", "--name-only", "HEAD"]);
+    assert_eq!(files, "eft.toml");
+    // The file moved with it, and the others are as they were.
+    let file = fs::read_to_string(source.join("eft.toml")).unwrap();
+    assert_eq!(file, manifest("large", "").trim_end().to_string() + "\n");
+    let left = git(&source, &["status", "--porcelain"]);
+    assert_eq!(left, "A  new.md\n M notes.md");
+
+    // The value it has makes no commit.
+    let same = versions.set(&["model", "name"], &name("large"), "Again");
+    assert_eq!(same.unwrap(), None);
+    // Nor one that can't be read, nor over what you have not committed.
+    let wrong = versions.set(&["model", "max_tokens"], &name("many"), "Wrong");
+    assert!(matches!(wrong, Err(Error::Manifest(_))));
+    fs::write(source.join("eft.toml"), manifest("mine", "")).unwrap();
+    let e = versions
+        .set(&["model", "name"], &name("x"), "Over")
+        .unwrap_err();
+    assert!(e.to_string().contains("not committed"), "{e}");
+    assert_eq!(versions.head().unwrap(), set);
+    let file = fs::read_to_string(source.join("eft.toml")).unwrap();
+    assert_eq!(file, manifest("mine", ""));
+}
+
+#[test]
+fn a_setting_is_not_changed_while_an_earlier_version_runs() {
+    let (_tmp, source) = source();
+    let first = commit(&source, &manifest("one", ""));
+    let second = commit(&source, &manifest("two", ""));
+    let versions = Versions::open(&source).unwrap();
+    versions.rollback(&first.0).unwrap();
+    let e = versions
+        .set(&["model", "name"], &Setting::Text("x".into()), "Set")
+        .unwrap_err();
+    assert!(e.to_string().contains("`eft rollback main`"), "{e}");
+    assert_eq!(versions.resolve("main").unwrap(), second);
+    assert_eq!(versions.head().unwrap(), first);
 }
