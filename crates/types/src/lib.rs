@@ -558,7 +558,7 @@ pub struct GateShown {
 }
 
 /// One of the four windows of training, oldest first (docs/11, T5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Window {
     /// The search reads its traces.
@@ -594,7 +594,7 @@ pub struct ArtifactRef {
 }
 
 /// All that is made from one source. It lies in one window as a whole.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Family {
     /// A conversation, and when it began: its window is worked out each

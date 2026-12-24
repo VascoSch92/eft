@@ -5,7 +5,7 @@
 //! of the content, and says what it was made from and by what. A plugin
 //! writes none of it: it gives a [`Draft`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use event_log::line_digest;
 use serde::{Deserialize, Serialize};
@@ -118,11 +118,14 @@ pub(crate) fn events_in(body: &Value) -> Result<Vec<Event>, String> {
     }
 }
 
-/// The digests of the blobs that `value` refers to.
+/// The digests of the blobs that `value` refers to. Events of a kind that
+/// this eft does not know can have something else there.
 pub(crate) fn blobs_in(value: &Value, all: &mut Vec<Digest>) {
     match value {
         Value::Object(fields) => {
-            if let Some(Value::String(blob)) = fields.get("blob") {
+            if let Some(Value::String(blob)) = fields.get("blob")
+                && is_digest(blob)
+            {
                 all.push(Digest(blob.clone()));
             }
             fields.values().for_each(|v| blobs_in(v, all));
@@ -132,15 +135,40 @@ pub(crate) fn blobs_in(value: &Value, all: &mut Vec<Digest>) {
     }
 }
 
+fn is_digest(name: &str) -> bool {
+    let hex = |h: &str| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    name.strip_prefix("sha256:").is_some_and(hex)
+}
+
+/// The blobs that the bodies of `events` refer to.
+pub(crate) fn blobs_of(events: &[Event]) -> Vec<Digest> {
+    let mut all = Vec::new();
+    for body in events.iter().filter_map(|e| e.body.to_json().ok()) {
+        blobs_in(&body, &mut all);
+    }
+    all
+}
+
+/// What a call read of the events of its inputs.
+#[derive(Default)]
+pub(crate) struct Read {
+    /// The first and the last event that was read of an input.
+    pub(crate) spans: HashMap<Digest, (Seq, Seq)>,
+    /// Each event that was read, by its conversation.
+    pub(crate) events: HashSet<(ConversationId, Seq)>,
+    /// The blobs that those events refer to.
+    pub(crate) blobs: HashSet<Digest>,
+}
+
 /// The body of `draft`, or why it is none. Whoever reads an artifact later
-/// is led on by the digests that its body names. So it names nothing but
-/// `inputs`, what the call was given, and `shown`, the blobs of the events
-/// that it read.
+/// is led on by what its body names. So whatever its kind, it names nothing
+/// but `inputs`, what the call was given, and what it `read` of them. What
+/// you add yourself is not `by_plugin`.
 pub(crate) fn checked(
     draft: &Draft,
     by_plugin: bool,
     inputs: &[ArtifactRef],
-    shown: &HashSet<Digest>,
+    read: &Read,
 ) -> Result<Value, String> {
     if draft.schema != SCHEMA {
         return Err(format!("this eft knows no schema {}", draft.schema));
@@ -154,41 +182,52 @@ pub(crate) fn checked(
         if !inside(path) {
             return Err(format!("`{path}` is no file inside a workspace"));
         }
-        if !paths.insert(path) {
+        if !paths.insert(path.as_str()) {
             return Err(format!("`{path}` is there twice"));
         }
     }
-    let given = |field: &str, kinds: &[ArtifactKind]| {
-        let named = body.get(field).and_then(Value::as_str);
-        let is = |i: &&ArtifactRef| Some(i.digest.0.as_str()) == named && kinds.contains(&i.kind);
-        match inputs.iter().any(|i| is(&i)) {
-            true => Ok(()),
-            false => Err(format!("its `{field}` is nothing that it was made from")),
+    for path in &paths {
+        let mut above = path.match_indices('/').map(|(i, _)| &path[..i]);
+        if let Some(file) = above.find(|dir| paths.contains(dir)) {
+            return Err(format!("`{file}` is a file and a directory"));
         }
-    };
+    }
     use ArtifactKind::*;
-    match draft.kind {
-        Trajectory => {
-            // Only eft says what was recorded, or run.
-            let source = body.get("source").and_then(Value::as_str);
-            if source == Some("recorded") || by_plugin && source != Some("derived") {
-                return Err("its `source` is not for it to say".into());
-            }
-            if by_plugin || body.get("events").is_some() {
-                events_in(&body)?;
-            }
-            let mut named = Vec::new();
-            blobs_in(&body, &mut named);
-            if named.iter().any(|blob| !shown.contains(blob)) {
-                return Err("its events refer to what it did not read".into());
+    for (field, kinds) in [
+        ("files_from", &[Trajectory, Environment][..]),
+        ("task", &[Task]),
+    ] {
+        let Some(named) = body.get(field) else {
+            continue;
+        };
+        let is = |i: &ArtifactRef| *named == json!(i.digest) && kinds.contains(&i.kind);
+        if !inputs.iter().any(is) {
+            return Err(format!("its `{field}` is nothing that it was made from"));
+        }
+    }
+    let mut blobs = Vec::new();
+    blobs_in(&body, &mut blobs);
+    if draft.kind == Trajectory {
+        // Only eft says what was recorded, or run.
+        let source = body.get("source").and_then(Value::as_str);
+        if source == Some("recorded") || by_plugin && source != Some("derived") {
+            return Err("its `source` is not for it to say".into());
+        }
+        if by_plugin || body.get("events").is_some() {
+            let events = events_in(&body)?;
+            // As they are read: a list can stand for an object there.
+            blobs.extend(blobs_of(&events));
+            let known = |e: &Event| read.events.contains(&(e.conversation.clone(), e.seq));
+            if by_plugin && !events.iter().all(known) {
+                return Err("its events are not among those that it read".into());
             }
         }
-        Task => {}
-        Environment if body.get("files_from").is_some() => {
-            given("files_from", &[Trajectory, Environment])?;
-        }
-        Environment => {}
-        Verifier => given("task", &[Task])?,
+    }
+    if blobs.iter().any(|blob| !read.blobs.contains(blob)) {
+        return Err("it refers to what it did not read".into());
+    }
+    if draft.kind == Verifier && body.get("task").is_none() {
+        return Err("it names no `task`".into());
     }
     Ok(body)
 }
@@ -214,6 +253,6 @@ pub(crate) fn content(
 
 /// Whether `path` names a file inside a workspace, by its name alone.
 fn inside(path: &str) -> bool {
-    let plain = |name: &str| !matches!(name, "" | "." | "..");
+    let plain = |name: &str| !matches!(name, "" | "." | "..") && !name.eq_ignore_ascii_case(".git");
     !path.contains(['\\', '\0']) && path.split('/').all(plain)
 }

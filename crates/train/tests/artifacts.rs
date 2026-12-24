@@ -507,6 +507,23 @@ fn a_plugin_does_not_say_where_its_artifacts_come_from() {
         // its own input.
         derived(&theirs),
         derived(&own),
+        // The third event was not read, and there is none with that number.
+        derived(&[types::Event {
+            seq: 3,
+            ..own[1].clone()
+        }]),
+        derived(&[types::Event {
+            conversation: id("held"),
+            ..own[1].clone()
+        }]),
+        // A field that leads on does so in any kind.
+        draft(Task, of("files_from", &held.trajectory.digest), &[]),
+        draft(Environment, of("task", &held.task.digest), &[]),
+        draft(Environment, json!({"files_from": 7}), &[]),
+        draft(Verifier, json!({}), &[]),
+        draft(Environment, json!({}), &[("a", ""), ("a/b", "")]),
+        draft(Environment, json!({}), &[("a/b/c", ""), ("a", "")]),
+        draft(Environment, json!({}), &[("sub/.Git/config", "")]),
         draft(Environment, of("files_from", &held.trajectory.digest), &[]),
         draft(Verifier, of("task", &held.task.digest), &[]),
         // A digest that there is not is refused with the same words.
@@ -531,7 +548,8 @@ fn a_plugin_does_not_say_where_its_artifacts_come_from() {
         };
         said.push(why);
     }
-    assert_eq!(said[6], said[7]);
+    let task_refused = "its `task` is nothing that it was made from";
+    assert_eq!(said.iter().filter(|s| *s == task_refused).count(), 4);
     assert_eq!(s.lines(), lines);
     assert!(r.find(&host, Train, Task).unwrap().is_empty());
 
@@ -544,6 +562,72 @@ fn a_plugin_does_not_say_where_its_artifacts_come_from() {
         let call = r.making(host.clone(), maker(1), inputs);
         assert!(matches!(call, Err(ArtifactError::Refused(_))));
     }
+}
+
+/// If a draft could name a text, a search would learn from the artifact
+/// whether some conversation has it.
+#[test]
+fn no_draft_names_a_blob_that_was_not_read() {
+    let s = Store::new();
+    s.conversation("c", 100, '1', &["fix it"]);
+    s.conversation("held", 200, '1', &["what is held back"]);
+    let search = s.search(&[("c", 100, Train), ("held", 200, Gate)]);
+    let r = s.registry();
+    let input = r.record(&id("c"), 1, 2).unwrap();
+    let own = s.log().read(&id("c"), 2, 1).unwrap();
+    let refused = |drafts: Vec<Draft>, of: &ArtifactRef| {
+        let inputs = [input.clone(), of.clone()];
+        let call = r.making(search.clone(), maker(1), &inputs).unwrap();
+        call.events(&input, 1, 9).unwrap();
+        call.get(of).unwrap();
+        let made = call.finish(drafts);
+        matches!(made, Err(ArtifactError::Refused(_)))
+    };
+    for text in ["what is held back", "what nobody said"] {
+        let blob = event_log::line_digest(text.as_bytes());
+        let with = |message: Value| {
+            let mut event = serde_json::to_value(&own[0]).unwrap();
+            event["body"]["message"] = message;
+            json!({ "source": "derived", "prompt": "x", "events": [event] })
+        };
+        for kind in [Trajectory, Task, Environment, Verifier] {
+            let body = with(json!({"blob": blob, "size": 17}));
+            assert!(refused(vec![draft(kind, body, &[])], &input), "{kind:?}");
+        }
+        // A list reads as an object with these fields.
+        let body = with(json!([blob, 17]));
+        assert!(refused(vec![draft(Trajectory, body, &[])], &input));
+    }
+
+    // A task may have a field `events` too. It is not read as events, nor
+    // does it say what a later call read.
+    let blob = event_log::line_digest(b"what is held back");
+    let mut event = serde_json::to_value(&own[0]).unwrap();
+    event["body"]["message"] = json!([blob, 17]);
+    let odd = draft(Task, json!({ "events": [event] }), &[]);
+    let call = r.making(search.clone(), maker(1), std::slice::from_ref(&input));
+    let task = call.unwrap().finish(vec![odd]).unwrap().remove(0);
+    let events = r.events(&search, &task, 1, 9);
+    assert!(matches!(events, Err(ArtifactError::Refused(_))));
+    let later = json!({ "source": "derived", "events": [], "x": {"blob": blob} });
+    assert!(refused(vec![draft(Trajectory, later, &[])], &task));
+}
+
+#[test]
+fn what_is_kept_of_a_body_is_what_was_checked() {
+    let s = Store::new();
+    s.conversation("c", 100, '1', &["fix it"]);
+    let host = s.host(&[("c", 100, Train)]);
+    let r = s.registry();
+    let input = r.record(&id("c"), 1, 2).unwrap();
+    let call = r.making(host.clone(), maker(1), std::slice::from_ref(&input));
+    let twice = Draft {
+        body: r#"{"note": "not checked", "note": "x", "prompt": "p"}"#.into(),
+        ..task("p")
+    };
+    let made = call.unwrap().finish(vec![twice]).unwrap().remove(0);
+    let body = r.get(&host, &made).unwrap().body;
+    assert_eq!(body, r#"{"note":"x","prompt":"p"}"#);
 }
 
 fn redact(s: &Store, c: &str, text: &str) {
@@ -690,6 +774,94 @@ fn a_deletion_revokes_also_if_it_is_cut_short() {
     }
 }
 
+/// One conversation that can't be read stands in the way of no other.
+#[test]
+fn a_broken_log_does_not_stop_the_deletion_of_another() {
+    let s = Store::new();
+    let place = [("a", 100, Train), ("b", 200, Train)];
+    s.conversation("a", 100, '1', &["a"]);
+    s.conversation("b", 200, '1', &["b"]);
+    let host = s.host(&place);
+    let a = Case::of(&s, &host, "a", "a");
+    let kept = s.kept().len();
+    let b = Case::of(&s, &host, "b", "b");
+    let path = s
+        .root()
+        .join("conversations/a/log/00000000000000000001.jsonl");
+    let was = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("garbage{was}")).unwrap();
+    let r = s.registry();
+    assert_eq!(
+        r.find(&host, Train, Task).unwrap(),
+        std::slice::from_ref(&b.task)
+    );
+    r.revoke(&id("b")).unwrap();
+    s.log().delete(&id("b")).unwrap();
+    // What the broken one has is there still, and so is what it had.
+    assert_eq!(s.kept().len(), kept);
+    fs::write(&path, was).unwrap();
+    a.all().iter().for_each(|a| r.verify(a).unwrap());
+
+    // An event of a later eft, whose `blob` is no digest.
+    let body = json!({ "blob": "later" });
+    let kind = "new.kind".to_string();
+    s.append("a", 300, Body::Unknown { kind, body });
+    let all = r.record(&id("a"), 1, 3).unwrap();
+    assert_eq!(r.events(&host, &all, 3, 1).unwrap().len(), 1);
+}
+
+/// The first artifact of a store can be made while its conversation is
+/// being deleted: the first call finds no registry.
+#[test]
+fn what_is_made_during_a_deletion_goes_with_the_next_call() {
+    let s = Store::new();
+    s.conversation("a", 100, '1', &["a"]);
+    let r = s.registry();
+    assert!(!r.revoke(&id("a")).unwrap());
+    let made = r.record(&id("a"), 1, 2).unwrap();
+    s.log().delete(&id("a")).unwrap();
+    assert!(!s.kept().is_empty());
+    assert!(r.revoke(&id("a")).unwrap());
+    assert!(s.kept().is_empty());
+    assert!(r.verify(&made).is_err());
+}
+
+/// Each thread is an eft of its own. Half of them delete what they had.
+#[test]
+fn two_that_write_at_once_do_not_harm_each_other() {
+    let s = Store::new();
+    let names = ["a", "b", "c", "d", "e", "f"];
+    for c in names {
+        s.conversation(c, 100, '1', &[c, "all have this"]);
+    }
+    let place = names.map(|c| (c, 100, Train));
+    let host = s.host(&place);
+    let made = std::thread::scope(|scope| {
+        let threads = names.map(|c| {
+            let (s, host) = (&s, &host);
+            scope.spawn(move || {
+                let made = Case::of(s, host, c, "the same");
+                if c < "d" {
+                    s.registry().revoke(&id(c)).unwrap();
+                    s.log().delete(&id(c)).unwrap();
+                }
+                made
+            })
+        });
+        threads.map(|t| t.join().unwrap())
+    });
+    let r = s.registry();
+    for (c, made) in names.iter().zip(&made) {
+        for artifact in made.all() {
+            assert_eq!(r.verify(artifact).is_ok(), *c >= "d", "{c}");
+        }
+    }
+    let left: Vec<_> = made[3..].iter().map(|m| m.task.clone()).collect();
+    let mut found = r.find(&host, Train, Task).unwrap();
+    found.sort_by_key(|t| left.iter().position(|l| l == t));
+    assert_eq!(found, left);
+}
+
 const RECIPE: &str = r#"
 [objective]
 outcomes = ["denied_refused"]
@@ -820,6 +992,33 @@ fn a_case_that_a_search_has_seen_is_in_no_window_that_is_held_back() {
     // The three are of one conversation.
     let mixed = r.case(&host, [&b.task, &c.environment, &c.verifier]);
     assert!(matches!(mixed, Err(ArtifactError::Refused(_))));
+}
+
+#[test]
+fn files_that_came_by_way_of_a_derived_trajectory_are_the_same_files() {
+    let s = Store::new();
+    s.conversation("a", 100, '1', &["a"]);
+    s.conversation("b", 200, '1', &["b"]);
+    let place = [("a", 100, Dev), ("b", 200, Gate)];
+    let host = s.host(&place);
+    let r = s.registry();
+    let [_, derived] = ["a", "b"].map(|c| {
+        let made = Case::of(&s, &host, c, "the same");
+        let inputs = std::slice::from_ref(&made.trajectory);
+        let call = r.making(host.clone(), maker(1), inputs).unwrap();
+        let some = call.events(&made.trajectory, 2, 1).unwrap();
+        let body = json!({"source": "derived", "events": some});
+        let derived = call.finish(vec![draft(Trajectory, body, &[])]).unwrap();
+        let call = r.making(host.clone(), maker(1), &derived).unwrap();
+        let of = json!({ "files_from": derived[0].digest });
+        let environment = call.finish(vec![draft(Environment, of, &[])]);
+        Case {
+            environment: environment.unwrap().remove(0),
+            ..made
+        }
+    });
+    let e = r.case(&host, derived.case()).unwrap_err();
+    assert!(matches!(e, ArtifactError::Unavailable), "{e}");
 }
 
 #[test]

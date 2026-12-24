@@ -256,11 +256,19 @@ pub fn delete(root: &Path, id: &ConversationId) -> Result<(), Error> {
     // The log goes last: it is what says that there is something to delete.
     // What was made from it to train on goes first. From then on none of
     // that is read, also if this is cut short.
-    train::Registry::open(root)
-        .revoke(id)
-        .map_err(|e| Error::Artifacts(e.to_string()))?;
+    let registry = train::Registry::open(root);
+    let revoke = || {
+        let revoked = registry.revoke(id);
+        revoked.map_err(|e| Error::Artifacts(e.to_string()))
+    };
+    let revoked = revoke()?;
     snapshot::forget(root, id).map_err(Error::Snapshot)?;
-    Ok(log.delete(id)?)
+    log.delete(id)?;
+    // The first of all artifacts may have been made meanwhile.
+    if !revoked {
+        revoke()?;
+    }
+    Ok(())
 }
 
 /// What a harness shares with its conversations.
@@ -537,5 +545,35 @@ mod tests {
         delete(root, &id).unwrap();
         assert!(registry.verify(&made).is_err());
         assert!(!manifest.exists());
+    }
+
+    /// eft may make the first artifact of a store while its conversation is
+    /// being deleted. Whichever is first, nothing of it is left.
+    #[test]
+    fn what_is_made_during_a_deletion_is_deleted_too() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let (log, id) = (JsonlStore::new(root), ConversationId("c".into()));
+            let fence = log.acquire(&id).unwrap();
+            let draft = EventDraft {
+                ts: Timestamp::from_ms(1),
+                call: None,
+                cand: None,
+                by: By::Kernel,
+                body: Body::ConversationState(types::ConversationState::Idle),
+            };
+            log.append(&id, draft, fence).unwrap();
+            log.release(&id, fence).unwrap();
+            let made = std::thread::scope(|scope| {
+                let made = scope.spawn(|| train::Registry::open(root).record(&id, 1, 1));
+                delete(root, &id).unwrap();
+                made.join().unwrap()
+            });
+            if let Ok(made) = made {
+                let kept = LocalBlobStore::new(root.join(event_log::REGISTRY));
+                assert!(!kept.path(&made.digest).unwrap().exists());
+            }
+        }
     }
 }
