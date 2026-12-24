@@ -51,6 +51,8 @@ mod stream;
 #[cfg(unix)]
 mod text;
 #[cfg(unix)]
+mod train_cli;
+#[cfg(unix)]
 mod view;
 
 /// The exit codes, for `--help`.
@@ -113,6 +115,9 @@ enum Command {
     /// Set, list and delete secrets.
     #[cfg(unix)]
     Secret(secret_cli::SecretArgs),
+    /// Have the agent change itself, from what you allowed and denied.
+    #[cfg(unix)]
+    Train(train_cli::TrainArgs),
 }
 
 fn main() -> ExitCode {
@@ -131,6 +136,8 @@ fn main() -> ExitCode {
         Command::Run(args) => run_cli::run(args),
         #[cfg(unix)]
         Command::Secret(args) => secret_cli::run(args),
+        #[cfg(unix)]
+        Command::Train(args) => train_cli::run(args),
     }
 }
 

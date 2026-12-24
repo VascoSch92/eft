@@ -319,11 +319,13 @@ fn a_store_elsewhere_is_written_in_the_manifest() {
 }
 
 /// The default plugins.
-const DEFAULTS: [&str; 6] = [
+const DEFAULTS: [&str; 8] = [
+    "attrib-trace",
     "context-basic",
     "model-http",
     "model-responses",
     "policy-base",
+    "search-policy",
     "tool-fs",
     "tool-shell",
 ];
