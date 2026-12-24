@@ -1,8 +1,9 @@
-# Versions and plugins
+# Versions
 
-Your agent is the git repository `~/.eft/source`. It holds `eft.toml` and the
-source of each plugin, and each commit on `main` is a version. The card
-**Versions** on the screen draws them as branches.
+Your agent is the git repository `~/.eft/source`: `eft.toml` with its settings,
+and the source of its plugins. **One commit is one version**, so you always
+know what ran, and can run it again. The card **Versions** on the
+[screen](../tui/screen.md) draws them as branches.
 
 ## Go back
 
@@ -11,115 +12,39 @@ eft rollback h/2026-12-21.1    # a version, by its tag or commit
 eft rollback main              # the latest again
 ```
 
-Nothing is lost: `main` keeps every commit.
+Nothing is lost: `main` keeps every commit. An open chat takes the version from
+its next turn.
 
-## Plugins
+## Candidates
 
-A plugin does one job for the agent. It is a small Rust crate, compiled to
-WebAssembly, that can only do what its kind allows. For example, only a tool
-can touch files or run commands.
-
-| Kind | Its job | Shipped with eft |
-|---|---|---|
-| `messages` | builds what the model sees from the log | `context-basic` |
-| `projection` | adds text to the system prompt | none |
-| `policy` | says yes, ask or no to each call | `policy-base` |
-| `tool` | gives the agent something it can do | `tool-fs`, `tool-shell` |
-| `model-adapter` | talks to a model's server | `model-responses` or `model-http` |
-
-## Write a plugin
-
-As an example, this is a policy that refuses each command that starts with
-`rm`.
-
-**1. Make a candidate.** It is a branch of the agent, in a folder of its own:
+A change to the plugins does not go straight to `main`. It starts as a
+**candidate**, a branch with a folder of its own, and has to pass the **gate**:
 
 ```sh
-eft cand new
+eft cand new               # make one, and say where it is
+eft cand submit 3f9a1c2e   # check it, and make it the agent if it passes
+eft cand list              # those there are
+eft cand show 3f9a1c2e     # what happened to it
+eft cand drop 3f9a1c2e     # remove it
 ```
 
-It prints the candidate's id and its folder. Go to that folder.
+The gate checks that the candidate:
 
-**2. Write the plugin.** It needs three files.
+- changes only plugins that eft does not ship, and in `eft.toml` only which
+  plugins are used. The model, its key and the budget are yours,
+- takes no policy out and changes none,
+- builds, loads and can start.
 
-`plugins/no-rm/Cargo.toml`:
+A candidate that changes a `gated` plugin also needs your yes: `eft cand review`
+shows what it changes and asks. With no answer in a week it is rejected. If the
+agent [learns](learning.md), a candidate must also do better than the version
+it replaces.
 
-```toml
-[package]
-name = "no-rm"
-description = "Refuses commands that remove files."
-version = "0.1.0"
-edition = "2024"
+The gate is for changes that the agent makes, or that you want checked. The
+repository is yours: you can also commit to `main` yourself, and the
+[settings](../tui/settings.md) do just that.
 
-[lib]
-crate-type = ["cdylib"]
+## A new eft
 
-[dependencies]
-serde_json = "1"
-wit-bindgen = "0.64.1"
-
-[workspace]
-```
-
-`plugins/no-rm/plugin.toml`:
-
-```toml
-kind = "policy"
-tier = "free"
-```
-
-`plugins/no-rm/src/lib.rs`:
-
-```rust
-wit_bindgen::generate!({ path: "../../wit", world: "harness:api/policy" });
-
-use harness::api::types::Decision;
-
-struct NoRm;
-
-impl Guest for NoRm {
-    fn vote_on(p: Proposal) -> Vote {
-        let args: serde_json::Value = serde_json::from_str(&p.args).unwrap_or_default();
-        let command = args["command"].as_str().unwrap_or_default();
-        if command.starts_with("rm ") {
-            return Vote::Cast((Decision::Deny, "no rm".into()));
-        }
-        Vote::Abstain
-    }
-}
-
-export!(NoRm);
-```
-
-This shows how a policy works; it is not a real protection, since a command
-can remove files in many other ways.
-
-**3. Turn it on** in `eft.toml`:
-
-```toml
-policies = ["policy-base", "no-rm"]
-```
-
-**4. Lock, commit and submit it**, with the id from step 1:
-
-```sh
-cargo generate-lockfile --manifest-path plugins/no-rm/Cargo.toml
-git add .
-git commit -m "Refuse rm"
-eft cand submit 3f9a1c2e
-```
-
-eft builds the candidate and checks it. If it passes, it becomes the new
-version, with a tag. An open chat uses it from its next turn.
-
-## The tier of a plugin
-
-`plugin.toml` says who may change the plugin:
-
-| Tier | Who changes it |
-|---|---|
-| `kernel` | only you, with a commit on `main`; no candidate can |
-| `gated` | a candidate, once you say yes in `eft cand review` |
-| `free` | a candidate that passes the checks |
-
-A candidate can never take a policy out.
+`eft bump` brings what a new eft ships into your agent, as one commit. If a
+plugin of yours no longer works with it, it is turned off, and eft says which.

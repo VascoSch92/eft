@@ -22,6 +22,6 @@ help=crates/eft/tests/snapshots/help__the_help_of_each_command.snap
     open && !codes
     END { if (!open) exit 1; print "```" }
   ' "$help"
-} > docs/pages/harness/commands.md
+} > docs/pages/tui/commands.md
 
 exec uvx zensical==0.1.7 "$@"

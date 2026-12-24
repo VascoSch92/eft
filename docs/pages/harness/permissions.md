@@ -1,5 +1,14 @@
 # Permissions and secrets
 
+## How a call is decided
+
+1. **The tool declares** what the call would read and write.
+2. **Each policy votes:** yes, ask or no. The strictest vote wins.
+3. **You answer**, if the result is *ask*.
+4. **The gateway checks** what the tool really does. If it reads or writes a
+   file it did not declare, that is refused. A command is the exception: see
+   [below](#what-is-not-protected).
+
 ## What it asks about
 
 With the policy that eft ships, the agent may do this without asking:
@@ -12,7 +21,7 @@ each read outside that folder. It also asks before it reads a file that often
 holds secrets, such as `.env`, `.ssh` or `*.pem`, wherever it is.
 
 A question waits 5 minutes for you. With no answer, the call is refused. You
-can change that time in the [settings](settings.md).
+can change that time in the [settings](../tui/settings.md).
 
 ## Ask less
 
@@ -55,8 +64,8 @@ agent's git history.
 The agent can also run a command with one of your secrets, which it names and
 never sees. The question shows the command, but not yet that it gets a secret.
 
-## Several policies
+## A policy of your own
 
-A [plugin](versions.md#write-a-plugin) can add a policy of your own. The
-strictest answer wins: no, then ask, then yes. So one more policy can only make
-the agent more careful. A policy that crashes counts as a no.
+A [plugin](plugins.md#write-a-plugin) can add a policy of your own. Since
+the strictest vote wins, one more policy can only make the agent more careful.
+A policy that crashes counts as a no.

@@ -2,8 +2,8 @@
 
 `eft` with no command opens its screen:
 
-<div class="screen"><pre><code>     <i class="gill">e</i><i class="lid">f</i><i class="skin">t</i>                                                                                 [⚙]
-
+<div class="screen"><pre><code>     <i class="gill">e</i><i class="lid">f</i><i class="skin">t</i>
+                                                                                        [⚙]
 <i class="gill">▀▄█</i> ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮
  <i class="skin">▄▄▄</i>│ 4 conversations                          ││ 3 trajectories                           │
 <i class="skin">██▀▀</i>│ 4 this week                              ││ 1 env                                    │
@@ -63,7 +63,7 @@ These work when you are not typing in the box:
 | `Enter` | open, or go on with a conversation |
 | `p` | pin a conversation, or take the pin off |
 | `R` | rename a conversation |
-| `s` | open the [settings](../harness/settings.md), as a click on `[⚙]` does |
+| `s` | open the [settings](settings.md), as a click on `[⚙]` does |
 | `r` | read everything again |
 | `Esc` | go back |
 | `q` | leave |

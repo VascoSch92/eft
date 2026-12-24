@@ -4,7 +4,7 @@ Press `s` on the screen of `eft`, or click `[⚙]`. Choose a value, press
 `Enter`, type the new one and press `Enter` again.
 
 Each change is saved in `~/.eft/source/eft.toml` as a git commit, so you can
-[go back](versions.md#go-back). A chat that is open has it from its next turn.
+[go back](../harness/versions.md#go-back). A chat that is open has it from its next turn.
 
 You can type a number as `64000`, `64,000` or `64k`.
 
@@ -14,7 +14,7 @@ You can type a number as `64000`, `64,000` or `64k`.
 |---|---|---|
 | Model | `model.name` | the model's name at the provider |
 | URL | `model.url` | the server; `https`, or `http` on this machine |
-| Key | `model.key.secret` | the name of the [secret](permissions.md#secrets) that holds the key |
+| Key | `model.key.secret` | the name of the [secret](../harness/permissions.md#secrets) that holds the key |
 | Longest reply | `model.max_tokens` | the most tokens one reply may use, reasoning included |
 | Context | `model.context_tokens` | the most tokens of the conversation sent with each request |
 

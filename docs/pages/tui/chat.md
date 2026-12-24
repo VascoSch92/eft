@@ -35,7 +35,7 @@ copies it.
 The seconds are counted just above the box. You can keep typing: what you send
 waits, and is sent when the turn ends.
 
-A turn also ends when it has spent its [budget](../harness/settings.md#limits-of-a-turn).
+A turn also ends when it has spent its [budget](settings.md#limits-of-a-turn).
 
 ## When it asks
 

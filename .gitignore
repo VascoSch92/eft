@@ -3,4 +3,4 @@
 /plugins/*/target
 /site
 /.cache
-/docs/pages/harness/commands.md
+/docs/pages/tui/commands.md

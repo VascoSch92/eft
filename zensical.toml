@@ -11,15 +11,20 @@ nav = [
     { "What eft is" = "index.md" },
     { "Get started" = "start.md" },
   ] },
+  { "Harness" = [
+    { "How it works" = "harness/index.md" },
+    { "A turn" = "harness/turn.md" },
+    { "Permissions and secrets" = "harness/permissions.md" },
+    { "Plugins" = "harness/plugins.md" },
+    { "Versions" = "harness/versions.md" },
+    { "The log" = "harness/log.md" },
+    { "Learning" = "harness/learning.md" },
+  ] },
   { "TUI" = [
     { "The screen" = "tui/screen.md" },
     { "Chat" = "tui/chat.md" },
-  ] },
-  { "Harness" = [
-    { "Permissions and secrets" = "harness/permissions.md" },
-    { "Settings" = "harness/settings.md" },
-    { "Versions and plugins" = "harness/versions.md" },
-    { "Commands" = "harness/commands.md" },
+    { "Settings" = "tui/settings.md" },
+    { "Commands" = "tui/commands.md" },
   ] },
   { "Contributing" = "contributing.md" },
 ]
