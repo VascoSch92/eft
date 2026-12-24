@@ -84,3 +84,10 @@ It builds every plugin and wraps each one as a component in
 `plugins/target/components/`. eft embeds each plugin's crate and its
 component when it is built, so run it before you build an eft to use, and
 again after a change to a plugin.
+
+The ignored tests need these components, and those of fresh runs need Docker,
+and on Linux Podman too:
+
+```sh
+cargo test --workspace --tests -- --ignored
+```

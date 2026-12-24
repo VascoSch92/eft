@@ -26,6 +26,7 @@ use bindings::messages::{Messages as MessagesWorld, MessagesPre};
 use bindings::model_adapter::{ModelAdapter as AdapterWorld, ModelAdapterPre};
 use bindings::policy::{Policy as PolicyWorld, PolicyPre};
 use bindings::projection::{Projection as ProjectionWorld, ProjectionPre};
+use bindings::resolver::{Resolver as ResolverWorld, ResolverPre};
 use bindings::tool::harness::api::types as wit;
 use bindings::tool::{Tool as ToolWorld, ToolPre};
 use bindings::validator::ValidatorPre;
@@ -39,6 +40,8 @@ use wasmtime::component::{Component, HasSelf, InstancePre, Linker, ResourceTable
 use wasmtime::{CallHook, Config, Engine, ResourceLimiter, Store, Trap, UpdateDeadline};
 
 pub use bindings::Grant;
+pub use bindings::resolver::harness::api::task_types::Artifact;
+pub use bindings::resolver::{ProviderOffer, RuntimeOffer};
 pub use bindings::tool::harness::api::plugin_types::ToolSpec;
 pub use bindings::tool::harness::api::wire_types::{
     HttpRequest, HttpResponse, ModelPiece, ModelRequest, ModelResponse,
@@ -61,6 +64,7 @@ const TRAIN_DATA: &str = "harness:api/train-data@0.1.0";
 const TRAIN_TYPES: &str = "harness:api/train-types@0.1.0";
 const LEDGER: &str = "harness:api/ledger@0.1.0";
 const CANDIDATES: &str = "harness:api/candidates@0.1.0";
+const TASK_TYPES: &str = "harness:api/task-types@0.1.0";
 const PROPOSER_MODEL: &str = "harness:api/proposer-model@0.1.0";
 
 /// What one plugin call may use. A plugin gets its host's limits unless it
@@ -376,6 +380,17 @@ impl Host {
         self.load(wasm, &[], &[CHECK], |_| Ok(()), ValidatorPre::new)
     }
 
+    /// Loads a resolver. Its world imports nothing but types.
+    pub fn resolver(&self, wasm: &[u8]) -> Result<Resolver, LoadError> {
+        self.load(
+            wasm,
+            &[TYPES, TASK_TYPES],
+            &["resolve"],
+            |l| ResolverWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c),
+            ResolverPre::new,
+        )
+    }
+
     /// Checks `wasm` against a world, whose interfaces `add` puts in the
     /// linker, and makes the world's `P` from it with `pre`.
     fn load<P>(
@@ -573,6 +588,29 @@ impl Validator {
             Verdict::Pass => Ok(()),
             Verdict::Fail(why) => Err(why),
         })
+    }
+}
+
+impl bindings::resolver::harness::api::task_types::Host for Ctx {}
+
+/// A resolver: picks the runtime for an environment. It opens nothing, and
+/// whoever asks checks its pick (docs/17).
+pub type Resolver = Plugin<ResolverPre<Ctx>>;
+
+impl Resolver {
+    /// The runtime of `offer` that it picks for `environment`.
+    /// `Ok(Err(..))` says which requirement can't be met; `Err` is a crash.
+    pub fn resolve(
+        &self,
+        environment: &Artifact,
+        offer: &ProviderOffer,
+    ) -> Result<Result<String, String>, Crash> {
+        let draft = self.shared.run(&self.limits, None, |store| {
+            self.pre
+                .instantiate(&mut *store)?
+                .call_resolve(store, environment, offer)
+        })?;
+        Ok(draft.map(|draft| draft.runtime))
     }
 }
 

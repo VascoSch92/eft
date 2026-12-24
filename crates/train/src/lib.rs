@@ -43,7 +43,8 @@ use types::{
 pub use artifact::{Draft, Maker, Manifest, NewFile, Parent, SourceFile, Span};
 pub use gate::{Asked, Gate, Held, Measure, Record, Recorded};
 pub use recipe::{
-    GateLimits, NetGain, Objective, Params, Recipe, TrainBudget, Trainers, Validators, WindowSizes,
+    Fresh, GateLimits, NetGain, Objective, Params, ProviderName, Recipe, TrainBudget, Trainers,
+    Validators, WindowSizes,
 };
 pub use registry::{Access, Artifact, ArtifactError, Making, Origin, Registry};
 pub use windows::{Placed, windows};

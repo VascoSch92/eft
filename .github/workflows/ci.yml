@@ -112,7 +112,7 @@ jobs:
           PART: ${{ matrix.part }}
         run: |
           candidates="cand"
-          sources="init conversation"
+          sources="init conversation fresh providers"
           files() { printf -- '--test %s ' "$@"; }
           case "$PART" in
             candidates) cargo test --workspace --locked $(files $candidates) -- --include-ignored ;;

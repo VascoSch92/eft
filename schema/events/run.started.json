@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "run.started",
+  "description": "The conversation is a fresh run of a task, in a workspace of its own. plan is the execution plan, which names the provider, its version and the runtime. commit is the version of the agent. allow is the recipe's answer to every ask, since nobody is there to give one.",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "run.started" },
+    "body": {
+      "type": "object",
+      "required": ["task", "environment", "plan", "commit", "allow"],
+      "properties": {
+        "task": { "$ref": "envelope.json#/$defs/digest" },
+        "environment": { "$ref": "envelope.json#/$defs/digest" },
+        "plan": { "$ref": "envelope.json#/$defs/blob" },
+        "commit": { "$ref": "envelope.json#/$defs/commit" },
+        "allow": { "enum": ["ask", "edits", "all"] }
+      }
+    }
+  }
+}

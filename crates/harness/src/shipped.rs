@@ -19,6 +19,7 @@ pub const MESSAGES: &str = "context-basic";
 /// `wit/` of the source: the interfaces a plugin fills.
 pub const WIT: Files<'static> = &[
     ("agent.wit", include_bytes!("../../../wit/agent.wit")),
+    ("tasks.wit", include_bytes!("../../../wit/tasks.wit")),
     ("train.wit", include_bytes!("../../../wit/train.wit")),
     ("types.wit", include_bytes!("../../../wit/types.wit")),
 ];
