@@ -59,6 +59,7 @@ mod conversation;
 #[cfg(unix)]
 mod fresh;
 mod harness;
+mod makers;
 #[cfg(unix)]
 mod secrets;
 pub mod shipped;
@@ -83,6 +84,7 @@ pub use harness::{
     review, submit, unmatched_params, windows,
 };
 pub use kernel::{Exclusion, Grade};
+pub use makers::Makers;
 #[cfg(unix)]
 pub use secrets::{FileSecrets, default_secrets};
 pub use trainer::{Trained, Tried, train};
@@ -106,6 +108,9 @@ pub enum Error {
     Rejected(CandId, versions::Rejected),
     /// The plugin with this name, which trains the agent, crashed.
     Trainer(String, String),
+    /// The plugin with this name, which makes training artifacts, made
+    /// nothing: why.
+    Makes(String, String),
     /// The model did not answer what trains the agent: why.
     Unanswered(String),
     /// This system has no sandbox for the build of what a search writes.
@@ -175,6 +180,7 @@ impl fmt::Display for Error {
             Error::Build(name, why) => write!(f, "plugin `{name}` was not built: {why}"),
             Error::Rejected(id, why) => write!(f, "candidate `{}`: {why}", id.0),
             Error::Trainer(name, why) => write!(f, "the plugin `{name}` crashed: {why}"),
+            Error::Makes(name, why) => write!(f, "the plugin `{name}` made nothing: {why}"),
             Error::Unanswered(why) => write!(f, "the model did not answer: {why}"),
             Error::Unconfined => f.write_str(
                 "training builds code that no one looked at, and eft has no sandbox for a \

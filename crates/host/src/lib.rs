@@ -14,6 +14,7 @@
 
 mod bindings;
 mod imports;
+mod making;
 mod training;
 
 use std::fmt;
@@ -48,6 +49,7 @@ pub use bindings::tool::harness::api::plugin_types::ToolSpec;
 pub use bindings::tool::harness::api::wire_types::{
     HttpRequest, HttpResponse, ModelPiece, ModelRequest, ModelResponse,
 };
+pub use making::{ArtifactDraft, FileEntry, Generator, Making, NewFile, Transformer};
 pub use training::{
     Attempt, Attributor, BuildReport, Critique, Outcome, ParamInfo, Rejection, Request, Search,
     SearchOutcome, Training, Window,
@@ -67,6 +69,7 @@ const TRAIN_TYPES: &str = "harness:api/train-types@0.1.0";
 const LEDGER: &str = "harness:api/ledger@0.1.0";
 const CANDIDATES: &str = "harness:api/candidates@0.1.0";
 const TASK_TYPES: &str = "harness:api/task-types@0.1.0";
+const ARTIFACT_READ: &str = "harness:api/artifact-read@0.1.0";
 const PROPOSER_MODEL: &str = "harness:api/proposer-model@0.1.0";
 
 /// What one plugin call may use. A plugin gets its host's limits unless it
@@ -470,6 +473,7 @@ impl Shared {
             reads,
             effects: None,
             training: None,
+            making: None,
             memory: Memory {
                 used: 0,
                 limit: limits.memory_bytes,
