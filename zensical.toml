@@ -7,13 +7,21 @@ repo_url = "https://github.com/VascoSch92/eft"
 repo_name = "eft"
 extra_css = ["assets/style.css"]
 nav = [
-  { "Start" = "index.md" },
-  { "The screen" = "screen.md" },
-  { "Chat" = "chat.md" },
-  { "Permissions and secrets" = "permissions.md" },
-  { "Settings" = "settings.md" },
-  { "Versions and plugins" = "versions.md" },
-  { "Commands" = "commands.md" },
+  { "About" = [
+    { "What eft is" = "index.md" },
+    { "Get started" = "start.md" },
+  ] },
+  { "TUI" = [
+    { "The screen" = "tui/screen.md" },
+    { "Chat" = "tui/chat.md" },
+  ] },
+  { "Harness" = [
+    { "Permissions and secrets" = "harness/permissions.md" },
+    { "Settings" = "harness/settings.md" },
+    { "Versions and plugins" = "harness/versions.md" },
+    { "Commands" = "harness/commands.md" },
+  ] },
+  { "Contributing" = "contributing.md" },
 ]
 
 [project.theme]
@@ -26,6 +34,7 @@ features = [
   "content.code.copy",
   "navigation.footer",
   "navigation.instant",
+  "navigation.tabs",
   "navigation.top",
   "toc.follow",
 ]

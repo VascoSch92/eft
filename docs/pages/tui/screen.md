@@ -63,7 +63,7 @@ These work when you are not typing in the box:
 | `Enter` | open, or go on with a conversation |
 | `p` | pin a conversation, or take the pin off |
 | `R` | rename a conversation |
-| `s` | open the [settings](settings.md), as a click on `[⚙]` does |
+| `s` | open the [settings](../harness/settings.md), as a click on `[⚙]` does |
 | `r` | read everything again |
 | `Esc` | go back |
 | `q` | leave |

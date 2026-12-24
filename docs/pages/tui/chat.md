@@ -35,14 +35,14 @@ copies it.
 The seconds are counted just above the box. You can keep typing: what you send
 waits, and is sent when the turn ends.
 
-A turn also ends when it has spent its [budget](settings.md#limits-of-a-turn).
+A turn also ends when it has spent its [budget](../harness/settings.md#limits-of-a-turn).
 
 ## When it asks
 
 Before some calls, the box becomes a question that shows what would happen: the
 command, or the lines that change. `y` is yes, and `n` or `Esc` is no. The
 choice between them says yes to more than this one call. See
-[Permissions and secrets](permissions.md).
+[Permissions and secrets](../harness/permissions.md).
 
 ## Go on later
 
