@@ -3,13 +3,16 @@
 //! before these tests.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
 use gateway::{Gateway, Live, Secret, Secrets, UnconfinedBackend};
-use host::{Grant, Host, HttpResponse, Limits, ModelRequest, Tool};
+use host::{Grant, Host, HttpResponse, Limits, ModelRequest, SideModel, Tool};
 use kernel::{Action, Proposal, Turn};
 use serde_json::{Value, json};
 use types::{
@@ -529,6 +532,19 @@ impl Secrets for NoSecrets {
     }
 }
 
+/// A model that answers each question with the same text, and keeps what it
+/// was asked.
+#[derive(Default)]
+struct Reader(Mutex<Vec<(String, String)>>);
+
+impl SideModel for Reader {
+    fn ask(&self, _g: &Grant, instructions: &str, text: &str) -> Result<String, String> {
+        let asked = (instructions.to_string(), text.to_string());
+        self.0.lock().unwrap().push(asked);
+        Ok("The answer.".into())
+    }
+}
+
 /// The turn a call runs in. Before the gateway's `at`th effect, counted
 /// from 1, it calls `hook`: the file can change between a read and a write.
 struct Hooked {
@@ -555,6 +571,17 @@ fn run_hooked(
     at: usize,
     hook: impl Fn() + Send + Sync + 'static,
 ) -> Result<String, String> {
+    run_with(t, args, Arc::default(), at, hook)
+}
+
+/// The same, with `model` to answer its questions.
+fn run_with(
+    t: &Tool,
+    args: &Value,
+    model: Arc<Reader>,
+    at: usize,
+    hook: impl Fn() + Send + Sync + 'static,
+) -> Result<String, String> {
     let args = args.to_string();
     let gateway = Arc::new(Gateway::new(Box::new(UnconfinedBackend), Box::new(NoSecrets)).unwrap());
     let (turn, g) = grant(t.declare(&conv(), &args).unwrap());
@@ -564,7 +591,7 @@ fn run_hooked(
         at,
         hook: Box::new(hook),
     });
-    let out = t.invoke(&conv(), &args, &gateway, live, g).unwrap();
+    let out = t.invoke(&conv(), &args, &gateway, live, model, g).unwrap();
     out.map(|o| o.content)
 }
 
@@ -1017,6 +1044,123 @@ fn tool_shell_claims_to_write_the_workspace() {
         t.declare(&conv(), with_secret).unwrap(),
         claims(&["secret:api"], &["workspace:*"], Risk::Destructive)
     );
+}
+
+/// Serves each of `answers` to one request on 127.0.0.1, in order: a head
+/// without its length, and a body. Returns the port, and the requests' heads.
+fn serve(answers: Vec<(String, Vec<u8>)>) -> (u16, JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let answer = |(head, body): (String, Vec<u8>)| {
+            let mut stream = BufReader::new(listener.accept().unwrap().0);
+            let mut asked = String::new();
+            while !asked.ends_with("\r\n\r\n") {
+                assert!(stream.read_line(&mut asked).unwrap() > 0);
+            }
+            let head = format!(
+                "HTTP/1.1 {head}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let stream = stream.get_mut();
+            // The gateway may close before it has read all.
+            let _ = stream.write_all(&[head.as_bytes(), &body].concat());
+            asked
+        };
+        answers.into_iter().map(answer).collect()
+    });
+    (port, server)
+}
+
+const HTML: &str = "200 OK\r\ncontent-type: text/html";
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn tool_fetch_asks_the_model_about_a_page_and_follows_no_redirect_to_another_host() {
+    let (_d, _store, host) = host();
+    let t = host.tool(&wasm("tool_fetch")).unwrap();
+    assert_eq!(t.spec().name, "fetch");
+    let page = "<nav>Menu</nav><main><h1>Title</h1><p>Some <b>text</b>.</p></main>";
+    let (port, server) = serve(vec![
+        ("302 Found\r\nlocation: /new".into(), vec![]),
+        (HTML.into(), page.into()),
+        ("302 Found\r\nlocation: http://localhost:1/x".into(), vec![]),
+        ("404 Not Found".into(), b"gone".to_vec()),
+    ]);
+    let url = format!("http://127.0.0.1:{port}");
+    let args = json!({"url": format!("{url}/old"), "question": "What is it?"});
+    assert_eq!(
+        t.declare(&conv(), &args.to_string()).unwrap(),
+        claims(&["host:127.0.0.1"], &[], Risk::ReadOnly)
+    );
+    let model = Arc::new(Reader::default());
+    let ask = |args: &Value| run_with(&t, args, model.clone(), 0, || {});
+    // The agent gets the answer, and not the page.
+    assert_eq!(
+        ask(&args).unwrap(),
+        format!("{url}/new\n-----\nThe answer.")
+    );
+    let asked = std::mem::take(&mut *model.0.lock().unwrap());
+    let [(instructions, text)] = &asked[..] else {
+        panic!("{asked:?}")
+    };
+    assert_eq!(text.trim_end(), "# Title\n\nSome **text**.");
+    assert!(
+        instructions.ends_with(&format!("The page: {url}/new\n\nThe question: What is it?")),
+        "{instructions}"
+    );
+
+    // Another host was not allowed: the agent is told where it leads.
+    let args = json!({"url": url, "question": "What is it?"});
+    let shown = ask(&args).unwrap();
+    assert!(shown.contains("\nhttp://localhost:1/x\n"), "{shown}");
+    let e = ask(&args).unwrap_err();
+    assert!(e.ends_with("answered with status 404"), "{e}");
+    let heads = server.join().unwrap();
+    assert!(heads[0].starts_with("GET /old ") && heads[1].starts_with("GET /new "));
+    assert!(heads[0].contains("accept: text/markdown, text/html"));
+    // Refused before any request.
+    let e = ask(&json!({"url": "https://a.example@127.0.0.1/", "question": "q"})).unwrap_err();
+    assert!(e.contains("user name"), "{e}");
+    assert!(model.0.lock().unwrap().is_empty());
+}
+
+/// Within the limits that eft gives a plugin's call.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn tool_fetch_reads_a_large_page_and_a_hostile_one_only_ends_its_call() {
+    let (_d, _store, host) = host();
+    let limits = Limits {
+        fuel: 1_000_000_000,
+        time_ms: 5_000,
+        memory_bytes: 64 << 20,
+    };
+    let t = host.tool(&wasm("tool_fetch")).unwrap().with_limits(limits);
+    let large = "<p>A <a href='/x'>link</a> and some more words of text.</p>\n".repeat(40_000);
+    let (port, server) = serve(vec![(HTML.into(), large.into_bytes())]);
+    let args = json!({"url": format!("http://127.0.0.1:{port}/"), "question": "q"});
+    let model = Arc::new(Reader::default());
+    let shown = run_with(&t, &args, model.clone(), 0, || {}).unwrap();
+    let (notes, answer) = notes_and_text(&shown);
+    assert!(notes.contains("only its first 1 MB"), "{notes}");
+    assert!(notes.contains("Only the first 100000 of its"), "{notes}");
+    assert_eq!(answer, "The answer.");
+    // The model knows too that it has not all of it.
+    let (instructions, text) = &model.0.lock().unwrap()[0];
+    assert!(instructions.contains(notes) && text.len() == 100_000);
+    assert!(text.starts_with("A [link](/x) and"));
+    server.join().unwrap();
+
+    let deep = "<div>".repeat(200_000);
+    let (port, server) = serve(vec![(HTML.into(), deep.into())]);
+    let args = json!({"url": format!("http://127.0.0.1:{port}/"), "question": "q"}).to_string();
+    let gateway = Gateway::new(Box::new(UnconfinedBackend), Box::new(NoSecrets)).unwrap();
+    let (turn, g) = grant(t.declare(&conv(), &args).unwrap());
+    let live = Arc::new(Mutex::new(turn));
+    let model = Arc::new(Reader::default());
+    let ended = t.invoke(&conv(), &args, &Arc::new(gateway), live, model, g);
+    assert!(ended.is_err(), "{ended:?}");
+    server.join().unwrap();
 }
 
 #[test]

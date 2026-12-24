@@ -405,14 +405,27 @@ pub struct InputBody {
     pub message: BlobRef,
 }
 
-/// Body of `model.request`.
+impl Body {
+    /// The tokens of a finished model call: a reply to the agent, or the
+    /// answer to a tool's question.
+    pub fn tokens(&self) -> Option<&Tokens> {
+        match self {
+            Body::ModelResponse(r) | Body::ModelAnswer(r) => Some(&r.tokens),
+            _ => None,
+        }
+    }
+}
+
+/// Body of `model.request`: what a tool asks the model during its call. The
+/// agent's own model calls are calls, with the request as their arguments.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelRequest {
     pub model: String,
     pub request: BlobRef,
 }
 
-/// Body of `model.response`.
+/// Body of `model.response`, a reply to the agent, and of `model.answer`,
+/// the answer to the `model.request` of a tool's call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelResponse {
     pub model: String,
@@ -763,6 +776,7 @@ kinds! {
     "input.allow" => InputAllow(InputAllow),
     "model.request" => ModelRequest(ModelRequest),
     "model.response" => ModelResponse(ModelResponse),
+    "model.answer" => ModelAnswer(ModelResponse),
     "model.retry" => ModelRetry(ModelRetry),
     "call.proposed" => CallProposed(CallProposed),
     "call.declared" => CallDeclared(CallDeclared),

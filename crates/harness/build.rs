@@ -13,6 +13,7 @@ use std::time::SystemTime;
 const NAMES: [&str; 11] = [
     "context-basic",
     "policy-base",
+    "tool-fetch",
     "tool-fs",
     "tool-shell",
     "model-http",

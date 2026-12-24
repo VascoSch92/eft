@@ -236,7 +236,7 @@ fn manifest(args: &InitArgs, store: Option<&Path>) -> String {
 messages = "context-basic"         # what the model sees: the chat, from the log
 context = []                       # plugins that add text to the system prompt
 policies = ["policy-base"]         # allows reads in the workspace, asks you about the rest
-tools = ["tool-fs", "tool-shell"]  # read and write files, run commands
+tools = ["tool-fs", "tool-shell", "tool-fetch"]  # read and write files, run commands, read web pages
 {models:<34} # {speaks}
 
 [model]

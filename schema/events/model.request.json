@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "model.request",
-  "description": "A request sent to a model.",
+  "description": "What the tool of this call asks the model, logged before it is sent. It counts as one model call of the turn. The agent's own model calls are calls, with the request as their arguments.",
   "$ref": "envelope.json",
   "required": ["kind", "body"],
   "properties": {

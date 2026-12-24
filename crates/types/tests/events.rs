@@ -276,6 +276,21 @@ fn examples() -> Vec<Event> {
         ),
         event(
             26,
+            c,
+            plugin("model-http"),
+            Body::ModelAnswer(ModelResponse {
+                model: "claude-opus".into(),
+                response: blob('d', 310),
+                tokens: Tokens {
+                    input: 25_000,
+                    output: 120,
+                    reasoning: 0,
+                },
+                reasoning: None,
+            }),
+        ),
+        event(
+            26,
             None,
             By::Kernel,
             Body::ModelRetry(ModelRetry {

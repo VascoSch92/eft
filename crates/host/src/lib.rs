@@ -63,6 +63,7 @@ const LOG_READ: &str = "harness:api/log-read@0.1.0";
 const WIRE_TYPES: &str = "harness:api/wire-types@0.1.0";
 const PLUGIN_TYPES: &str = "harness:api/plugin-types@0.1.0";
 const GATEWAY: &str = "harness:api/gateway@0.1.0";
+const SIDE_MODEL: &str = "harness:api/side-model@0.1.0";
 const CHECK: &str = "harness:api/check@0.1.0";
 const TRAIN_DATA: &str = "harness:api/train-data@0.1.0";
 const TRAIN_TYPES: &str = "harness:api/train-types@0.1.0";
@@ -353,7 +354,14 @@ impl Host {
             pre,
         } = self.load(
             wasm,
-            &[TYPES, LOG_READ, WIRE_TYPES, PLUGIN_TYPES, GATEWAY],
+            &[
+                TYPES,
+                LOG_READ,
+                WIRE_TYPES,
+                PLUGIN_TYPES,
+                GATEWAY,
+                SIDE_MODEL,
+            ],
             &["spec", "declare", "invoke"],
             |l| ToolWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c),
             ToolPre::new,
@@ -472,6 +480,7 @@ impl Shared {
             blobs: self.blobs.clone(),
             reads,
             effects: None,
+            side_model: None,
             training: None,
             making: None,
             memory: Memory {
@@ -719,6 +728,12 @@ pub struct ToolOutput {
 /// keeps the spec it returned when it was loaded.
 pub type Tool = Plugin<(ToolPre<Ctx>, ToolSpec)>;
 
+/// What answers a tool's questions to the model, the `side-model` import.
+/// `g` is the grant of the call that asks.
+pub trait SideModel: Send + Sync {
+    fn ask(&self, g: &Grant, instructions: &str, text: &str) -> Result<String, String>;
+}
+
 impl Tool {
     pub fn spec(&self) -> &ToolSpec {
         &self.pre.1
@@ -739,8 +754,9 @@ impl Tool {
 
     /// Runs the call with the grant the kernel minted for it. Its effects
     /// go through `gateway`, which asks `live` whether the grant may still
-    /// act before each one. The tool only borrows the grant, and the grant
-    /// is dropped when the call returns. `Ok(Err(..))` is an error the tool
+    /// act before each one, and its questions to the model through `model`.
+    /// The tool only borrows the grant, and the grant is dropped when the
+    /// call returns. `Ok(Err(..))` is an error the tool
     /// returned; `Err` is a crash.
     pub fn invoke(
         &self,
@@ -748,11 +764,13 @@ impl Tool {
         args: &str,
         gateway: &Arc<Gateway>,
         live: Arc<dyn Live>,
+        model: Arc<dyn SideModel>,
         grant: Grant,
     ) -> Result<Result<ToolOutput, String>, Crash> {
         let reads = self.shared.reads_now(c)?;
         let out = self.shared.run(&self.limits, Some(reads), |store| {
             store.data_mut().effects = Some((gateway.clone(), live));
+            store.data_mut().side_model = Some(model);
             let g = store.data_mut().table.push(grant)?;
             self.pre
                 .0
