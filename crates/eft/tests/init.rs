@@ -319,12 +319,13 @@ fn a_store_elsewhere_is_written_in_the_manifest() {
 }
 
 /// The default plugins.
-const DEFAULTS: [&str; 9] = [
+const DEFAULTS: [&str; 10] = [
     "attrib-trace",
     "context-basic",
     "model-http",
     "model-responses",
     "policy-base",
+    "resolve-first",
     "search-policy",
     "tool-fetch",
     "tool-fs",
@@ -411,7 +412,7 @@ fn a_default_plugin_is_built_only_once_it_is_changed() {
 fn the_source_that_init_writes_builds_into_what_eft_ships() {
     let (_tmp, home) = home();
     init(&home, &[]);
-    // Both model adapters, so that every plugin is loaded but the two that
+    // Both model adapters, so that every plugin is loaded but the three that
     // train the agent.
     let source = home.join(".eft/source");
     let manifest = fs::read_to_string(source.join("eft.toml")).unwrap();
@@ -436,7 +437,7 @@ fn the_source_that_init_writes_builds_into_what_eft_ships() {
     assert!(stderr(&out).contains("is not set"), "{out:?}");
     assert!(!home.join("built").exists());
     let shipped = files(&home.join(".eft/store/artifacts"));
-    assert_eq!(shipped.len(), DEFAULTS.len() - 2);
+    assert_eq!(shipped.len(), DEFAULTS.len() - 3);
 
     // What the source builds into, when nothing is shipped.
     let root = home.join("logs");
@@ -456,7 +457,7 @@ fn the_source_that_init_writes_builds_into_what_eft_ships() {
         "a build differs from what eft ships"
     );
     let components = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/target/components");
-    for name in ["attrib-trace", "search-policy"] {
+    for name in ["attrib-trace", "resolve-first", "search-policy"] {
         let (_, bytes) = versions.plugin(&head, name, &built, &[]).unwrap();
         let ships = fs::read(components.join(format!("{}.wasm", name.replace('-', "_"))));
         assert!(bytes == ships.unwrap(), "{name}");

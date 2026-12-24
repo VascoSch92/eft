@@ -6,10 +6,12 @@
 //! error, as in `eft.toml`: a limit that is spelt wrong must not be passed
 //! over in silence.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use kernel::{Lists, Param, Rule, WindowBudget};
 use serde::{Deserialize, Deserializer};
+use types::Allow;
 
 use crate::Error;
 
@@ -27,6 +29,8 @@ pub struct Recipe {
     /// the budget.
     pub plugins: Option<Trainers>,
     pub budget: Option<TrainBudget>,
+    /// Where a task is run again. Without it, training is replay alone.
+    pub fresh: Option<Fresh>,
 }
 
 /// `[objective]`: what a conversation is scored by.
@@ -151,6 +155,50 @@ pub struct Trainers {
     /// The name of the one that tries to do better.
     #[serde(deserialize_with = "plugin")]
     pub search: String,
+    /// The name of the one that picks the runtime of a fresh run.
+    #[serde(default, deserialize_with = "some_plugin")]
+    pub resolver: Option<String>,
+}
+
+/// `[fresh]`: what runs a task again, and what a run may do there
+/// (docs/17). Only you choose it: a plugin picks one of these runtimes, and
+/// no other.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fresh {
+    pub provider: ProviderName,
+    /// The hosts that an environment may ask for.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// Your answer to every ask of a run, given in advance.
+    #[serde(default)]
+    pub allow: Allow,
+    /// The runtimes, each with what you say that it has. They are offered in
+    /// the order of their names, not in that of the file.
+    pub runtimes: BTreeMap<String, Vec<String>>,
+}
+
+/// The providers that eft has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderName {
+    /// Containers of Docker.
+    Container,
+    /// Containers of Podman.
+    Podman,
+    /// Plays back answers, and runs no program.
+    Fixture,
+}
+
+impl ProviderName {
+    /// Its name, as the recipe has it.
+    pub fn name(self) -> &'static str {
+        match self {
+            ProviderName::Container => "container",
+            ProviderName::Podman => "podman",
+            ProviderName::Fixture => "fixture",
+        }
+    }
 }
 
 /// `[budget]`: what one step of training may spend.
@@ -169,6 +217,10 @@ fn plugin<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
             "`{text}` names no plugin: one is in the source, as `plugins/search-policy`"
         ))),
     }
+}
+
+fn some_plugin<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    plugin(from).map(Some)
 }
 
 fn validators<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
@@ -242,6 +294,11 @@ impl Recipe {
         if let Some(name) = outcomes.iter().find(unknown) {
             let why = format!("objective.outcomes: no check is named `{name}`; there are {known}");
             return Err(Error::Recipe(why));
+        }
+        let resolver = recipe.plugins.as_ref().and_then(|p| p.resolver.as_ref());
+        if recipe.fresh.is_some() && resolver.is_none() {
+            let why = "[fresh] needs plugins.resolver, which picks the runtime of a run";
+            return Err(Error::Recipe(why.into()));
         }
         Ok(recipe)
     }

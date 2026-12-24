@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use event_log::{
     Break, Error, EventDraft, Fence, GATE, Integrity, JsonlStore, LEDGER, LogStore, Problem,
-    line_digest,
+    REGISTRY, line_digest,
 };
 use tempfile::TempDir;
 use types::{Body, By, ConversationId, ConversationState, Event, Seq};
@@ -522,6 +522,20 @@ fn the_record_of_the_gate_is_a_stream_that_neither_the_ledger_nor_a_conversation
     assert!(store.conversations().unwrap().is_empty());
     assert!(store.read(&name, 1, u32::MAX).unwrap().is_empty());
     assert_eq!(gate.head(&name).unwrap(), 3);
+}
+
+#[test]
+fn the_registry_is_a_stream_that_no_other_store_reaches() {
+    let dir = TempDir::new().unwrap();
+    let registry = JsonlStore::registry(dir.path());
+    let name = ConversationId(REGISTRY.into());
+    let fence = registry.acquire(&name).unwrap();
+    registry.append(&name, draft(0), fence).unwrap();
+    assert!(dir.path().join("registry/log").is_dir());
+    let gate = JsonlStore::gate(dir.path()).read(&name, 1, u32::MAX);
+    assert!(matches!(gate, Err(Error::InvalidConversation(_))));
+    assert!(store(&dir).conversations().unwrap().is_empty());
+    assert!(store(&dir).read(&name, 1, u32::MAX).unwrap().is_empty());
 }
 
 /// Copy a store root, so each case starts from the same files.

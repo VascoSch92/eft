@@ -30,6 +30,13 @@ pub(crate) const BASE: Decision = Decision::Allow;
 /// How long an ask waits for you, unless `eft.toml` says otherwise.
 pub const ASK_MS: u64 = 5 * 60 * 1000;
 
+/// A failed model call is tried again after about 1, 2, 4, 8 and 16 s: long
+/// enough for a short failure to pass, and then the turn fails.
+const RETRY: kernel::RetrySettings = kernel::RetrySettings {
+    attempts: 6,
+    first_ms: 1000,
+};
+
 /// `~/.eft/source`, or `None` if `HOME` is not set.
 pub fn default_source() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".eft").join("source"))
@@ -121,7 +128,12 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
         .as_ref()
         .map_or(&[][..], |(r, _)| &r.validators.extra);
     let trainers = recipe.as_ref().and_then(|(r, _)| r.plugins.clone());
-    let trainers = trainers.map_or(Vec::new(), |t| vec![t.attributor, t.search]);
+    let trainers = trainers.map_or(Vec::new(), |t| {
+        [t.attributor, t.search]
+            .into_iter()
+            .chain(t.resolver)
+            .collect()
+    });
     let validators = versions.validators(&main, extra, &host, &kept)?;
     let rules = Rules {
         main: &main,
@@ -242,7 +254,8 @@ pub fn bump(source: &Path) -> Result<Option<Bumped>, Error> {
 }
 
 /// Deletes the conversation `id` of the store at `root` for good: its log,
-/// and the messages, outputs and files that no other conversation has too.
+/// the messages, outputs and files that no other conversation has too, and
+/// all that was made from it to train on.
 /// Fails with [`Error::Leased`] while a turn of it runs.
 pub fn delete(root: &Path, id: &ConversationId) -> Result<(), Error> {
     let log = JsonlStore::new(root);
@@ -252,9 +265,22 @@ pub fn delete(root: &Path, id: &ConversationId) -> Result<(), Error> {
     if log.held(id)? {
         return Err(Error::Leased);
     }
-    // First, as the log is what says that there is something to delete.
+    // The log goes last: it is what says that there is something to delete.
+    // What was made from it to train on goes first. From then on none of
+    // that is read, also if this is cut short.
+    let registry = train::Registry::open(root);
+    let revoke = || {
+        let revoked = registry.revoke(id);
+        revoked.map_err(|e| Error::Artifacts(e.to_string()))
+    };
+    let revoked = revoke()?;
     snapshot::forget(root, id).map_err(Error::Snapshot)?;
-    Ok(log.delete(id)?)
+    log.delete(id)?;
+    // The first of all artifacts may have been made meanwhile.
+    if !revoked {
+        revoke()?;
+    }
+    Ok(())
 }
 
 /// What a harness shares with its conversations.
@@ -271,7 +297,7 @@ pub(crate) struct Shared {
 /// One version of the agent, with its plugins loaded and its log store
 /// open. Two versions side by side are two `Harness` values.
 pub struct Harness {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
 }
 
 /// How to start a conversation.
@@ -305,6 +331,17 @@ impl Harness {
         version: Option<&Commit>,
         secrets: Arc<dyn Secrets>,
     ) -> Result<Harness, Error> {
+        Harness::load_in(source, version, secrets, |store| store)
+    }
+
+    /// The same with its logs in the store that `logs` makes of the
+    /// agent's. The plugins that were built stay in the agent's.
+    pub(crate) fn load_in(
+        source: &Path,
+        version: Option<&Commit>,
+        secrets: Arc<dyn Secrets>,
+        logs: impl FnOnce(PathBuf) -> PathBuf,
+    ) -> Result<Harness, Error> {
         let versions = Versions::open(source)?;
         let commit = match version {
             Some(v) => versions.resolve(&v.0)?,
@@ -319,15 +356,16 @@ impl Harness {
         };
         check(&budget)?;
 
+        // A plugin that is a crate is built once, and kept with the log.
+        // One that eft ships is not built.
         let root = store(source, m.store)?;
+        let kept = root.join("artifacts");
+        let root = logs(root);
         let store = Arc::new(JsonlStore::new(&root));
         let log = Arc::new(Log::new(store));
         let blobs = Arc::new(LocalBlobStore::new(&root));
         let host = Host::new(log.clone(), blobs.clone(), PLUGIN_LIMITS)
             .map_err(|e| Error::Host(format!("{e:#}")))?;
-        // A plugin that is a crate is built once, and kept with the log.
-        // One that eft ships is not built.
-        let kept = root.join("artifacts");
         let plugins = versions.plugins(&commit, &host, &kept, &shipped::built())?;
 
         let config = Config {
@@ -336,6 +374,7 @@ impl Harness {
                 ask_ms: m.ask_ms.unwrap_or(ASK_MS),
             },
             budget,
+            retry: RETRY,
             context_tokens: m.model.context_tokens,
             model: Model {
                 adapter: m.model.adapter,
@@ -475,7 +514,7 @@ fn check(budget: &Budget) -> Result<(), Error> {
 
 /// `conv_` and 16 characters: the time in milliseconds, then random bits,
 /// in Crockford's base32, so ids sort by when they started.
-fn new_id() -> ConversationId {
+pub(crate) fn new_id() -> ConversationId {
     const DIGITS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let ms = now_ms();
     let random = RandomState::new().hash_one(ms);
@@ -493,4 +532,89 @@ pub(crate) fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_deleted_conversation_takes_what_was_made_from_it_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (log, id) = (JsonlStore::new(root), ConversationId("c".into()));
+        let started = ConversationStarted {
+            workspace: "/w".into(),
+            snapshot: None,
+        };
+        let draft = EventDraft {
+            ts: Timestamp::from_ms(1),
+            call: None,
+            cand: None,
+            by: By::Kernel,
+            body: Body::ConversationStarted(started),
+        };
+        let fence = log.acquire(&id).unwrap();
+        log.append(&id, draft, fence).unwrap();
+        let registry = train::Registry::open(root);
+        let made = registry.record(&id, 1, 1).unwrap();
+        let kept = LocalBlobStore::new(root.join(event_log::REGISTRY));
+        let manifest = kept.path(&made.digest).unwrap();
+
+        // Not while a turn of it runs.
+        assert!(matches!(delete(root, &id), Err(Error::Leased)));
+        registry.verify(&made).unwrap();
+        assert!(manifest.exists());
+
+        log.release(&id, fence).unwrap();
+        delete(root, &id).unwrap();
+        assert!(registry.verify(&made).is_err());
+        assert!(!manifest.exists());
+    }
+
+    /// eft may make the first artifact of a store while its conversation is
+    /// being deleted: once the files that it started from go, and before its
+    /// log does.
+    #[test]
+    fn what_is_made_during_a_deletion_is_deleted_too() {
+        for _ in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, work) = (dir.path().join("store"), dir.path().join("work"));
+            fs::create_dir_all(&work).unwrap();
+            fs::write(work.join("a.txt"), "a").unwrap();
+            let (log, id) = (JsonlStore::new(&root), ConversationId("c".into()));
+            let fence = log.acquire(&id).unwrap();
+            let snapshot = snapshot::take(&root, &id, &work);
+            assert_eq!(snapshot.error, None);
+            let started = ConversationStarted {
+                workspace: "/w".into(),
+                snapshot: Some(snapshot),
+            };
+            let draft = EventDraft {
+                ts: Timestamp::from_ms(1),
+                call: None,
+                cand: None,
+                by: By::Kernel,
+                body: Body::ConversationStarted(started),
+            };
+            log.append(&id, draft, fence).unwrap();
+            log.release(&id, fence).unwrap();
+            let files = root.join("snapshots.git/refs/snapshots/c");
+            assert!(files.exists());
+            let made = std::thread::scope(|scope| {
+                let deleted = scope.spawn(|| delete(&root, &id));
+                while files.exists() && !deleted.is_finished() {
+                    std::thread::yield_now();
+                }
+                let made = train::Registry::open(&root).record(&id, 1, 1);
+                deleted.join().unwrap().unwrap();
+                made
+            });
+            // Else the log was gone first.
+            if let Ok(made) = made {
+                let kept = LocalBlobStore::new(root.join(event_log::REGISTRY));
+                assert!(!kept.path(&made.digest).unwrap().exists());
+            }
+        }
+    }
 }

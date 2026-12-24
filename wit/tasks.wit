@@ -1,0 +1,281 @@
+package harness:api@0.1.0;
+
+// Training on tasks that the harness can try again (docs/11, 11.13, and
+// docs/17). Specified, and only the world `resolver` is built.
+//
+// The worlds of train.wit stay as they are.
+
+/// Types shared by the worlds that make, choose and grade tasks.
+interface task-types {
+  use types.{cand-id};
+
+  enum artifact-kind {
+    /// What one attempt did: events, and the files it started from.
+    trajectory,
+    /// What the agent is asked to do, and what it needs for that.
+    task,
+    /// What a workspace starts from, what it has to offer, and its limits.
+    /// It is a specification and names no runtime: a plan does, and the
+    /// `resolver` proposes one.
+    environment,
+    /// How the result of one task is checked, apart from the agent.
+    verifier,
+  }
+
+  /// Names one version of an artifact: what the digest covers never changes.
+  /// The host checks each one it is given, also one that a plugin made up.
+  record artifact-ref {
+    kind: artifact-kind,
+    /// The hash of the manifest that the host wrote. It covers the content,
+    /// the schema and the parents.
+    digest: string,
+  }
+
+  record artifact {
+    /// The version of the schema of `body`, for its kind.
+    schema: u32,
+    /// JSON.
+    body: string,
+    parents: list<artifact-ref>,
+  }
+
+  record file-entry {
+    path: string,
+    size: u64,
+    executable: bool,
+  }
+
+  record new-file {
+    /// Relative to the workspace, with no `..`.
+    path: string,
+    data: list<u8>,
+    executable: bool,
+  }
+
+  /// DECLARE: what a plugin proposes. It is an artifact only once the host
+  /// has checked it and written its manifest. The plugin does not say where
+  /// it comes from: the host records what the call was given and read.
+  record artifact-draft {
+    kind: artifact-kind,
+    schema: u32,
+    body: string,
+    files: list<new-file>,
+  }
+
+  /// What a fresh run measures. It names no provider and no runtime, so it
+  /// stays the same case on another one. The host checks that the three fit
+  /// before anything starts.
+  record run-case {
+    task: artifact-ref,
+    environment: artifact-ref,
+    verifier: artifact-ref,
+  }
+
+  /// What a version can be evaluated on.
+  variant example {
+    /// Decide the calls of a recorded trajectory again. No model is called
+    /// and no tool runs.
+    replay(artifact-ref),
+    /// Run the agent on the task. It takes its own actions, and what it did
+    /// is a new trajectory.
+    fresh(run-case),
+  }
+
+  record grade {
+    passed: bool,
+    /// Named checks, with their result.
+    checks: list<tuple<string, bool>>,
+  }
+
+  /// How a fresh run ended. Only `finished` and `limit` give a result.
+  enum run-end {
+    /// The agent's turn ended, also if it failed.
+    finished,
+    /// The run reached its own limit of time or tokens. What it left is graded.
+    limit,
+    /// The workspace could not be set up. The agent did nothing.
+    setup-failed,
+    /// It was stopped or never started, since the budget was spent.
+    cut-short,
+    /// The verifier gave no answer.
+    ungraded,
+  }
+
+  record run-report {
+    end: run-end,
+    /// There if `end` is `finished` or `limit`.
+    grade: option<grade>,
+    /// The new trajectory, if the agent began.
+    trajectory: option<artifact-ref>,
+    tokens: u64,
+  }
+
+  /// The version to evaluate.
+  variant version {
+    main,
+    candidate(cand-id),
+  }
+
+  variant request-error {
+    /// Not there, held back or revoked. The three are not told apart.
+    unavailable,
+    /// The artifacts may be seen, but don't fit or may not run.
+    refused(string),
+    budget-spent,
+    failed(string),
+  }
+}
+
+/// Reads artifacts that the host lets this call read. None is the answer for
+/// one that is not there, that is held back and that was revoked alike. A
+/// search and a sampler get none for a verifier too: they may name it, and
+/// not read it.
+interface artifact-read {
+  use types.{seqno, event};
+  use task-types.{artifact-ref, artifact, file-entry};
+
+  get: func(r: artifact-ref) -> option<artifact>;
+  /// The events of a trajectory, from `start` on.
+  events: func(r: artifact-ref, start: seqno, limit: u32) -> option<list<event>>;
+  /// The files of an artifact. Those of a trajectory are the files that its
+  /// workspace started from.
+  files: func(r: artifact-ref) -> option<list<file-entry>>;
+  /// Bytes of one file, from byte `start` on.
+  read-file: func(r: artifact-ref, path: string, start: u64, max-bytes: u32) -> option<list<u8>>;
+}
+
+/// Lists what there is in the train and dev windows. `window` has no other
+/// name (T3).
+interface artifact-index {
+  use train-data.{window};
+  use task-types.{artifact-kind, artifact-ref, run-case};
+
+  find: func(w: window, kind: artifact-kind) -> list<artifact-ref>;
+  /// The cases that the host admitted on the plan it has for them now.
+  cases: func(w: window) -> list<run-case>;
+}
+
+/// What a search may ask for besides replay. The host decides on each
+/// request and charges it to the budget of the step.
+interface examples {
+  use train-data.{window, outcome};
+  use task-types.{artifact-ref, example, run-report, version, request-error};
+
+  variant evaluation {
+    replayed(outcome),
+    ran(run-report),
+  }
+
+  /// Asks the sampler of the recipe.
+  sample: func(w: window, want: u32, seed: u64) -> result<list<example>, request-error>;
+  /// Asks a generator of the recipe, by its name there.
+  generate: func(generator: string, inputs: list<artifact-ref>, seed: u64) -> result<list<artifact-ref>, request-error>;
+  /// One evaluation per example, in order. If the budget is spent on the
+  /// way, the runs that are left are `cut-short`.
+  evaluate: func(v: version, on: list<example>, seed: u64) -> result<list<evaluation>, request-error>;
+}
+
+/// Transformer: makes trajectories from one trajectory, for instance without
+/// a part of it. Calls no model.
+world transformer {
+  import artifact-read;
+  use task-types.{artifact-ref, artifact-draft};
+  export transform: func(input: artifact-ref, seed: u64) -> result<list<artifact-draft>, string>;
+}
+
+/// Generator: makes artifacts from artifacts. It reads its inputs only, and is
+/// not told which window they are in.
+world generator {
+  import artifact-read;
+  import proposer-model;
+  use task-types.{artifact-kind, artifact-ref, artifact-draft};
+
+  record generator-kinds {
+    takes: list<artifact-kind>,
+    makes: list<artifact-kind>,
+  }
+
+  /// DECLARE. The host refuses an input or a draft of another kind.
+  export kinds: func() -> generator-kinds;
+  export generate: func(inputs: list<artifact-ref>, seed: u64) -> result<list<artifact-draft>, string>;
+}
+
+/// Sampler: chooses what a search looks at, and whether it is replayed or run.
+world sampler {
+  import train-data;
+  import artifact-index;
+  import artifact-read;
+  use train-data.{window};
+  use task-types.{example};
+  export sample: func(w: window, want: u32, seed: u64) -> result<list<example>, string>;
+}
+
+/// Task verifier: grades what a fresh run left. It imports nothing: it says
+/// which commands to run, the host runs them, and it judges the reports.
+///
+/// It is not the `verifier` of agent.wit, which judges a step for the agent,
+/// nor the `validator` of train.wit, which judges a candidate.
+world task-verifier {
+  use task-types.{artifact, grade};
+
+  record grading-command {
+    argv: list<string>,
+    timeout-ms: u32,
+  }
+
+  record command-report {
+    /// None if it was stopped at a limit.
+    exit-code: option<s32>,
+    stdout: list<u8>,
+    stderr: list<u8>,
+  }
+
+  /// DECLARE. The commands to run, in order, in a copy of the files that the
+  /// run left, with the files of `check` put over them, but not the known fix.
+  export plan: func(check: artifact) -> result<list<grading-command>, string>;
+  /// One report per command. An error is no grade, and not a failed task.
+  export grade: func(check: artifact, reports: list<command-report>) -> result<grade, string>;
+}
+
+/// Resolver: chooses the runtime for an environment. It imports nothing and
+/// opens nothing. The host checks its answer, writes the execution plan and
+/// carries it out.
+world resolver {
+  use task-types.{artifact};
+
+  record runtime-offer {
+    /// The concrete runtime, pinned by a digest.
+    runtime: string,
+    /// What the recipe says that it has.
+    provides: list<string>,
+  }
+
+  /// The provider that the owner chose, and what the recipe allows on it.
+  record provider-offer {
+    name: string,
+    version: string,
+    /// False for a provider that only plays back answers.
+    runs-programs: bool,
+    runtimes: list<runtime-offer>,
+    hosts: list<string>,
+  }
+
+  /// DECLARE. The host adds the rest of the plan itself: the environment, the
+  /// provider and its version, the hosts and the limits.
+  record plan-draft {
+    /// One of the offer.
+    runtime: string,
+  }
+
+  /// An error says which requirement can't be met.
+  export resolve: func(environment: artifact, offer: provider-offer) -> result<plan-draft, string>;
+}
+
+/// A search that may also use tasks. Each `search` is one too: it has the same
+/// export and fewer imports.
+world task-search {
+  include search;
+  import artifact-index;
+  import artifact-read;
+  import examples;
+}
