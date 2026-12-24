@@ -1,8 +1,10 @@
 //! Meet, scheduler, budget, continue rule, when a model call is tried
-//! again, the state machines of a call and of a candidate, the score of a replayed policy, the windows and the
-//! gate of training, and what a candidate may change, as pure functions.
+//! again, the state machines of a call and of a candidate, the score of a
+//! replayed policy, the windows and the gate of training, who may read what
+//! is made for it, and what a candidate may change, as pure functions.
 
 mod allow;
+mod artifact;
 mod budget;
 mod call;
 mod cand;
@@ -17,6 +19,7 @@ mod turn;
 mod windows;
 
 pub use allow::covers;
+pub use artifact::{Reader, may_enter, may_name, may_read};
 pub use budget::{Budget, Next, Vetoes, keep_going};
 pub use call::State;
 pub use cand::{CandStep, cand_next, tells_why};

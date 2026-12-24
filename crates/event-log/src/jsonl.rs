@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use types::{ConversationId, Digest, ENVELOPE_VERSION, Event, Seq};
 
 use crate::blobs::{LocalBlobStore, remove};
-use crate::{Error, EventDraft, Fence, GATE, LEDGER, LogStore, Result, line_digest};
+use crate::{Error, EventDraft, Fence, GATE, LEDGER, LogStore, REGISTRY, Result, line_digest};
 
 /// Rotate a segment once it would grow past this size (~64 MiB, docs/19).
 const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
@@ -38,8 +38,8 @@ pub fn default_store() -> Option<PathBuf> {
 /// [`Fence`].
 pub struct JsonlStore {
     root: PathBuf,
-    /// The one stream that this is, if it is the ledger of the store or
-    /// the record of its gate, and no conversation.
+    /// The one stream that this is, if it is the ledger of the store, the
+    /// record of its gate or its registry, and no conversation.
     stream: Option<&'static str>,
     segment_bytes: u64,
     /// The conversations this store holds the lease on. Each has its own
@@ -165,6 +165,15 @@ impl JsonlStore {
     pub fn gate(root: impl Into<PathBuf>) -> Self {
         let mut store = Self::new(root);
         store.stream = Some(GATE);
+        store
+    }
+
+    /// The registry of training artifacts of the store at `root`: one
+    /// stream, named [`REGISTRY`], at `<root>/registry`. Like the record of
+    /// the gate, no other store reaches it.
+    pub fn registry(root: impl Into<PathBuf>) -> Self {
+        let mut store = Self::new(root);
+        store.stream = Some(REGISTRY);
         store
     }
 

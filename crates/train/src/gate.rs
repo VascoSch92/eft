@@ -121,23 +121,34 @@ impl Record {
     /// judges a candidate keeps it until the ledger has the answer: the
     /// next eft then finds the candidate where this one brought it.
     pub fn hold(&self) -> Result<Held<'_>, Error> {
-        let start = Instant::now();
-        loop {
-            match self.store.acquire(&self.stream) {
-                Ok(fence) => {
-                    return Ok(Held {
-                        record: self,
-                        fence,
-                    });
-                }
-                Err(event_log::Error::Leased) if start.elapsed() < WAIT => {
-                    sleep(Duration::from_millis(20));
-                }
-                Err(event_log::Error::Leased) => return Err(Error::Busy),
-                Err(e) => return Err(e.into()),
-            }
+        match lease(&self.store, &self.stream) {
+            Ok(fence) => Ok(Held {
+                record: self,
+                fence,
+            }),
+            Err(event_log::Error::Leased) => Err(Error::Busy),
+            Err(e) => Err(e.into()),
         }
     }
+}
+
+/// Takes the lease on `stream`, and waits a while for one who has it.
+pub(crate) fn lease(store: &JsonlStore, stream: &ConversationId) -> event_log::Result<Fence> {
+    let start = Instant::now();
+    loop {
+        match store.acquire(stream) {
+            Err(event_log::Error::Leased) if start.elapsed() < WAIT => {
+                sleep(Duration::from_millis(20));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// The time now, for an event.
+pub(crate) fn now() -> Timestamp {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    Timestamp::from_ms(now.map_or(0, |d| d.as_millis() as u64))
 }
 
 /// Why a window that spent this is closed, if it is.
@@ -188,12 +199,8 @@ impl Held<'_> {
     /// Writes that training reads all up to `newest`. It is on disk before a
     /// plugin sees any of it, so none of it is held back again.
     pub fn shows(&self, newest: &Placed) -> Result<(), Error> {
-        let Record { store, stream } = self.record;
-        let place = (newest.began, &newest.id.0);
-        let there = store.read(stream, 1, u32::MAX)?.iter().any(|event| {
-            matches!(&event.body, Body::GateShown(s) if (s.began, &s.conversation.0) >= place)
-        });
-        if there {
+        let place = (newest.began, newest.id.clone());
+        if self.shown()?.is_some_and(|last| last >= place) {
             return Ok(());
         }
         let shown = GateShown {
@@ -203,10 +210,20 @@ impl Held<'_> {
         self.write(None, Body::GateShown(shown))
     }
 
+    /// The newest conversation that training could read, and when it began.
+    pub(crate) fn shown(&self) -> Result<Option<(Timestamp, ConversationId)>, Error> {
+        let Record { store, stream } = self.record;
+        let shown = |event: types::Event| match event.body {
+            Body::GateShown(s) => Some((s.began, s.conversation)),
+            _ => None,
+        };
+        let events = store.read(stream, 1, u32::MAX)?;
+        Ok(events.into_iter().filter_map(shown).max())
+    }
+
     fn write(&self, cand: Option<&CandId>, body: Body) -> Result<(), Error> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let draft = EventDraft {
-            ts: Timestamp::from_ms(now.map_or(0, |d| d.as_millis() as u64)),
+            ts: now(),
             call: None,
             cand: cand.cloned(),
             by: By::Kernel,

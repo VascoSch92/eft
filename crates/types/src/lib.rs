@@ -568,6 +568,81 @@ pub struct GateShown {
     pub conversation: ConversationId,
 }
 
+/// One of the four windows of training, oldest first (docs/11, T5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Window {
+    /// The search reads its traces.
+    Train,
+    /// The search sees its scores.
+    Dev,
+    /// The gate decides on it, and the search learns one bit (T3).
+    Gate,
+    /// The newest. Nothing of it is shown while the agent trains.
+    Test,
+}
+
+/// What a training artifact is (docs/17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArtifactKind {
+    /// What one attempt did.
+    Trajectory,
+    /// What the agent is asked to do.
+    Task,
+    /// What a workspace starts from, and what it has to offer.
+    Environment,
+    /// How the result of a task is checked.
+    Verifier,
+}
+
+/// Names one version of a training artifact for good: `digest` is that of
+/// the manifest that eft wrote. It is no permission to read it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ArtifactRef {
+    pub kind: ArtifactKind,
+    pub digest: Digest,
+}
+
+/// All that is made from one source. It lies in one window as a whole.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Family {
+    /// A conversation, and when it began: its window is worked out each
+    /// time, as windows move.
+    Conversation {
+        conversation: ConversationId,
+        began: Timestamp,
+    },
+    /// What you added yourself, by its first artifact. You said its window.
+    Added { added: Digest, window: Window },
+}
+
+/// An artifact that was made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Made {
+    #[serde(flatten)]
+    pub artifact: ArtifactRef,
+    /// The hash of what it says, wherever it came from: two families can
+    /// have the same.
+    pub content: Digest,
+}
+
+/// Body of `artifact.made`: all that one call made, so that there is all of
+/// it or nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactMade {
+    pub family: Family,
+    pub artifacts: Vec<Made>,
+}
+
+/// Body of `artifact.revoked`: what was made from this conversation is not
+/// read again, and nothing more is made from it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRevoked {
+    pub conversation: ConversationId,
+}
+
 /// Body of `call.result`: the call's final state and its output.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallResult {
@@ -697,6 +772,8 @@ kinds! {
     "gate.query" => GateQuery(GateQuery),
     "gate.closed" => GateClosed(GateClosed),
     "gate.shown" => GateShown(GateShown),
+    "artifact.made" => ArtifactMade(ArtifactMade),
+    "artifact.revoked" => ArtifactRevoked(ArtifactRevoked),
     "run.started" => RunStarted(RunStarted),
     "run.ended" => RunEnded(RunEnded),
     "redacted" => Redacted(Redacted),
