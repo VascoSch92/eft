@@ -30,6 +30,15 @@ pub fn set(store: &Path, id: &str, name: &str) -> io::Result<String> {
     Ok(name)
 }
 
+/// Takes the name of the conversation `id` away, if it has one.
+pub fn forget(store: &Path, id: &str) -> io::Result<()> {
+    let mut all = read(store)?;
+    if all.remove(id).is_some() {
+        write_json(&store.join(FILE), &serde_json::to_string(&all)?)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -44,6 +53,10 @@ mod tests {
         set(store, "a", "Dates").unwrap();
         let all: Vec<String> = read(store).unwrap().into_values().collect();
         assert_eq!(all, ["Dates", "Photos"]);
+        forget(store, "a").unwrap();
+        forget(store, "a").unwrap();
+        let left: Vec<String> = read(store).unwrap().into_keys().collect();
+        assert_eq!(left, ["b"]);
         // A file that holds no names is not written over.
         std::fs::write(store.join(FILE), "no names").unwrap();
         assert!(set(store, "a", "x").is_err());

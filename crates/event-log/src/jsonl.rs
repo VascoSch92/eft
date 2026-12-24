@@ -8,8 +8,8 @@
 //!   lease                            the last fencing token handed out
 //! ```
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use types::{ConversationId, Digest, ENVELOPE_VERSION, Event, Seq};
 
+use crate::blobs::{LocalBlobStore, remove};
 use crate::{Error, EventDraft, Fence, GATE, LEDGER, LogStore, Result, line_digest};
 
 /// Rotate a segment once it would grow past this size (~64 MiB, docs/19).
@@ -266,6 +267,50 @@ impl JsonlStore {
     /// Whether the store has a directory for this conversation, even an empty one.
     pub fn exists(&self, conversation: &ConversationId) -> Result<bool> {
         Ok(self.conversation_dir(conversation)?.is_dir())
+    }
+
+    /// Deletes a conversation for good: its log, and the blobs that only
+    /// its log names. One that another log names too stays, and so does
+    /// what a redaction left. Fails with [`Error::Leased`] while a turn of
+    /// it runs.
+    ///
+    /// The log goes last: if this is cut short, it is still there to
+    /// delete again.
+    pub fn delete(&self, conversation: &ConversationId) -> Result<()> {
+        let dir = self.conversation_dir(conversation)?;
+        // Not with `acquire`, which would make one that is not there.
+        let lease = match File::open(dir.join("lease")) {
+            Ok(lease) => match lease.try_lock() {
+                Ok(()) => Some(Lease(lease)),
+                Err(TryLockError::WouldBlock) => return Err(Error::Leased),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let mut only = HashSet::new();
+        digests(&dir.join("log"), |digest| {
+            only.insert(digest.to_owned());
+        })?;
+        // The ledger and the record of the gate are logs of the store too.
+        let mut others = vec![self.root.join(LEDGER), self.root.join(GATE)];
+        for other in self.conversations()? {
+            if other != *conversation {
+                others.push(self.conversation_dir(&other)?);
+            }
+        }
+        for other in others {
+            digests(&other.join("log"), |digest| {
+                only.remove(digest);
+            })?;
+        }
+        let blobs = LocalBlobStore::new(&self.root);
+        for digest in only {
+            remove(&blobs.path(&Digest(digest))?)?;
+        }
+        fs::remove_dir_all(&dir)?;
+        drop(lease);
+        sync_dir(&self.root.join("conversations")).map_err(Error::from)
     }
 
     /// The seq the head file names, or 0 if it can't be read. An append
@@ -553,6 +598,29 @@ impl LogStore for JsonlStore {
         let log_dir = self.conversation_dir(conversation)?.join("log");
         Ok(last_seq(&segments(&log_dir)?)?.unwrap_or(0))
     }
+}
+
+/// Every digest that the lines of a log name, whatever kind of event names
+/// it: also one that this eft does not know (F5).
+fn digests(log_dir: &Path, mut each: impl FnMut(&str)) -> Result<()> {
+    const PREFIX: &str = "sha256:";
+    for (_, path) in segments(log_dir)? {
+        for line in BufReader::new(File::open(path)?).split(b'\n') {
+            let line = line?;
+            let line = String::from_utf8_lossy(&line);
+            for (at, _) in line.match_indices(PREFIX) {
+                let digest = line.get(at..at + PREFIX.len() + 64);
+                let hex = |d: &&str| {
+                    let mut hex = d[PREFIX.len()..].bytes();
+                    hex.all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                };
+                if let Some(digest) = digest.filter(hex) {
+                    each(digest);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Start a new segment for `w`, whose first line is `first`.
