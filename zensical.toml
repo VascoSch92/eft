@@ -16,6 +16,7 @@ nav = [
     { "A turn" = "harness/turn.md" },
     { "Permissions and secrets" = "harness/permissions.md" },
     { "Plugins" = "harness/plugins.md" },
+    { "Plugin API" = "harness/plugin-api.md" },
     { "Versions" = "harness/versions.md" },
     { "The log" = "harness/log.md" },
     { "Learning" = "harness/learning.md" },
@@ -27,10 +28,11 @@ nav = [
     { "Commands" = "tui/commands.md" },
   ] },
   { "API" = [
-    { "Overview" = "api/index.md" },
+    { "Quickstart" = "api/index.md" },
+    { "Harness" = "api/harness.md" },
+    { "Conversation" = "api/conversation.md" },
     { "Events" = "api/events.md" },
-    { "Plugins" = "api/plugins.md" },
-    { "Rust" = "api/rust.md" },
+    { "Change the agent" = "api/versions.md" },
   ] },
   { "Contributing" = "contributing.md" },
 ]

@@ -38,7 +38,7 @@ A candidate can never take a policy out. A tool is always
 
 ## Write a plugin
 
-All that a plugin can call is in [the plugin API](../api/plugins.md).
+All that a plugin can call is in [the plugin API](plugin-api.md).
 
 As an example, this is a policy that refuses each command that starts with
 `rm`.

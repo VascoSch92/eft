@@ -70,4 +70,4 @@ Without a terminal nobody can answer a question: the turn waits until its time
 is up, 5 minutes if you did not change it, and then the call is refused. So say
 in advance what is fine, with `--allow edits` or `--allow all`.
 
-`--json` prints [each event](../api/events.md) as a line of JSON.
+`--json` prints [each event](../harness/log.md#in-a-script) as a line of JSON.

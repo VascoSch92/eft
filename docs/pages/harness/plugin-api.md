@@ -1,9 +1,9 @@
-# Plugins
+# Plugin API
 
 A plugin is a Rust crate that fills one **world**: what it has to give, and
 what it may call. The worlds are written in
 [WIT](https://component-model.bytecodealliance.org/design/wit.html), and your
-agent has them in `~/.eft/source/wit/`. [Write a plugin](../harness/plugins.md#write-a-plugin)
+agent has them in `~/.eft/source/wit/`. [Write a plugin](plugins.md#write-a-plugin)
 goes through one from start to end.
 
 ## The worlds
@@ -83,7 +83,7 @@ texts, not the conversation. It counts in the budget of the turn.
 
 ## The log
 
-Every world but `model-adapter` can read [the events](events.md) of its
+Every world but `model-adapter` can read [the events](log.md) of its
 conversation, and only those:
 
 | Function | What it does |
