@@ -154,6 +154,7 @@ mod tests {
             denied: 0,
             calls: 0,
             tokens: 0,
+            did: Default::default(),
             live,
             size: 0,
         }

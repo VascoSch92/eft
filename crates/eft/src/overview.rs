@@ -1,12 +1,16 @@
 //! What `eft` alone shows, read from the logs and the agent's source.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::cand_cli::listed;
 use crate::names;
+use agent_loop::is_model_call;
 use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore};
 use kernel::Said;
-use types::{Body, Commit, ConversationId, ConversationState, Event, Snapshot, Timestamp};
+use types::{
+    Body, By, Commit, ConversationId, ConversationState, Event, Snapshot, Timestamp, Vote,
+};
 use versions::{Installed, Ledger, Manifest, Version, Versions};
 
 /// Bytes read of one message.
@@ -85,10 +89,25 @@ pub struct Talk {
     pub calls: usize,
     /// In and out.
     pub tokens: u64,
+    /// What each plugin did in it, as far as the log says.
+    pub did: BTreeMap<String, Did>,
     /// An eft runs a turn of it now.
     pub live: bool,
     /// How long its log is, to tell whether there is more.
     pub size: u64,
+}
+
+/// How often a plugin did something.
+#[derive(Clone, Default)]
+pub struct Did {
+    /// Replies of a model.
+    pub replies: usize,
+    /// Tool calls it ran.
+    pub calls: usize,
+    /// Its votes on tool calls. One that failed is a no.
+    pub allowed: usize,
+    pub asked: usize,
+    pub denied: usize,
 }
 
 impl Talk {
@@ -282,10 +301,27 @@ fn talk(id: &ConversationId, events: &[Event], blobs: &LocalBlobStore) -> Option
         denied: 0,
         calls: 0,
         tokens: 0,
+        did: BTreeMap::new(),
         live: false,
         size: 0,
     };
     for e in events {
+        if let By::Plugin { plugin, .. } = &e.by {
+            let did = t.did.entry(plugin.clone()).or_default();
+            match &e.body {
+                Body::ModelResponse(_) => did.replies += 1,
+                Body::CallResult(_) if !e.call.as_ref().is_some_and(is_model_call) => {
+                    did.calls += 1;
+                }
+                Body::CallVote(v) => match v.vote {
+                    Vote::Allow => did.allowed += 1,
+                    Vote::Ask => did.asked += 1,
+                    Vote::Deny | Vote::Failed => did.denied += 1,
+                    Vote::Abstain => {}
+                },
+                _ => {}
+            }
+        }
         match &e.body {
             Body::ConversationStarted(s) => {
                 (t.workspace, t.snapshot) = (Some(s.workspace.clone()), s.snapshot.clone());
@@ -391,6 +427,51 @@ mod tests {
         assert_eq!(agent.candidates[0].state, "rejected");
         let why = agent.candidates.remove(0).rejected;
         assert!(why.is_some_and(|why| why.contains("eft.toml")));
+    }
+
+    #[test]
+    fn what_each_plugin_did_is_counted_and_a_model_call_is_no_tool_call() {
+        let plugin = |name: &str| serde_json::json!({"plugin": name, "artifact": "0".repeat(64)});
+        let blob = serde_json::json!({"blob": "0".repeat(64), "size": 0});
+        let result = serde_json::json!({"state": "Done", "output": blob, "retention": "pinned"});
+        let response = serde_json::json!({
+            "model": "m", "response": blob, "tokens": {"in": 1, "out": 1},
+        });
+        let vote = |vote: &str| serde_json::json!({ "vote": vote });
+        let rows = [
+            ("model.response", None, "http", response),
+            ("call.result", Some("t1.s1.model"), "http", result.clone()),
+            ("call.vote", Some("c1"), "p", vote("allow")),
+            ("call.vote", Some("c2"), "p", vote("ask")),
+            ("call.vote", Some("c3"), "p", vote("deny")),
+            ("call.vote", Some("c4"), "p", vote("failed")),
+            ("call.vote", Some("c5"), "p", vote("abstain")),
+            ("call.result", Some("c1"), "fs", result),
+        ];
+        let events = rows
+            .into_iter()
+            .enumerate()
+            .map(|(k, (kind, call, by, body))| {
+                let mut event = serde_json::json!({
+                    "v": 1, "seq": k + 1, "ts": "2026-12-04T10:15:02.123Z",
+                    "conversation": "conv_1", "kind": kind, "by": plugin(by), "body": body,
+                });
+                if let Some(call) = call {
+                    event["call"] = call.into();
+                }
+                serde_json::from_value(event).unwrap()
+            });
+        let events: Vec<Event> = events.collect();
+        let tmp = tempfile::tempdir().unwrap();
+        let id = ConversationId("conv_1".into());
+        let t = talk(&id, &events, &LocalBlobStore::new(tmp.path())).unwrap();
+        let did = |name: &str| {
+            let d = &t.did[name];
+            [d.replies, d.calls, d.allowed, d.asked, d.denied]
+        };
+        assert_eq!(did("http"), [1, 0, 0, 0, 0]);
+        assert_eq!(did("p"), [0, 0, 1, 1, 2]);
+        assert_eq!(did("fs"), [0, 1, 0, 0, 0]);
     }
 
     #[test]
