@@ -70,15 +70,21 @@ impl Engine {
 
     /// Its version, and the platform that it runs programs on.
     fn about(self) -> Result<String> {
-        let format = match self {
-            Engine::Docker => "{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}",
-            Engine::Podman => "{{.Client.Version}} {{.Client.OsArch}}",
+        let (about, format) = match self {
+            Engine::Docker => (
+                "version",
+                "{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}",
+            ),
+            // Its `version` tells of the client, which on a Mac is not where
+            // the containers are.
+            Engine::Podman => ("info", "{{.Version.Version}} {{.Host.OS}}/{{.Host.Arch}}"),
         };
-        self.ask(&["version", "--format", format], ANSWERS)
+        self.ask(&[about, "--format", format], ANSWERS)
     }
 
-    /// Kills and removes a container, with the volumes it has. Podman would first wait 10 seconds for
-    /// a program that does not end when it is asked to.
+    /// Kills and removes a container, with the volumes it has. Podman would
+    /// first wait 10 seconds for a program that does not end when it is
+    /// asked to.
     fn remove(self, id: &str) -> Result<()> {
         let args: &[&str] = match self {
             Engine::Docker => &["rm", "--force", "--volumes", id],
@@ -223,8 +229,8 @@ impl Opened {
         )))
     }
 
-    /// What `create` is given for `cmd`.
-    fn create(&self, cmd: &Command) -> Vec<String> {
+    /// What `create` is given for `cmd`, which starts in `cwd`.
+    fn create(&self, cmd: &Command, cwd: &str) -> Vec<String> {
         let (dir, memory) = (&self.dir.path, format!("{}m", self.memory_mb));
         // SAFETY: neither call takes a pointer, and neither can fail.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
@@ -247,7 +253,7 @@ impl Opened {
             // What it prints is read as it runs, and kept nowhere else.
             "--log-driver=none".into(),
             format!("--mount=type=bind,src={dir},dst={dir}"),
-            format!("--workdir={}", cmd.cwd),
+            format!("--workdir={cwd}"),
             "--env=HOME=/tmp".into(),
         ];
         match self.engine {
@@ -279,8 +285,8 @@ impl Opened {
     /// command ended.
     fn start(&self, cmd: &Command, stop: Stop, out: Out) -> Result<ExecReport> {
         let program = cmd.argv.first().ok_or_else(|| failed("empty command"))?;
-        starts_in(&self.dir.path, &cmd.cwd)?;
-        let args = self.create(cmd);
+        let cwd = starts_in(&self.dir.path, &cmd.cwd)?;
+        let args = self.create(cmd, &cwd);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let made = self.engine.ask(&args, ANSWERS)?;
         // The engine may warn before it says the id.

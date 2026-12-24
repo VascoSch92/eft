@@ -149,14 +149,19 @@ impl Drop for Dir {
     }
 }
 
+/// Whether there was still something to do it to: something else on this
+/// machine may remove it first.
+fn found(done: io::Result<()>) -> io::Result<bool> {
+    match done {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        done => done.map(|()| true),
+    }
+}
+
 /// Removes a workspace, and its lock last.
 fn remove(dir: &Path, lock: &Path) -> Result<()> {
-    let gone = |removed: io::Result<()>| match removed {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        removed => removed,
-    };
-    gone(clear(dir))
-        .and_then(|()| gone(fs::remove_file(lock)))
+    clear(dir)
+        .and_then(|()| found(fs::remove_file(lock)).map(drop))
         .map_err(|e| failed(format!("{}: {e}", dir.display())))
 }
 
@@ -167,7 +172,9 @@ fn remove(dir: &Path, lock: &Path) -> Result<()> {
 /// It follows no link.
 fn clear(top: &Path) -> io::Result<()> {
     let mine = |dir: &Path| fs::set_permissions(dir, Permissions::from_mode(0o700));
-    mine(top)?;
+    if !found(mine(top))? {
+        return Ok(());
+    }
     // No program knows the time now, so none has made such a name.
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -176,27 +183,34 @@ fn clear(top: &Path) -> io::Result<()> {
     let mut moved = 0u64;
     let mut dirs = vec![top.to_path_buf()];
     while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()? {
+        let entries = match fs::read_dir(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            entries => entries?.collect::<io::Result<Vec<_>>>()?,
+        };
+        for entry in entries {
             let path = entry.path();
             if !entry.file_type()?.is_dir() {
-                fs::remove_file(path)?;
+                found(fs::remove_file(path))?;
                 continue;
             }
-            mine(&path)?;
+            if !found(mine(&path))? {
+                continue;
+            }
             if dir == top {
                 dirs.push(path);
                 continue;
             }
             moved += 1;
             let up = top.join(format!("{now:x}-{moved:x}"));
-            fs::rename(path, &up)?;
-            dirs.push(up);
+            if found(fs::rename(path, &up))? {
+                dirs.push(up);
+            }
         }
         if dir != top {
-            fs::remove_dir(&dir)?;
+            found(fs::remove_dir(&dir))?;
         }
     }
-    fs::remove_dir(top)
+    found(fs::remove_dir(top)).map(drop)
 }
 
 /// Writes a new file below `dir`, and the directories above it.
@@ -218,13 +232,15 @@ pub(crate) fn inside(dir: &Path, path: &str) -> Result<PathBuf> {
     Ok(dir.join(path))
 }
 
-/// Refuses a command that does not start in a directory of the workspace
-/// `dir`. An engine might make one that is not there, as another user.
-pub(crate) fn starts_in(dir: &str, cwd: &str) -> Result<()> {
-    if fs::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(dir) && cwd.is_dir()) {
-        return Ok(());
-    }
-    Err(GatewayError::SandboxRefused(format!(
-        "{cwd} is no directory in the workspace {dir}"
-    )))
+/// The directory of the workspace `dir` that a command starts in, without a
+/// link or `..`: an engine reads those in its own way, and might make a
+/// directory that is not there, as another user.
+pub(crate) fn starts_in(dir: &str, cwd: &str) -> Result<String> {
+    let real = fs::canonicalize(cwd).ok();
+    let real = real.filter(|real| real.starts_with(dir) && real.is_dir());
+    let real = real.and_then(|real| real.to_str().map(String::from));
+    real.ok_or_else(|| {
+        let why = format!("{cwd} is no directory in the workspace {dir}");
+        GatewayError::SandboxRefused(why)
+    })
 }

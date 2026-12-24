@@ -294,6 +294,40 @@ fn a_deep_tree_is_removed_as_any_other() {
     assert!(!dir.exists());
 }
 
+/// Something else may remove files too, such as what cleans up old ones.
+#[test]
+fn a_workspace_that_others_remove_files_from_is_not_forgotten() {
+    let (tmp, root) = root();
+    let runtime = fixture(tmp.path(), &serde_json::json!([]));
+    let provider = Fixture::new(&root, tmp.path());
+    let files: Vec<File> = (0..500).map(|n| file(&format!("d{n}/f"), "")).collect();
+    let spec = WorkspaceSpec {
+        files: &files,
+        runtime: &runtime,
+        memory_mb: 64,
+    };
+    let ws = provider.open(&spec).unwrap();
+    let dir = PathBuf::from(ws.dir());
+    let (begun, begins) = std::sync::mpsc::channel();
+    let paths: Vec<PathBuf> = files.iter().map(|f| dir.join(&f.path)).collect();
+    let other = std::thread::spawn(move || {
+        for (n, path) in paths.iter().enumerate() {
+            let _ = fs::remove_file(path);
+            let _ = fs::remove_dir(path.parent().unwrap());
+            if n == 10 {
+                begun.send(()).unwrap();
+            }
+        }
+    });
+    begins.recv().unwrap();
+    // It may fail, but then the next one to open tries again.
+    let _ = ws.close();
+    other.join().unwrap();
+    drop(provider.open(&spec).unwrap());
+    // Only the lock of all is left.
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+}
+
 /// It stays, with its lock, until one that opens can remove it.
 #[test]
 fn a_workspace_that_can_not_be_removed_is_in_nobodys_way() {
@@ -364,6 +398,29 @@ fn a_container_that_was_not_removed_is_not_forgotten() {
         drop(open(&plain).unwrap());
         assert!(!bin.join("made").exists());
         assert_eq!(left(), 1);
+
+        // The engine gets the directory itself, and reads no link or `..`.
+        let ws = open(&plain).unwrap();
+        let dir = Path::new(ws.dir());
+        fs::create_dir_all(dir.join("deep/x")).unwrap();
+        fs::create_dir(dir.join("deep/foo")).unwrap();
+        std::os::unix::fs::symlink("deep/x", dir.join("l")).unwrap();
+        let cmd = Command {
+            argv: vec!["true".into()],
+            cwd: format!("{}/l/../foo", ws.dir()),
+            stdin: Vec::new(),
+            secrets: Vec::new(),
+        };
+        let claims = Claims {
+            reads: Vec::new(),
+            writes: Vec::new(),
+            risk: Risk::Destructive,
+        };
+        ws.exec(&cmd, &claims, &[], &|| None, &|_, _| {}).unwrap();
+        let start = format!("--workdir={}/deep/foo ", ws.dir());
+        let asked = fs::read_to_string(bin.join("asked")).unwrap();
+        assert!(asked.contains(&start), "{asked}");
+        drop(ws);
 
         let e = open(&volume).err().unwrap();
         assert!(e.to_string().contains("/data"), "{e}");
