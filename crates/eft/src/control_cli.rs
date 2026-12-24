@@ -315,9 +315,9 @@ const STEPS: [(&str, &[&str], &str); 8] = [
     ),
     ("search", &["search"], "Tries a change that does better."),
     (
-        "validators",
-        &["validator"],
-        "Check the change before it can land.",
+        "checks",
+        &["resolver", "validator"],
+        "Run a task again, and check the change before it can land.",
     ),
     ("off", &[], "eft uses these for nothing now."),
 ];
@@ -2275,7 +2275,7 @@ fn about_changes(c: &Changes) -> Vec<Spans> {
 fn about_plugin(p: &Plugin, did: &str, source: &Path) -> Vec<Spans> {
     let Some(is) = &p.is else {
         let why = match p.on.first() {
-            Some(&"attributor" | &"search" | &"validator") => {
+            Some(&"attributor" | &"search" | &"resolver" | &"validator") => {
                 "train.toml names it, but it is not in the source."
             }
             _ => "eft.toml names it, but it is not in plugins/: eft can't start.",

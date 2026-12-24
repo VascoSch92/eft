@@ -99,7 +99,7 @@ expression: "all.join(\"\\n\")"
            │▌ model-http            model-http           policy-base           tool-typo          │           ┊
            ╰──────────────────────────────────────────────────────────────────────────────────────╯           ┊
            ╭ Training ────────────────────────────────────────────────────────────────────────────╮           ┊
-           │  attributor         →  search            →  validators            off                │           ┊
+           │  attributor         →  search            →  checks                off                │           ┊
            │  none                  none                 none                  tool-old           │           ┊
            ╰──────────────────────────────────────────────────────────────────────────────────────╯           ┊
            ╭ model-http ──────────────────────────────────────────────────────────────────────────╮           ┊
@@ -116,7 +116,7 @@ expression: "all.join(\"\\n\")"
 │▌ model-h…   model-…   policy-…   tool-t… │┊
 ╰──────────────────────────────────────────╯┊
 ╭ Training ────────────────────────────────╮┊
-│  attribut→  search →  validato   off     │┊
+│  attribut→  search →  checks     off     │┊
 │  none       none      none       tool-o… │┊
 ╰──────────────────────────────────────────╯┊
 ╭ model-http ──────────────────────────────╮┊
