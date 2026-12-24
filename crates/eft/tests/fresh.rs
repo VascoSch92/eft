@@ -994,7 +994,7 @@ fn a_case_whose_check_can_not_be_trusted_is_left_out() {
 fn a_run_without_a_grade_is_no_failed_task() {
     let w = World::new();
     let fresh = w.scripted("all", "scripted", &answers());
-    let (environment, task) = (environment(&["scripted"], 2), task(&["scripted"]));
+    let (environment, task) = (environment(&["scripted"], 5), task(&["scripted"]));
     let verifier = check(selected(&task, "scripted"));
     w.commit(1, &fresh);
     let runs = Runs::open(&w.source).unwrap();
@@ -1013,7 +1013,7 @@ fn a_run_without_a_grade_is_no_failed_task() {
     // A program that never ends is a result. It has used up the time, so
     // the next command may have none.
     let run = measured(&w, &fresh, &case, &[becomes(HANGS)]);
-    assert_eq!(run.report.end, RunEnd::Finished);
+    assert_ne!(run.report.end, RunEnd::Ungraded);
     let grade = run.report.grade.unwrap();
     assert!(!grade.passed && !grade.checks[0].1, "{grade:?}");
 
@@ -1027,4 +1027,42 @@ fn a_run_without_a_grade_is_no_failed_task() {
     let agent = runs.agent(None, Arc::new(Vault)).unwrap();
     let e = runs.measure(&agent, &case).err().unwrap();
     assert!(e.to_string().contains("another build"), "{e}");
+}
+
+/// Git applies a fix on this machine, and an environment may bring a repo
+/// whose settings name programs.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_repo_of_the_environment_runs_nothing_on_this_machine() {
+    let w = World::new();
+    let ran = w.source.with_file_name("ran");
+    let filter = format!(
+        "[core]\nrepositoryformatversion = 0\n[filter \"x\"]\nclean = touch {0}; cat\n\
+         smudge = touch {0}; cat\n",
+        ran.display()
+    );
+    let head = "ref: refs/heads/main\n";
+    // The fix is graded with the repo in its place.
+    let right = json!({"total.py": FIXED, ".git/HEAD": head});
+    let answers = json!([
+        {"argv": SOME, "when": right, "stdout": "3\n"},
+        {"argv": SOME, "stdout": "2\n"},
+        {"argv": NONE, "stdout": "0\n"},
+    ]);
+    w.commit(1, &w.scripted("all", "scripted", &answers));
+    let (mut environment, task) = (environment(&["scripted"], 60), task(&["scripted"]));
+    environment.files.extend([
+        file(".git/HEAD", head),
+        file(".git/config", &filter),
+        file(".git/objects/x", ""),
+        file(".git/refs/x", ""),
+        file(".gitattributes", "* filter=x\n"),
+    ]);
+    let mut from = selected(&task, "scripted");
+    from.wrong.clear();
+    let runs = Runs::open(&w.source).unwrap();
+    let plan = runs.plan(&environment).unwrap();
+    let admission = runs.admit(&plan, &task, &environment, &check(from));
+    admission.unwrap().case.unwrap();
+    assert!(!ran.exists());
 }

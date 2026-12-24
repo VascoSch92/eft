@@ -8,6 +8,7 @@
 //! ever in a workspace of the agent or of its grading.
 
 use std::cell::Cell;
+use std::io::Write;
 use std::path::Path;
 use std::process::{self, Stdio};
 use std::time::{Duration, Instant};
@@ -230,14 +231,7 @@ impl Runs {
         // the programs in them.
         let repo = |f: &File| f.path.split('/').any(|n| n.eq_ignore_ascii_case(".git"));
         let files = case.environment.files.iter().cloned();
-        let (repo, mut files): (Vec<File>, Vec<File>) = files.partition(repo);
-        // Named as no file of the environment, and gone before it is read.
-        let name = format!("{}.patch", case.verifier.digest.0.replace(':', "-"));
-        files.push(File {
-            path: name.clone(),
-            data: patch.to_vec(),
-            executable: false,
-        });
+        let (repo, files): (Vec<File>, Vec<File>) = files.partition(repo);
         let spec = WorkspaceSpec {
             files: &files,
             runtime: &case.plan.runtime,
@@ -251,21 +245,23 @@ impl Runs {
                 git.env_remove(name);
             }
         }
-        let out = git
-            .env("LC_ALL", "C")
+        git.env("LC_ALL", "C")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap_or(dir))
             .current_dir(dir)
-            .args(["apply", &name])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("git: {e}"))?;
+            .args(["apply", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut git = git.spawn().map_err(|e| format!("git: {e}"))?;
+        // It reads all of it before it says a word. If it can't, it says why.
+        let _ = git.stdin.take().expect("stdin is piped").write_all(patch);
+        let out = git.wait_with_output().map_err(|e| format!("git: {e}"))?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().into());
         }
         let mut files = left_in(dir).map_err(|e| e.to_string())?;
-        files.retain(|file| file.path != name);
         files.extend(repo);
         Ok(files)
     }

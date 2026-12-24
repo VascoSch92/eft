@@ -141,6 +141,13 @@ fn a_check_is_trusted_if_it_tells_a_fix_from_all_else_each_time() {
         ..grade(true, false)
     };
     assert_eq!(trusted(&start, &twice(lax), &[]), fails("old"));
+    // And a grader that says no needs no reason.
+    let strict = Grade {
+        passed: false,
+        ..grade(true, true)
+    };
+    let no = trusted(&start, &twice(strict), &[]);
+    assert_eq!(no, Err(Exclusion::FixFails(vec![])));
     let nothing_works = twice(grade(false, false));
     let kept = trusted(&nothing_works, &fixed, &[]);
     assert_eq!(kept, Err(Exclusion::NothingKept));

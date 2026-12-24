@@ -437,7 +437,7 @@ fn the_source_that_init_writes_builds_into_what_eft_ships() {
     assert!(stderr(&out).contains("is not set"), "{out:?}");
     assert!(!home.join("built").exists());
     let shipped = files(&home.join(".eft/store/artifacts"));
-    assert_eq!(shipped.len(), DEFAULTS.len() - 3);
+    assert_eq!(shipped.len(), DEFAULTS.len() - 4);
 
     // What the source builds into, when nothing is shipped.
     let root = home.join("logs");
