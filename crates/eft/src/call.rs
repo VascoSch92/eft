@@ -1,6 +1,6 @@
 //! A tool call as its events tell it, for all that show calls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use serde_json::Value;
 use types::{BlobRef, Body, By, CallId, CallState, Claims, Event, Timestamp, Vote};
@@ -10,8 +10,10 @@ use crate::text::{clean, cut};
 /// What a line about a call shows of a command or arguments, at most.
 const SUMMARY_CHARS: usize = 100;
 
-/// What the line of a call's group opens on of its output, at most.
+/// What the line of a call's group opens on of its output, at most: so many
+/// lines, and so many characters of each.
 const OUTPUT_LINES: usize = 20;
+const LINE_CHARS: usize = SUMMARY_CHARS * 2;
 
 pub(crate) type Calls = HashMap<CallId, Call>;
 
@@ -197,7 +199,7 @@ pub(crate) fn call_rows(call: &Call, output: Option<String>) -> Vec<(String, Str
     rows.push((String::new(), state));
     let lines: Vec<&str> = text.trim_end().lines().collect();
     for line in lines.iter().take(OUTPUT_LINES) {
-        rows.push((String::new(), cut(&clean(line), SUMMARY_CHARS * 2)));
+        rows.push((String::new(), cut(&clean(line), LINE_CHARS)));
     }
     if lines.len() > OUTPUT_LINES {
         let more = format!("… {} more lines", lines.len() - OUTPUT_LINES);
@@ -206,9 +208,81 @@ pub(crate) fn call_rows(call: &Call, output: Option<String>) -> Vec<(String, Str
     rows
 }
 
+/// The last lines a running command printed. It keeps only what it shows,
+/// however much the command prints.
+#[derive(Default)]
+pub(crate) struct Tail {
+    lines: VecDeque<String>,
+    /// The last of them has its end.
+    ended: bool,
+    /// How many came before them.
+    earlier: usize,
+}
+
+impl Tail {
+    pub fn push(&mut self, text: &str) {
+        for piece in text.split_inclusive('\n') {
+            if self.ended || self.lines.is_empty() {
+                self.lines.push_back(String::new());
+            }
+            if self.lines.len() > OUTPUT_LINES {
+                self.lines.pop_front();
+                self.earlier += 1;
+            }
+            self.ended = piece.ends_with('\n');
+            if let Some(line) = self.lines.back_mut() {
+                // One more than is shown, which says that it is cut.
+                let room = (LINE_CHARS + 1).saturating_sub(line.chars().count());
+                line.extend(piece.trim_end_matches(['\r', '\n']).chars().take(room));
+            }
+        }
+    }
+
+    /// Its lines, as rows under those of [`call_rows`].
+    pub fn rows(&self) -> impl Iterator<Item = (String, String)> {
+        let earlier = (self.earlier > 0).then(|| format!("… {} earlier lines", self.earlier));
+        let lines = self.lines.iter().map(|l| cut(&clean(l), LINE_CHARS));
+        earlier
+            .into_iter()
+            .chain(lines)
+            .map(|row| (String::new(), row))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rows of what is printed in `pieces`.
+    fn tail(pieces: &[&str]) -> Vec<String> {
+        let mut tail = Tail::default();
+        pieces.iter().for_each(|p| tail.push(p));
+        tail.rows().map(|(_, row)| row).collect()
+    }
+
+    #[test]
+    fn a_running_command_shows_its_last_lines_however_they_come() {
+        assert!(tail(&[]).is_empty());
+        assert_eq!(tail(&["a", "b\n", "\nc\r\nd"]), ["ab", "", "c", "d"]);
+        // A line that has its end stays the last until more comes.
+        let many: String = (1..=22).map(|k| format!("line {k}\n")).collect();
+        let rows = tail(&[&many]);
+        assert_eq!(rows.len(), 21);
+        assert_eq!(rows[..2], ["… 2 earlier lines", "line 3"]);
+        assert_eq!(rows[20], "line 22");
+        let each: Vec<&str> = many.split("").collect();
+        assert_eq!(tail(&each), rows);
+        assert_eq!(tail(&["\x1b[2J"]), ["\\x1b[2J"]);
+    }
+
+    #[test]
+    fn a_line_with_no_end_does_not_fill_the_memory() {
+        let mut tail = Tail::default();
+        (0..1000).for_each(|_| tail.push(&"é".repeat(100)));
+        assert_eq!(tail.lines[0].chars().count(), LINE_CHARS + 1);
+        let row = tail.rows().next().unwrap().1;
+        assert_eq!(row, "é".repeat(LINE_CHARS) + "...");
+    }
 
     #[test]
     fn what_a_fold_shows_of_each_call() {

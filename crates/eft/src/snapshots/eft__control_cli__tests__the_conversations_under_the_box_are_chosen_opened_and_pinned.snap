@@ -2,7 +2,7 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
-                                                                                          ┊
+                                                                                      [⚙] ┊
                                                                                           ┊
   eft                                                                                     ┊
                                                                                           ┊
@@ -27,7 +27,8 @@ expression: "all.join(\"\\n\")"
                                                                                           ┊
                                                                                           ┊
                                                                                           ┊
-        ←→↑↓ choose   enter open   p pin   R rename   n new conversation   q leave        ┊
+            ←→↑↓ choose   enter open   p pin   R rename   n new chat   q leave            ┊
+0 dim|[⚙]
 2 #d65480+1|e
 2 #e288a4+1|f
 2 #fab2c8+1|t
@@ -99,11 +100,11 @@ expression: "all.join(\"\\n\")"
 25 1|R
 25 dim| rename
 25 1|n
-25 dim| new conversation
+25 dim| new chat
 25 1|q
 25 dim| leave
 
-                                                                                          ┊
+                                                                                      [⚙] ┊
                                                                                           ┊
                                                                                           ┊
   eft                                                                                     ┊
@@ -128,9 +129,9 @@ expression: "all.join(\"\\n\")"
                                                                                           ┊
                                                                                           ┊
                                                                                           ┊
-        ←→↑↓ choose   enter open   p pin   R rename   n new conversation   q leave        ┊
+            ←→↑↓ choose   enter open   p pin   R rename   n new chat   q leave            ┊
 
- eft › Archive                                                                            ┊
+ eft › Archive                                                                        [⚙] ┊
 ╭ 4 conversations ───────────────╮╭ Write a parser for dates, with tests for leap yea… ──╮┊
 │  Sort the photos               ││ Workspace  /w/app                                    │┊
 │  pinned · 2026-12-04 10:15 · … ││                                                      │┊

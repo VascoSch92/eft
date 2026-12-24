@@ -118,12 +118,26 @@ fn take_out(names: &mut Array, gone: impl Fn(&str) -> bool) {
 /// An index of its own, so that neither the files of the source nor what
 /// is staged there are touched.
 pub(crate) struct Index<'a> {
-    pub(crate) versions: &'a Versions,
-    pub(crate) file: PathBuf,
+    versions: &'a Versions,
+    file: PathBuf,
 }
 
-impl Index<'_> {
-    pub(crate) fn git(&self) -> Command {
+impl<'a> Index<'a> {
+    /// An empty one, for `what`.
+    pub(crate) fn new(versions: &'a Versions, what: &str) -> Index<'a> {
+        let file = format!("{what}.{}", std::process::id());
+        let file = versions.git_dir.join(file);
+        Index { versions, file }
+    }
+
+    /// Fills it with what is in `commit`.
+    pub(crate) fn read(&self, commit: &Commit) -> Result<(), Error> {
+        let mut read = self.git();
+        read.args(["read-tree", &commit.0]);
+        said(read, "read-tree").map(drop)
+    }
+
+    fn git(&self) -> Command {
         let mut git = self.versions.tree();
         git.env("GIT_INDEX_FILE", &self.file);
         git
@@ -190,13 +204,8 @@ impl Versions {
         shipped: &[Shipped<'_>],
     ) -> Result<Option<Bumped>, Error> {
         let base = self.resolve(MAIN)?;
-        let index = Index {
-            versions: self,
-            file: self.git_dir.join(format!("bump.{}", std::process::id())),
-        };
-        let mut read = index.git();
-        read.args(["read-tree", &base.0]);
-        said(read, "read-tree")?;
+        let index = Index::new(self, "bump");
+        index.read(&base)?;
 
         // Upstream's paths, as upstream has them now.
         let mut gone = vec!["rust-toolchain.toml".to_string(), "wit".to_string()];

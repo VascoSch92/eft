@@ -1,6 +1,6 @@
 //! `eft` alone: the conversations, the envs and the versions of the agent
-//! on one screen. Of all that it only changes the conversations: it names,
-//! pins and deletes them.
+//! on one screen. Of all that it only changes the conversations, which it
+//! names, pins and deletes, and the agent's settings.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -35,6 +35,7 @@ use crate::overview::{Agent, Candidate, Changes, Lacks, Overview, Plugin, Talk, 
 use crate::recent::{self, Pins};
 use crate::rename::{Named, Rename};
 use crate::run_cli::LEAVE_ALL;
+use crate::settings::Settings;
 use crate::start::{Asked, Start, folders};
 use crate::story::{Story, thousands};
 use crate::text::home_short;
@@ -54,6 +55,10 @@ const CARD: u16 = 5;
 /// read again.
 const LISTED: usize = 5;
 const FOLLOW_MS: u64 = 2_000;
+
+/// What opens the settings, in the top right corner, and how wide they are.
+const GEAR: &str = "[⚙]";
+const SETTINGS: u16 = 72;
 
 const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -332,6 +337,10 @@ struct Control {
     pose: Pose,
     /// The conversation that you are asked about, whether to delete it.
     deleting: Option<String>,
+    /// The page of settings, if it is open over the others, and where what
+    /// opens it is, as last drawn.
+    settings: Option<Settings>,
+    gear: Rect,
     /// What it does now, while it takes no keys.
     busy: Option<&'static str>,
     /// Why the last chat could not run.
@@ -418,6 +427,8 @@ impl Control {
             rename: None,
             pose: Pose::default(),
             deleting: None,
+            settings: None,
+            gear: Rect::ZERO,
             busy: None,
             failed: None,
             now,
@@ -591,11 +602,59 @@ impl Control {
         self.page as usize
     }
 
+    /// Opens the settings, or closes them.
+    fn toggle_settings(&mut self) {
+        if self.settings.take().is_some() {
+            return;
+        }
+        let source = self.source.as_deref().ok_or("HOME is not set".to_string());
+        match source.and_then(Settings::open) {
+            Ok(settings) => self.settings = Some(settings),
+            Err(e) => self.failed = Some(e),
+        }
+    }
+
+    /// A key while the settings are open.
+    fn settings_key(&mut self, key: Key) -> Then {
+        let (Some(settings), Some(source)) = (&mut self.settings, &self.source) else {
+            return Then::Stay;
+        };
+        settings.saved = false;
+        match key {
+            Key::Mouse(m) if m.what == MouseDid::Press => {
+                let at = Position::new(m.col, m.row);
+                if self.gear.contains(at) {
+                    self.toggle_settings();
+                } else if self.name.contains(at) {
+                    self.settings = None;
+                    self.go_home();
+                } else {
+                    settings.click(at);
+                }
+            }
+            Key::Mouse(_) => {}
+            key if settings.typing() => match settings.typed(key, source) {
+                // There is a version more.
+                Ok(true) => return Then::Read,
+                Ok(false) => {}
+                Err(e) => self.failed = Some(e),
+            },
+            key if settings.key(&key) => {}
+            Key::Char('q') | Key::CtrlD => return Then::Leave,
+            Key::Escape | Key::Backspace | Key::Left | Key::Char('s') => self.settings = None,
+            _ => {}
+        }
+        Then::Stay
+    }
+
     fn key(&mut self, key: Key) -> Then {
         if !matches!(key, Key::Mouse(_)) {
             self.unselect();
         }
         self.failed = None;
+        if self.settings.is_some() {
+            return self.settings_key(key);
+        }
         if self.rename.is_some() {
             match key {
                 // A click leaves the name as it was; the wheel does nothing.
@@ -666,6 +725,7 @@ impl Control {
             Key::Char('n') if !self.inside => self.go_home(),
             Key::Char('q') | Key::CtrlD => return Then::Leave,
             Key::Char('r') => return Then::Read,
+            Key::Char('s') => self.toggle_settings(),
             Key::Char(c @ '1'..='4') => self.go(c as usize - '1' as usize),
             Key::Tab if self.home => self.go(self.at()),
             Key::Tab => self.go((self.at() + 1) % PAGES.len()),
@@ -780,7 +840,9 @@ impl Control {
         match m.what {
             MouseDid::Press => {
                 self.unselect();
-                if self.home && self.start.click(at) {
+                if self.gear.contains(at) {
+                    self.toggle_settings();
+                } else if self.home && self.start.click(at) {
                     // It was for the box.
                     self.listed = None;
                 } else if let Some(id) = self.listed_at(at) {
@@ -1212,10 +1274,17 @@ impl Control {
         .areas(buffer.area);
         (self.list, self.pane, self.cards) = (Rect::ZERO, Rect::ZERO, [Rect::ZERO; 4]);
         self.lists = [(Rect::ZERO, 0); 3];
+        self.gear = Rect::ZERO;
+        if self.settings.is_some() {
+            self.draw_settings(buffer);
+            return self.draw_gear(buffer);
+        }
         if self.home {
-            return self.draw_home(buffer);
+            self.draw_home(buffer);
+            return self.draw_gear(buffer);
         }
         self.bar(bar, buffer);
+        self.draw_gear(buffer);
         self.choose(|n| n);
         self.load();
         self.inside &= self.open.is_some();
@@ -1236,15 +1305,67 @@ impl Control {
         self.keys(keys, buffer);
     }
 
+    /// What opens the settings, in the top right corner.
+    fn draw_gear(&mut self, buffer: &mut Buffer) {
+        let all = buffer.area;
+        let gear = Line::from(Span::styled(
+            GEAR,
+            look(match self.settings {
+                Some(_) => Style::You,
+                None => Style::Dim,
+            }),
+        ));
+        let wide = gear.width() as u16;
+        // It covers nothing on a screen with no room.
+        if all.height == 0 || all.width < 8 * wide {
+            return;
+        }
+        self.gear = Rect::new(all.right() - wide - 1, all.y, wide, 1);
+        gear.render(self.gear, buffer);
+    }
+
+    /// The settings, in the middle of the screen, and the keys in its last
+    /// row.
+    fn draw_settings(&mut self, buffer: &mut Buffer) {
+        let all = buffer.area;
+        let high = self.settings.as_ref().map_or(0, Settings::height) + 2;
+        let width = all.width.min(SETTINGS);
+        let x = all.x + (all.width - width) / 2;
+        let [body, keys] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
+            .areas(Rect::new(x, all.y, width, all.height));
+        // The name, an empty row and the frame.
+        let above = body.height.saturating_sub(high + 2) / 2;
+        let gap = u16::from(body.height >= high + 2);
+        let [_, name, _, frame, _] = Layout::vertical([
+            Constraint::Length(above),
+            Constraint::Length(1),
+            Constraint::Length(gap),
+            Constraint::Max(high),
+            Constraint::Min(0),
+        ])
+        .areas(body);
+        self.bar(name, buffer);
+        let inner = framed("", true, frame, buffer);
+        if let Some(settings) = &mut self.settings {
+            settings.draw(inner, buffer);
+        }
+        self.keys(Rect::new(all.x, keys.y, all.width, keys.height), buffer);
+    }
+
     /// The name of the program and the page, which go back to the cards.
     fn bar(&mut self, area: Rect, buffer: &mut Buffer) {
         let mut line = vec![Span::raw(" ")];
         for (style, c) in tui::draw::gradient("eft") {
             line.push(Span::styled(c, look(style).add_modifier(Modifier::BOLD)));
         }
-        if !self.home {
+        let page = match &self.settings {
+            Some(_) => Some("Settings"),
+            None if self.home => None,
+            None => Some(PAGES[self.at()].1),
+        };
+        if let Some(page) = page {
             line.push(Span::styled(" › ", look(Style::Dim)));
-            line.push(Span::styled(PAGES[self.at()].1, look(Style::Bold)));
+            line.push(Span::styled(page, look(Style::Bold)));
         }
         let line = Line::from(line);
         self.name = Rect::new(area.x, area.y, line.width() as u16, 1).intersection(area);
@@ -1474,8 +1595,15 @@ impl Control {
     /// The keys that do something now.
     fn keys(&self, area: Rect, buffer: &mut Buffer) {
         let story = matches!(self.open, Some((.., Open::Story(_))));
+        let typed = self.rename.is_some() || self.settings.as_ref().is_some_and(Settings::typing);
         let keys: &[(&str, &str)] = match (self.inside, story) {
-            _ if self.rename.is_some() => &[("enter", "save"), ("esc", "cancel")],
+            _ if typed => &[("enter", "save"), ("esc", "cancel")],
+            _ if self.settings.is_some() => &[
+                ("↑↓", "choose"),
+                ("enter", "change"),
+                ("esc", "back"),
+                ("q", "leave"),
+            ],
             _ if self.home && self.start.picking() => &[
                 ("↑↓", "choose"),
                 ("enter", "take"),
@@ -1494,13 +1622,14 @@ impl Control {
                 ("enter", "open"),
                 ("p", "pin"),
                 ("R", "rename"),
-                ("n", "new conversation"),
+                ("n", "new chat"),
                 ("q", "leave"),
             ],
             _ if self.home => &[
-                ("n", "new conversation"),
+                ("n", "new chat"),
                 ("←→↑↓", "choose"),
                 ("enter", "open"),
+                ("s", "settings"),
                 ("r", "read again"),
                 ("q", "leave"),
             ],
@@ -1554,6 +1683,9 @@ impl Control {
         let mut line = Vec::new();
         if self.copied {
             line.push(Span::styled("Copied", look(Style::Math)));
+        }
+        if self.settings.as_ref().is_some_and(|s| s.saved) {
+            line.push(Span::styled("Saved", look(Style::Math)));
         }
         for (key, does) in keys {
             if !line.is_empty() {
@@ -1946,6 +2078,7 @@ fn task(t: &Talk) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::tests::settings;
     use crate::start::Folder;
     use tui::buffer::snapshot;
     use types::{ConversationState, Snapshot};
@@ -2510,6 +2643,8 @@ mod tests {
             .map(|(k, _)| (k % 200, k / 200))
             // Without the keys.
             .filter(|(_, y)| *y < 59)
+            // Without what opens the settings, in the corner.
+            .filter(|(_, y)| *y > 0)
             .collect();
         let (left, right) = (
             used.iter().map(|c| c.0).min().unwrap(),
@@ -2784,11 +2919,69 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_are_in_the_middle_and_the_gear_in_the_corner() {
+        let open = |keys: &[&str]| {
+            let mut c = home();
+            c.settings = Some(settings(keys));
+            c
+        };
+        let down = [Key::Down, Key::Down, Key::Down];
+        let typed = [Key::Enter, Key::DeleteToStart, Key::Char('9')];
+        let all = [
+            snapshot(&drawn(&mut open(&["openai"]), &[], 100, 20), true),
+            after(&mut open(&[]), &[&down[..], &typed].concat(), 80, 18),
+            // With no room for all, the chosen one is in sight.
+            after(&mut open(&["openai"]), &[Key::End], 50, 8),
+        ];
+        insta::assert_snapshot!(all.join("\n"));
+    }
+
+    #[test]
+    fn the_settings_go_back_to_the_page_they_were_opened_on() {
+        let mut c = control();
+        c.key(Key::Char('3'));
+        for leave in [Key::Escape, Key::Char('s'), press(97, 0)] {
+            c.settings = Some(settings(&[]));
+            assert!(after(&mut c, &[], 100, 20).contains("eft › Settings"));
+            assert_eq!(c.key(leave), Then::Stay);
+            assert!(after(&mut c, &[], 100, 20).contains("eft › Versions"));
+        }
+        // From the corner, on each page. This one has no source to read.
+        for page in [Key::Char('3'), Key::Char('n')] {
+            c.key(page);
+            after(&mut c, &[], 100, 20);
+            c.key(press(97, 0));
+            assert!(c.settings.is_none() && c.failed.take().is_some());
+        }
+        // In the box it is a letter.
+        c.key(Key::Char('s'));
+        assert!(c.settings.is_none() && c.failed.is_none());
+    }
+
+    #[test]
+    fn a_click_on_a_setting_changes_it_and_a_click_beside_it_does_not() {
+        let mut c = control();
+        c.settings = Some(settings(&["openai"]));
+        let shown = after(&mut c, &[], 100, 20);
+        let row = |of: &str| shown.lines().position(|l| l.contains(of)).unwrap() as u16;
+        let typing = |c: &Control| c.settings.as_ref().unwrap().typing();
+        click(&mut c, 40, row("Context"));
+        assert!(typing(&c));
+        click(&mut c, 40, row("Context"));
+        assert!(typing(&c));
+        click(&mut c, 2, row("Context"));
+        assert!(!typing(&c));
+    }
+
+    #[test]
     fn no_screen_is_too_small() {
         for (width, height) in [(0, 0), (1, 1), (3, 2), (10, 4), (200, 3), (90, 5)] {
             let mut c = home();
             after(&mut c, &[], width, height);
             after(&mut c, &[Key::Char('n')], width, height);
+            c.settings = Some(settings(&[]));
+            after(&mut c, &[Key::End, Key::Enter], width, height);
+            c.settings = None;
             c.key(Key::Paste("long ".repeat(200)));
             after(&mut c, &[], width, height);
             after(&mut c, &[Key::Tab], width, height);
