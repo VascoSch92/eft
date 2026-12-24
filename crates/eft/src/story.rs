@@ -914,6 +914,7 @@ mod tests {
 
         fn story(&self) -> Story {
             let t = Talk {
+                name: None,
                 id: "conv_1".into(),
                 state: ConversationState::Idle,
                 last: self.0.last().unwrap().ts,

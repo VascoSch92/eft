@@ -1,0 +1,101 @@
+---
+source: crates/eft/src/control_cli.rs
+expression: "all.join(\"\\n\")"
+---
+                                                                                          ┊
+                                                                                          ┊
+  eft                                                                                     ┊
+                                                                                          ┊
+ ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
+ │ 4 conversations                          ││ 2 envs                                   │ ┊
+ │ 4 this week                              ││ from 1 folder                            │ ┊
+ │                                          ││                                          │ ┊
+ ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
+ ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
+ │ 2 versions                               ││ 3 plugins                                │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
+ │ 1 fork · not all committed               ││ 1 missing                                │ ┊
+ ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
+                                                                                          ┊
+ ╭ New conversation ────────────────────────────────────────────────────────────────────╮ ┊
+ │ ❯ What should eft do?                                                                │ ┊
+ ╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯ ┊
+                                                                                          ┊
+   Pinned                        Needs you                     Recent                     ┊
+   none                          none                          Sort the photos         3h ┊
+                                                             ▌                         1d ┊
+                                                               Fix the \u{1b}[2J bui…  3d ┊
+                                                                                          ┊
+                                                                                          ┊
+                                 enter save   esc cancel                                  ┊
+
+                                                                                          ┊
+                                                                                          ┊
+  eft                                                                                     ┊
+                                                                                          ┊
+ ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
+ │ 4 conversations                          ││ 2 envs                                   │ ┊
+ │ 4 this week                              ││ from 1 folder                            │ ┊
+ │                                          ││                                          │ ┊
+ ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
+ ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
+ │ 2 versions                               ││ 3 plugins                                │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
+ │ 1 fork · not all committed               ││ 1 missing                                │ ┊
+ ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
+                                                                                          ┊
+ ╭ New conversation ────────────────────────────────────────────────────────────────────╮ ┊
+ │ ❯ What should eft do?                                                                │ ┊
+ ╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯ ┊
+                                                                                          ┊
+   Pinned                        Needs you                     Recent                     ┊
+   none                          none                          Sort the photos         3h ┊
+                                                             ▌ Date parser q           1d ┊
+                                                               Fix the \u{1b}[2J bui…  3d ┊
+                                                                                          ┊
+                                                                                          ┊
+                                 enter save   esc cancel                                  ┊
+
+                                                                                          ┊
+                                                                                          ┊
+  eft                                                                                     ┊
+                                                                                          ┊
+ ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
+ │ 4 conversations                          ││ 2 envs                                   │ ┊
+ │ 4 this week                              ││ from 1 folder                            │ ┊
+ │                                          ││                                          │ ┊
+ ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
+ ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮ ┊
+ │ 2 versions                               ││ 3 plugins                                │ ┊
+ │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
+ │ 1 fork · not all committed               ││ 1 missing                                │ ┊
+ ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
+                                                                                          ┊
+ ╭ New conversation ────────────────────────────────────────────────────────────────────╮ ┊
+ │ ❯ What should eft do?                                                                │ ┊
+ ╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯ ┊
+                                                                                          ┊
+   Pinned                        Needs you                     Recent                     ┊
+   none                          none                          Sort the photos         3h ┊
+                                                             ▌ Date parser q           1d ┊
+                                                               Fix the \u{1b}[2J bui…  3d ┊
+                                                                                          ┊
+                                                                                          ┊
+        ←→↑↓ choose   enter open   p pin   R rename   n new conversation   q leave        ┊
+
+ eft › Archive                                                                            ┊
+╭ 4 conversations ───────────────╮╭ Date parser q ───────────────────────────────────────╮┊
+│  Sort the photos               ││ Workspace  /w/app                                    │┊
+│  2026-12-04 10:15 · 9 calls ·… ││                                                      │┊
+│                                ││                                                      │┊
+│▌ Dates                         ││                                                      │┊
+│▌ 2026-12-03 10:15 · 9 calls ·… ││                                                      │┊
+│                                ││                                                      │┊
+│  (nothing sent)                ││                                                      │┊
+│  2026-12-02 10:15 · 9 calls ·… ││                                                      │┊
+│                                ││                                                      │┊
+│  Fix the \u{1b}[2J build       ││                                                      │┊
+│  2026-12-01 10:15 · 9 calls ·… ││                                                      │┊
+│                                ││                                                      │┊
+╰────────────────────────────────╯╰──────────────────────────────────────────────────────╯┊
+                                 enter save   esc cancel                                  ┊
