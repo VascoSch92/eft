@@ -68,6 +68,16 @@ impl Engine {
         Ok(String::from_utf8_lossy(&said.stdout).trim().into())
     }
 
+    /// Kills and removes a container. Podman would first wait 10 seconds for
+    /// a program that does not end when it is asked to.
+    fn remove(self, id: &str) -> Result<()> {
+        let args: &[&str] = match self {
+            Engine::Docker => &["rm", "--force", id],
+            Engine::Podman => &["rm", "--force", "--time=0", id],
+        };
+        self.ask(args, ANSWERS).map(drop)
+    }
+
     /// Kills and removes every container of a workspace.
     fn reap(self, workspace: &str) -> Result<()> {
         let of = format!("label={LABEL}={workspace}");
@@ -76,7 +86,7 @@ impl Engine {
             ANSWERS,
         )?;
         for id in found.lines() {
-            self.ask(&["rm", "--force", id], ANSWERS)?;
+            self.remove(id)?;
         }
         Ok(())
     }
@@ -262,7 +272,7 @@ impl Opened {
             }
             Ok(report)
         });
-        self.engine.ask(&["rm", "--force", id], ANSWERS)?;
+        self.engine.remove(id)?;
         ran
     }
 }

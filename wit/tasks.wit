@@ -1,7 +1,7 @@
 package harness:api@0.1.0;
 
 // Training on tasks that the harness can try again (docs/11, 11.13, and
-// docs/17). Specified, not built: eft hosts none of these worlds yet.
+// docs/17). Specified, and only the world `resolver` is built.
 //
 // The worlds of train.wit stay as they are.
 

@@ -1,6 +1,9 @@
 //! Default resolver: picks the first runtime of the offer that has all that
 //! an environment requires. The host checks the pick.
 
+// The generated glue passes a flattened environment and offer.
+#![allow(clippy::too_many_arguments)]
+
 wit_bindgen::generate!({ path: "../../wit", world: "harness:api/resolver" });
 
 use serde_json::Value;

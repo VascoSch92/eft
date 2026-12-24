@@ -398,6 +398,9 @@ impl Real {
         assert!(said.ends_with(&format!("\n{you}")), "{said}");
         let write = sh(&*ws, "echo x > /etc/x || echo x > ../x || echo held");
         assert_eq!(text(&write.stdout), "held");
+        // Not only since you may not write there.
+        let mounted = sh(&*ws, "grep -c ' / [^ ]* ro[, ]' /proc/mounts");
+        assert_eq!(text(&mounted.stdout), "1");
         let secret = gateway::Secret::new("s3cr3t");
         let cmd = Command {
             argv: vec!["env".into()],
