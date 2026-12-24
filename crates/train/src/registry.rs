@@ -38,7 +38,7 @@ use types::{
     ConversationId, Digest, Event, Family, Made, Seq, Timestamp, Window,
 };
 
-use crate::artifact::{Read, SCHEMA, blobs_of, checked, content, events_in};
+use crate::artifact::{Read, SCHEMA, blobs_of, checked, content, events_in, show};
 use crate::gate::{lease, now};
 use crate::{Draft, Held, Maker, Manifest, Parent, Placed, SourceFile, Span};
 
@@ -87,6 +87,10 @@ impl From<io::Error> for ArtifactError {
         ArtifactError::Store(e.into())
     }
 }
+
+/// The most that a plugin is shown of one blob, in bytes: a message or the
+/// arguments of a call are whole in it.
+const SHOWN: usize = 256 << 10;
 
 /// Who reads, and where each conversation is now. The windows move, so
 /// whoever reads later makes another one.
@@ -490,8 +494,22 @@ impl Registry {
     ) -> Result<Vec<Event>> {
         let mut known = Known::default();
         let manifest = self.readable(access, r, &mut known)?;
-        self.events_of(manifest, start, limit, &mut known)
+        self.events_checked(manifest, start, limit, &mut known)
             .map_err(|e| access.hide(e))
+    }
+
+    fn events_checked(
+        &self,
+        manifest: Manifest,
+        start: Seq,
+        limit: u32,
+        known: &mut Known,
+    ) -> Result<Vec<Event>> {
+        let events = self.events_of(manifest, start, limit, known)?;
+        for blob in blobs_of(&events) {
+            self.bytes(&self.payloads, &blob)?;
+        }
+        Ok(events)
     }
 
     /// The caller looked with the same `known` whether it may be read.
@@ -525,10 +543,25 @@ impl Registry {
         };
         events.retain(|e| e.seq >= start);
         events.truncate(limit as usize);
-        for blob in blobs_of(&events) {
-            self.bytes(&self.payloads, &blob)?;
-        }
         Ok(events)
+    }
+
+    /// The body of an event of an artifact that may be read, with the text of
+    /// what it refers to. The bytes are checked as a whole, and read now: one
+    /// that was redacted since is not there.
+    fn shown(&self, event: &Event) -> Result<String> {
+        let mut body = event.body.to_json();
+        let body = body.as_mut().map_err(|e| Refused(e.to_string()))?;
+        let most = match &event.body {
+            // A call of the model has the whole conversation in it.
+            Body::CallDeclared(call) if call.tool == agent_loop::MODEL_TOOL => 8 << 10,
+            Body::ModelRequest(_) => 8 << 10,
+            _ => SHOWN,
+        };
+        show(body, most, &|blob, _| {
+            self.bytes(&self.payloads, blob).map(Some)
+        })?;
+        Ok(body.to_string())
     }
 
     /// Bytes of a file of `r`, from byte `start` on, `max` at most. Which
@@ -607,7 +640,7 @@ impl Registry {
             }
             left.extend(manifest.parents.iter().map(|p| p.artifact.clone()));
             if manifest.recorded.is_some() {
-                self.events_of(manifest, 1, u32::MAX, &mut known)?;
+                self.events_checked(manifest, 1, u32::MAX, &mut known)?;
             }
         }
         Ok(())
@@ -936,7 +969,8 @@ fn one_family(state: &State, all: &[ArtifactRef]) -> Result<Family> {
 pub struct Making {
     registry: Arc<Registry>,
     access: Access,
-    maker: Maker,
+    /// Its settings may still be told until [`finish`](Making::finish).
+    pub maker: Maker,
     inputs: Vec<ArtifactRef>,
     read: Mutex<Read>,
 }
@@ -976,10 +1010,48 @@ impl Making {
     pub fn events(&self, r: &ArtifactRef, start: Seq, limit: u32) -> Result<Vec<Event>> {
         let mut known = Known::default();
         let input = self.input(r, &mut known)?;
-        let events = self.registry.events_of(input, start, limit, &mut known);
+        let events = self
+            .registry
+            .events_checked(input, start, limit, &mut known);
         let events = events.map_err(|e| self.access.hide(e))?;
         self.reads(r, &events);
         Ok(events)
+    }
+
+    /// The same for a plugin: each event with its body as JSON, and next to
+    /// the hash of each blob its text. They end after `bytes` of these, but
+    /// with one event at least if there is one.
+    pub fn shown(
+        &self,
+        r: &ArtifactRef,
+        start: Seq,
+        limit: u32,
+        bytes: usize,
+    ) -> Result<Vec<(Event, String)>> {
+        let mut known = Known::default();
+        let input = self.input(r, &mut known)?;
+        let shown = || {
+            let events = self.registry.events_of(input, start, limit, &mut known)?;
+            let (mut all, mut size) = (Vec::new(), 0);
+            for event in events {
+                if size >= bytes {
+                    break;
+                }
+                let body = self.registry.shown(&event)?;
+                size += body.len();
+                all.push((event, body));
+            }
+            Ok(all)
+        };
+        let shown = shown().map_err(|e| self.access.hide(e))?;
+        let events: Vec<Event> = shown.iter().map(|(event, _)| event.clone()).collect();
+        self.reads(r, &events);
+        Ok(shown)
+    }
+
+    /// The files that it has itself.
+    pub fn files(&self, r: &ArtifactRef) -> Result<Vec<SourceFile>> {
+        Ok(self.input(r, &mut Known::default())?.files)
     }
 
     fn reads(&self, r: &ArtifactRef, events: &[Event]) {
@@ -990,7 +1062,7 @@ impl Making {
         let all = read.spans.entry(r.digest.clone());
         let all = all.or_insert((first.seq, last.seq));
         *all = (all.0.min(first.seq), all.1.max(last.seq));
-        let place = |e: &Event| (e.conversation.clone(), e.seq);
+        let place = |e: &Event| ((e.seq, e.conversation.clone()), e.clone());
         read.events.extend(events.iter().map(place));
         read.blobs.extend(blobs_of(events));
     }

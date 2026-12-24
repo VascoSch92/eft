@@ -117,6 +117,17 @@ impl Search {
     }
 }
 
+/// An event as a plugin sees it, with its body as JSON.
+pub(crate) fn event((e, body): (types::Event, String)) -> Event {
+    Event {
+        seq: e.seq,
+        at_ms: e.ts.as_ms(),
+        kind: e.kind().into(),
+        body,
+        call: e.call.map(|c| c.0),
+    }
+}
+
 impl Ctx {
     /// Asks the [`Training`] of this call. What it refuses is a trap: the
     /// function has no error of its own in the world.
@@ -136,16 +147,7 @@ impl train_data::Host for Ctx {
     }
 
     fn trace(&mut self, c: String) -> wasmtime::Result<Vec<Event>> {
-        self.ask(|t| {
-            let event = |(e, body): (types::Event, String)| Event {
-                seq: e.seq,
-                at_ms: e.ts.as_ms(),
-                kind: e.kind().into(),
-                body,
-                call: e.call.map(|c| c.0),
-            };
-            Ok(t.trace(&c)?.into_iter().map(event).collect())
-        })
+        self.ask(|t| Ok(t.trace(&c)?.into_iter().map(event).collect()))
     }
 
     fn score(&mut self, c: String, at: String) -> wasmtime::Result<Outcome> {
@@ -197,6 +199,9 @@ impl candidates::Host for Ctx {
 
 impl proposer_model::Host for Ctx {
     fn complete(&mut self, req: Request) -> wasmtime::Result<Result<String, String>> {
-        self.ask(|t| t.complete(&req))
+        match &self.making {
+            Some(making) => making.complete(&req).map_err(wasmtime::Error::msg),
+            None => self.ask(|t| t.complete(&req)),
+        }
     }
 }

@@ -9,6 +9,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use agent_loop::LoadedPlugin;
@@ -19,7 +21,6 @@ use host::{
     Request, Training,
 };
 use kernel::{Action, Budget, GateSettings, Param, Proposal, Turn, TurnInput};
-use serde_json::Value;
 use types::{
     BlobRef, Body, CallId, CandId, CandState, Claims, Commit, ConversationId, Event, PluginKind,
     Risk, Tier,
@@ -141,18 +142,14 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
         log: JsonlStore::new(&root),
         blobs: LocalBlobStore::new(&root),
         seen: seen.collect(),
-        gateway: Gateway::new(Box::new(UnconfinedBackend), secrets)?,
-        model: manifest.model,
+        asks: Asks::new(secrets, manifest.model, adapter, budget.model_calls)?,
         host,
         kept,
         versions,
         main,
         recipe,
         policies,
-        adapter,
         state: Mutex::new(State {
-            calls_left: budget.model_calls,
-            calls: 0,
             drafts: HashMap::new(),
             tried: Vec::new(),
             unanswered: None,
@@ -195,15 +192,11 @@ struct Step {
     policies: Vec<LoadedPlugin<Policy>>,
     /// The conversations that a plugin may see, oldest first (T3).
     seen: Vec<(String, host::Window)>,
-    gateway: Gateway,
-    model: versions::ModelEntry,
-    adapter: ModelAdapter,
+    asks: Asks,
     state: Mutex<State>,
 }
 
 struct State {
-    calls_left: u32,
-    calls: u64,
     drafts: HashMap<String, Draft>,
     tried: Vec<Tried>,
     /// Why the model did not answer, if that is how the last call of it ended.
@@ -292,16 +285,14 @@ impl Step {
     fn frozen(&self, kind: PluginKind, name: &str) -> Result<Option<String>, Error> {
         let slots = self.versions.manifest(&self.main)?.plugins;
         let trainers = self.recipe.plugins.as_ref();
-        let trains = trainers.is_some_and(|t| {
-            t.attributor == name || t.search == name || t.resolver.as_deref() == Some(name)
-        });
+        let trains = trainers.is_some_and(|t| t.names().any(|trainer| trainer == name));
         let why = if own()?.iter().any(|plugin| plugin.0 == name) {
             "eft ships it"
         } else if trains {
             "it trains the agent"
         } else if slots.policies.iter().any(|p| p == name) {
             "main binds this policy: write another one"
-        } else if self.model.adapter == name {
+        } else if self.asks.model.adapter == name {
             "it is the model's adapter"
         } else {
             let tier = self.tier(kind, name)?;
@@ -378,25 +369,40 @@ impl Step {
         }
         Ok(std::mem::take(&mut state.tried))
     }
+}
 
-    /// Puts the text of each blob that `value` refers to next to its hash, up
-    /// to `most` bytes of it.
-    fn show(&self, value: &mut Value, most: usize) -> Result<(), String> {
-        match value {
-            Value::Object(fields) => {
-                if let Some(blob) = fields.get("blob").and_then(Value::as_str) {
-                    let digest = types::Digest(blob.into());
-                    let content = self.blobs.get_prefix(&digest, most);
-                    if let Content::Present(bytes) = content.map_err(text)? {
-                        let shown = String::from_utf8_lossy(&bytes).into_owned();
-                        fields.insert("text".into(), shown.into());
-                    }
-                }
-                fields.values_mut().try_for_each(|v| self.show(v, most))
-            }
-            Value::Array(all) => all.iter_mut().try_for_each(|v| self.show(v, most)),
-            _ => Ok(()),
-        }
+/// The model of the agent, asked by what trains it: so many times and no
+/// more.
+pub(crate) struct Asks {
+    gateway: Gateway,
+    pub(crate) model: versions::ModelEntry,
+    adapter: ModelAdapter,
+    most: u32,
+    calls: AtomicU32,
+}
+
+impl Asks {
+    pub(crate) fn new(
+        secrets: Box<dyn Secrets>,
+        model: versions::ModelEntry,
+        adapter: ModelAdapter,
+        most: u32,
+    ) -> Result<Asks, Error> {
+        Ok(Asks {
+            gateway: Gateway::new(Box::new(UnconfinedBackend), secrets)?,
+            model,
+            adapter,
+            most,
+            calls: AtomicU32::new(0),
+        })
+    }
+
+    /// The model's reply, or why there is none. `None` once the budget is
+    /// spent.
+    pub(crate) fn complete(&self, request: &Request) -> Option<Result<String, String>> {
+        let one_more = |calls| (calls < self.most).then_some(calls + 1);
+        let call = self.calls.try_update(Relaxed, Relaxed, one_more).ok()?;
+        Some(self.ask(request, u64::from(call) + 1))
     }
 
     /// Asks the model of `main`, through the gateway. The kernel makes the
@@ -515,7 +521,12 @@ impl Training for Step {
                 Body::CallDeclared(call) if call.tool != agent_loop::MODEL_TOOL => ARGS,
                 _ => SHOWN,
             };
-            self.show(&mut body, most)?;
+            let read = |blob: &types::Digest, most| match self.blobs.get_prefix(blob, most) {
+                Ok(Content::Present(bytes)) => Ok(Some(bytes)),
+                Ok(_) => Ok(None),
+                Err(e) => Err(text(e)),
+            };
+            train::show(&mut body, most, &read)?;
             Ok((e, body.to_string()))
         };
         events.into_iter().map(shown).collect()
@@ -753,16 +764,9 @@ impl Training for Step {
     }
 
     fn complete(&self, request: &Request) -> Result<Result<String, String>, String> {
-        let call = {
-            let mut state = self.state();
-            let Some(left) = state.calls_left.checked_sub(1) else {
-                return Ok(Err("the budget of model calls is spent".into()));
-            };
-            state.calls_left = left;
-            state.calls += 1;
-            state.calls
+        let Some(reply) = self.asks.complete(request) else {
+            return Ok(Err("the budget of model calls is spent".into()));
         };
-        let reply = self.ask(request, call);
         self.state().unanswered = reply.as_ref().err().cloned();
         Ok(reply)
     }

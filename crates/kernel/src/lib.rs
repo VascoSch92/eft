@@ -19,7 +19,7 @@ mod turn;
 mod windows;
 
 pub use allow::covers;
-pub use artifact::{Reader, may_enter, may_name, may_read};
+pub use artifact::{LEAST, MakeLimits, Reader, may_enter, may_name, may_read, refuses, spend};
 pub use budget::{Budget, Next, Vetoes, keep_going};
 pub use call::State;
 pub use cand::{CandStep, cand_next, tells_why};

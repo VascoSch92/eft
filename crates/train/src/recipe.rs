@@ -158,6 +158,25 @@ pub struct Trainers {
     /// The name of the one that picks the runtime of a fresh run.
     #[serde(default, deserialize_with = "some_plugin")]
     pub resolver: Option<String>,
+    /// The names of those that make trajectories from a trajectory, in the
+    /// order that they are called.
+    #[serde(default, deserialize_with = "plugins")]
+    pub transformers: Vec<String>,
+    /// The same of those that make artifacts from artifacts. They are called
+    /// after the transformers.
+    #[serde(default, deserialize_with = "plugins")]
+    pub generators: Vec<String>,
+}
+
+impl Trainers {
+    /// All of them. No candidate changes one.
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        [&self.attributor, &self.search]
+            .into_iter()
+            .chain(&self.resolver)
+            .chain(&self.transformers)
+            .chain(&self.generators)
+    }
 }
 
 /// `[fresh]`: what runs a task again, and what a run may do there
@@ -210,10 +229,19 @@ pub struct TrainBudget {
 }
 
 fn plugin<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
-    let text = String::deserialize(from)?;
+    named(String::deserialize(from)?)
+}
+
+fn plugins<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    let all = Vec::<String>::deserialize(from)?;
+    all.into_iter().map(named).collect()
+}
+
+/// The name of the plugin that `text` is the path of.
+fn named<E: serde::de::Error>(text: String) -> Result<String, E> {
     match text.strip_prefix("plugins/") {
         Some(name) if kernel::is_name(name) => Ok(name.to_string()),
-        _ => Err(serde::de::Error::custom(format!(
+        _ => Err(E::custom(format!(
             "`{text}` names no plugin: one is in the source, as `plugins/search-policy`"
         ))),
     }

@@ -95,6 +95,31 @@ pub mod resolver {
     });
 }
 
+pub mod generator {
+    wasmtime::component::bindgen!({
+        path: "../../wit",
+        world: "harness:api/generator",
+        imports: { default: trappable },
+        with: {
+            "harness:api/types": super::tool::harness::api::types,
+            "harness:api/task-types": super::resolver::harness::api::task_types,
+            "harness:api/proposer-model": super::search::harness::api::proposer_model,
+        },
+    });
+}
+
+pub mod transformer {
+    wasmtime::component::bindgen!({
+        path: "../../wit",
+        world: "harness:api/transformer",
+        with: {
+            "harness:api/types": super::tool::harness::api::types,
+            "harness:api/task-types": super::resolver::harness::api::task_types,
+            "harness:api/artifact-read": super::generator::harness::api::artifact_read,
+        },
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::Grant;
