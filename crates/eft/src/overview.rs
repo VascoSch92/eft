@@ -224,6 +224,7 @@ fn plugins(
         if let Some(trainers) = recipe.plugins {
             name("attributor", vec![trainers.attributor]);
             name("search", vec![trainers.search]);
+            name("resolver", trainers.resolver.into_iter().collect());
         }
         validators = recipe.validators.extra;
     }
@@ -516,6 +517,7 @@ mod tests {
             "plugins/chat",
             "plugins/m",
             "plugins/blame",
+            "plugins/pick",
             "validators/mine",
         ] {
             fs::write(source.join(format!("{file}.wasm")), "x").unwrap();
@@ -528,6 +530,7 @@ mod tests {
                       [gate]\nrule = \"net_gain >= 1\"\nregressions = 0\nreproduce = 1\n\
                       cap = 1\nqueries = 1\n\
                       [plugins]\nattributor = \"plugins/blame\"\nsearch = \"plugins/gone\"\n\
+                      resolver = \"plugins/pick\"\n\
                       [validators]\nextra = [\"./validators/mine\"]\n";
         fs::write(source.join("train.toml"), recipe).unwrap();
         git(&source, &["add", "."]);
@@ -550,6 +553,7 @@ mod tests {
                 row("m", true, "model"),
                 row("blame", true, "attributor"),
                 row("gone", false, "search"),
+                row("pick", true, "resolver"),
                 row("mine", true, "validator"),
             ]
         );
