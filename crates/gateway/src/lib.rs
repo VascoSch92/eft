@@ -56,20 +56,23 @@ pub use walk::files_in;
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::future::Future;
+use std::io::{self, ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::pin::pin;
 use std::process::{self, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{LazyLock, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kernel::{Budget, Grant, Turn};
-use reqwest::blocking::Client;
+use reqwest::Client;
 use reqwest::redirect::Policy;
 use sha2::{Digest, Sha256};
+use tokio::runtime::{self, Runtime};
 use types::{CallId, Claims};
 
 use crate::secret_names::may_hold_secret;
@@ -88,6 +91,9 @@ pub enum GatewayError {
     StaleVersion(u64),
     /// The sandbox backend refused the command.
     SandboxRefused(String),
+    /// The connection of an HTTP request failed before a response came. A
+    /// plugin gets it as `failed`.
+    NoResponse(String),
     Failed(String),
 }
 
@@ -97,7 +103,9 @@ impl fmt::Display for GatewayError {
             GatewayError::NotGranted(what) => write!(f, "not granted: {what}"),
             GatewayError::StaleVersion(v) => write!(f, "stale version: the file is now at {v}"),
             GatewayError::SandboxRefused(why) => write!(f, "refused by the sandbox: {why}"),
-            GatewayError::Failed(why) => write!(f, "failed: {why}"),
+            GatewayError::NoResponse(why) | GatewayError::Failed(why) => {
+                write!(f, "failed: {why}")
+            }
         }
     }
 }
@@ -282,7 +290,7 @@ pub trait SandboxBackend: Send + Sync {
     ) -> Result<ExecReport>;
 }
 
-/// How often a running command is checked for a stop.
+/// How often a running command or an HTTP request is checked for a stop.
 const POLL: Duration = Duration::from_millis(10);
 
 /// How long to wait for the rest of a command's output once it exits.
@@ -495,6 +503,16 @@ const EXEC_TIMEOUT: Duration = Duration::from_secs(600);
 /// a slow model completion is not cut short.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Runs the connections of every gateway on a thread of its own, so that a
+/// connection is closed as soon as its request is given up. It is never
+/// shut down: that could wait for the lookup of a host's name.
+static NET: LazyLock<io::Result<Runtime>> = LazyLock::new(|| {
+    runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+});
+
 /// Makes every effect, each one checked against its grant.
 pub struct Gateway {
     sandbox: Box<dyn SandboxBackend>,
@@ -503,6 +521,7 @@ pub struct Gateway {
     /// Follows no redirect and uses no proxy, so a request reaches only
     /// the host its URL names.
     http: Client,
+    net: &'static Runtime,
     exec_timeout: Duration,
     http_timeout: Duration,
 }
@@ -514,11 +533,13 @@ impl Gateway {
             .no_proxy()
             .build()
             .map_err(failed)?;
+        let net = NET.as_ref().map_err(failed)?;
         Ok(Gateway {
             sandbox,
             secrets,
             tap: None,
             http,
+            net,
             exec_timeout: EXEC_TIMEOUT,
             http_timeout: HTTP_TIMEOUT,
         })
@@ -687,18 +708,20 @@ impl Gateway {
         Ok(report)
     }
 
-    /// Sends `req` to a host the grant claims.
+    /// Sends `req` to a host the grant claims. The request ends once the
+    /// grant is no longer live, as when its call is stopped.
     pub fn fetch(&self, live: &dyn Live, g: &Grant, req: HttpRequest) -> Result<HttpResponse> {
         alive(live, g)?;
         covers(g, &host_key(&req.url)?, false)?;
-        self.send(req, None)
+        self.send(live, g, req, None)
     }
 
     /// Sends a model request the adapter encoded, to a host the grant
     /// claims, with the provider's key added if it has one. Only over
     /// `https`, or `http` to this machine, with a key or without, so
     /// neither the key nor the conversation crosses a network in the
-    /// clear. Refused once the budget is spent (L4).
+    /// clear. Refused once the budget is spent (L4). The request ends once
+    /// the grant is no longer live, as when its call is stopped.
     ///
     /// A reply that comes as an event stream (`text/event-stream`) is
     /// given to `read` as it arrives. The tap gets the text and the
@@ -750,7 +773,7 @@ impl Gateway {
             }
             Ok(piece.keep)
         };
-        let mut resp = self.send(req, Some(&events))?;
+        let mut resp = self.send(live, g, req, Some(&events))?;
         if values.is_empty() {
             return Ok(resp);
         }
@@ -777,6 +800,8 @@ impl Gateway {
     /// returns, if not empty, is a line of the body in place of them.
     fn send(
         &self,
+        live: &dyn Live,
+        g: &Grant,
         req: HttpRequest,
         events: Option<&dyn Fn(Vec<String>) -> Result<String>>,
     ) -> Result<HttpResponse> {
@@ -790,15 +815,27 @@ impl Gateway {
             ));
         }
         let method = reqwest::Method::from_bytes(req.method.as_bytes()).map_err(failed)?;
-        let mut b = self
-            .http
-            .request(method, &req.url)
-            .timeout(self.http_timeout)
-            .body(req.body);
+        let mut b = self.http.request(method, &req.url).body(req.body);
         for (name, value) in &req.headers {
             b = b.header(name, value);
         }
-        let mut r = b.send().map_err(failed)?;
+        let req = b.build().map_err(failed)?;
+        self.net
+            .block_on(self.exchange(live, g, self.http.execute(req), events))
+    }
+
+    /// Reads the response that `sent` gives, as [`send`](Self::send) says.
+    async fn exchange(
+        &self,
+        live: &dyn Live,
+        g: &Grant,
+        sent: impl Future<Output = reqwest::Result<reqwest::Response>>,
+        events: Option<&dyn Fn(Vec<String>) -> Result<String>>,
+    ) -> Result<HttpResponse> {
+        let mut r = self
+            .within(live, g, sent)
+            .await?
+            .map_err(|e| GatewayError::NoResponse(e.to_string()))?;
         let status = r.status().as_u16();
         let mut headers: Vec<(String, String)> = r
             .headers()
@@ -812,23 +849,17 @@ impl Gateway {
             .collect();
         let stream =
             |(n, v): &(String, String)| n == "content-type" && v.starts_with("text/event-stream");
+        let events = events.filter(|_| headers.iter().any(stream));
+        let mut stream = EventStream::default();
         let mut body = Vec::new();
-        match events.filter(|_| headers.iter().any(stream)) {
-            None => {
-                r.take(OUTPUT_LIMIT as u64 + 1)
-                    .read_to_end(&mut body)
-                    .map_err(failed)?;
-            }
-            Some(events) => {
-                let mut stream = EventStream::default();
-                let mut buf = vec![0; 16 << 10];
-                while body.len() <= OUTPUT_LIMIT {
-                    let n = match r.read(&mut buf) {
-                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        n => n.map_err(failed)?,
-                    };
+        while body.len() <= OUTPUT_LIMIT {
+            let read = self.within(live, g, r.chunk()).await?.map_err(failed)?;
+            let ended = read.is_none();
+            match events {
+                None => body.extend_from_slice(&read.unwrap_or_default()),
+                Some(events) => {
                     // The end of the stream ends its last event.
-                    let done = stream.push(if n == 0 { b"\n\n" } else { &buf[..n] });
+                    let done = stream.push(read.as_deref().unwrap_or(b"\n\n"));
                     if stream.unfinished() > OUTPUT_LIMIT {
                         return Err(failed(format!(
                             "an event of the stream is over {OUTPUT_LIMIT} bytes"
@@ -841,10 +872,10 @@ impl Gateway {
                             body.push(b'\n');
                         }
                     }
-                    if n == 0 {
-                        break;
-                    }
                 }
+            }
+            if ended {
+                break;
             }
         }
         if body.len() > OUTPUT_LIMIT {
@@ -856,6 +887,29 @@ impl Gateway {
             headers,
             body,
         })
+    }
+
+    /// Waits for `step` of a request, while the grant is live and at most
+    /// for the timeout. Giving up drops it, which ends the request.
+    async fn within<T>(
+        &self,
+        live: &dyn Live,
+        g: &Grant,
+        step: impl Future<Output = T>,
+    ) -> Result<T> {
+        let mut step = pin!(step);
+        let deadline = Instant::now() + self.http_timeout;
+        loop {
+            if !live.live(g) {
+                return Err(failed("its call is no longer running"));
+            }
+            if Instant::now() >= deadline {
+                return Err(failed(format!("timed out after {:?}", self.http_timeout)));
+            }
+            if let Ok(out) = tokio::time::timeout(POLL, step.as_mut()).await {
+                return Ok(out);
+            }
+        }
     }
 }
 

@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1445,6 +1445,88 @@ fn an_http_request_times_out_after_the_gateways_limit() {
         start.elapsed()
     );
     drop(listener);
+}
+
+/// Live until `stopped`.
+struct Stopping(Turn, Arc<AtomicBool>);
+
+impl Live for Stopping {
+    fn live(&self, g: &Grant) -> bool {
+        !self.1.load(Ordering::SeqCst) && self.0.live(g)
+    }
+}
+
+#[test]
+fn a_stop_ends_a_request_and_closes_its_connection() {
+    // Before the response, and in the middle of a stream.
+    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: one\n\n";
+    for answer in ["", head] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            stream.write_all(answer.as_bytes()).unwrap();
+            if answer.is_empty() {
+                stop.store(true, Ordering::SeqCst);
+            }
+            // The end of the connection, or an error if none comes.
+            let wait = Some(Duration::from_secs(30));
+            stream.set_read_timeout(wait).unwrap();
+            stream.read(&mut request)
+        });
+        let (turn, g) = grant(claims(&["host:127.0.0.1"], &[]));
+        let read = |_: Vec<String>| {
+            stopped.store(true, Ordering::SeqCst);
+            Ok(Piece::default())
+        };
+        let live = Stopping(turn, stopped.clone());
+        let r = gateway().model(&live, &g, &budget(5), get(port, "/"), None, &read);
+        assert!(
+            matches!(&r, Err(GatewayError::Failed(why)) if why == "its call is no longer running"),
+            "{r:?}"
+        );
+        assert_eq!(server.join().unwrap().unwrap(), 0);
+    }
+}
+
+#[test]
+fn a_connection_that_fails_before_the_response_is_told_from_one_that_fails_in_it() {
+    let (turn, g) = grant(claims(&["host:127.0.0.1"], &[]));
+    let gw = gateway();
+    // It closes the connection after this much of an answer.
+    for (answer, responded) in [
+        ("", false),
+        ("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab", true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
+            stream.write_all(answer.as_bytes()).unwrap();
+        });
+        let r = gw.model(&turn, &g, &budget(5), get(port, "/"), None, &unread);
+        server.join().unwrap();
+        match r {
+            Err(GatewayError::NoResponse(_)) => assert!(!responded),
+            Err(GatewayError::Failed(_)) => assert!(responded),
+            r => panic!("{r:?}"),
+        }
+    }
+    // Nothing listens, and a request that can't be sent at all.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let r = gw.model(&turn, &g, &budget(5), get(port, "/"), None, &unread);
+    assert!(matches!(r, Err(GatewayError::NoResponse(_))), "{r:?}");
+    let mut wrong = get(port, "/");
+    wrong.headers.push(("a header".into(), "x".into()));
+    let r = gw.model(&turn, &g, &budget(5), wrong, None, &unread);
+    assert!(matches!(r, Err(GatewayError::Failed(_))), "{r:?}");
 }
 
 fn key() -> ModelKey {

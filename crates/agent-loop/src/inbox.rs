@@ -18,9 +18,10 @@ pub enum InboxItem {
     /// What you allow from now on without asking. It lands when the next
     /// turn starts, or at the next step boundary of the one that runs.
     Allow(Allow),
-    /// Kills a running command, and is taken at the next step boundary,
-    /// ask, or end of a tool call. One sent before a turn's first message
-    /// came too late for the turn before, and is dropped.
+    /// Kills a running command, ends a request to the model or the wait
+    /// before the next one, and is taken at the next step boundary, ask, or
+    /// end of a call. One sent before a turn's first message came too late
+    /// for the turn before, and is dropped.
     Stop,
 }
 

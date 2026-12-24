@@ -274,6 +274,15 @@ fn examples() -> Vec<Event> {
                 shown: vec![ConversationId("conv_01JE7Q".into())],
             }),
         ),
+        event(
+            26,
+            None,
+            By::Kernel,
+            Body::ModelRetry(ModelRetry {
+                status: Some(429),
+                wait_ms: 8000,
+            }),
+        ),
     ]
 }
 

@@ -23,7 +23,7 @@ use agent_loop::{
 use event_log::{BlobStore, Content, Fence, Integrity, JsonlStore, LocalBlobStore, LogStore};
 use gateway::{Gateway, ModelKey, Secret, Secrets, UnconfinedBackend};
 use host::{Host, Limits};
-use kernel::Budget;
+use kernel::{Budget, RetrySettings};
 use serde_json::{Value, json};
 use types::{
     BlobRef, Body, CallId, CallState, Commit, ConversationId, ConversationState, Decision, Digest,
@@ -73,12 +73,22 @@ fn serve(replies: Vec<String>, hook: Hook) -> Server {
 }
 
 /// Like [`serve`], with each reply's HTTP status.
-fn serve_with(replies: Vec<(u16, String)>, mut hook: Hook) -> Server {
+fn serve_with(replies: Vec<(u16, String)>, hook: Hook) -> Server {
+    let head = |status| format!("{status} X");
+    serve_heads(
+        replies.into_iter().map(|(s, r)| (head(s), r)).collect(),
+        hook,
+    )
+}
+
+/// Like [`serve`], with the first lines of each reply's head: its status,
+/// then any headers. With none, the connection is closed without a reply.
+fn serve_heads(replies: Vec<(String, String)>, mut hook: Hook) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let bodies = thread::spawn(move || {
         let mut bodies = Vec::new();
-        for (k, (status, reply)) in replies.iter().enumerate() {
+        for (k, (first, reply)) in replies.iter().enumerate() {
             let (mut stream, _) = listener.accept().unwrap();
             let mut head = Vec::new();
             let mut byte = [0u8; 1];
@@ -99,12 +109,16 @@ fn serve_with(replies: Vec<(u16, String)>, mut hook: Hook) -> Server {
             let body = String::from_utf8(body).unwrap();
             assert!(head.contains("authorization: bearer test-key"), "{head}");
             hook(k, &body);
+            bodies.push(body);
+            if first.is_empty() {
+                continue;
+            }
             let out = format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                "HTTP/1.1 {first}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
                 reply.len()
             );
-            stream.write_all(out.as_bytes()).unwrap();
-            bodies.push(body);
+            // The client may be gone, as after a stop.
+            let _ = stream.write_all(out.as_bytes());
         }
         bodies
     });
@@ -164,6 +178,7 @@ struct Setup {
     model_calls: u64,
     wall_ms: u64,
     cost_micro_usd: u64,
+    retry: RetrySettings,
     /// The adapter the model names.
     adapter: &'static str,
     tools: Vec<&'static str>,
@@ -183,6 +198,10 @@ impl Default for Setup {
             model_calls: 10,
             wall_ms: Budget::UNLIMITED,
             cost_micro_usd: Budget::UNLIMITED,
+            retry: RetrySettings {
+                attempts: 3,
+                first_ms: 1,
+            },
             adapter: "model-http",
             tools: vec!["tool-fs", "tool-shell"],
             refused_blob: None,
@@ -276,6 +295,7 @@ fn try_agent(root: &Path, port: u16, s: Setup) -> Result<Agent, Error> {
             model_calls: s.model_calls,
             wall_ms: s.wall_ms,
         },
+        retry: s.retry,
         context_tokens: 32_000,
         model: Model {
             adapter: s.adapter.into(),
@@ -1108,12 +1128,11 @@ fn a_tool_that_is_not_loaded_is_denied_without_asking() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn a_stop_ends_the_turn_at_the_next_step_boundary() {
+fn a_stop_while_the_model_answers_ends_the_turn_though_the_answer_came() {
     let d = dirs();
     let inbox = Inbox::default();
     let sender = inbox.clone();
-    // The step's calls end without asking, then the stop is taken before
-    // the next model call.
+    // The answer comes right after the stop, and its calls are not made.
     let server = serve(
         vec![reply("", &[("nope", json!({}))])],
         Box::new(move |_, _| sender.send(InboxItem::Stop)),
@@ -1126,9 +1145,11 @@ fn a_stop_ends_the_turn_at_the_next_step_boundary() {
     );
     assert_eq!(server.bodies.join().unwrap().len(), 1);
     let log = events(&*store);
-    assert!(!log.iter().any(|e| e.call == Some(id("1.2.model"))));
+    assert_eq!(
+        final_states(&log),
+        HashMap::from([(id("1.1.model"), CallState::Cancelled)])
+    );
     assert_eq!(ended(&log), [EndReason::StoppedByYou]);
-    final_states(&log);
 }
 
 #[test]
@@ -1238,7 +1259,7 @@ fn a_model_error_or_a_malformed_reply_fails_the_turn() {
     let bad_call = json!({"choices": [{"message": {"content": "", "tool_calls": [{"function": {"name": 5}}]}}],
                           "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
     .to_string();
-    for reply in [(429, "{}".to_string()), (200, bad_call)] {
+    for reply in [(401, "{}".to_string()), (200, bad_call)] {
         let d = dirs();
         let server = serve_with(vec![reply], Box::new(|_, _| {}));
         let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
@@ -1435,4 +1456,293 @@ fn a_missing_adapter_or_two_tools_of_one_name_are_refused() {
         try_agent(&d.root, 1, setup),
         Err(Error::DuplicateTool(name)) if name == "fs"
     ));
+}
+
+/// The retries in `log`: the status of each, and how long the wait was.
+fn retries(log: &[Event]) -> Vec<(Option<u16>, u64)> {
+    let retry = |e: &Event| match &e.body {
+        Body::ModelRetry(r) => Some((r.status, r.wait_ms)),
+        _ => None,
+    };
+    log.iter().filter_map(retry).collect()
+}
+
+fn head(first: &str) -> (String, String) {
+    (first.into(), r#"{"error": "why"}"#.into())
+}
+
+const HOUR_MS: u64 = 3_600_000;
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_turn_completes_after_failures_that_pass_each_attempt_a_call_of_its_own() {
+    // What fails, twice; an empty head closes the connection.
+    for (first, status) in [
+        ("429 X", Some(429)),
+        ("408 X", Some(408)),
+        ("503 X", Some(503)),
+        ("", None),
+    ] {
+        let d = dirs();
+        let replies = vec![
+            head(first),
+            head(first),
+            ("200 X".into(), reply("done", &[])),
+        ];
+        let server = serve_heads(replies, Box::new(|_, _| {}));
+        // Three calls are all it needs, so each attempt spends one.
+        let setup = Setup {
+            model_calls: 3,
+            ..Setup::default()
+        };
+        let (mut agent, store, _) = agent(&d.root, server.port, setup);
+        let inbox = Inbox::default();
+        inbox.send(InboxItem::Message("Go.".into()));
+        assert_eq!(
+            agent.turn(&conv(), &inbox).unwrap(),
+            Some(EndReason::Completed),
+            "{first}"
+        );
+        // The same request each time.
+        let bodies = server.bodies.join().unwrap();
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies.iter().all(|b| *b == bodies[0]));
+
+        let log = events(&*store);
+        let states = final_states(&log);
+        assert_eq!(states[&id("1.1.model")], CallState::Failed);
+        assert_eq!(states[&id("1.2.model")], CallState::Failed);
+        assert_eq!(states[&id("1.3.model")], CallState::Done);
+        // Each wait is logged after its attempt failed, before the next.
+        let retried = retries(&log);
+        assert_eq!(retried, [(status, 1), (status, retried[1].1)]);
+        assert!((2..=3).contains(&retried[1].1), "{retried:?}");
+        let failed = position(&log, |e| is_state(e, &id("1.1.model"), CallState::Failed));
+        assert!(matches!(log[failed + 1].body, Body::ModelRetry(_)));
+        let Body::CallState(s) = &log[failed].body else {
+            unreachable!()
+        };
+        assert!(s.reason.is_some());
+        verifies(&store);
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn the_wait_the_server_asks_for_is_used_instead() {
+    let d = dirs();
+    let replies = vec![
+        head("429 X\r\nRetry-After: 1"),
+        head("503 X\r\nRetry-After: 0"),
+        ("200 X".into(), reply("done", &[])),
+    ];
+    let server = serve_heads(replies, Box::new(|_, _| {}));
+    let setup = Setup {
+        retry: RetrySettings {
+            attempts: 3,
+            first_ms: HOUR_MS,
+        },
+        ..Setup::default()
+    };
+    let (mut agent, store, _) = agent(&d.root, server.port, setup);
+    let inbox = Inbox::default();
+    inbox.send(InboxItem::Message("Go.".into()));
+    assert_eq!(
+        agent.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::Completed)
+    );
+    server.bodies.join().unwrap();
+    let log = events(&*store);
+    assert_eq!(retries(&log), [(Some(429), 1000), (Some(503), 0)]);
+    // The next attempt came after the wait.
+    let waits = position(&log, |e| matches!(e.body, Body::ModelRetry(_)));
+    let next = position(&log, |e| e.call == Some(id("1.2.model")));
+    let waited = log[next].ts.as_ms() - log[waits].ts.as_ms();
+    assert!(waited >= 999, "{waited}");
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn the_turn_fails_at_once_when_another_attempt_is_no_use_or_too_late() {
+    // A bad key; a wait past the turn's time; the last model call.
+    for (first, wall_ms, model_calls) in [
+        ("401 X\r\nRetry-After: 0", HOUR_MS, 10),
+        ("429 X\r\nRetry-After: 3600", HOUR_MS, 10),
+        ("429 X\r\nRetry-After: 0", HOUR_MS, 1),
+    ] {
+        let d = dirs();
+        let server = serve_heads(vec![head(first)], Box::new(|_, _| {}));
+        let setup = Setup {
+            wall_ms,
+            model_calls,
+            ..Setup::default()
+        };
+        let (mut agent, store, _) = agent(&d.root, server.port, setup);
+        let inbox = Inbox::default();
+        inbox.send(InboxItem::Message("Go.".into()));
+        assert_eq!(
+            agent.turn(&conv(), &inbox).unwrap(),
+            Some(EndReason::Failed),
+            "{first}"
+        );
+        assert_eq!(server.bodies.join().unwrap().len(), 1);
+        let log = events(&*store);
+        assert_eq!(retries(&log), []);
+        let failed = position(&log, |e| is_state(e, &id("1.1.model"), CallState::Failed));
+        let Body::CallState(s) = &log[failed].body else {
+            unreachable!()
+        };
+        let why = s.reason.as_deref().unwrap();
+        assert!(why.contains("why") && why.contains(&first[..3]), "{why}");
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_provider_that_always_fails_ends_the_turn_when_the_attempts_are_used_up() {
+    let d = dirs();
+    // The second attempt answers, so the count of the next step starts anew.
+    let replies = vec![
+        head("500 X"),
+        ("200 X".into(), reply("", &[("nope", json!({}))])),
+        head("500 X"),
+        head("500 X"),
+        head("500 X"),
+    ];
+    let server = serve_heads(replies, Box::new(|_, _| {}));
+    let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
+    let inbox = Inbox::default();
+    inbox.send(InboxItem::Message("Go.".into()));
+    assert_eq!(
+        agent.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::Failed)
+    );
+    assert_eq!(server.bodies.join().unwrap().len(), 5);
+    let log = events(&*store);
+    assert_eq!(retries(&log).len(), 3);
+    assert_eq!(ended(&log), [EndReason::Failed]);
+    final_states(&log);
+    verifies(&store);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_stop_during_a_wait_ends_the_turn_at_once() {
+    let d = dirs();
+    let server = serve_heads(vec![head("429 X")], Box::new(|_, _| {}));
+    let setup = Setup {
+        retry: RetrySettings {
+            attempts: 3,
+            first_ms: HOUR_MS,
+        },
+        ..Setup::default()
+    };
+    let (mut agent, store, _) = agent(&d.root, server.port, setup);
+    let inbox = Inbox::default();
+    inbox.send(InboxItem::Message("Go.".into()));
+    let sender = send_when(&d.root, &inbox, InboxItem::Stop, |e| {
+        matches!(e.body, Body::ModelRetry(_))
+    });
+    // Were the stop not seen, this would take an hour.
+    assert_eq!(
+        agent.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::StoppedByYou)
+    );
+    sender.join().unwrap();
+    assert_eq!(server.bodies.join().unwrap().len(), 1);
+    let log = events(&*store);
+    assert_eq!(final_states(&log).len(), 1);
+    assert_eq!(ended(&log), [EndReason::StoppedByYou]);
+    assert!(inbox.pending().is_empty());
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_stop_ends_a_request_the_model_has_not_answered() {
+    let d = dirs();
+    let inbox = Inbox::default();
+    let sender = inbox.clone();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    // The answer is held until the turn has ended.
+    let server = serve(
+        vec![reply("too late", &[])],
+        Box::new(move |_, _| {
+            sender.send(InboxItem::Stop);
+            let _ = hold.recv_timeout(Duration::from_secs(60));
+        }),
+    );
+    let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
+    inbox.send(InboxItem::Message("Go.".into()));
+    let start = Instant::now();
+    assert_eq!(
+        agent.turn(&conv(), &inbox).unwrap(),
+        Some(EndReason::StoppedByYou)
+    );
+    // Within a second, but for a busy machine.
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
+    drop(release);
+    server.bodies.join().unwrap();
+    let log = events(&*store);
+    assert_eq!(final_states(&log)[&id("1.1.model")], CallState::Cancelled);
+    // It ran, so it counts as a model call.
+    assert!(
+        log.iter()
+            .any(|e| is_state(e, &id("1.1.model"), CallState::Enforcing))
+    );
+    assert_eq!(ended(&log), [EndReason::StoppedByYou]);
+    assert!(inbox.pending().is_empty());
+    verifies(&store);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_turn_resumed_after_a_crash_counts_the_attempts_before_it() {
+    // A store as a crash in the second attempt leaves it.
+    let crash = || {
+        let d = dirs();
+        let crashed = d.root.with_file_name("crashed");
+        let (root, to) = (d.root.clone(), crashed.clone());
+        let server = serve_heads(
+            vec![head("503 X"), ("200 X".into(), reply("done", &[]))],
+            Box::new(move |k, _| {
+                if k == 1 {
+                    copy_dir(&root, &to);
+                }
+            }),
+        );
+        let (mut live, _, _) = agent(&d.root, server.port, Setup::default());
+        let inbox = Inbox::default();
+        inbox.send(InboxItem::Message("Go.".into()));
+        live.turn(&conv(), &inbox).unwrap();
+        server.bodies.join().unwrap();
+        (d, crashed)
+    };
+    // It has spent two model calls. One failed, and that is one of the two
+    // attempts there are; what the crash cut off did not fail.
+    for (model_calls, requests, end) in [
+        (2, 0, EndReason::BudgetExhausted),
+        (10, 1, EndReason::Failed),
+    ] {
+        let (_d, crashed) = crash();
+        let server = serve_heads(vec![head("503 X"); requests], Box::new(|_, _| {}));
+        let setup = Setup {
+            model_calls,
+            retry: RetrySettings {
+                attempts: 2,
+                first_ms: 1,
+            },
+            ..Setup::default()
+        };
+        let (mut resumed, store, _) = agent(&crashed, server.port, setup);
+        assert_eq!(resumed.turn(&conv(), &Inbox::default()).unwrap(), Some(end));
+        assert_eq!(server.bodies.join().unwrap().len(), requests);
+        let log = events(&*store);
+        assert_eq!(retries(&log).len(), 1);
+        final_states(&log);
+        verifies(&store);
+    }
 }
