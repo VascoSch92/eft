@@ -159,7 +159,8 @@ impl Conversation {
     }
 
     /// Stops the turn this handle runs: it ends at the next step boundary
-    /// or ask, and a running command is killed (C5, V5). A handle that runs
+    /// or ask, and a running command, a request to the model or the wait
+    /// before the next one ends at once (C5, V5). A handle that runs
     /// nothing has nothing to stop.
     pub fn stop(&self) -> Result<(), Error> {
         if lock(&self.worker).is_some() {
