@@ -2774,6 +2774,7 @@ dependencies = [
  "host",
  "kernel",
  "serde",
+ "serde_json",
  "tempfile",
  "toml",
  "types",
