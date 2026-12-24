@@ -10,9 +10,14 @@ use serde_json::json;
 ///
 /// The test has to print what the program computes, and not whether that is
 /// right: the answer is for `prints` alone. What is in a file of the test,
-/// the program that is graded can read.
+/// the program that is graded can read. An answer that is easy to guess,
+/// such as `True` or `OK`, shows nothing. It is compared to the byte, so a
+/// right program that prints something else too does not pass: run the test
+/// so that only the answer is on stdout.
 #[derive(Clone, Debug)]
 pub struct Test {
+    /// A search sees it, so it must not say what is tested for.
+    pub name: String,
     pub argv: Vec<String>,
     pub prints: String,
 }
@@ -47,8 +52,10 @@ pub fn package(from: Selected) -> Result<(String, Vec<File>), String> {
         return Err("no test was chosen".into());
     }
     if let Some(test) = from.tests.iter().find(|t| t.prints.trim().is_empty()) {
-        let test = test.argv.join(" ");
-        return Err(format!("`{test}` prints nothing that could be checked"));
+        return Err(format!(
+            "`{}` prints nothing that could be checked",
+            test.name
+        ));
     }
     let fix = |path: String, data| File {
         path,
@@ -72,10 +79,12 @@ pub fn package(from: Selected) -> Result<(String, Vec<File>), String> {
             return Err(format!("two files are named `{}`", file.path));
         }
     }
-    let (commands, prints): (Vec<_>, Vec<_>) =
-        from.tests.into_iter().map(|t| (t.argv, t.prints)).unzip();
+    let names: Vec<_> = from.tests.iter().map(|t| &t.name).collect();
+    let commands: Vec<_> = from.tests.iter().map(|t| &t.argv).collect();
+    let prints: Vec<_> = from.tests.iter().map(|t| &t.prints).collect();
     let body = json!({
         "task": from.task, "needs": from.needs, "commands": commands, "prints": prints,
+        "names": names,
         "reference": reference, "wrong": wrong,
     });
     Ok((body.to_string(), files))
@@ -90,6 +99,7 @@ mod tests {
             task: "sha256:22b1".into(),
             needs: vec!["python-3.13".into()],
             tests: vec![Test {
+                name: "some".into(),
                 argv: vec!["python3".into(), "t.py".into()],
                 prints: "3\n".into(),
             }],
@@ -109,7 +119,7 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&body).unwrap();
         let is = json!({
             "task": "sha256:22b1", "needs": ["python-3.13"],
-            "commands": [["python3", "t.py"]], "prints": ["3\n"],
+            "commands": [["python3", "t.py"]], "prints": ["3\n"], "names": ["some"],
             "reference": "reference.patch", "wrong": ["wrong-1.patch", "wrong-2.patch"],
         });
         assert_eq!(body, is);
@@ -132,7 +142,7 @@ mod tests {
         assert!(package(none).unwrap_err().contains("no test"));
         let mut blank = selected();
         blank.tests[0].prints = "\n".into();
-        assert!(package(blank).unwrap_err().contains("python3 t.py"));
+        assert!(package(blank).unwrap_err().contains("`some`"));
         let mut twice = selected();
         twice.files[0].path = "wrong-2.patch".into();
         assert!(package(twice).unwrap_err().contains("wrong-2.patch"));

@@ -35,6 +35,7 @@ fn file(path: &str, text: &str) -> File {
         path: path.into(),
         data: text.into(),
         executable: path.ends_with(".sh"),
+        modified: None,
     }
 }
 
@@ -122,6 +123,7 @@ fn lifecycle(provider: &dyn Provider, runtime: &str, root: &Path) {
     let files = initial();
     let spec = WorkspaceSpec {
         files: &files,
+        under: &[],
         runtime,
         memory_mb: 64,
     };
@@ -253,6 +255,7 @@ fn the_fixture_starts_and_ends_a_workspace_as_the_others_do() {
     // that changed.
     let spec = WorkspaceSpec {
         files: &[],
+        under: &[],
         runtime: &runtime,
         memory_mb: 64,
     };
@@ -274,6 +277,7 @@ fn a_deep_tree_is_removed_as_any_other() {
     let provider = Fixture::new(&root, tmp.path());
     let spec = WorkspaceSpec {
         files: &[],
+        under: &[],
         runtime: &runtime,
         memory_mb: 64,
     };
@@ -317,8 +321,55 @@ fn what_a_run_left_is_copied_without_its_links() {
     let mut left = left_in(&dir).unwrap();
     // Nothing is sealed to root.
     left.retain(|f| f.path != "sealed");
+    // When it was changed is kept, also in the next workspace.
+    let at = left[0].modified.take();
+    assert_eq!(at, fs::metadata(dir.join("a/b/f")).unwrap().modified().ok());
+    left[1].modified = None;
     assert_eq!(left, [file("a/b/f", "text"), file("run.sh", "run")]);
     assert!(left_in(&dir.join("dir")).is_err());
+}
+
+/// What goes under the files of a workspace gives way to them, as the file
+/// system has it, and keeps its time.
+#[test]
+fn what_is_in_the_way_of_a_file_is_left_out() {
+    let (tmp, root) = root();
+    let runtime = fixture(tmp.path(), &serde_json::json!([]));
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let mut under: Vec<File> = [
+        "a.py",
+        "tests/b.py",
+        "tests/check.py",
+        "tests/check.py/c",
+        "tests/check.py/d/e",
+        "data",
+        "data2",
+        "Tests/Check.py",
+    ]
+    .map(|path| file(path, "left"))
+    .into();
+    under[0].modified = Some(old);
+    let ws = Fixture::new(&root, tmp.path())
+        .open(&WorkspaceSpec {
+            files: &[file("tests/check.py", "real"), file("data/x", "real")],
+            under: &under,
+            runtime: &runtime,
+            memory_mb: 64,
+        })
+        .unwrap();
+    let dir = Path::new(ws.dir());
+    let mut held = holds(dir);
+    // A file of its own only where case counts.
+    let ignores_case = fs::exists(tmp.path().join("ANSWERS.json")).unwrap();
+    assert_eq!(held.remove("Tests/Check.py").is_none(), ignores_case);
+    let of = |text: &str| -> Vec<&str> {
+        let of = held.iter().filter(|(_, f)| f.0 == text.as_bytes());
+        of.map(|(path, _)| path.as_str()).collect()
+    };
+    assert_eq!(of("real"), ["data/x", "tests/check.py"]);
+    assert_eq!(of("left"), ["a.py", "data2", "tests/b.py"]);
+    let at = fs::metadata(dir.join("a.py")).unwrap().modified().unwrap();
+    assert_eq!(at, old);
 }
 
 /// Something else may remove files too, such as what cleans up old ones.
@@ -330,6 +381,7 @@ fn a_workspace_that_others_remove_files_from_is_not_forgotten() {
     let files: Vec<File> = (0..500).map(|n| file(&format!("d{n}/f"), "")).collect();
     let spec = WorkspaceSpec {
         files: &files,
+        under: &[],
         runtime: &runtime,
         memory_mb: 64,
     };
@@ -363,6 +415,7 @@ fn a_workspace_that_can_not_be_removed_is_in_nobodys_way() {
     let provider = Fixture::new(&root, tmp.path());
     let spec = WorkspaceSpec {
         files: &[],
+        under: &[],
         runtime: &runtime,
         memory_mb: 64,
     };
@@ -406,6 +459,7 @@ fn a_container_that_was_not_removed_is_not_forgotten() {
         let open = |runtime| {
             provider.open(&WorkspaceSpec {
                 files: &[],
+                under: &[],
                 runtime,
                 memory_mb: 64,
             })
@@ -538,6 +592,7 @@ impl Real {
         let runtime = format!("oci:{PYTHON}");
         let spec = WorkspaceSpec {
             files,
+            under: &[],
             runtime: &runtime,
             memory_mb,
         };
@@ -688,6 +743,7 @@ impl Real {
         ] {
             let spec = WorkspaceSpec {
                 files: &[],
+                under: &[],
                 runtime,
                 memory_mb: 64,
             };

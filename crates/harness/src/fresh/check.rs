@@ -8,12 +8,12 @@
 //! ever in a workspace of the agent or of its grading.
 
 use std::cell::Cell;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::Path;
-use std::process::{self, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use gateway::{Command, File, WorkspaceSpec, left_in};
+use gateway::{CUT, Command, File, WorkspaceSpec, left_in};
 use host::{Artifact, CommandReport, TaskVerifier};
 use kernel::{Exclusion, Grade};
 use serde::Deserialize;
@@ -21,9 +21,18 @@ use types::{Digest, RunEnd};
 
 use super::{Agent, ExecutionPlan, Input, Run, Runs, TaskBody, fits};
 use crate::Error;
+use crate::snapshot::{git, output};
 
 /// How many commands one check may have.
 const COMMANDS: usize = 100;
+
+/// How much of each output of a command the grader gets, and of all of them
+/// together: with more, a program could take the grader over its memory.
+const OUTPUT: usize = 1 << 20;
+const GRADED: usize = 16 << 20;
+
+/// How long git may take for one patch (W1).
+const APPLIES: Duration = Duration::from_secs(60);
 
 /// What the host reads of a check. The rest is the grader's.
 #[derive(Deserialize)]
@@ -40,6 +49,8 @@ struct VerifierBody {
     wrong: Vec<String>,
     #[serde(rename = "commands")]
     _commands: serde::de::IgnoredAny,
+    #[serde(default, rename = "names")]
+    _names: serde::de::IgnoredAny,
     #[serde(default, rename = "prints")]
     _prints: serde::de::IgnoredAny,
 }
@@ -179,21 +190,26 @@ impl Runs {
             return Err(format!("it has {n} commands, not 1 to {COMMANDS}"));
         }
         let spec = WorkspaceSpec {
-            files: &put_over(files, &case.tests),
+            files: &case.tests,
+            under: files,
             runtime: &case.plan.runtime,
             memory_mb: case.plan.limits.memory_mb.get(),
         };
         let workspace = self.provider.open(&spec).map_err(|e| e.to_string())?;
-        // One time for all of them, as a run has it.
-        let end = Instant::now() + Duration::from_secs(case.plan.limits.seconds.get().into());
+        // One time for all of them, as a run has it. It goes on only while
+        // a program runs: an engine that is slow is nobody's failed task.
+        let mut left = Duration::from_secs(case.plan.limits.seconds.get().into());
+        let most = (GRADED / (2 * commands.len())).min(OUTPUT);
         let mut reports = Vec::new();
         for command in commands {
-            let time = Duration::from_millis(command.timeout_ms.into());
-            let deadline = end.min(Instant::now() + time);
-            let stopped = Cell::new(false);
+            let time = left.min(Duration::from_millis(command.timeout_ms.into()));
+            let (began, took) = (Cell::new(None), Cell::new(Duration::ZERO));
             let late = || {
-                stopped.set(Instant::now() >= deadline);
-                stopped.get().then(|| "its time is up".to_string())
+                let now = Instant::now();
+                let start = began.get().unwrap_or(now);
+                began.set(Some(start));
+                took.set(now - start);
+                (took.get() >= time).then(|| "its time is up".to_string())
             };
             let command = Command {
                 argv: command.argv,
@@ -201,21 +217,27 @@ impl Runs {
                 stdin: Vec::new(),
                 secrets: Vec::new(),
             };
+            let stopped = || CommandReport {
+                exit_code: None,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            };
+            if time.is_zero() {
+                reports.push(stopped());
+                continue;
+            }
             let claims = kernel::undeclared();
             let ran = workspace.exec(&command, &claims, &[], &late, &|_, _| {});
             reports.push(match ran {
                 Ok(report) => CommandReport {
                     exit_code: Some(report.exit_code),
-                    stdout: report.stdout,
-                    stderr: report.stderr,
+                    stdout: cut(report.stdout, most),
+                    stderr: cut(report.stderr, most),
                 },
-                Err(_) if stopped.get() => CommandReport {
-                    exit_code: None,
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                },
+                Err(_) if took.get() >= time => stopped(),
                 Err(why) => return Err(why.to_string()),
             });
+            left = left.saturating_sub(took.get());
         }
         let grade = grader.grade(&check, &reports);
         let grade = grade.map_err(|crash| crash.to_string())??;
@@ -227,57 +249,46 @@ impl Runs {
 
     /// The initial files with a patch applied to them, by git.
     fn patched(&self, case: &Case, patch: &[u8]) -> Patched {
-        // A repo that the environment brings has settings, and git would run
-        // the programs in them.
-        let repo = |f: &File| f.path.split('/').any(|n| n.eq_ignore_ascii_case(".git"));
-        let files = case.environment.files.iter().cloned();
-        let (repo, files): (Vec<File>, Vec<File>) = files.partition(repo);
         let spec = WorkspaceSpec {
-            files: &files,
+            files: &case.environment.files,
+            under: &[],
             runtime: &case.plan.runtime,
             memory_mb: case.plan.limits.memory_mb.get(),
         };
         let workspace = self.provider.open(&spec).map_err(|e| e.to_string())?;
         let dir = Path::new(workspace.dir());
-        let mut git = process::Command::new("git");
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("GIT_") {
-                git.env_remove(name);
-            }
-        }
-        git.env("LC_ALL", "C")
+        let (stdin, mut to) = io::pipe().map_err(|e| format!("git: {e}"))?;
+        let mut git = git();
+        // The files are not yours, and git runs programs that the settings
+        // of a repo name. So it looks for none, and reads no settings of
+        // yours either. It refuses a patch that leads out, also by a link.
+        git.env("GIT_DIR", "/dev/null")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap_or(dir))
+            .env("GIT_ATTR_NOSYSTEM", "1")
             .current_dir(dir)
-            .args(["apply", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut git = git.spawn().map_err(|e| format!("git: {e}"))?;
-        // It reads all of it before it says a word. If it can't, it says why.
-        let _ = git.stdin.take().expect("stdin is piped").write_all(patch);
-        let out = git.wait_with_output().map_err(|e| format!("git: {e}"))?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().into());
-        }
-        let mut files = left_in(dir).map_err(|e| e.to_string())?;
-        files.extend(repo);
-        Ok(files)
+            .args(["-c", "core.attributesFile=/dev/null", "apply", "-"])
+            .stdin(stdin);
+        let patch = patch.to_vec();
+        // It ends when git does, which may not read all of it.
+        thread::spawn(move || to.write_all(&patch));
+        let deadline = Instant::now() + APPLIES;
+        output(git, deadline).map_err(|why| match Instant::now() >= deadline {
+            true => format!("git took more than {} s", APPLIES.as_secs()),
+            false => why,
+        })?;
+        left_in(dir).map_err(|e| e.to_string())
     }
 }
 
-/// `files` with `tests` put over them. What is in the way of a test goes,
-/// also a file where it needs a directory.
-fn put_over(files: &[File], tests: &[File]) -> Vec<File> {
-    let in_the_way = |file: &File| {
-        let path = Path::new(&file.path);
-        let of =
-            |test: &File| path.starts_with(&test.path) || Path::new(&test.path).starts_with(path);
-        tests.iter().any(of)
-    };
-    let kept = files.iter().filter(|file| !in_the_way(file));
-    kept.chain(tests).cloned().collect()
+/// The first `most` bytes, and that there were more. So what was cut is
+/// never what a check asks for.
+fn cut(mut bytes: Vec<u8>, most: usize) -> Vec<u8> {
+    if bytes.len() > most {
+        bytes.truncate(most);
+        bytes.extend(CUT.as_bytes());
+    }
+    bytes
 }
 
 /// A patch, by its name in the check.
@@ -321,28 +332,14 @@ mod tests {
             path: path.into(),
             data: text.into(),
             executable: false,
+            modified: None,
         }
     }
 
     #[test]
-    fn a_test_replaces_whatever_is_in_its_way() {
-        let tests = [file("tests/a.py", "real"), file("data/x", "real")];
-        let left = [
-            file("a.py", "work"),
-            file("tests/a.py", "weak"),
-            file("tests/b.py", "work"),
-            file("tests/a.py/c", "weak"),
-            file("data", "weak"),
-            file("data2", "work"),
-        ];
-        let graded = put_over(&left, &tests);
-        let of = |text: &str| -> Vec<&str> {
-            let of = graded.iter().filter(|f| f.data == text.as_bytes());
-            of.map(|f| f.path.as_str()).collect()
-        };
-        assert_eq!(of("work"), ["a.py", "tests/b.py", "data2"]);
-        assert_eq!(of("real"), ["tests/a.py", "data/x"]);
-        assert!(of("weak").is_empty());
+    fn what_was_cut_is_not_what_it_would_have_been() {
+        assert_eq!(cut(b"abc".to_vec(), 3), b"abc");
+        assert_eq!(cut(b"abcd".to_vec(), 3), [b"abc", CUT.as_bytes()].concat());
     }
 
     /// Each result is graded `repeats` times, on the files that its patch

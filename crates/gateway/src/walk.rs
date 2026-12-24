@@ -287,7 +287,7 @@ fn copy(
         } else if kind == EntryKind::File
             && let Some(file) = open_file(dir, &name)
         {
-            let mode = file.metadata().map_err(failed)?.permissions().mode();
+            let about = file.metadata().map_err(failed)?;
             let mut data = Vec::new();
             let mut most = file.take(COPY_LIMIT + 1 - *size);
             *size += most.read_to_end(&mut data).map_err(failed)? as u64;
@@ -300,7 +300,8 @@ fn copy(
             left.push(crate::File {
                 path,
                 data,
-                executable: mode & 0o100 != 0,
+                executable: about.permissions().mode() & 0o100 != 0,
+                modified: about.modified().ok(),
             });
         }
     }

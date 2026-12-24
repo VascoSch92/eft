@@ -20,12 +20,18 @@ pub struct File {
     pub path: String,
     pub data: Vec<u8>,
     pub executable: bool,
+    /// When it was changed, for one that a run left: `make` goes by it. It
+    /// is no part of what the file is. `None` is when it is written.
+    pub modified: Option<SystemTime>,
 }
 
 /// What to open a workspace with.
 #[derive(Clone, Copy, Debug)]
 pub struct WorkspaceSpec<'a> {
     pub files: &'a [File],
+    /// What goes in too, but for a file that is in the way of one of
+    /// `files`, as the file system has it: it may ignore case.
+    pub under: &'a [File],
     /// The runtime of the execution plan.
     pub runtime: &'a str,
     /// What its commands may take together, in MiB.
@@ -77,10 +83,10 @@ pub(crate) struct Dir {
 }
 
 impl Dir {
-    /// A new directory in `root` with `files`. First it removes those whose
+    /// A new directory in `root` with the files of `spec`. First it removes those whose
     /// eft was stopped before it could: `reap` stops what runs in the one
     /// of a name.
-    pub fn new(root: &Path, files: &[File], reap: Reap) -> Result<Dir> {
+    pub fn new(root: &Path, spec: &WorkspaceSpec, reap: Reap) -> Result<Dir> {
         let at = |path: &Path, e: io::Error| failed(format!("{}: {e}", path.display()));
         fs::create_dir_all(root).map_err(|e| at(root, e))?;
         let root = fs::canonicalize(root).map_err(|e| at(root, e))?;
@@ -126,8 +132,14 @@ impl Dir {
             _held: held,
         };
         fs::create_dir(&path).map_err(|e| at(&path, e))?;
-        for file in files {
-            write(&path, file)?;
+        for file in spec.files {
+            write(&path, file)?.map_err(|e| failed(format!("the file `{}`: {e}", file.path)))?;
+        }
+        for file in spec.under {
+            match write(&path, file)? {
+                Err(e) if in_the_way(&e) => {}
+                done => done.map_err(|e| failed(format!("the file `{}`: {e}", file.path)))?,
+            }
         }
         Ok(dir)
     }
@@ -213,14 +225,30 @@ fn clear(top: &Path) -> io::Result<()> {
     found(fs::remove_dir(top)).map(drop)
 }
 
+/// Whether a file could not be made because there is another in its place,
+/// or in that of a directory above it.
+fn in_the_way(e: &io::Error) -> bool {
+    use io::ErrorKind::{AlreadyExists, NotADirectory};
+    matches!(e.kind(), AlreadyExists | NotADirectory)
+}
+
 /// Writes a new file below `dir`, and the directories above it.
-fn write(dir: &Path, file: &File) -> Result<()> {
+fn write(dir: &Path, file: &File) -> Result<io::Result<()>> {
     let path = inside(dir, &file.path)?;
     let mode = if file.executable { 0o755 } else { 0o644 };
-    fs::create_dir_all(path.parent().expect("a file in a directory"))
-        .and_then(|()| create_new(&path, &file.data))
-        .and_then(|()| fs::set_permissions(&path, Permissions::from_mode(mode)))
-        .map_err(|e| failed(format!("the file `{}`: {e}", file.path)))
+    Ok(
+        fs::create_dir_all(path.parent().expect("a file in a directory"))
+            .and_then(|()| create_new(&path, &file.data))
+            .and_then(|()| fs::set_permissions(&path, Permissions::from_mode(mode)))
+            .map(|()| {
+                // A program may have set a time that this system can't.
+                if let (Some(at), Ok(open)) =
+                    (file.modified, OpenOptions::new().write(true).open(&path))
+                {
+                    let _ = open.set_modified(at);
+                }
+            }),
+    )
 }
 
 /// The file `path` of the workspace `dir`.

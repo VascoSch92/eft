@@ -75,6 +75,7 @@ impl Input {
                 path: file.path,
                 data,
                 executable: file.executable,
+                modified: None,
             })
         });
         Ok(Input {
@@ -388,6 +389,7 @@ impl Runs {
         }
         let spec = WorkspaceSpec {
             files: &environment.files,
+            under: &[],
             runtime: &plan.runtime,
             memory_mb: plan.limits.memory_mb.get(),
         };

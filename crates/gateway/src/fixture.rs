@@ -105,7 +105,7 @@ impl Provider for Fixture {
         }
         let answers = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
         Ok(Box::new(Played {
-            dir: Dir::new(&self.root, spec.files, Box::new(|_| Ok(())))?,
+            dir: Dir::new(&self.root, spec, Box::new(|_| Ok(())))?,
             answers,
         }))
     }

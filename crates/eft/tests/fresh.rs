@@ -291,6 +291,7 @@ fn file(path: &str, text: &str) -> File {
         path: path.into(),
         data: text.into(),
         executable: false,
+        modified: None,
     }
 }
 
@@ -743,6 +744,7 @@ fn patch(text: &str) -> Vec<u8> {
 
 fn selected(task: &Input, needs: &str) -> Selected {
     let test = |argv: [&str; 3], prints: &str| Test {
+        name: argv[2].into(),
         argv: argv.map(String::from).into(),
         prints: prints.into(),
     };
@@ -766,6 +768,7 @@ fn check(from: Selected) -> Input {
         path: f.path,
         data: f.data,
         executable: f.executable,
+        modified: None,
     });
     input(serde_json::from_str(&body).unwrap(), files.collect())
 }
@@ -911,15 +914,15 @@ fn a_check_tells_a_good_result_from_a_bad_one_on_the_fixture() {
 fn a_check_tells_a_good_result_from_a_bad_one_on_each_provider_that_runs_programs() {
     let link = shell("rm -r tests && ln -s /tmp tests");
     let shadow = shell(" echo 'print(3)' > tests/total.py && cp tests/total.py sitecustomize.py");
-    for provider in REAL {
-        let more = [link.clone(), shadow.clone()];
-        a_check_tells_a_good_result_from_a_bad_one(
-            &World::new(),
-            &python(provider),
-            "python-3.13",
-            &more,
-        );
-    }
+    thread::scope(|s| {
+        for provider in REAL {
+            let more = [link.clone(), shadow.clone()];
+            s.spawn(move || {
+                let (w, fresh) = (World::new(), python(provider));
+                a_check_tells_a_good_result_from_a_bad_one(&w, &fresh, "python-3.13", &more);
+            });
+        }
+    });
 }
 
 /// A case is left out with a reason, or refused if its parts don't fit.
@@ -939,13 +942,12 @@ fn a_case_whose_check_can_not_be_trusted_is_left_out() {
         check(from)
     };
     let left_out = |verifier: &Input| admit(verifier).unwrap().case.unwrap_err();
-    let some = SOME.join(" ");
 
     assert!(admit(&of(&|_| {})).unwrap().case.is_ok());
     let starts = of(&|s| s.tests[0].prints = "2\n".into());
     assert_eq!(left_out(&starts), Exclusion::StartPasses);
     let fails = of(&|s| s.reference = patch(FIRST));
-    assert_eq!(left_out(&fails), Exclusion::FixFails(vec![some]));
+    assert_eq!(left_out(&fails), Exclusion::FixFails(vec!["some".into()]));
     let keeps_nothing = of(&|s| s.tests.truncate(1));
     assert_eq!(left_out(&keeps_nothing), Exclusion::NothingKept);
     let passes = of(&|s| s.wrong.push(patch(LOOP)));
@@ -1031,41 +1033,44 @@ fn a_run_without_a_grade_is_no_failed_task() {
 }
 
 /// Git applies a fix on this machine, and an environment may bring a repo
-/// whose settings name programs.
+/// whose settings name programs: in `.git`, or as what the workspace is.
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_repo_of_the_environment_runs_nothing_on_this_machine() {
-    let w = World::new();
-    let ran = w.source.with_file_name("ran");
-    let filter = format!(
-        "[core]\nrepositoryformatversion = 0\n[filter \"x\"]\nclean = touch {0}; cat\n\
-         smudge = touch {0}; cat\n",
-        ran.display()
-    );
-    let head = "ref: refs/heads/main\n";
-    // The fix is graded with the repo in its place.
-    let right = json!({"total.py": FIXED, ".git/HEAD": head});
-    let answers = json!([
-        {"argv": SOME, "when": right, "stdout": "3\n"},
-        {"argv": SOME, "stdout": "2\n"},
-        {"argv": NONE, "stdout": "0\n"},
-    ]);
-    w.commit(1, &w.scripted("all", "scripted", &answers));
-    let (mut environment, task) = (environment(&["scripted"], 60), task(&["scripted"]));
-    environment.files.extend([
-        file(".git/HEAD", head),
-        file(".git/config", &filter),
-        file(".git/objects/x", ""),
-        file(".git/refs/x", ""),
-        file(".gitattributes", "* filter=x\n"),
-    ]);
-    let mut from = selected(&task, "scripted");
-    from.wrong.clear();
-    let runs = Runs::open(&w.source).unwrap();
-    let plan = runs.plan(&environment).unwrap();
-    let admission = runs.admit(&plan, &task, &environment, &check(from));
-    admission.unwrap().case.unwrap();
-    assert!(!ran.exists());
+    for (at, settings) in [(".git/", ""), ("", "worktree = .\n")] {
+        let w = World::new();
+        let ran = w.source.with_file_name("ran");
+        let config = format!(
+            "[core]\nrepositoryformatversion = 0\n{settings}[filter \"x\"]\n\
+             clean = touch {0}; cat\nsmudge = touch {0}; cat\n",
+            ran.display()
+        );
+        let head = "ref: refs/heads/main\n";
+        let repo = |name: &str| format!("{at}{name}");
+        // The fix is graded with the repo in its place.
+        let right = json!({"total.py": FIXED, repo("HEAD"): head});
+        let answers = json!([
+            {"argv": SOME, "when": right, "stdout": "3\n"},
+            {"argv": SOME, "stdout": "2\n"},
+            {"argv": NONE, "stdout": "0\n"},
+        ]);
+        w.commit(1, &w.scripted("all", "scripted", &answers));
+        let (mut environment, task) = (environment(&["scripted"], 60), task(&["scripted"]));
+        environment.files.extend([
+            file(&repo("HEAD"), head),
+            file(&repo("config"), &config),
+            file(&repo("objects/x"), ""),
+            file(&repo("refs/x"), ""),
+            file(".gitattributes", "* filter=x\n"),
+        ]);
+        let mut from = selected(&task, "scripted");
+        from.wrong.clear();
+        let runs = Runs::open(&w.source).unwrap();
+        let plan = runs.plan(&environment).unwrap();
+        let admission = runs.admit(&plan, &task, &environment, &check(from));
+        admission.unwrap().case.unwrap();
+        assert!(!ran.exists(), "{at}");
+    }
 }
 
 /// What was approved is named by its digest: other bytes are not graded
@@ -1119,4 +1124,91 @@ fn a_case_is_read_from_the_registry_by_its_digests() {
     fs::write(&blob, WEAK).unwrap();
     let e = Input::stored(&registry, &access, &v).unwrap_err();
     assert!(matches!(e, Error::Refused(_)), "{e}");
+}
+
+/// Here a program prints more than the plugin that grades has memory for.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_program_that_prints_too_much_fails_and_is_graded() {
+    let w = World::new();
+    let much = "x".repeat(1 << 20);
+    let answers = json!([
+        {"argv": ["spam"], "when": {"total.py": FIXED}, "stdout": &much, "stderr": &much},
+        {"argv": ["spam"], "stdout": "x"},
+    ]);
+    w.commit(1, &w.scripted("all", "scripted", &answers));
+    let (environment, task) = (environment(&["scripted"], 60), task(&["scripted"]));
+    let mut from = selected(&task, "scripted");
+    from.wrong.clear();
+    from.tests = vec![from.tests[0].clone(); 50];
+    for (n, test) in from.tests.iter_mut().enumerate() {
+        test.argv = vec!["spam".into()];
+        test.prints = if n == 0 { "y" } else { "x" }.into();
+    }
+    let runs = Runs::open(&w.source).unwrap();
+    let plan = runs.plan(&environment).unwrap();
+    let admission = runs.admit(&plan, &task, &environment, &check(from));
+    let left_out = admission.unwrap().case.unwrap_err();
+    let failed = vec!["some".to_string(); 50];
+    assert_eq!(left_out, Exclusion::FixFails(failed));
+}
+
+/// A stand-in for Docker that takes its time to make a container and to
+/// start one, and whose program then answers at once.
+const SLOW: &str = r#"#!/bin/sh
+state="$(dirname "$0")/state"
+case "$1" in
+  version) echo "1 linux/any" ;;
+  image) echo ;;
+  ps) ;;
+  create)
+    for arg; do case "$arg" in --workdir=*) dir="${arg#--workdir=}" ;; esac; done
+    said=2
+    case "$*" in
+      *memory.max*) said=67108864 ;;
+      *none) said=0 ;;
+      *) if grep -q "sum(xs)" "$dir/total.py"; then said=3; sleep 1.5; touch "$state.slow"; fi ;;
+    esac
+    echo "$said" > "$state.said"
+    echo id ;;
+  start)
+    if [ -e "$state.slow" ]; then sleep 1.5; fi
+    touch "$state.runs"
+    cat "$state.said" ;;
+  inspect) if [ -e "$state.runs" ]; then echo 2026; else echo 0001-01-01; fi ;;
+  rm) rm -f "$state.runs" "$state.slow" ;;
+esac
+"#;
+
+/// The limit here is 1 s, and it is for the program alone.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_slow_engine_does_not_fail_a_right_program() {
+    use std::os::unix::fs::PermissionsExt;
+    const NAME: &str = "a_slow_engine_does_not_fail_a_right_program";
+    if std::env::var_os("SLOW_ENGINE").is_none() {
+        // The stand-in is found by the PATH, which is the whole process's.
+        let bin = tempfile::tempdir().unwrap();
+        let docker = bin.path().join("docker");
+        fs::write(&docker, SLOW).unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let out = process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--include-ignored"])
+            .env("SLOW_ENGINE", "1")
+            .env("PATH", format!("{}:{path}", bin.path().display()))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        return;
+    }
+    let w = World::new();
+    w.commit(1, &python("container"));
+    let (environment, task) = (environment(&["python-3.13"], 1), task(&["python-3.13"]));
+    let mut from = selected(&task, "python-3.13");
+    from.wrong.clear();
+    let runs = Runs::open(&w.source).unwrap();
+    let plan = runs.plan(&environment).unwrap();
+    let admission = runs.admit(&plan, &task, &environment, &check(from));
+    admission.unwrap().case.unwrap();
 }
