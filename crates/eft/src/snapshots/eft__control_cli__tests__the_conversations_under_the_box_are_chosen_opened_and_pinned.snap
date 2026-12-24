@@ -155,4 +155,4 @@ expression: "all.join(\"\\n\")"
 │                                ││                                                      │┊
 │                                ││                                                      │┊
 ╰────────────────────────────────╯╰──────────────────────────────────────────────────────╯┊
-   ↑↓ choose   enter open   c continue   p pin   R rename   n new   esc home   q leave    ┊
+  ↑↓ choose   enter continue   → read   p pin   R rename   D delete   esc home   q leave  ┊
