@@ -267,7 +267,7 @@ fn an_artifact_is_the_same_after_a_restart_and_says_what_it_was_made_from() {
     for artifact in made.all() {
         r.verify(artifact).unwrap();
         let found = r.find(&access, Train, artifact.kind).unwrap();
-        assert_eq!(found, [artifact.clone()]);
+        assert_eq!(found, std::slice::from_ref(artifact));
     }
 
     // The same call makes the same, and nothing new is written. Anything
@@ -414,22 +414,30 @@ fn what_a_search_may_not_read_looks_like_what_is_not_there() {
 
     // A listing has what it may read, whatever window it asks for.
     let find = |access: &Access, w| r.find(access, w, Task).unwrap();
-    assert_eq!(find(&search, Train), [old.task.clone()]);
+    assert_eq!(find(&search, Train), std::slice::from_ref(&old.task));
     for window in [Dev, Gate, Test] {
         assert!(find(&search, window).is_empty(), "{window:?}");
     }
-    assert_eq!(find(&host, Gate), [gate.task.clone()]);
+    assert_eq!(find(&host, Gate), std::slice::from_ref(&gate.task));
     assert_eq!(r.case(&host, test.case()).unwrap(), Test);
 
     // A search may name a verifier, and not read it. What it asks for may.
     let verifiers = r.find(&search, Train, Verifier).unwrap();
-    assert_eq!(verifiers, [old.verifier.clone()]);
+    assert_eq!(verifiers, std::slice::from_ref(&old.verifier));
     assert_eq!(r.case(&search, old.case()).unwrap(), Train);
     assert!(r.get(&search, &old.task).is_ok());
     assert!(matches!(
         r.get(&search, &old.verifier),
         Err(ArtifactError::Unavailable)
     ));
+    let as_task = ArtifactRef {
+        kind: Task,
+        ..old.verifier.clone()
+    };
+    assert_eq!(
+        refusals(&r, &search, &as_task),
+        refusals(&r, &search, &unknown(Task))
+    );
     assert!(r.get(&host, &old.verifier).is_ok());
     let call = r.making(search, maker(1), std::slice::from_ref(&old.verifier));
     assert!(call.unwrap().get(&old.verifier).is_ok());
