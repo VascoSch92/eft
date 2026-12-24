@@ -246,6 +246,9 @@ struct Clock {
     start: Instant,
     in_host: Duration,
     entered: Option<Instant>,
+    /// The host call has the plugin's allocator make room for what it
+    /// returns: until that is done, the plugin's own code runs.
+    allocates: bool,
 }
 
 impl Clock {
@@ -437,6 +440,7 @@ impl Shared {
                 start: Instant::now(),
                 in_host: Duration::ZERO,
                 entered: None,
+                allocates: false,
             },
             table: ResourceTable::new(),
         };
@@ -447,12 +451,17 @@ impl Shared {
             let clock = &mut s.data_mut().clock;
             match hook {
                 CallHook::CallingHost => clock.entered = Some(Instant::now()),
-                CallHook::ReturningFromHost => {
+                CallHook::ReturningFromHost | CallHook::CallingWasm => {
                     if let Some(t) = clock.entered.take() {
                         clock.in_host += t.elapsed();
+                        clock.allocates = matches!(hook, CallHook::CallingWasm);
                     }
                 }
-                _ => {}
+                CallHook::ReturningFromWasm => {
+                    if std::mem::take(&mut clock.allocates) {
+                        clock.entered = Some(Instant::now());
+                    }
+                }
             }
             Ok(())
         });
