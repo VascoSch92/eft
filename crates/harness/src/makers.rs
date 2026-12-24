@@ -32,7 +32,7 @@ const READS: u64 = 64 << 20;
 /// What one call may make.
 const MAKES: MakeLimits = MakeLimits {
     drafts: 16,
-    bytes: 16 << 20,
+    bytes: train::MAKES,
 };
 
 /// What [`Makers::make_all`] makes for one family at most.
@@ -355,11 +355,11 @@ impl host::Making for Call {
         self.answer(read, Vec::len)
     }
 
-    fn complete(&self, request: &Request) -> Result<Result<String, String>, String> {
+    fn complete(&self, request: &Request) -> Result<String, String> {
         self.asked.store(true, Relaxed);
         // A plugin that went on without the model would make something else
-        // than with it, and nothing would say so.
+        // than with it, and the manifest would still name the model.
         let spent = || "the budget of model calls is spent".to_string();
-        self.asks.complete(request).ok_or_else(spent)
+        self.asks.complete(request).ok_or_else(spent)?
     }
 }

@@ -42,8 +42,7 @@ pub trait Making: Send + Sync {
         start: u64,
         max: u32,
     ) -> Result<Option<Vec<u8>>, String>;
-    /// An inner `Err` is the plugin's to read: the model did not answer.
-    fn complete(&self, request: &Request) -> Result<Result<String, String>, String>;
+    fn complete(&self, request: &Request) -> Result<String, String>;
 }
 
 impl From<wit::ArtifactKind> for ArtifactKind {

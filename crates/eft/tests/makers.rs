@@ -472,6 +472,11 @@ fn a_call_that_does_what_it_may_not_leaves_nothing() {
         .unwrap_err();
     assert!(why.contains("the budget of model calls is spent"), "{why}");
     assert_eq!(asked.lock().unwrap().len(), 2);
+    // Nor if the model does not answer: nobody listens there.
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let port = port.unwrap().port();
+    let deaf = w.makers(&[], &["fixture-told"], (port, 9));
+    w.tells(&deaf, &[&input], json!([good, ask])).unwrap_err();
 
     // It gets only what it takes, all of it of one family.
     let host = w.host();

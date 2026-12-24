@@ -200,7 +200,7 @@ impl candidates::Host for Ctx {
 impl proposer_model::Host for Ctx {
     fn complete(&mut self, req: Request) -> wasmtime::Result<Result<String, String>> {
         match &self.making {
-            Some(making) => making.complete(&req).map_err(wasmtime::Error::msg),
+            Some(making) => making.complete(&req).map(Ok).map_err(wasmtime::Error::msg),
             None => self.ask(|t| t.complete(&req)),
         }
     }
