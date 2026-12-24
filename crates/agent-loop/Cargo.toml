@@ -10,6 +10,7 @@ publish = false
 event-log = { path = "../event-log" }
 gateway = { path = "../gateway" }
 host = { path = "../host" }
+httpdate = "1.0.4"
 kernel = { path = "../kernel" }
 serde_json = "1.0.157"
 types = { path = "../types" }

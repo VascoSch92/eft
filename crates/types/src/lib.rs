@@ -434,6 +434,17 @@ pub struct Tokens {
     pub reasoning: u64,
 }
 
+/// Body of `model.retry`: the model call just before it failed, as its final
+/// state says, and the model is called again after a wait.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRetry {
+    /// The HTTP status it failed with. `None` if the connection failed
+    /// before a response came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    pub wait_ms: u64,
+}
+
 /// Body of `call.proposed`: the model emitted a call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallProposed {
@@ -638,6 +649,7 @@ kinds! {
     "input.allow" => InputAllow(InputAllow),
     "model.request" => ModelRequest(ModelRequest),
     "model.response" => ModelResponse(ModelResponse),
+    "model.retry" => ModelRetry(ModelRetry),
     "call.proposed" => CallProposed(CallProposed),
     "call.declared" => CallDeclared(CallDeclared),
     "call.vote" => CallVote(CallVote),

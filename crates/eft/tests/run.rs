@@ -39,13 +39,18 @@ struct Step {
     /// The reply is an event stream: `reply` goes first, and this after
     /// the hold.
     rest: Option<String>,
+    /// The status and headers a whole reply starts with.
+    head: &'static str,
 }
+
+const OK: &str = "200 OK";
 
 fn now(reply: String) -> Step {
     Step {
         reply,
         hold: None,
         rest: None,
+        head: OK,
     }
 }
 
@@ -56,6 +61,7 @@ fn held(reply: String) -> (Step, Sender<()>) {
         reply,
         hold: Some(hold),
         rest: None,
+        head: OK,
     };
     (step, release)
 }
@@ -70,6 +76,7 @@ fn streamed(first: &[Value], rest: &[Value]) -> (Step, Sender<()>) {
         reply: format!(": a comment\n\n{}", events(first)),
         hold: Some(hold),
         rest: Some(events(rest) + "data: [DONE]\n\n"),
+        head: OK,
     };
     (step, release)
 }
@@ -130,7 +137,8 @@ fn serve(steps: Vec<Step>) -> (u16, Receiver<()>, JoinHandle<Vec<String>>) {
                 let _ = hold.recv();
             }
             let out = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                "HTTP/1.1 {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                step.head,
                 step.reply.len(),
                 step.reply
             );
@@ -1427,7 +1435,6 @@ fn a_prompt_in_a_terminal_waits_for_your_answer_to_an_ask() {
 #[ignore = "needs the components from plugins/build.sh"]
 fn ctrl_c_stops_the_turn_of_a_prompt_and_the_exit_code_says_so() {
     let h = home();
-    // A stop acts at the next step, so the reply asks for one.
     let (late, release) = held(reply("", &[shell(&h.work, "touch never.txt")]));
     let (port, arrivals, server) = serve(vec![late]);
     source(&h, port, 60_000);
@@ -1438,13 +1445,42 @@ fn ctrl_c_stops_the_turn_of_a_prompt_and_the_exit_code_says_so() {
     arrivals.recv_timeout(WAIT).unwrap();
     s.send("\x03");
     s.expect("stopping...");
-    drop(release);
+    // The reply is still held: the stop does not wait for it.
     s.expect("stopped\n");
+    drop(release);
     s.expect("to go on: eft run --resume conv_");
     let (code, screen) = s.end();
     assert_eq!(code, 3, "{screen}");
     assert!(!h.work.join("never.txt").exists());
     assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_model_call_that_is_tried_again_says_why_and_when() {
+    let h = home();
+    let fails = |head| Step {
+        head,
+        ..now("{}".into())
+    };
+    let (port, _, server) = serve(vec![
+        fails("429 X\r\nretry-after: 1"),
+        fails("503 X\r\nretry-after: 1"),
+        now(reply("Hello.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let out = piped(eft(&h, &["-p", "Hello."]), "");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(out.stdout, b"Hello.\n");
+    for line in [
+        "rate limited, trying again in 1s\n",
+        "the model's server failed with status 503, trying again in 1s\n",
+    ] {
+        assert!(stderr.contains(line), "{stderr}");
+    }
+    assert_eq!(server.join().unwrap().len(), 3);
 }
 
 #[test]
@@ -2571,7 +2607,7 @@ fn ctrl_c_at_an_ask_stops_the_turn_and_at_the_prompt_leaves() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn ctrl_c_in_a_slow_model_reply_stops_and_a_second_leaves_at_once() {
+fn ctrl_c_in_a_slow_model_reply_stops_at_once_and_a_second_leaves() {
     let h = home();
     let (late, release) = held(reply("Too late.", &[]));
     let (port, arrivals, server) = serve(vec![late]);
@@ -2583,8 +2619,9 @@ fn ctrl_c_in_a_slow_model_reply_stops_and_a_second_leaves_at_once() {
     arrivals.recv_timeout(WAIT).unwrap();
     s.send("\x03");
     s.expect("stopping...");
-    // The reply is still held: the stop waits for it, the second Ctrl-C
-    // does not.
+    // The reply is still held: the stop does not wait for it.
+    s.expect("stopped\n");
+    s.expect("❯ ");
     s.send("\x03");
     let (code, screen) = s.end();
     assert_eq!(code, 3, "{screen}");
@@ -4113,7 +4150,7 @@ fn ctrl_c_in_the_box_stops_the_turn_then_leaves() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn a_second_ctrl_c_in_the_box_leaves_at_once() {
+fn ctrl_c_in_the_box_stops_a_slow_reply_at_once_and_a_second_leaves() {
     let h = home();
     let (late, release) = held(reply("Too late.", &[]));
     let (port, arrivals, server) = serve(vec![late]);
@@ -4126,6 +4163,9 @@ fn a_second_ctrl_c_in_the_box_leaves_at_once() {
     s.send("\x03");
     let shown = s.shows("stopping... (Ctrl-C again leaves at once)");
     assert!(shown.contains(&top(80)), "{shown:?}");
+    // The reply is still held: the stop does not wait for it.
+    s.shows("stopped");
+    s.shows("· idle");
     s.send("\x03");
     let (code, _) = s.end();
     assert_eq!(code, 3);

@@ -436,6 +436,10 @@ fn start(d: &Dirs, port: u16, s: Setup) -> (AgentLoop, Arc<JsonlStore>) {
             model_calls: s.model_calls,
             wall_ms: Budget::UNLIMITED,
         },
+        retry: kernel::RetrySettings {
+            attempts: 1,
+            first_ms: 0,
+        },
         context_tokens: s.context_tokens,
         model: Model {
             adapter: "model-http".into(),
