@@ -87,6 +87,14 @@ pub mod attributor {
     });
 }
 
+pub mod resolver {
+    wasmtime::component::bindgen!({
+        path: "../../wit",
+        world: "harness:api/resolver",
+        with: { "harness:api/types": super::tool::harness::api::types },
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::Grant;
