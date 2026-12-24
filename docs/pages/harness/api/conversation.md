@@ -48,7 +48,7 @@ if let (Body::CallState(change), Some(call)) = (&event.body, &event.call) {
 The answer is `Allow`, `Deny`, or `Edit(args)` to run it with other arguments,
 which are decided again.
 
-To answer in advance, set the [level](../harness/permissions.md#ask-less):
+To answer in advance, set the [level](../permissions.md#ask-less):
 
 ```rust
 use types::Allow;

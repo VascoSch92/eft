@@ -20,19 +20,19 @@ nav = [
     { "Versions" = "harness/versions.md" },
     { "The log" = "harness/log.md" },
     { "Learning" = "harness/learning.md" },
+    { "API" = [
+      { "Quickstart" = "harness/api/index.md" },
+      { "Harness" = "harness/api/harness.md" },
+      { "Conversation" = "harness/api/conversation.md" },
+      { "Events" = "harness/api/events.md" },
+      { "Change the agent" = "harness/api/versions.md" },
+    ] },
   ] },
   { "TUI" = [
     { "The screen" = "tui/screen.md" },
     { "Chat" = "tui/chat.md" },
     { "Settings" = "tui/settings.md" },
     { "Commands" = "tui/commands.md" },
-  ] },
-  { "API" = [
-    { "Quickstart" = "api/index.md" },
-    { "Harness" = "api/harness.md" },
-    { "Conversation" = "api/conversation.md" },
-    { "Events" = "api/events.md" },
-    { "Change the agent" = "api/versions.md" },
   ] },
   { "Contributing" = "contributing.md" },
 ]

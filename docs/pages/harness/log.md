@@ -71,7 +71,7 @@ If you only want the answer, `eft run -p` without `--json` prints just that.
 
 Skip a kind or a field that you don't know: new ones may come.
 
-The kinds are [in the API](../api/events.md#body). A text is not in the event,
+The kinds are [in the API](api/events.md#body). A text is not in the event,
 which has only its hash and its size. `--inline-blobs` puts the first 200 bytes
 of each text in:
 
