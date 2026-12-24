@@ -26,10 +26,10 @@ use gateway::{
 use host::{Artifact, ProviderOffer, Resolver, RuntimeOffer, TaskVerifier};
 use kernel::Grade;
 use serde::{Deserialize, Serialize};
-use train::ProviderName;
+use train::{Access, ArtifactError, ProviderName, Registry};
 use types::{
-    Body, By, Claims, Commit, ConversationId, ConversationStarted, Digest, RunEnd, RunEnded,
-    RunStarted, Timestamp,
+    ArtifactRef, Body, By, Claims, Commit, ConversationId, ConversationStarted, Digest, RunEnd,
+    RunEnded, RunStarted, Timestamp,
 };
 use versions::Versions;
 
@@ -43,7 +43,8 @@ pub use check::{Admission, Case};
 const SCHEMA: u32 = 1;
 
 /// A task, an environment or a verifier, as it is stored: the digest is that
-/// of its manifest, which is taken as given.
+/// of its manifest. [`Input::stored`] checks it, and else it is taken as
+/// given.
 #[derive(Clone, Debug)]
 pub struct Input {
     pub digest: Digest,
@@ -57,6 +58,33 @@ pub struct Input {
 }
 
 impl Input {
+    /// The artifact `r` of the registry, if `access` may read it: its bytes
+    /// are those that its digest names.
+    pub fn stored(registry: &Registry, access: &Access, r: &ArtifactRef) -> Result<Input, Error> {
+        let refused =
+            |e: ArtifactError| Error::Refused(format!("the artifact {}: {e}", r.digest.0));
+        let artifact = registry.get(access, r).map_err(refused)?;
+        let body: serde_json::Value = serde_json::from_str(&artifact.body).unwrap_or_default();
+        if body.get("files_from").is_some() {
+            let why = "eft can't take files from another artifact yet";
+            return Err(refused(ArtifactError::Refused(why.into())));
+        }
+        let files = artifact.manifest.files.into_iter().map(|file| {
+            let data = registry.read_file(access, r, &file.path, 0, usize::MAX)?;
+            Ok(File {
+                path: file.path,
+                data,
+                executable: file.executable,
+            })
+        });
+        Ok(Input {
+            digest: r.digest.clone(),
+            schema: artifact.manifest.schema,
+            body: artifact.body,
+            files: files.collect::<Result<_, _>>().map_err(refused)?,
+        })
+    }
+
     /// The body, if it is of the schema that this eft reads.
     fn read<'a, T: Deserialize<'a>>(&'a self, what: &str) -> Result<T, Error> {
         let wrong = |why: String| Error::Refused(format!("the {what} {}: {why}", self.digest.0));

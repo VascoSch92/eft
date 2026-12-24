@@ -20,7 +20,8 @@ use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore, line_d
 use gateway::{Command, File, Secret, Secrets};
 use harness::{Case, Error, Exclusion, ExecutionPlan, Input, Report, Run, Runs};
 use serde_json::{Value, json};
-use types::{Body, CallState, Commit, Event, RunEnd};
+use train::{Access, Draft, NewFile, Origin, Record, Registry};
+use types::{ArtifactKind, Body, CallState, Commit, Event, RunEnd};
 use verify_tests::{Selected, Test, package};
 
 struct Vault;
@@ -1065,4 +1066,57 @@ fn a_repo_of_the_environment_runs_nothing_on_this_machine() {
     let admission = runs.admit(&plan, &task, &environment, &check(from));
     admission.unwrap().case.unwrap();
     assert!(!ran.exists());
+}
+
+/// What was approved is named by its digest: other bytes are not graded
+/// with.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_case_is_read_from_the_registry_by_its_digests() {
+    let w = World::new();
+    w.commit(1, &w.scripted("all", "scripted", &answers()));
+    let registry = Registry::open(&w.store);
+    let add = |kind, input: &Input, origin| {
+        let file = |f: &File| NewFile {
+            path: f.path.clone(),
+            data: f.data.clone(),
+            executable: f.executable,
+        };
+        let draft = Draft {
+            kind,
+            schema: 1,
+            body: input.body.clone(),
+            files: input.files.iter().map(file).collect(),
+        };
+        registry.add(draft, origin).unwrap()
+    };
+    let window = Origin::Window(kernel::Window::Dev);
+    let t = add(ArtifactKind::Task, &task(&["scripted"]), window);
+    let of = || Origin::Parents(vec![t.clone()]);
+    let e = environment(&["scripted"], 60);
+    let e = add(ArtifactKind::Environment, &e, of());
+    let access = Access::host(&Record::open(&w.store).hold().unwrap(), &[]).unwrap();
+    let task = Input::stored(&registry, &access, &t).unwrap();
+    let v = check(selected(&task, "scripted"));
+    let v = add(ArtifactKind::Verifier, &v, of());
+    registry.case(&access, [&t, &e, &v]).unwrap();
+
+    let environment = Input::stored(&registry, &access, &e).unwrap();
+    let verifier = Input::stored(&registry, &access, &v).unwrap();
+    let runs = Runs::open(&w.source).unwrap();
+    let plan = runs.plan(&environment).unwrap();
+    let admission = runs.admit(&plan, &task, &environment, &verifier).unwrap();
+    assert!(admission.case.is_ok());
+    assert_eq!(admission.verifier, v.digest);
+
+    let hash = line_digest(CHECK.as_bytes()).0.replace("sha256:", "");
+    let (a, b) = (&hash[..2], &hash[2..4]);
+    let blob = w
+        .store
+        .join(format!("registry/blobs/sha256/{a}/{b}/{hash}"));
+    assert_eq!(fs::read(&blob).unwrap(), CHECK.as_bytes());
+    fs::remove_file(&blob).unwrap();
+    fs::write(&blob, WEAK).unwrap();
+    let e = Input::stored(&registry, &access, &v).unwrap_err();
+    assert!(matches!(e, Error::Refused(_)), "{e}");
 }
