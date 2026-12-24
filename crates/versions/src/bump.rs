@@ -117,13 +117,13 @@ fn take_out(names: &mut Array, gone: impl Fn(&str) -> bool) {
 
 /// An index of its own, so that neither the files of the source nor what
 /// is staged there are touched.
-struct Index<'a> {
-    versions: &'a Versions,
-    file: PathBuf,
+pub(crate) struct Index<'a> {
+    pub(crate) versions: &'a Versions,
+    pub(crate) file: PathBuf,
 }
 
 impl Index<'_> {
-    fn git(&self) -> Command {
+    pub(crate) fn git(&self) -> Command {
         let mut git = self.versions.tree();
         git.env("GIT_INDEX_FILE", &self.file);
         git
@@ -138,7 +138,7 @@ impl Index<'_> {
     }
 
     /// Puts the file `path` in, with these bytes.
-    fn add(&self, path: &str, bytes: &[u8]) -> Result<(), Error> {
+    pub(crate) fn add(&self, path: &str, bytes: &[u8]) -> Result<(), Error> {
         let failed = |e: std::io::Error| Error::Source(format!("git hash-object: {e}"));
         let mut hash = git(&self.versions.git_dir)
             .args(["hash-object", "-w", "--stdin"])
@@ -161,7 +161,7 @@ impl Index<'_> {
     }
 
     /// The tree of what is in it.
-    fn tree(&self) -> Result<String, Error> {
+    pub(crate) fn tree(&self) -> Result<String, Error> {
         let mut write = self.git();
         write.arg("write-tree");
         said(write, "write-tree")
@@ -306,7 +306,12 @@ impl Versions {
     }
 
     /// A commit of `tree` after `parent`, by eft.
-    fn commit(&self, tree: &str, parent: &Commit, message: &str) -> Result<Commit, Error> {
+    pub(crate) fn commit(
+        &self,
+        tree: &str,
+        parent: &Commit,
+        message: &str,
+    ) -> Result<Commit, Error> {
         let mut commit = git(&self.git_dir);
         commit
             .args(["-c", "user.name=eft", "-c", "user.email=eft@localhost"])

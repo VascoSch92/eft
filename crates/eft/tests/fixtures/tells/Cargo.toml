@@ -1,0 +1,21 @@
+# A plugin as you or the agent write one: a crate of its own in the source,
+# at `plugins/tells/`, built with the source's `wit/`.
+[package]
+name = "tells"
+description = "An attributor that says which conversations failed."
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64.1"
+
+[profile.release]
+opt-level = "s"
+strip = true
+
+# A workspace of its own, whatever directory it is built in.
+[workspace]

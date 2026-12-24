@@ -12,6 +12,7 @@ event-log = { path = "../event-log" }
 gateway = { path = "../gateway" }
 host = { path = "../host" }
 kernel = { path = "../kernel" }
+serde_json = "1.0.157"
 toml = "1.2.3"
 train = { path = "../train" }
 types = { path = "../types" }

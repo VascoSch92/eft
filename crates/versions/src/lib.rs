@@ -31,6 +31,7 @@ use types::{CandId, Commit, Digest, Timestamp};
 mod build;
 mod bump;
 mod gate;
+mod learn;
 mod ledger;
 mod plugin;
 
@@ -487,7 +488,7 @@ impl Versions {
     /// The component of the plugin `name` of `commit`, and its hash: the
     /// built file `plugins/<name>.wasm`, or what the crate `plugins/<name>/`
     /// builds into.
-    pub(crate) fn plugin(
+    pub fn plugin(
         &self,
         commit: &Commit,
         name: &str,

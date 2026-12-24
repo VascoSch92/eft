@@ -1,0 +1,742 @@
+//! One step of training: what you answered says where the agent went
+//! wrong, a plugin says what is to blame, another tries to do better, and
+//! the gate decides (docs/11).
+//!
+//! The two plugins are the ones that `train.toml` names. All that they see
+//! and do goes through [`Step`]: it knows the conversations of the train
+//! and dev windows and no other (T3), and lets a search write in the crate
+//! of one plugin (T2).
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use agent_loop::LoadedPlugin;
+use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore};
+use gateway::{Gateway, ModelKey, Secrets, UnconfinedBackend};
+use host::{
+    Attempt, BuildReport, Host, ModelAdapter, ModelRequest, Outcome, ParamInfo, Policy, Rejection,
+    Request, Training,
+};
+use kernel::{Action, Budget, GateSettings, Param, Proposal, Turn, TurnInput};
+use serde_json::Value;
+use types::{
+    BlobRef, CallId, CandId, CandState, Claims, Commit, ConversationId, Event, PluginKind, Risk,
+    Tier,
+};
+use versions::{Ledger, PluginFile, Rejected, Versions};
+
+use crate::harness::{BASE, loader, own, store, submit, windows};
+use crate::{Error, shipped};
+
+/// The most that a search writes in one candidate, in bytes.
+const WRITES: usize = 1 << 20;
+
+/// The most that a trace shows of one blob, in bytes.
+const SHOWN: usize = 8 << 10;
+
+/// What a step of training did.
+#[derive(Debug)]
+pub enum Trained {
+    /// Nothing: the gate has `has` of the `needs` conversations with an
+    /// outcome that it measures a candidate on.
+    Waits { has: usize, needs: usize },
+    /// Nothing: with the policies of `main`, no conversation that a search
+    /// may see goes against what you answered.
+    NoFailure,
+    /// The candidates that the search submitted, if any, and why it
+    /// ended if it crashed after that.
+    Tried(Vec<Tried>, Option<Error>),
+}
+
+/// A candidate that a search submitted.
+#[derive(Debug)]
+pub struct Tried {
+    pub id: CandId,
+    /// What it changes, as `policy.no-rm`.
+    pub param: String,
+    pub state: CandState,
+    /// Why it was rejected, if that was before the gate of training (V6).
+    pub reason: Option<String>,
+    /// The tag of the version that it is, if it landed.
+    pub tag: Option<String>,
+}
+
+/// Trains the agent at `source` once, as `train.toml` of its `main` says.
+/// The model that the plugins ask is the agent's own, with the key from
+/// `secrets`.
+///
+/// It builds what the search wrote, with nobody watching. Where eft has no
+/// sandbox for a build that is refused, unless `unconfined`.
+pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Result<Trained, Error> {
+    if !unconfined && !gateway::confine::AVAILABLE {
+        return Err(Error::Unconfined);
+    }
+    let versions = Versions::open(source)?;
+    let main = versions.resolve("refs/heads/main")?;
+    let recipe = train::Recipe::parse(&versions.recipe_file(&main)?.text)?;
+    let lacks = |what: &str| Error::Recipe(format!("it lacks {what}, which training needs"));
+    let trainers = recipe.plugins.clone();
+    let trainers = trainers.ok_or_else(|| lacks("[plugins], with attributor and search"))?;
+    let budget = recipe.budget;
+    let budget = budget.ok_or_else(|| lacks("[budget], with model_calls"))?;
+
+    // Without a window to measure on, all that is tried would be deferred.
+    let placed = windows(source)?;
+    let gate = |p: &&train::Placed| p.counts && p.window == kernel::Window::Gate;
+    let (has, needs) = (
+        placed.iter().filter(gate).count(),
+        recipe.windows.gate.get() as usize,
+    );
+    if has < needs {
+        return Ok(Trained::Waits { has, needs });
+    }
+
+    let (host, kept) = loader(source, &versions)?;
+    let (built, manifest) = (shipped::built(), versions.manifest(&main)?);
+    let load = |name: &str| {
+        let (_, bytes) = versions.plugin(&main, name, &kept, &built)?;
+        Ok::<_, Error>(bytes)
+    };
+    let bad = |name: &str, e| Error::Plugin(name.into(), e);
+    let attributor = host
+        .attributor(&load(&trainers.attributor)?)
+        .map_err(|e| bad(&trainers.attributor, e))?;
+    let search = host
+        .search(&load(&trainers.search)?)
+        .map_err(|e| bad(&trainers.search, e))?;
+    let adapter = &manifest.model.adapter;
+    let adapter = host
+        .model_adapter(&load(adapter)?)
+        .map_err(|e| bad(adapter, e))?;
+    let policies = versions.plugins(&main, &host, &kept, &built)?.policies;
+
+    let root = store(source, manifest.store)?;
+    let seen = placed.into_iter().filter_map(|p| match p.window {
+        kernel::Window::Train => Some((p.id.0, host::Window::Train)),
+        kernel::Window::Dev => Some((p.id.0, host::Window::Dev)),
+        kernel::Window::Gate | kernel::Window::Test => None,
+    });
+    let step = Arc::new(Step {
+        source: source.into(),
+        ledger: Ledger::open(&root),
+        log: JsonlStore::new(&root),
+        blobs: LocalBlobStore::new(&root),
+        seen: seen.collect(),
+        gateway: Gateway::new(Box::new(UnconfinedBackend), secrets)?,
+        model: manifest.model,
+        host,
+        kept,
+        versions,
+        main,
+        recipe,
+        policies,
+        adapter,
+        state: Mutex::new(State {
+            calls_left: budget.model_calls,
+            calls: 0,
+            drafts: HashMap::new(),
+            tried: Vec::new(),
+        }),
+    });
+    let failures = step.failures()?;
+    if failures.is_empty() {
+        return Ok(Trained::NoFailure);
+    }
+    let crashed = |name: &str, e: host::Crash| Error::Trainer(name.into(), e.to_string());
+    let critiques = attributor
+        .blame(step.clone(), &failures)
+        .map_err(|e| crashed(&trainers.attributor, e))?;
+    let searched = match critiques.is_empty() {
+        true => Ok(()),
+        false => search.step(step.clone(), &critiques).map(drop),
+    };
+    let crash = searched.err().map(|e| crashed(&trainers.search, e));
+    // What landed is told, also if the search crashed after it.
+    match (step.end()?, crash) {
+        (tried, Some(crash)) if tried.is_empty() => Err(crash),
+        (tried, crash) => Ok(Trained::Tried(tried, crash)),
+    }
+}
+
+/// What one step of training answers its plugins with.
+struct Step {
+    source: PathBuf,
+    versions: Versions,
+    ledger: Ledger,
+    host: Host,
+    kept: PathBuf,
+    log: JsonlStore,
+    blobs: LocalBlobStore,
+    /// The commit of `main` that it started at: every candidate does.
+    main: Commit,
+    recipe: train::Recipe,
+    /// Of `main`.
+    policies: Vec<LoadedPlugin<Policy>>,
+    /// The conversations that a plugin may see, oldest first (T3).
+    seen: Vec<(String, host::Window)>,
+    gateway: Gateway,
+    model: versions::ModelEntry,
+    adapter: ModelAdapter,
+    state: Mutex<State>,
+}
+
+struct State {
+    calls_left: u32,
+    calls: u64,
+    drafts: HashMap<String, Draft>,
+    tried: Vec<Tried>,
+}
+
+/// A candidate of this step: what the search wrote.
+#[derive(Default)]
+struct Draft {
+    /// The one parameter that it changes (T2), once it wrote.
+    param: Option<(PluginKind, String)>,
+    /// Each file of its crate that was written, by its path in it.
+    files: BTreeMap<String, String>,
+}
+
+fn text(e: impl ToString) -> String {
+    e.to_string()
+}
+
+impl Step {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The conversation `id`, if a plugin may see it. What it says does
+    /// not tell one that is held back from one that there is not.
+    fn seen(&self, id: &str) -> Result<(ConversationId, host::Window), String> {
+        let seen = self.seen.iter().find(|(c, _)| c == id);
+        let (id, window) = seen
+            .ok_or_else(|| format!("no conversation of the train or dev window is named `{id}`"))?;
+        Ok((ConversationId(id.clone()), *window))
+    }
+
+    /// Conversation `c`, decided again by `policies`.
+    fn outcome(
+        &self,
+        c: &ConversationId,
+        policies: &[LoadedPlugin<Policy>],
+    ) -> Result<train::Outcome, train::Error> {
+        let replay = train::replay(&self.log, &self.blobs, c, u64::MAX, BASE, policies)?;
+        Ok(replay.outcome())
+    }
+
+    /// The conversations that a plugin may see and that fail with the
+    /// policies of `main`, by the outcomes of the recipe.
+    fn failures(&self) -> Result<Vec<String>, Error> {
+        let mut failures = Vec::new();
+        for (id, _) in &self.seen {
+            let outcome = match self.outcome(&ConversationId(id.clone()), &self.policies) {
+                Ok(outcome) => outcome,
+                // Its arguments were redacted: it says nothing.
+                Err(train::Error::Args(_)) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let checks: Vec<_> = outcome.checks.iter().map(|c| (c.0.as_str(), c.1)).collect();
+            if kernel::passes(&checks, &self.recipe.objective.outcomes) == Some(false) {
+                failures.push(id.clone());
+            }
+        }
+        Ok(failures)
+    }
+
+    /// Why no candidate changes the plugin `name`, if none does. The gate
+    /// asks the same of what is submitted: this says it before anything is
+    /// written.
+    fn frozen(&self, kind: PluginKind, name: &str) -> Result<Option<String>, Error> {
+        let slots = self.versions.manifest(&self.main)?.plugins;
+        let trainers = self.recipe.plugins.as_ref();
+        let trains = trainers.is_some_and(|t| t.attributor == name || t.search == name);
+        let why = if own()?.iter().any(|plugin| plugin.0 == name) {
+            "eft ships it"
+        } else if trains {
+            "it trains the agent"
+        } else if slots.policies.iter().any(|p| p == name) {
+            "main binds this policy: write another one"
+        } else if self.model.adapter == name {
+            "it is the model's adapter"
+        } else {
+            let tier = self.tier(kind, name)?;
+            let lists = self.recipe.params.lists();
+            return Ok(kernel::frozen(tier, kind, name, lists)
+                .map(|_| "its tier or train.toml freezes it".into()));
+        };
+        Ok(Some(why.into()))
+    }
+
+    /// The tier of the plugin `name` on `main`. One that says none has the
+    /// strictest of its kind, and one that is not there the loosest: the
+    /// gate reads what a new one says.
+    fn tier(&self, kind: PluginKind, name: &str) -> Result<Tier, Error> {
+        let tiers = kernel::tiers(kind);
+        let there = self.versions.installed(&self.main)?;
+        if !there.iter().any(|plugin| plugin.name == name) {
+            return Ok(tiers[tiers.len() - 1]);
+        }
+        let file = self.versions.plugin_file(&self.main, name)?;
+        Ok(file.map_or(tiers[0], |file| file.tier))
+    }
+
+    /// The commit that holds what the search wrote in `cand`. The inner
+    /// error is the search's to mend.
+    fn commit(&self, cand: &str) -> Result<Result<Commit, String>, String> {
+        let state = self.state();
+        let draft = state.drafts.get(cand);
+        let draft = draft.ok_or_else(|| format!("this step made no candidate `{cand}`"))?;
+        let Some((kind, name)) = &draft.param else {
+            return Ok(Err("nothing is written in it".into()));
+        };
+        // A learned plugin says what it was learned from, and that is
+        // nothing that the search may not see.
+        let Some(file) = draft.files.get("plugin.toml") else {
+            return Ok(Err("it writes no plugin.toml".into()));
+        };
+        let file = match PluginFile::parse(file) {
+            Ok(file) => file,
+            Err(why) => return Ok(Err(format!("plugin.toml: {why}"))),
+        };
+        let Some(signal) = &file.signal else {
+            return Ok(Err("plugin.toml lacks learned_from and signal".into()));
+        };
+        for id in &file.learned_from {
+            if let Err(why) = self.seen(&id.0) {
+                return Ok(Err(format!("plugin.toml: learned_from: {why}")));
+            }
+        }
+        let message = format!("Learn {}.{name}\n\n{signal}", kind.name());
+        let id = CandId(cand.into());
+        let written = self
+            .versions
+            .learn(&id, &self.main, (*kind, name), &draft.files, &message);
+        match written {
+            Ok(commit) => Ok(Ok(commit)),
+            Err(versions::Error::Manifest(why)) => Ok(Err(why)),
+            Err(e) => Err(text(e)),
+        }
+    }
+
+    /// Ends the step: a candidate that was not submitted, or that `main`
+    /// moved under, is removed. The next step starts anew.
+    fn end(&self) -> Result<Vec<Tried>, Error> {
+        let mut state = self.state();
+        let mut tried = std::mem::take(&mut state.tried);
+        for cand in self.versions.candidates(&self.ledger)? {
+            if !state.drafts.contains_key(&cand.id.0) {
+                continue;
+            }
+            use CandState::*;
+            if let Some(tried) = tried.iter_mut().find(|t| t.id == cand.id) {
+                tried.state = cand.state;
+                tried.reason = cand.rejected.clone();
+            }
+            if !matches!(cand.state, Accepted | Rejected | Deferred | Asking) {
+                self.versions.drop_candidate(&cand.id, &self.ledger)?;
+            }
+        }
+        // The branch of one that landed is gone.
+        for tried in tried.iter_mut().filter(|t| t.tag.is_some()) {
+            tried.state = CandState::Accepted;
+        }
+        Ok(tried)
+    }
+
+    /// Puts the text of each blob that `value` refers to next to its hash.
+    fn show(&self, value: &mut Value) -> Result<(), String> {
+        match value {
+            Value::Object(fields) => {
+                if let Some(blob) = fields.get("blob").and_then(Value::as_str) {
+                    let digest = types::Digest(blob.into());
+                    let content = self.blobs.get_prefix(&digest, SHOWN);
+                    if let Content::Present(bytes) = content.map_err(text)? {
+                        let shown = String::from_utf8_lossy(&bytes).into_owned();
+                        fields.insert("text".into(), shown.into());
+                    }
+                }
+                fields.values_mut().try_for_each(|v| self.show(v))
+            }
+            Value::Array(all) => all.iter_mut().try_for_each(|v| self.show(v)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Asks the model of `main`, through the gateway. The kernel makes the
+    /// grant, for the model's host alone, as it does for the loop.
+    fn ask(&self, request: &Request, call: u64) -> Result<String, String> {
+        let m = &self.model;
+        let request = ModelRequest {
+            model: m.name.clone(),
+            messages: request.messages.clone(),
+            tools: "[]".into(),
+            max_tokens: request.max_tokens.min(m.max_tokens),
+            effort: m.effort.clone(),
+            streaming: false,
+        };
+        let encoded = self.adapter.encode(&request).map_err(text)??;
+        let mut http = gateway::HttpRequest::from(encoded);
+        if let Some(url) = &m.url {
+            http.url.clone_from(url);
+        }
+        let claims = Claims {
+            reads: vec![gateway::host_key(&http.url).map_err(text)?],
+            writes: vec![],
+            risk: Risk::ReadOnly,
+        };
+        let gate = GateSettings {
+            base: BASE,
+            ask_ms: 0,
+        };
+        let turn = Mutex::new(Turn::new(ConversationId("train".into()), call, gate, 0));
+        let proposal = Proposal {
+            call: CallId(format!("{call}.model")),
+            tool: agent_loop::MODEL_TOOL.into(),
+            args: BlobRef {
+                blob: event_log::line_digest(&http.body),
+                size: http.body.len() as u64,
+            },
+            claims: Some(claims),
+        };
+        let on = |input| {
+            let mut turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+            turn.on(input).map_err(|e| format!("{e:?}"))
+        };
+        let mut actions = on(TurnInput::Propose(vec![proposal]))?;
+        let mut seq = 0;
+        let grant = loop {
+            let mut next = Vec::new();
+            let mut grant = None;
+            for action in actions {
+                match action {
+                    Action::Append { .. } => {
+                        seq += 1;
+                        next.extend(on(TurnInput::Durable(seq))?);
+                    }
+                    Action::CollectVotes(call) => {
+                        next.extend(on(TurnInput::Voted(call, vec![]))?);
+                    }
+                    Action::Run(granted) => grant = Some(granted),
+                    Action::AskUser(_) => {}
+                }
+            }
+            match grant {
+                Some(grant) => break grant,
+                None if next.is_empty() => return Err("the kernel grants no model call".into()),
+                None => actions = next,
+            }
+        };
+        let key = m.key.as_ref().map(|k| ModelKey {
+            secret: k.secret.clone(),
+            header: k.header.clone(),
+            prefix: k.prefix.clone(),
+        });
+        let left = Budget {
+            tokens: Budget::UNLIMITED,
+            cost_micro_usd: Budget::UNLIMITED,
+            model_calls: 1,
+            wall_ms: Budget::UNLIMITED,
+        };
+        let read = |_| Err("the reply is a stream, which was not asked for".into());
+        let reply = self
+            .gateway
+            .model(&turn, &grant, &left, http, key.as_ref(), &read)
+            .map_err(text)?;
+        let reply = self.adapter.decode(&reply.into()).map_err(text)??;
+        Ok(reply.content)
+    }
+}
+
+/// Whether `path` is a file inside a crate, by its name alone. Cargo reads
+/// a `.cargo` as its settings.
+fn inside(path: &str) -> bool {
+    let plain = |c: Component| match c {
+        Component::Normal(name) => !name.eq_ignore_ascii_case(".cargo"),
+        _ => false,
+    };
+    !path.is_empty()
+        && !path.contains(|c: char| c.is_control() || c == '\\')
+        && path.split('/').all(|name| !name.is_empty())
+        && Path::new(path).components().all(plain)
+}
+
+impl Training for Step {
+    fn conversations(&self, window: host::Window) -> Result<Vec<String>, String> {
+        let seen = self.seen.iter().filter(|(_, w)| *w == window);
+        Ok(seen.map(|(id, _)| id.clone()).collect())
+    }
+
+    fn trace(&self, conversation: &str) -> Result<Vec<(Event, String)>, String> {
+        let (id, _) = self.seen(conversation)?;
+        let events = self.log.read(&id, 1, u32::MAX).map_err(text)?;
+        let shown = |e: Event| {
+            let mut body = e.body.to_json().map_err(text)?;
+            self.show(&mut body)?;
+            Ok((e, body.to_string()))
+        };
+        events.into_iter().map(shown).collect()
+    }
+
+    fn score(&self, conversation: &str, at: &str) -> Result<Outcome, String> {
+        let (id, _) = self.seen(conversation)?;
+        if at != "main" && at != self.main.0 {
+            return Err(format!("`{at}` is not main, which this step started at"));
+        }
+        let outcome = self.outcome(&id, &self.policies).map_err(text)?;
+        Ok(Outcome {
+            checks: outcome.checks,
+            tokens: outcome.tokens,
+        })
+    }
+
+    fn params(&self) -> Result<Vec<ParamInfo>, String> {
+        let slots = self.versions.manifest(&self.main).map_err(text)?.plugins;
+        let mut all = vec![(PluginKind::Messages, slots.messages)];
+        for (kind, names) in [
+            (PluginKind::Projection, slots.context),
+            (PluginKind::Policy, slots.policies),
+            (PluginKind::Tool, slots.tools),
+            (PluginKind::ModelAdapter, slots.models),
+        ] {
+            all.extend(names.into_iter().map(|name| (kind, name)));
+        }
+        let info = |(kind, name): (PluginKind, String)| {
+            Ok(ParamInfo {
+                name: format!("{}.{name}", kind.name()),
+                kind: kind.name().into(),
+                tier: self.tier(kind, &name).map_err(text)?.name().into(),
+                trainable: self.frozen(kind, &name).map_err(text)?.is_none(),
+                crate_path: format!("plugins/{name}"),
+            })
+        };
+        all.into_iter().map(info).collect()
+    }
+
+    fn source(&self, param: &str) -> Result<String, String> {
+        if !self.params()?.iter().any(|p| p.name == param) {
+            return Err(format!("main binds no plugin that `{param}` names"));
+        }
+        let (_, name) = param.split_once('.').unwrap_or_default();
+        let files = self.versions.crate_files(&self.main, name);
+        let shown = |(path, bytes): (String, Vec<u8>)| {
+            format!("=== {path}\n{}\n", String::from_utf8_lossy(&bytes))
+        };
+        Ok(files.map_err(text)?.into_iter().map(shown).collect())
+    }
+
+    fn attempts(&self) -> Result<Vec<Attempt>, String> {
+        let mut all: Vec<Attempt> = Vec::new();
+        for entry in self.ledger.entries().map_err(text)? {
+            let i = match all.iter().position(|a| a.id == entry.id.0) {
+                Some(i) => i,
+                None => {
+                    all.push(Attempt {
+                        id: entry.id.0.clone(),
+                        param: String::new(),
+                        state: String::new(),
+                        reason: None,
+                        accepted: None,
+                    });
+                    all.len() - 1
+                }
+            };
+            let (a, change) = (&mut all[i], entry.change);
+            // The bit is of the gate: a rejection from there has it, and
+            // so has what came after an accept.
+            a.accepted = match change.state {
+                CandState::Accepted | CandState::Asking => Some(true),
+                CandState::Rejected if a.state == CandState::Gating.name() => Some(false),
+                CandState::Rejected if a.state == CandState::Asking.name() => Some(true),
+                _ => None,
+            };
+            a.state = change.state.name().into();
+            a.reason = change.reason;
+            if let (Some(main), Some(commit)) = (change.main, change.commit)
+                && main != commit
+                && let Some((kind, name)) = self.versions.changes(&main, &commit)
+            {
+                a.param = format!("{}.{name}", kind.name());
+            }
+        }
+        Ok(all)
+    }
+
+    fn new_candidate(&self, base: &str) -> Result<String, String> {
+        if base != "main" && base != self.main.0 {
+            return Err(format!("`{base}` is not main, where a candidate starts"));
+        }
+        if self.versions.resolve("refs/heads/main").map_err(text)? != self.main {
+            return Err("main moved since this step began".into());
+        }
+        let made = self.versions.new_candidate(None, &self.ledger);
+        let id = made.map_err(text)?.id.0;
+        self.state().drafts.insert(id.clone(), Draft::default());
+        Ok(id)
+    }
+
+    fn write(
+        &self,
+        cand: &str,
+        param: &str,
+        path: &str,
+        data: String,
+    ) -> Result<Result<(), String>, String> {
+        let named = Param::parse(param).and_then(|p| Some((p.kind, p.name?)));
+        let Some((kind, name)) = named else {
+            return Ok(Err(format!(
+                "`{param}` names no plugin, as `policy.mine` does"
+            )));
+        };
+        if !inside(path) {
+            return Ok(Err(format!("`{path}` is no file inside the crate")));
+        }
+        if let Some(why) = self.frozen(kind, &name).map_err(text)? {
+            return Ok(Err(format!("`{param}` is frozen: {why}")));
+        }
+        let mut state = self.state();
+        let draft = state.drafts.get_mut(cand);
+        let draft = draft.ok_or_else(|| format!("this step made no candidate `{cand}`"))?;
+        match &draft.param {
+            Some(own) if *own != (kind, name.clone()) => {
+                let own = format!("{}.{}", own.0.name(), own.1);
+                return Ok(Err(format!("this candidate changes `{own}` alone")));
+            }
+            _ => {}
+        }
+        let others = draft.files.iter().filter(|(p, _)| *p != path);
+        let size: usize = others.map(|(_, text)| text.len()).sum();
+        if size + data.len() > WRITES {
+            return Ok(Err(format!("a candidate holds {WRITES} bytes at most")));
+        }
+        draft.param = Some((kind, name));
+        draft.files.insert(path.into(), data);
+        Ok(Ok(()))
+    }
+
+    fn build(&self, cand: &str) -> Result<Result<BuildReport, String>, String> {
+        let commit = match self.commit(cand)? {
+            Ok(commit) => commit,
+            Err(why) => return Ok(Err(why)),
+        };
+        // It loads as what its slot needs, too.
+        let shipped = shipped::built();
+        match self
+            .versions
+            .plugins(&commit, &self.host, &self.kept, &shipped)
+        {
+            Ok(_) => {}
+            Err(versions::Error::Build(_, why)) => return Ok(Err(why)),
+            Err(e @ versions::Error::Plugin(..)) => return Ok(Err(text(e))),
+            Err(e) => return Err(text(e)),
+        }
+        let name = match &self.state().drafts[cand].param {
+            Some((_, name)) => name.clone(),
+            None => return Ok(Err("nothing is written in it".into())),
+        };
+        let built = self.versions.plugin(&commit, &name, &self.kept, &shipped);
+        Ok(Ok(BuildReport {
+            artifact_hash: built.map_err(text)?.0.0,
+            // cargo does not hand on what it says of a crate that builds.
+            warnings: vec![],
+        }))
+    }
+
+    fn eval_dev(&self, cand: &str, on: &[String]) -> Result<Vec<Outcome>, String> {
+        let commit = self.commit(cand)??;
+        let plugins = self
+            .versions
+            .plugins(&commit, &self.host, &self.kept, &shipped::built());
+        let policies = plugins.map_err(text)?.policies;
+        let score = |id: &String| {
+            let (c, window) = self.seen(id)?;
+            if window != host::Window::Dev {
+                return Err(format!("`{id}` is not of the dev window"));
+            }
+            let outcome = self.outcome(&c, &policies).map_err(text)?;
+            Ok(Outcome {
+                checks: outcome.checks,
+                tokens: outcome.tokens,
+            })
+        };
+        on.iter().map(score).collect()
+    }
+
+    fn submit(&self, cand: &str, param: &str) -> Result<Result<bool, Rejection>, String> {
+        if let Err(why) = self.commit(cand)? {
+            return Ok(Err(Rejection::Mechanical(why)));
+        }
+        let own = match &self.state().drafts[cand].param {
+            Some((kind, name)) => format!("{}.{name}", kind.name()),
+            None => String::new(),
+        };
+        if own != param {
+            let why = format!("it changes `{own}`, and not `{param}`");
+            return Ok(Err(Rejection::Mechanical(why)));
+        }
+        let id = CandId(cand.into());
+        let submitted = submit(&self.source, &id);
+        let mut state = self.state();
+        state.tried.retain(|t| t.id != id);
+        state.tried.push(Tried {
+            id,
+            param: own,
+            state: CandState::Submitted,
+            reason: None,
+            tag: submitted.as_ref().ok().cloned(),
+        });
+        match submitted {
+            Ok(_) => Ok(Ok(true)),
+            Err(Error::Rejected(_, why)) => Ok(match why {
+                Rejected::Gate => Ok(false),
+                // The gate accepted it, and you did not answer yet.
+                Rejected::Review => Ok(true),
+                Rejected::Deferred => Err(Rejection::Deferred),
+                Rejected::Build(_, why) => Err(Rejection::BuildFailed(why)),
+                why @ Rejected::Validator(..) => Err(Rejection::Validator(text(why))),
+                why => Err(Rejection::Mechanical(text(why))),
+            }),
+            Err(e) => Err(text(e)),
+        }
+    }
+
+    fn complete(&self, request: &Request) -> Result<Result<String, String>, String> {
+        let call = {
+            let mut state = self.state();
+            let Some(left) = state.calls_left.checked_sub(1) else {
+                return Ok(Err("the budget of model calls is spent".into()));
+            };
+            state.calls_left = left;
+            state.calls += 1;
+            state.calls
+        };
+        Ok(self.ask(request, call))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inside;
+
+    #[test]
+    fn a_search_writes_inside_one_crate() {
+        for path in ["Cargo.toml", "src/lib.rs", "src/a/b.rs", ".gitignore"] {
+            assert!(inside(path), "{path}");
+        }
+        for path in [
+            "",
+            "/etc/passwd",
+            "../other/src/lib.rs",
+            "src/../../other/lib.rs",
+            "./src/lib.rs",
+            "src//lib.rs",
+            "src/",
+            ".cargo/config.toml",
+            ".Cargo/config.toml",
+            "src\\lib.rs",
+            "src/a\nb.rs",
+        ] {
+            assert!(!inside(path), "{path:?}");
+        }
+    }
+}

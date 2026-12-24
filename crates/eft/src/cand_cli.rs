@@ -150,7 +150,7 @@ fn cand(command: Cand) -> Result<(), String> {
                 .parent()
                 .ok_or("the source has no parent directory")?;
             let cand = versions
-                .new_candidate(&dir.join("candidates"), &ledger)
+                .new_candidate(Some(&dir.join("candidates")), &ledger)
                 .map_err(said)?;
             let (id, dir) = (cand.id.0, cand.dir.unwrap_or_default());
             println!(

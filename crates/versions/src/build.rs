@@ -182,7 +182,7 @@ impl Versions {
     }
 
     /// The files of the directory `tree`, each with its path in it.
-    fn files(&self, tree: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    pub(crate) fn files(&self, tree: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
         let out = git(&self.git_dir)
             .args(["ls-tree", "-r", "-z", tree])
             .output()

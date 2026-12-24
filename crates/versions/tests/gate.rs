@@ -178,7 +178,7 @@ impl World {
 
     /// A new candidate, and the directory its files are in.
     fn candidate(&self) -> (CandId, PathBuf) {
-        let cand = self.versions.new_candidate(&self.cands, &self.ledger);
+        let cand = self.versions.new_candidate(Some(&self.cands), &self.ledger);
         let cand = cand.unwrap();
         (cand.id, cand.dir.unwrap())
     }
@@ -219,6 +219,7 @@ impl World {
             upstream: UPSTREAM,
             params,
             validators: &validators,
+            trainers: &["trains".to_string()],
         };
         let (ledger, host) = (&self.ledger, &self.host);
         self.versions.gate(id, ledger, host, &self.kept, &[], rules)
@@ -588,7 +589,11 @@ fn a_ledger_that_takes_no_line_leaves_the_candidates_as_they_are() {
     fs::write(&file, format!("{} \n", written.trim_end())).unwrap();
 
     // No candidate is made that the ledger does not have.
-    let e = w.versions.new_candidate(&w.cands, &w.ledger).err().unwrap();
+    let e = w
+        .versions
+        .new_candidate(Some(&w.cands), &w.ledger)
+        .err()
+        .unwrap();
     assert!(matches!(e, Error::Ledger(_)), "{e}");
     assert_eq!(branches(), had);
     assert_eq!(fs::read_dir(&w.cands).unwrap().count(), 1);
@@ -2035,6 +2040,7 @@ fn the_gate_checks_against_the_commit_that_the_recipe_was_read_at() {
             upstream: UPSTREAM,
             params: Lists::default(),
             validators: &[],
+            trainers: &["trains".to_string()],
         };
         let (ledger, host) = (&w.ledger, &w.host);
         match w.versions.gate(&id, ledger, host, &w.kept, &[], rules) {
