@@ -2,7 +2,7 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
- eft › Envs                                                                     ┊
+ eft › Data                                                                     ┊
 ╭ Write a parser for dates, with tests for leap years ─────────────────────────╮┊
 │ conversation    conv_full                                                    │┊
 │ workspace       /w/app                                                       │┊
@@ -17,27 +17,6 @@ expression: "all.join(\"\\n\")"
 │                                                                              │┊
 │ To put its files in a new directory                                          │┊
 │ mkdir env && git --git-dir /s/snapshots.git archive 55555555 | tar -x -C env │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-╰──────────────────────────────────────────────────────────────────────────────╯┊
-                         ↑↓ scroll   esc list   q leave                         ┊
-
- eft › Envs                                                                     ┊
-╭ Fix the \u{1b}[2J build ─────────────────────────────────────────────────────╮┊
-│ conversation    conv_old                                                     │┊
-│ workspace       /w/app                                                       │┊
-│ files           none: it started before eft kept them                        │┊
-│ check           none: there is no way to name one yet                        │┊
-│                                                                              │┊
-│ Task                                                                         │┊
-│ Fix the \u{1b}[2J build                                                      │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
 │                                                                              │┊
 │                                                                              │┊
 │                                                                              │┊

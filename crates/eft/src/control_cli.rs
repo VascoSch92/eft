@@ -1,5 +1,5 @@
-//! `eft` alone: the conversations, the envs and the versions of the agent
-//! on one screen. Of all that it only changes the conversations, which it
+//! `eft` alone: the conversations, the data they give and the versions of the
+//! agent on one screen. Of all that it only changes the conversations, which it
 //! names, pins and deletes, and the agent's settings.
 
 use std::borrow::Cow;
@@ -31,7 +31,7 @@ use crate::graph::{self, Node};
 use crate::list_cli::words;
 use crate::log_cli::clean;
 use crate::names;
-use crate::overview::{Agent, Candidate, Changes, Lacks, Overview, Plugin, Talk, manifest};
+use crate::overview::{Agent, Candidate, Changes, Overview, Plugin, Talk, manifest};
 use crate::recent::{self, Pins};
 use crate::rename::{Named, Rename};
 use crate::run_cli::LEAVE_ALL;
@@ -42,6 +42,11 @@ use crate::text::home_short;
 
 /// From this width on, what is chosen is shown beside the list.
 const WIDE: u16 = 90;
+
+/// From this width on the page of data has its columns side by side, and how
+/// much is between two.
+const COLUMNS: u16 = 78;
+const BETWEEN: u16 = 3;
 
 /// The widest the cards and the box under them are: on a larger screen they
 /// are in the middle of it.
@@ -56,7 +61,7 @@ const CARD: u16 = 5;
 const LISTED: usize = 5;
 const FOLLOW_MS: u64 = 2_000;
 
-/// What opens the settings, above the card of the envs, and how wide they are.
+/// What opens the settings, above the card of the data, and how wide they are.
 const GEAR: &str = "[⚙]";
 const SETTINGS: u16 = 72;
 
@@ -269,17 +274,23 @@ fn pbcopy(text: &str) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Archive,
-    Envs,
+    Data,
     Versions,
     Plugins,
 }
 
 const PAGES: [(Page, &str); 4] = [
     (Page::Archive, "Archive"),
-    (Page::Envs, "Envs"),
+    (Page::Data, "Data"),
     (Page::Versions, "Versions"),
     (Page::Plugins, "Plugins"),
 ];
+
+/// The columns of the page of data. Each is made from the one before it.
+const DATA: [&str; 3] = ["Trajectories", "Envs", "RL envs"];
+const TRAJECTORIES: usize = 0;
+const ENVS: usize = 1;
+const RL_ENVS: usize = 2;
 
 /// What to do after a key.
 #[derive(Debug, PartialEq, Eq)]
@@ -303,6 +314,11 @@ struct Control {
     home: bool,
     /// The one chosen in each page.
     chosen: [usize; 4],
+    /// The column of the page of data that the keys go to; and where each is,
+    /// as last drawn, and its list, with the first one it shows.
+    column: usize,
+    frames: [Rect; 3],
+    columns: [(Rect, usize); 3],
     /// The keys go to what is chosen, not to the list.
     inside: bool,
     /// What is chosen, once it was read: of which page and place in it.
@@ -408,6 +424,9 @@ impl Control {
             page: Page::Archive,
             home: true,
             chosen: [0; 4],
+            column: 0,
+            frames: [Rect::ZERO; 3],
+            columns: [(Rect::ZERO, 0); 3],
             inside: false,
             open: None,
             name: Rect::ZERO,
@@ -730,6 +749,12 @@ impl Control {
             Key::Mouse(m) => return self.mouse(m),
             key if self.home => self.card(key),
             Key::Escape | Key::Backspace | Key::Left if self.inside => self.inside = false,
+            Key::Left if self.page == Page::Data && self.column > 0 => {
+                self.go_to_column(self.column - 1);
+            }
+            Key::Right if self.page == Page::Data && !self.inside => {
+                self.go_to_column((self.column + 1).min(DATA.len() - 1));
+            }
             Key::Escape | Key::Backspace | Key::Left => self.go_home(),
             key if self.inside => self.inside(key),
             Key::Enter | Key::Right => self.enter(),
@@ -857,6 +882,14 @@ impl Control {
                         self.chosen[self.page as usize] = k;
                         self.enter();
                     }
+                } else if let Some(k) = self.frames.iter().position(|c| c.contains(at)) {
+                    self.go_to_column(k);
+                    let (list, top) = self.columns[k];
+                    let row = top + usize::from(m.row.saturating_sub(list.y)) / TALL;
+                    if list.contains(at) && row < self.column(k).len() {
+                        self.chosen[self.page as usize] = row;
+                        self.enter();
+                    }
                 } else if self.pane.contains(at) {
                     self.enter();
                     // It is a click if it goes up where it went down.
@@ -957,16 +990,77 @@ impl Control {
         }
     }
 
-    /// The conversations in the order of the page of envs: those that lack
-    /// the least first.
-    fn envs(&self) -> Vec<&Talk> {
-        let mut envs: Vec<&Talk> = self.seen.conversations.iter().collect();
-        envs.sort_by_key(|t| match t.lacks() {
-            Lacks::Check => 0,
-            Lacks::Task => 1,
-            Lacks::Files(_) => 2,
+    /// The conversations in a column of the page of data, the latest first.
+    fn column(&self, column: usize) -> Vec<&Talk> {
+        let all = self.seen.conversations.iter();
+        let trajectories = all.filter(|t| !t.said.is_empty());
+        match column {
+            TRAJECTORIES => trajectories.collect(),
+            ENVS => trajectories.filter(|t| t.files().is_ok()).collect(),
+            // It needs a check, and nothing can name one yet.
+            _ => Vec::new(),
+        }
+    }
+
+    /// Where the chosen conversation is in another column, if it is there.
+    fn related(&self, column: usize) -> Option<usize> {
+        let of = self.column(self.column);
+        let id = &of.get(self.chosen[Page::Data as usize])?.id;
+        self.column(column).iter().position(|t| t.id == *id)
+    }
+
+    /// The keys go to `column`, to the same conversation if it is there.
+    fn go_to_column(&mut self, column: usize) {
+        if column != self.column {
+            self.chosen[Page::Data as usize] = self.related(column).unwrap_or(0);
+            self.column = column;
+            self.open = None;
+        }
+    }
+
+    /// What a column of the page of data shows.
+    fn data(&self, column: usize) -> List {
+        let talks = self.column(column);
+        let mut note = String::from(match column {
+            TRAJECTORIES => "What the agent did, step by step.",
+            ENVS => "The files a conversation started from.",
+            _ => "An env with a task and a check.\n\nNone yet: eft can't add a check.",
         });
-        envs
+        if column == ENVS && talks.is_empty() {
+            note.push_str("\n\nNone yet.");
+            // Why, the most common first.
+            let mut whys: Vec<(usize, &str)> = Vec::new();
+            for why in self
+                .column(TRAJECTORIES)
+                .iter()
+                .filter_map(|t| t.files().err())
+            {
+                match whys.iter_mut().find(|(_, w)| *w == why) {
+                    Some((n, _)) => *n += 1,
+                    None => whys.push((1, why)),
+                }
+            }
+            whys.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+            for (n, why) in whys {
+                note.push_str(&format!("\n{n}: {}", clean(why)));
+            }
+        }
+        let item = |t: &Talk| {
+            let about = match column {
+                TRAJECTORIES => format!(
+                    "{} · {}",
+                    count(t.calls, "call"),
+                    count(t.allowed + t.denied, "answer")
+                ),
+                _ => place(t),
+            };
+            Item::new(task(t), vec![(Style::Dim, about)])
+        };
+        List {
+            title: format!("{} {}", DATA[column], talks.len()),
+            note: Some((Style::Dim, note)),
+            items: talks.into_iter().map(item).collect(),
+        }
     }
 
     fn items(&self) -> List {
@@ -1001,30 +1095,11 @@ impl Control {
                     })
                     .collect(),
             },
-            Page::Envs => {
-                let envs = self.envs();
-                let kept = envs
-                    .iter()
-                    .filter(|t| !matches!(t.lacks(), Lacks::Files(_)));
-                let has = |yes, what| match yes {
-                    true => (Style::Math, format!("✓ {what}  ")),
-                    false => (Style::Error, format!("✗ {what}  ")),
-                };
+            Page::Data => {
+                let data = self.data(self.column);
                 List {
-                    title: format!("{} of {} kept their files", kept.count(), envs.len()),
-                    note: unread.or(Some(dim("None has a check yet.".into()))),
-                    items: envs
-                        .into_iter()
-                        .map(|t| {
-                            let about = vec![
-                                has(!matches!(t.lacks(), Lacks::Files(_)), "files"),
-                                has(!t.said.is_empty(), "task"),
-                                has(false, "check"),
-                                dim(place(t)),
-                            ];
-                            Item::new(task(t), about)
-                        })
-                        .collect(),
+                    note: unread.or(data.note),
+                    ..data
                 }
             }
             Page::Versions => {
@@ -1235,14 +1310,14 @@ impl Control {
         match self.page {
             Page::Archive => {
                 let t = self.seen.conversations.get(k)?;
-                Some(match Story::read(&self.store, t) {
-                    Ok(story) => Open::Story(story),
-                    Err(e) => Open::Lines(vec![field("conversation", &t.id), field("log", &e)], 0),
-                })
+                Some(self.story(t))
             }
-            Page::Envs => {
-                let envs = self.envs();
-                Some(Open::Lines(env(envs.get(k)?, &self.store), 0))
+            Page::Data => {
+                let t = *self.column(self.column).get(k)?;
+                Some(match self.column {
+                    TRAJECTORIES => self.story(t),
+                    _ => Open::Lines(env(t, &self.store), 0),
+                })
             }
             Page::Versions => {
                 let agent = self.seen.agent.as_ref().ok()?;
@@ -1263,6 +1338,14 @@ impl Control {
         }
     }
 
+    /// How a conversation went, or why its log can't be read.
+    fn story(&self, t: &Talk) -> Open {
+        match Story::read(&self.store, t) {
+            Ok(story) => Open::Story(story),
+            Err(e) => Open::Lines(vec![field("conversation", &t.id), field("log", &e)], 0),
+        }
+    }
+
     /// Draws the whole screen.
     fn draw(&mut self, buffer: &mut Buffer) {
         let [bar, body, keys] = Layout::vertical([
@@ -1273,6 +1356,7 @@ impl Control {
         .areas(buffer.area);
         (self.list, self.pane, self.cards) = (Rect::ZERO, Rect::ZERO, [Rect::ZERO; 4]);
         self.lists = [(Rect::ZERO, 0); 3];
+        self.frames = [Rect::ZERO; 3];
         self.gear = Rect::ZERO;
         if self.settings.is_some() {
             return self.draw_settings(buffer);
@@ -1282,9 +1366,15 @@ impl Control {
         }
         self.bar(bar, buffer);
         self.choose(|n| n);
+        if self.page == Page::Data && !self.inside {
+            self.draw_columns(body, buffer);
+            return self.keys(keys, buffer);
+        }
         self.load();
         self.inside &= self.open.is_some();
-        let [list, pane] = if body.width >= WIDE {
+        let [list, pane] = if self.page == Page::Data {
+            [Rect::ZERO, body]
+        } else if body.width >= WIDE {
             // The graph of the versions has more to show.
             let list = match self.page {
                 Page::Versions => (body.width * 9 / 20).clamp(40, 80),
@@ -1296,9 +1386,38 @@ impl Control {
         } else {
             [body, Rect::ZERO]
         };
-        self.draw_list(list, buffer);
+        let (items, chosen) = (self.items(), self.chosen[self.at()]);
+        (self.list, self.top) =
+            self.draw_list(items, Some(chosen), !self.inside, self.top, list, buffer);
         self.draw_pane(pane, buffer);
         self.keys(keys, buffer);
+    }
+
+    /// The columns of the page of data, each with an arrow to the next, or
+    /// only the one that the keys go to if there is no room.
+    fn draw_columns(&mut self, area: Rect, buffer: &mut Buffer) {
+        let mut at = [Rect::ZERO; 3];
+        if area.width >= COLUMNS {
+            at = Layout::horizontal([Constraint::Fill(1); 3])
+                .spacing(BETWEEN)
+                .areas(area);
+            for column in &at[1..] {
+                let y = area.y + area.height / 2;
+                buffer.set_string(column.x - 2, y, "→", look(Style::Dim));
+            }
+        } else {
+            at[self.column] = area;
+        }
+        self.frames = at;
+        for (k, area) in at.into_iter().enumerate() {
+            let on = k == self.column;
+            let (list, chosen) = if on {
+                (self.items(), Some(self.chosen[self.at()]))
+            } else {
+                (self.data(k), self.related(k))
+            };
+            self.columns[k] = self.draw_list(list, chosen, on, self.columns[k].1, area, buffer);
+        }
     }
 
     /// What opens the settings, at the end of the row of the name: above the
@@ -1416,7 +1535,7 @@ impl Control {
             let width = usize::from(inner.width).saturating_sub(2);
             let mut about = self.about(page);
             // With no room for all, what needs you is the last to go.
-            if inner.height < 3 && !about[2].is_empty() {
+            if inner.height < 3 && page != Page::Data && !about[2].is_empty() {
                 about.swap(1, 2);
             }
             for (row, y) in about.iter().zip(inner.top()..inner.bottom()) {
@@ -1522,21 +1641,14 @@ impl Control {
                     },
                 ]
             }
-            Page::Envs => {
-                let all = seen.conversations.iter();
-                let kept = all.filter(|t| !matches!(t.lacks(), Lacks::Files(_)));
-                let folders: Vec<_> = kept.map(|t| &t.workspace).collect();
-                let from = folders.iter().collect::<HashSet<_>>().len();
-                [
-                    bold(count(folders.len(), "env")),
-                    if from > 0 {
-                        dim(format!("from {}", count(from, "folder")))
-                    } else {
-                        Vec::new()
-                    },
-                    Vec::new(),
-                ]
-            }
+            Page::Data => [
+                bold(match self.column(TRAJECTORIES).len() {
+                    1 => "1 trajectory".into(),
+                    n => format!("{n} trajectories"),
+                }),
+                dim(count(self.column(ENVS).len(), "env")),
+                dim(count(self.column(RL_ENVS).len(), "RL env")),
+            ],
             Page::Versions => {
                 let agent = match &seen.agent {
                     Ok(agent) => agent,
@@ -1624,6 +1736,22 @@ impl Control {
                 ("r", "read again"),
                 ("q", "leave"),
             ],
+            (false, _) if self.page == Page::Data => &[
+                ("←→", "column"),
+                ("↑↓", "choose"),
+                ("enter", "open"),
+                ("esc", "home"),
+                ("r", "read again"),
+                ("q", "leave"),
+            ],
+            (true, true) if self.page == Page::Data => &[
+                ("↑↓", "part"),
+                ("space", "open or close"),
+                ("a", "all"),
+                ("n p", "turn"),
+                ("esc", "data"),
+                ("q", "leave"),
+            ],
             (true, true) => &[
                 ("↑↓", "part"),
                 ("space", "open or close"),
@@ -1688,10 +1816,20 @@ impl Control {
         in_the_middle(line, area, buffer);
     }
 
-    /// The list, with the chosen one in sight.
-    fn draw_list(&mut self, area: Rect, buffer: &mut Buffer) {
-        let List { title, note, items } = self.items();
-        let mut inner = framed(&title, !self.inside, area, buffer);
+    /// A list, with the chosen one in sight. The keys go to it if it is
+    /// `lit`, and `top` is the first one it showed. Says where its rows are,
+    /// and the first one it shows now.
+    fn draw_list(
+        &self,
+        list: List,
+        chosen: Option<usize>,
+        lit: bool,
+        top: usize,
+        area: Rect,
+        buffer: &mut Buffer,
+    ) -> (Rect, usize) {
+        let List { title, note, items } = list;
+        let mut inner = framed(&title, lit, area, buffer);
         if let Some((style, note)) = note {
             let rows = wrapped(&vec![(style, note)], inner.width);
             let [above, rest] = Layout::vertical([
@@ -1702,17 +1840,15 @@ impl Control {
             Paragraph::new(rows).render(above, buffer);
             inner = rest;
         }
-        self.list = inner;
-        let chosen = self.chosen[self.at()];
         let fit = (usize::from(inner.height) + 1) / TALL;
         let fit = fit.max(1);
-        self.top = self.top.min(chosen).max((chosen + 1).saturating_sub(fit));
+        let top = chosen.map_or(top, |c| top.min(c).max((c + 1).saturating_sub(fit)));
         // No empty room under the last while there are more above.
-        self.top = self.top.min(items.len().saturating_sub(fit));
+        let top = top.min(items.len().saturating_sub(fit));
         let width = usize::from(inner.width).saturating_sub(3);
-        for (k, item) in items.iter().enumerate().skip(self.top).take(fit) {
-            let y = inner.y + ((k - self.top) * TALL) as u16;
-            let on = k == chosen;
+        for (k, item) in items.iter().enumerate().skip(top).take(fit) {
+            let y = inner.y + ((k - top) * TALL) as u16;
+            let on = chosen == Some(k);
             // Room for what is drawn before it, and at least half for it.
             let far = item.before.iter().map(|b| Line::from(line(b)).width());
             let far = far.max().unwrap_or(0).min(width / 2);
@@ -1730,11 +1866,7 @@ impl Control {
                 name = rename.row(width);
             }
             let about = Line::from(spans(&one_row(&item.about, width)));
-            let bar = if self.inside {
-                Style::Border
-            } else {
-                Style::You
-            };
+            let bar = if lit { Style::You } else { Style::Border };
             for (line, y) in [(name, y), (about, y + 1)] {
                 if y >= inner.bottom() {
                     break;
@@ -1749,7 +1881,8 @@ impl Control {
                 buffer.set_style(row, Look::new().add_modifier(Modifier::BOLD));
             }
         }
-        scrollbar(area, items.len(), self.top, fit, buffer);
+        scrollbar(area, items.len(), top, fit, buffer);
+        (inner, top)
     }
 
     /// What is chosen.
@@ -1965,31 +2098,23 @@ fn about_plugin(p: &Plugin, live: &Commit, source: &Path) -> Vec<Spans> {
     out
 }
 
-/// What an env opens on: the three things it needs, and how to get its
-/// files.
+/// What an env opens on: its files and how to get them, and what there is
+/// of a task and a check, which an RL env has too.
 fn env(t: &Talk, store: &Path) -> Vec<Spans> {
     let mut out = vec![field("conversation", &t.id), field("workspace", &place(t))];
-    let commit = t.snapshot.as_ref().and_then(|s| s.commit.as_ref());
-    match (commit, t.lacks()) {
-        (Some(commit), _) => {
-            let left = t.snapshot.as_ref().map_or(0, |s| s.left_out);
-            let left = match left {
-                0 => String::new(),
-                n => format!(", with {n} left out"),
-            };
-            out.push(field("files", &format!("{}{left}", commit.0)));
-        }
-        (None, Lacks::Files(why)) => out.push(field("files", &format!("none: {why}"))),
-        (None, _) => {}
+    if let Ok(commit) = t.files() {
+        let left = match t.snapshot.as_ref().map_or(0, |s| s.left_out) {
+            0 => String::new(),
+            n => format!(", with {n} left out"),
+        };
+        out.push(field("files", &format!("{}{left}", commit.0)));
     }
     out.push(field("check", "none: there is no way to name one yet"));
     out.push(Vec::new());
     out.push(title("Task"));
-    match t.said.first() {
-        Some(said) => out.extend(said.lines().map(|l| vec![(Style::You, clean(l))])),
-        None => out.push(vec![(Style::Dim, "none: nothing was sent".into())]),
-    }
-    if let Some(commit) = commit {
+    let task = t.said.iter().take(1).flat_map(|said| said.lines());
+    out.extend(task.map(|l| vec![(Style::You, clean(l))]));
+    if let Ok(commit) = t.files() {
         let repo = home_short(&store.join("snapshots.git").display().to_string());
         out.push(Vec::new());
         out.push(title("To put its files in a new directory"));
@@ -2117,7 +2242,7 @@ mod tests {
         }
     }
 
-    /// Four conversations, one for each thing an env can lack, and two
+    /// Four conversations, one of them an env, and two
     /// versions with a fork of the first, which has changes that are not
     /// committed too. As it opens.
     fn opened() -> Control {
@@ -2261,10 +2386,8 @@ mod tests {
     #[test]
     fn what_one_of_each_page_opens_on() {
         let rows = [
-            // An env with its files, on a screen with no room for the list.
-            vec![Key::Char('2'), Key::Enter],
-            // An env without them, changes, a fork, and a version.
-            vec![Key::Char('2'), Key::End, Key::Enter],
+            // An env, changes, a fork, and a version.
+            vec![Key::Char('2'), Key::Right, Key::Enter],
             vec![Key::Char('3'), Key::Enter],
             vec![Key::Char('3'), Key::Down, Key::Enter],
             vec![Key::Char('3'), Key::Down, Key::Down, Key::Enter],
@@ -2277,6 +2400,65 @@ mod tests {
         ];
         let all = rows.map(|keys| after(&mut control(), &keys, 80, 20));
         insta::assert_snapshot!(all.join("\n"));
+    }
+
+    #[test]
+    fn the_columns_of_data_mark_the_same_conversation() {
+        let mut c = control();
+        // The second trajectory is the only env, so it is marked there.
+        let mut all = vec![snapshot(
+            &drawn(&mut c, &[Key::Char('2'), Key::Down], 110, 14),
+            true,
+        )];
+        c.key(Key::Right);
+        assert_eq!((c.column, c.chosen[1]), (1, 0));
+        // Back on the same one, and not on the first.
+        c.key(Key::Left);
+        assert_eq!((c.column, c.chosen[1]), (0, 1));
+        // Right stops at the last, which is empty: nothing opens.
+        for _ in 0..3 {
+            c.key(Key::Right);
+        }
+        c.key(Key::Enter);
+        assert_eq!((c.column, c.inside), (2, false));
+        // From the first, left goes home, and Escape does from any.
+        c.key(Key::Escape);
+        assert!(c.home);
+        c.go(1);
+        for _ in 0..3 {
+            c.key(Key::Left);
+        }
+        assert!(c.home);
+        // With no files kept, it says why.
+        for t in &mut c.seen.conversations {
+            t.snapshot = None;
+        }
+        all.push(after(&mut c, &[Key::Up, Key::Char('2')], 80, 16));
+        insta::assert_snapshot!(all.join("\n"));
+    }
+
+    #[test]
+    fn a_click_in_a_column_of_data_opens_one() {
+        let mut c = control();
+        let shown = after(&mut c, &[Key::Char('2')], 110, 16);
+        let row = shown.lines().position(|l| l.contains("Write a parser"));
+        let row = row.unwrap() as u16;
+        // In the empty column nothing opens, but the keys go there.
+        after(&mut c, &[press(80, row)], 110, 16);
+        assert_eq!((c.column, c.inside), (2, false));
+        // The env is the first of its column.
+        let env = shown.lines().position(|l| {
+            let cells: Vec<char> = l.chars().collect();
+            cells[40..].iter().collect::<String>().contains("Write")
+        });
+        let shown = after(&mut c, &[press(45, env.unwrap() as u16)], 110, 16);
+        assert!(c.inside && c.column == 1);
+        assert!(shown.contains(&"5".repeat(40)), "{shown}");
+        // Left goes back to the column, and then to the one before.
+        c.key(Key::Left);
+        assert_eq!((c.column, c.inside), (1, false));
+        c.key(Key::Left);
+        assert_eq!(c.column, 0);
     }
 
     #[test]
@@ -2375,7 +2557,11 @@ mod tests {
             assert!(page.contains(&format!(" eft › {name}")), "{page}");
             assert!(!c.home && c.at() == k);
             // Escape goes to the list, then to the cards, on the same one.
-            c.key(Key::Right);
+            // In the data, right goes to the next column.
+            c.key(match PAGES[k].0 {
+                Page::Data => Key::Enter,
+                _ => Key::Right,
+            });
             c.key(Key::Escape);
             assert!(!c.home && !c.inside);
             assert_eq!(

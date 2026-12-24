@@ -4359,7 +4359,7 @@ fn control_goes_through_its_pages_and_gives_the_terminal_back() {
     s.send("\x1b");
     s.shows("home");
     s.send("\t");
-    s.shows("0 of 1 kept their files");
+    s.shows("Trajectories 1");
     s.send("3");
     s.shows("The first version");
     // It draws again at another size, with no room for both.
