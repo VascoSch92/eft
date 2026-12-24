@@ -1465,7 +1465,7 @@ fn a_model_call_that_is_tried_again_says_why_and_when() {
     };
     let (port, _, server) = serve(vec![
         fails("429 X\r\nretry-after: 1"),
-        fails("503 X\r\nretry-after: 0"),
+        fails("503 X\r\nretry-after: 1"),
         now(reply("Hello.", &[])),
     ]);
     source(&h, port, 60_000);
@@ -1476,7 +1476,7 @@ fn a_model_call_that_is_tried_again_says_why_and_when() {
     assert_eq!(out.stdout, b"Hello.\n");
     for line in [
         "rate limited, trying again in 1s\n",
-        "the model's server failed with status 503, trying again in 0s\n",
+        "the model's server failed with status 503, trying again in 1s\n",
     ] {
         assert!(stderr.contains(line), "{stderr}");
     }
