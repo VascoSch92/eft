@@ -56,7 +56,7 @@ const CARD: u16 = 5;
 const LISTED: usize = 5;
 const FOLLOW_MS: u64 = 2_000;
 
-/// What opens the settings, in the top right corner, and how wide they are.
+/// What opens the settings, above the card of the envs, and how wide they are.
 const GEAR: &str = "[⚙]";
 const SETTINGS: u16 = 72;
 
@@ -623,9 +623,7 @@ impl Control {
         match key {
             Key::Mouse(m) if m.what == MouseDid::Press => {
                 let at = Position::new(m.col, m.row);
-                if self.gear.contains(at) {
-                    self.toggle_settings();
-                } else if self.name.contains(at) {
+                if self.name.contains(at) {
                     self.settings = None;
                     self.go_home();
                 } else {
@@ -840,7 +838,8 @@ impl Control {
         match m.what {
             MouseDid::Press => {
                 self.unselect();
-                if self.gear.contains(at) {
+                // The list of folders may be over it.
+                if self.gear.contains(at) && !self.start.picking() {
                     self.toggle_settings();
                 } else if self.home && self.start.click(at) {
                     // It was for the box.
@@ -1276,15 +1275,12 @@ impl Control {
         self.lists = [(Rect::ZERO, 0); 3];
         self.gear = Rect::ZERO;
         if self.settings.is_some() {
-            self.draw_settings(buffer);
-            return self.draw_gear(buffer);
+            return self.draw_settings(buffer);
         }
         if self.home {
-            self.draw_home(buffer);
-            return self.draw_gear(buffer);
+            return self.draw_home(buffer);
         }
         self.bar(bar, buffer);
-        self.draw_gear(buffer);
         self.choose(|n| n);
         self.load();
         self.inside &= self.open.is_some();
@@ -1305,22 +1301,16 @@ impl Control {
         self.keys(keys, buffer);
     }
 
-    /// What opens the settings, in the top right corner.
-    fn draw_gear(&mut self, buffer: &mut Buffer) {
-        let all = buffer.area;
-        let gear = Line::from(Span::styled(
-            GEAR,
-            look(match self.settings {
-                Some(_) => Style::You,
-                None => Style::Dim,
-            }),
-        ));
+    /// What opens the settings, at the end of the row of the name: above the
+    /// cards, over the corner of the last one in their first row.
+    fn draw_gear(&mut self, row: Rect, buffer: &mut Buffer) {
+        let gear = Line::from(Span::styled(GEAR, look(Style::Dim)));
         let wide = gear.width() as u16;
-        // It covers nothing on a screen with no room.
-        if all.height == 0 || all.width < 8 * wide {
+        // It covers nothing in a row with no room.
+        if row.height == 0 || row.width < 8 * wide {
             return;
         }
-        self.gear = Rect::new(all.right() - wide - 1, all.y, wide, 1);
+        self.gear = Rect::new(row.right() - wide, row.y, wide, 1);
         gear.render(self.gear, buffer);
     }
 
@@ -1400,6 +1390,7 @@ impl Control {
         ])
         .areas(body);
         self.bar(name, buffer);
+        self.draw_gear(name, buffer);
         self.draw_cards(rest, buffer);
         self.keys(keys, buffer);
     }
@@ -2643,8 +2634,6 @@ mod tests {
             .map(|(k, _)| (k % 200, k / 200))
             // Without the keys.
             .filter(|(_, y)| *y < 59)
-            // Without what opens the settings, in the corner.
-            .filter(|(_, y)| *y > 0)
             .collect();
         let (left, right) = (
             used.iter().map(|c| c.0).min().unwrap(),
@@ -2919,7 +2908,7 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_are_in_the_middle_and_the_gear_in_the_corner() {
+    fn the_settings_are_in_the_middle_of_the_screen() {
         let open = |keys: &[&str]| {
             let mut c = home();
             c.settings = Some(settings(keys));
@@ -2940,19 +2929,26 @@ mod tests {
     fn the_settings_go_back_to_the_page_they_were_opened_on() {
         let mut c = control();
         c.key(Key::Char('3'));
-        for leave in [Key::Escape, Key::Char('s'), press(97, 0)] {
+        for leave in [Key::Escape, Key::Char('s')] {
             c.settings = Some(settings(&[]));
             assert!(after(&mut c, &[], 100, 20).contains("eft › Settings"));
             assert_eq!(c.key(leave), Then::Stay);
             assert!(after(&mut c, &[], 100, 20).contains("eft › Versions"));
         }
-        // From the corner, on each page. This one has no source to read.
-        for page in [Key::Char('3'), Key::Char('n')] {
-            c.key(page);
-            after(&mut c, &[], 100, 20);
-            c.key(press(97, 0));
-            assert!(c.settings.is_none() && c.failed.take().is_some());
-        }
+        // From above the cards, and from a page. This one has no source
+        // to read, which is said.
+        c.key(Key::Char('n'));
+        let shown = after(&mut c, &[], 100, 20);
+        let on = |l: &str| l.find(GEAR).map(|at| l[..at].chars().count() as u16);
+        let mut rows = shown.lines().enumerate();
+        let (row, col) = rows.find_map(|(y, l)| Some((y as u16, on(l)?))).unwrap();
+        c.key(press(col + 1, row));
+        assert!(c.home && c.failed.take().is_some());
+        c.key(Key::Char('n'));
+        c.key(Key::Up);
+        c.key(Key::Char('s'));
+        assert!(c.failed.take().is_some());
+        c.key(Key::Char('n'));
         // In the box it is a letter.
         c.key(Key::Char('s'));
         assert!(c.settings.is_none() && c.failed.is_none());

@@ -2,9 +2,9 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
-                                                                                      [⚙] ┊
                                                                                           ┊
-  eft                                                                                     ┊
+                                                                                          ┊
+  eft                                                                                 [⚙] ┊
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 2 envs                                   │ ┊
@@ -28,10 +28,10 @@ expression: "all.join(\"\\n\")"
                                                                                           ┊
                                                                                           ┊
             ←→↑↓ choose   enter open   p pin   R rename   n new chat   q leave            ┊
-0 dim|[⚙]
 2 #d65480+1|e
 2 #e288a4+1|f
 2 #fab2c8+1|t
+2 dim|[⚙]
 4 border|╭
 4 dim| Archive 
 4 border|─────────────────────────────────╮╭
@@ -104,10 +104,10 @@ expression: "all.join(\"\\n\")"
 25 1|q
 25 dim| leave
 
-                                                                                      [⚙] ┊
                                                                                           ┊
                                                                                           ┊
-  eft                                                                                     ┊
+                                                                                          ┊
+  eft                                                                                 [⚙] ┊
                                                                                           ┊
  ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 2 envs                                   │ ┊
@@ -131,7 +131,7 @@ expression: "all.join(\"\\n\")"
                                                                                           ┊
             ←→↑↓ choose   enter open   p pin   R rename   n new chat   q leave            ┊
 
- eft › Archive                                                                        [⚙] ┊
+ eft › Archive                                                                            ┊
 ╭ 4 conversations ───────────────╮╭ Write a parser for dates, with tests for leap yea… ──╮┊
 │  Sort the photos               ││ Workspace  /w/app                                    │┊
 │  pinned · 2026-12-04 10:15 · … ││                                                      │┊

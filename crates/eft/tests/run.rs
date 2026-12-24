@@ -4410,7 +4410,8 @@ fn a_setting_changed_in_control_is_a_commit() {
     cmd.env("HOME", &h.home).current_dir(&h.work);
     let mut s = Session::spawn(cmd, Some((20, 90)), false);
     s.shows("enter start");
-    // A click on it, in the corner.
+    // A click on it, above the cards.
+    s.shows("[⚙]");
     s.send("\x1b[<0;88;1M\x1b[<0;88;1m");
     s.shows("› Settings");
     s.send("\r");

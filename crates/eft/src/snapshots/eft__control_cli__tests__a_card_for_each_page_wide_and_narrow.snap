@@ -2,8 +2,8 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
-                                                                                                                    [⚙] ┊
-                 eft                                                                                                    ┊
+                                                                                                                        ┊
+                 eft                                                                                 [⚙]                ┊
                                                                                                                         ┊
             ▀▄█ ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮                ┊
              ▄▄▄│ 4 conversations                          ││ 2 envs                                   │                ┊
@@ -26,10 +26,10 @@ expression: "all.join(\"\\n\")"
                                                                               Fix the \u{1b}[2J bui…  3d                ┊
                                                                                                                         ┊
                       n new chat   ←→↑↓ choose   enter open   s settings   r read again   q leave                       ┊
-0 dim|[⚙]
 1 #d65480+1|e
 1 #e288a4+1|f
 1 #fab2c8+1|t
+1 dim|[⚙]
 3 #d65480|▀▄█
 3 you|╭
 3 you+1| Archive 
@@ -115,7 +115,7 @@ expression: "all.join(\"\\n\")"
 23 1|q
 23 dim| leave
 
- eft                                                                        [⚙] ┊
+ eft                                                                         [⚙]┊
 ╭ Archive ─────────────────────────────╮╭ Envs ────────────────────────────────╮┊
 │ 4 conversations                      ││ 2 envs                               │┊
 │ 4 this week                          ││ from 1 folder                        │┊
@@ -129,7 +129,7 @@ expression: "all.join(\"\\n\")"
 ╰ /w/app ──────────────────────────────────────────────────────────────────────╯┊
   n new chat   ←→↑↓ choose   enter open   s settings   r read again   q leave   ┊
 
- eft                                    [⚙] ┊
+ eft                                     [⚙]┊
 ╭ Archive ─────────────────────────────────╮┊
 │ 4 conversations                          │┊
 │ 4 this week                              │┊
@@ -152,7 +152,7 @@ expression: "all.join(\"\\n\")"
 ╰ /w/app ──────────────────────────────────╯┊
 n new chat   ←→↑↓ choose   enter open   s se┊
 
- eft                                    [⚙] ┊
+ eft                                     [⚙]┊
 ╭ Archive ─────────────────────────────────╮┊
 ╰──────────────────────────────────────────╯┊
 ╭ Envs ────────────────────────────────────╮┊
@@ -165,7 +165,7 @@ n new chat   ←→↑↓ choose   enter open   s se┊
 ╰ /w/app ──────────────────────────────────╯┊
 n new chat   ←→↑↓ choose   enter open   s se┊
 
- eft                                                                                [⚙] ┊
+ eft                                                                                 [⚙]┊
 ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮┊
 │ 4 conversations                          ││ 2 envs                                   │┊
 │ 4 this week                              ││ from 1 folder                            │┊
@@ -182,7 +182,7 @@ n new chat   ←→↑↓ choose   enter open   s se┊
 ╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯┊
       n new chat   ←→↑↓ choose   enter open   s settings   r read again   q leave       ┊
 
- eft                                                                                [⚙] ┊
+ eft                                                                                 [⚙]┊
 ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮┊
 │ 0 conversations                          ││ 0 envs                                   │┊
 │ 0 this week                              ││                                          │┊

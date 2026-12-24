@@ -32,7 +32,7 @@ reads one instead. `D` in Archive deletes one for good, once you say yes: its
 log, its name, and the messages, outputs and files that no other
 conversation has too.
 
-`[⚙]` in the top right corner, or `s`, opens the settings: the model, its URL
+`[⚙]` above the card of Envs, or `s`, opens the settings: the model, its URL
 and the name of its key, how long a reply and the context may be, what a turn
 may spend, and how long a question waits for you. Each is changed in its place,
 and saved in `eft.toml` as a commit, so Versions has it and `eft rollback`
