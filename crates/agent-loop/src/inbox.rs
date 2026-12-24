@@ -93,6 +93,17 @@ impl Inbox {
         lock(&self.0.0).contains(&InboxItem::Stop)
     }
 
+    /// Whether a stop comes until `until`. It takes all that wait then, so
+    /// that none ends the next turn.
+    pub(crate) fn stopped(&self, until: Instant) -> bool {
+        let stop = |i: &InboxItem| *i == InboxItem::Stop;
+        let came = self.wait(stop, until).is_some();
+        if came {
+            self.take(stop);
+        }
+        came
+    }
+
     /// Puts `items` back at the front of the queue, in order.
     pub(crate) fn put_back(&self, items: Vec<InboxItem>) {
         let mut q = lock(&self.0.0);
@@ -158,5 +169,17 @@ mod tests {
         }
         drop(taken);
         sends.join().unwrap();
+    }
+
+    #[test]
+    fn a_stop_that_ends_a_wait_takes_the_others_with_it() {
+        let inbox = Inbox::default();
+        let next = InboxItem::Message("Next.".into());
+        for item in [InboxItem::Stop, next.clone(), InboxItem::Stop] {
+            inbox.send(item);
+        }
+        assert!(inbox.stopped(Instant::now()));
+        assert_eq!(inbox.pending(), [next]);
+        assert!(!inbox.stopped(Instant::now()));
     }
 }

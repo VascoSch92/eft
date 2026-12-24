@@ -25,7 +25,7 @@ pub struct Failure {
 /// attempts so far, are all there are, or `left`, what is left of the
 /// turn's budget, would be spent once the wait is over.
 ///
-/// The wait is the server's, or else up to half longer than its share of
+/// The wait is the server's, if it asks for one, or else up to half longer than its share of
 /// the doubling, by `random`, any number: so each is longer than the last.
 pub fn retry(
     settings: &RetrySettings,
@@ -38,7 +38,9 @@ pub fn retry(
     if !passes || tried >= settings.attempts {
         return None;
     }
-    let wait = failure.retry_after_ms.unwrap_or_else(|| {
+    // With no wait, all attempts would be over before the server is back.
+    let told = failure.retry_after_ms.filter(|ms| *ms > 0);
+    let wait = told.unwrap_or_else(|| {
         let doubled = 2u64.saturating_pow(tried.saturating_sub(1));
         let least = settings.first_ms.saturating_mul(doubled);
         least.saturating_add(random % (least / 2 + 1))

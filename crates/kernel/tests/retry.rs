@@ -69,7 +69,7 @@ proptest! {
     fn each_wait_is_longer_than_the_last_and_the_servers_is_used_as_it_is(
         tried in 1u32..5,
         randoms in any::<[u64; 2]>(),
-        told in 0u64..60_000,
+        told in 1u64..60_000,
     ) {
         let wait = |tried, random| {
             retry(&SETTINGS, &failure(Some(429), None), tried, &LEFT, random).unwrap()
@@ -83,6 +83,9 @@ proptest! {
             retry(&SETTINGS, &told, tried, &LEFT, randoms[0]),
             told.retry_after_ms
         );
+        // No wait is none that it asks for.
+        let none = failure(Some(429), Some(0));
+        prop_assert_eq!(retry(&SETTINGS, &none, tried, &LEFT, randoms[0]), Some(first));
     }
 
     #[test]

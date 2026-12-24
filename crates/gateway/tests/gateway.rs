@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1447,49 +1447,63 @@ fn an_http_request_times_out_after_the_gateways_limit() {
     drop(listener);
 }
 
-/// Live until `stopped`.
-struct Stopping(Turn, Arc<AtomicBool>);
-
-impl Live for Stopping {
-    fn live(&self, g: &Grant) -> bool {
-        !self.1.load(Ordering::SeqCst) && self.0.live(g)
+/// A server that sends this often, and never ends, does not hold the call.
+#[test]
+fn an_http_request_that_never_ends_times_out_too() {
+    let (turn, g) = grant(claims(&["host:127.0.0.1"], &[]));
+    let gw = gateway().with_http_timeout(Duration::from_millis(500));
+    for model in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+            stream.write_all(head.as_bytes()).unwrap();
+            // Until the gateway leaves, or else for 20 s.
+            for _ in 0..400 {
+                if stream.write_all(b": ping\n\n").is_err() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            false
+        });
+        let r = match model {
+            true => gw.model(&turn, &g, &budget(5), get(port, "/"), None, &unread),
+            false => gw.fetch(&turn, &g, get(port, "/")),
+        };
+        assert!(
+            matches!(&r, Err(GatewayError::Failed(why)) if why.starts_with("timed out")),
+            "{r:?}"
+        );
+        assert!(server.join().unwrap(), "the server ended it");
     }
 }
 
+/// So that a status that passes is tried again, whatever its body is.
 #[test]
-fn a_stop_ends_a_request_and_closes_its_connection() {
-    // Before the response, and in the middle of a stream.
-    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: one\n\n";
-    for answer in ["", head] {
+fn an_error_has_its_status_also_if_its_body_breaks_off_or_is_a_stream() {
+    let (turn, g) = grant(claims(&["host:127.0.0.1"], &[]));
+    for (answer, body) in [
+        ("content-length: 5\r\n\r\nab", "ab"),
+        (
+            "content-type: text/event-stream\r\ncontent-length: 10\r\n\r\ndata: no\n\n",
+            "data: no\n\n",
+        ),
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stop = stopped.clone();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0; 4096];
-            assert!(stream.read(&mut request).unwrap() > 0);
+            assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
+            let answer = format!("HTTP/1.1 503 X\r\n{answer}");
             stream.write_all(answer.as_bytes()).unwrap();
-            if answer.is_empty() {
-                stop.store(true, Ordering::SeqCst);
-            }
-            // The end of the connection, or an error if none comes.
-            let wait = Some(Duration::from_secs(30));
-            stream.set_read_timeout(wait).unwrap();
-            stream.read(&mut request)
         });
-        let (turn, g) = grant(claims(&["host:127.0.0.1"], &[]));
-        let read = |_: Vec<String>| {
-            stopped.store(true, Ordering::SeqCst);
-            Ok(Piece::default())
-        };
-        let live = Stopping(turn, stopped.clone());
-        let r = gateway().model(&live, &g, &budget(5), get(port, "/"), None, &read);
-        assert!(
-            matches!(&r, Err(GatewayError::Failed(why)) if why == "its call is no longer running"),
-            "{r:?}"
-        );
-        assert_eq!(server.join().unwrap().unwrap(), 0);
+        let r = gateway().model(&turn, &g, &budget(5), get(port, "/"), None, &unread);
+        server.join().unwrap();
+        let r = r.unwrap();
+        assert_eq!((r.status, &*r.body), (503, body.as_bytes()));
     }
 }
 

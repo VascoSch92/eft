@@ -498,9 +498,9 @@ pub struct ModelKey {
 /// How long a command may run, unless the gateway is given another limit.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// How long an HTTP request may wait for its response, and then for each
-/// read of its body, unless the gateway is given another limit. Long, so
-/// a slow model completion is not cut short.
+/// How long an HTTP request may take, with its whole response, unless the
+/// gateway is given another limit. Long, so a slow model completion is not
+/// cut short.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Runs the connections of every gateway on a thread of its own, so that a
@@ -797,7 +797,9 @@ impl Gateway {
     ///
     /// With `events`, a body that is an event stream is read as it
     /// arrives: `events` gets the events each read completes, and what it
-    /// returns, if not empty, is a line of the body in place of them.
+    /// returns, if not empty, is a line of the body in place of them. A
+    /// response that is an error is no such stream, and what was read of
+    /// its body is enough: the status says more.
     fn send(
         &self,
         live: &dyn Live,
@@ -832,8 +834,11 @@ impl Gateway {
         sent: impl Future<Output = reqwest::Result<reqwest::Response>>,
         events: Option<&dyn Fn(Vec<String>) -> Result<String>>,
     ) -> Result<HttpResponse> {
+        // For all of it: a server that keeps the connection open and says
+        // nothing does not hold the call.
+        let until = Instant::now() + self.http_timeout;
         let mut r = self
-            .within(live, g, sent)
+            .within(live, g, until, sent)
             .await?
             .map_err(|e| GatewayError::NoResponse(e.to_string()))?;
         let status = r.status().as_u16();
@@ -849,11 +854,15 @@ impl Gateway {
             .collect();
         let stream =
             |(n, v): &(String, String)| n == "content-type" && v.starts_with("text/event-stream");
-        let events = events.filter(|_| headers.iter().any(stream));
+        let answered = r.status().is_success();
+        let events = events.filter(|_| answered && headers.iter().any(stream));
         let mut stream = EventStream::default();
         let mut body = Vec::new();
         while body.len() <= OUTPUT_LIMIT {
-            let read = self.within(live, g, r.chunk()).await?.map_err(failed)?;
+            let read = match self.within(live, g, until, r.chunk()).await? {
+                Err(_) if !answered => None,
+                read => read.map_err(failed)?,
+            };
             let ended = read.is_none();
             match events {
                 None => body.extend_from_slice(&read.unwrap_or_default()),
@@ -890,20 +899,20 @@ impl Gateway {
     }
 
     /// Waits for `step` of a request, while the grant is live and at most
-    /// for the timeout. Giving up drops it, which ends the request.
+    /// until `until`. Giving up drops it, which ends the request.
     async fn within<T>(
         &self,
         live: &dyn Live,
         g: &Grant,
+        until: Instant,
         step: impl Future<Output = T>,
     ) -> Result<T> {
         let mut step = pin!(step);
-        let deadline = Instant::now() + self.http_timeout;
         loop {
             if !live.live(g) {
                 return Err(failed("its call is no longer running"));
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= until {
                 return Err(failed(format!("timed out after {:?}", self.http_timeout)));
             }
             if let Ok(out) = tokio::time::timeout(POLL, step.as_mut()).await {

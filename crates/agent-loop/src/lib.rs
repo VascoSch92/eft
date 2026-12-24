@@ -343,8 +343,8 @@ impl AgentLoop {
     /// was nothing to do. Takes the conversation's lease, and recovers it
     /// first, on first use.
     ///
-    /// It blocks until the turn ends: the gateway's HTTP client is blocking
-    /// and an ask waits for your answer. From async code, call it on a
+    /// It blocks until the turn ends: it waits for the model's reply, and an
+    /// ask waits for your answer. From async code, call it on a
     /// blocking thread (`tokio::task::spawn_blocking`), never in a task.
     ///
     /// On an error the lease is dropped, as in a crash, and the next call
@@ -594,8 +594,7 @@ impl AgentLoop {
             let proposals = match self.start_step(&mut run)? {
                 StepStart::Calls(proposals) => proposals,
                 StepStart::Retry(wait) => {
-                    let stop = |i: &InboxItem| *i == InboxItem::Stop;
-                    if inbox.wait(stop, Instant::now() + wait).is_some() {
+                    if inbox.stopped(Instant::now() + wait) {
                         return Ok((EndReason::StoppedByYou, None));
                     }
                     continue;

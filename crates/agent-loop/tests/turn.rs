@@ -1534,7 +1534,7 @@ fn the_wait_the_server_asks_for_is_used_instead() {
     let d = dirs();
     let replies = vec![
         head("429 X\r\nRetry-After: 1"),
-        head("503 X\r\nRetry-After: 0"),
+        head("503 X\r\nRetry-After: 1"),
         ("200 X".into(), reply("done", &[])),
     ];
     let server = serve_heads(replies, Box::new(|_, _| {}));
@@ -1554,7 +1554,7 @@ fn the_wait_the_server_asks_for_is_used_instead() {
     );
     server.bodies.join().unwrap();
     let log = events(&*store);
-    assert_eq!(retries(&log), [(Some(429), 1000), (Some(503), 0)]);
+    assert_eq!(retries(&log), [(Some(429), 1000), (Some(503), 1000)]);
     // The next attempt came after the wait.
     let waits = position(&log, |e| matches!(e.body, Body::ModelRetry(_)));
     let next = position(&log, |e| e.call == Some(id("1.2.model")));
