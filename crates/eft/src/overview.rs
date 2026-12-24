@@ -352,7 +352,7 @@ mod tests {
         let versions = Versions::open(&source).unwrap();
         let ledger = harness::ledger(&source).unwrap();
         let cands = tmp.path().join("candidates");
-        let cand = versions.new_candidate(&cands, &ledger).unwrap();
+        let cand = versions.new_candidate(Some(&cands), &ledger).unwrap();
         let dir = cand.dir.unwrap();
         let more = manifest.replace("model_calls = 1", "model_calls = 2");
         fs::write(dir.join("eft.toml"), more).unwrap();
@@ -372,6 +372,7 @@ mod tests {
             upstream: &[],
             params: Default::default(),
             validators: &[],
+            trainers: &[],
         };
         let gate = versions.gate(&cand.id, &ledger, &host, &kept, &[], frozen);
         assert!(gate.is_err());

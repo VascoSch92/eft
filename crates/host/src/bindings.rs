@@ -65,6 +65,28 @@ pub mod validator {
     });
 }
 
+pub mod search {
+    wasmtime::component::bindgen!({
+        path: "../../wit",
+        world: "harness:api/search",
+        imports: { default: trappable },
+        with: { "harness:api/types": super::tool::harness::api::types },
+    });
+}
+
+pub mod attributor {
+    wasmtime::component::bindgen!({
+        path: "../../wit",
+        world: "harness:api/attributor",
+        with: {
+            "harness:api/types": super::tool::harness::api::types,
+            "harness:api/train-data": super::search::harness::api::train_data,
+            "harness:api/proposer-model": super::search::harness::api::proposer_model,
+            "harness:api/train-types": super::search::harness::api::train_types,
+        },
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::Grant;

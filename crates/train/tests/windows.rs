@@ -439,6 +439,7 @@ impl Store {
                 format!("query +{fixed} -{broken} {}", q.accepted)
             }
             Body::GateClosed(c) => format!("closed {:?} {}", c.reason, names(c.shown)),
+            Body::GateShown(s) => format!("shown {}", s.conversation.0),
             other => panic!("{other:?}"),
         };
         events.unwrap().into_iter().map(line).collect()
@@ -668,6 +669,49 @@ fn a_conversation_that_cannot_be_read_stops_the_gate_and_is_not_named() {
     let e = s.asks(&r, 1, ("one", 8, 100), &corrupt).unwrap_err();
     assert!(matches!(e, Error::Unread), "{e}");
     assert!(s.record().is_empty());
+}
+
+/// The windows move with the recipe and with what is in the store. What a
+/// search could read stays in train and dev.
+#[test]
+fn what_training_read_is_never_held_back_again() {
+    let r = recipe(1, 1, 1, &["denied_refused"]);
+    let s = store_of(4);
+    let c = |n: u64| ConversationId(format!("c{n}"));
+    assert_eq!(s.windows(&r, 1), [Train, Dev, Gate, Test]);
+    let shows = |r: &Recipe| {
+        let record = Record::open(s.dir.path());
+        let held = record.hold().unwrap();
+        let now = record.now(r, &commit(1)).unwrap();
+        let ids = s.store.conversations().unwrap();
+        let placed = windows(&s.store, &ids, r, &[], &now).unwrap();
+        let newest = placed.iter().rfind(|p| p.window < Gate).unwrap();
+        held.shows(newest).unwrap();
+    };
+    shows(&r);
+    shows(&r);
+    assert_eq!(s.record(), ["shown c2"]);
+    assert_eq!(s.windows(&r, 1), [Train, Dev, Gate, Test]);
+
+    // A larger test window takes none of it.
+    let large = recipe(1, 1, 4, &["denied_refused"]);
+    assert_eq!(s.windows(&large, 1), [Train, Dev, Test, Test]);
+    // Nor do the windows go back over it when the newest is deleted, and
+    // then the one that the record names.
+    s.store.delete(&c(4)).unwrap();
+    assert_eq!(s.windows(&r, 1), [Train, Dev, Test]);
+    s.store.delete(&c(2)).unwrap();
+    s.store.delete(&c(3)).unwrap();
+    assert_eq!(s.windows(&r, 1), [Dev]);
+    s.defers(&r, 1);
+
+    // It goes on with what comes after.
+    for n in 5..=7 {
+        s.conversation(&format!("c{n}"), n * 100, &[Said::Deny]);
+    }
+    assert_eq!(s.windows(&r, 1), [Train, Dev, Gate, Test]);
+    shows(&r);
+    assert_eq!(s.record(), ["shown c2", "shown c5"]);
 }
 
 #[test]

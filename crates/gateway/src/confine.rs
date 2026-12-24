@@ -23,6 +23,9 @@
 use std::path::Path;
 use std::process::Command;
 
+/// Whether this system has a sandbox here, so that [`confined`] gives one.
+pub const AVAILABLE: bool = cfg!(target_os = "macos");
+
 /// What a confined program may reach, besides the system's own files.
 /// Each path is a real one: the system knows a file by where it is, not by
 /// a link to it.
