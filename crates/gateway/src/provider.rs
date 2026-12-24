@@ -110,12 +110,13 @@ impl Dir {
         }
 
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
+        let opened = SystemTime::now();
         let name = format!(
             "run-{:x}-{:x}-{:x}",
-            now.as_nanos(),
+            opened
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
@@ -133,10 +134,11 @@ impl Dir {
         };
         fs::create_dir(&path).map_err(|e| at(&path, e))?;
         for file in spec.files {
-            write(&path, file)?.map_err(|e| failed(format!("the file `{}`: {e}", file.path)))?;
+            write(&path, file, opened)?
+                .map_err(|e| failed(format!("the file `{}`: {e}", file.path)))?;
         }
         for file in spec.under {
-            match write(&path, file)? {
+            match write(&path, file, opened)? {
                 Err(e) if in_the_way(&e) => {}
                 done => done.map_err(|e| failed(format!("the file `{}`: {e}", file.path)))?,
             }
@@ -226,14 +228,16 @@ fn clear(top: &Path) -> io::Result<()> {
 }
 
 /// Whether a file could not be made because there is another in its place,
-/// or in that of a directory above it.
+/// or in that of a directory above it, or because its path is too long.
 fn in_the_way(e: &io::Error) -> bool {
-    use io::ErrorKind::{AlreadyExists, NotADirectory};
-    matches!(e.kind(), AlreadyExists | NotADirectory)
+    use io::ErrorKind::{AlreadyExists, InvalidFilename, NotADirectory};
+    matches!(e.kind(), AlreadyExists | InvalidFilename | NotADirectory)
 }
 
-/// Writes a new file below `dir`, and the directories above it.
-fn write(dir: &Path, file: &File) -> Result<io::Result<()>> {
+/// Writes a new file below `dir`, and the directories above it. None is of a
+/// time after `opened`: what a run built would else look newer than a file
+/// that is put next to it.
+fn write(dir: &Path, file: &File, opened: SystemTime) -> Result<io::Result<()>> {
     let path = inside(dir, &file.path)?;
     let mode = if file.executable { 0o755 } else { 0o644 };
     Ok(
@@ -245,7 +249,7 @@ fn write(dir: &Path, file: &File) -> Result<io::Result<()>> {
                 if let (Some(at), Ok(open)) =
                     (file.modified, OpenOptions::new().write(true).open(&path))
                 {
-                    let _ = open.set_modified(at);
+                    let _ = open.set_modified(at.min(opened));
                 }
             }),
     )

@@ -349,6 +349,9 @@ fn what_is_in_the_way_of_a_file_is_left_out() {
     .map(|path| file(path, "left"))
     .into();
     under[0].modified = Some(old);
+    under[6].modified = Some(std::time::SystemTime::now() + Duration::from_secs(1_000_000));
+    // A program can make one that is longer than any path may be.
+    under.push(file(&["x".repeat(250).as_str(); 20].join("/"), "left"));
     let ws = Fixture::new(&root, tmp.path())
         .open(&WorkspaceSpec {
             files: &[file("tests/check.py", "real"), file("data/x", "real")],
@@ -370,6 +373,8 @@ fn what_is_in_the_way_of_a_file_is_left_out() {
     assert_eq!(of("left"), ["a.py", "data2", "tests/b.py"]);
     let at = fs::metadata(dir.join("a.py")).unwrap().modified().unwrap();
     assert_eq!(at, old);
+    let at = |path| fs::metadata(dir.join(path)).unwrap().modified().unwrap();
+    assert!(at("data2") <= at("tests/check.py"));
 }
 
 /// Something else may remove files too, such as what cleans up old ones.
