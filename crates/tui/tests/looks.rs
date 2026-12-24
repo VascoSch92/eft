@@ -38,6 +38,7 @@ fn boxed_with(input: &Input, prompt: &str, style: Style, status: &str, height: u
         prompt,
         prompt_style: style,
         input,
+        doing: "",
         status,
     };
     at_widths(&WIDTHS, |w| frame(&view, w, height))

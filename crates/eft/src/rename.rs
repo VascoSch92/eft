@@ -66,6 +66,7 @@ impl Rename {
             prompt: "",
             prompt_style: Style::Plain,
             input: &self.name,
+            doing: "",
             status: "",
         };
         let rows = text_rows(&view, width);

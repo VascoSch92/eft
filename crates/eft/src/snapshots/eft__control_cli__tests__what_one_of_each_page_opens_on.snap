@@ -2,7 +2,7 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
- eft › Envs                                                                 [⚙] ┊
+ eft › Data                                                                     ┊
 ╭ Write a parser for dates, with tests for leap years ─────────────────────────╮┊
 │ conversation    conv_full                                                    │┊
 │ workspace       /w/app                                                       │┊
@@ -23,28 +23,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
                          ↑↓ scroll   esc list   q leave                         ┊
 
- eft › Envs                                                                 [⚙] ┊
-╭ Fix the \u{1b}[2J build ─────────────────────────────────────────────────────╮┊
-│ conversation    conv_old                                                     │┊
-│ workspace       /w/app                                                       │┊
-│ files           none: it started before eft kept them                        │┊
-│ check           none: there is no way to name one yet                        │┊
-│                                                                              │┊
-│ Task                                                                         │┊
-│ Fix the \u{1b}[2J build                                                      │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-│                                                                              │┊
-╰──────────────────────────────────────────────────────────────────────────────╯┊
-                         ↑↓ scroll   esc list   q leave                         ┊
-
- eft › Versions                                                             [⚙] ┊
+ eft › Versions                                                                 ┊
 ╭ Not committed in cand/3f9a1c2e ──────────────────────────────────────────────╮┊
 │ directory       /c/3f9a1c2e                                                  │┊
 │ changed from    cccccccc                                                     │┊
@@ -65,7 +44,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
                          ↑↓ scroll   esc list   q leave                         ┊
 
- eft › Versions                                                             [⚙] ┊
+ eft › Versions                                                                 ┊
 ╭ Try another policy ──────────────────────────────────────────────────────────╮┊
 │ version         cccccccccccccccccccccccccccccccccccccccc                     │┊
 │ change          Try another policy                                           │┊
@@ -86,7 +65,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
                          ↑↓ scroll   esc list   q leave                         ┊
 
- eft › Versions                                                             [⚙] ┊
+ eft › Versions                                                                 ┊
 ╭ Add policy-no-rm ────────────────────────────────────────────────────────────╮┊
 │ version         bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb                     ┃┊
 │ change          Add policy-no-rm                                             ┃┊
@@ -107,7 +86,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
                          ↑↓ scroll   esc list   q leave                         ┊
 
- eft › Plugins                                                              [⚙] ┊
+ eft › Plugins                                                                  ┊
 ╭ policy-base ─────────────────────────────────────────────────────────────────╮┊
 │ Allows reads in the workspace.                                               │┊
 │                                                                              │┊
@@ -128,7 +107,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
                          ↑↓ scroll   esc list   q leave                         ┊
 
- eft › Plugins                                                              [⚙] ┊
+ eft › Plugins                                                                  ┊
 ╭ tool-typo ───────────────────────────────────────────────────────────────────╮┊
 │ eft.toml names it, but it is not in plugins/: eft can't start.               │┊
 │                                                                              │┊
@@ -149,7 +128,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
                          ↑↓ scroll   esc list   q leave                         ┊
 
- eft › Plugins                                                              [⚙] ┊
+ eft › Plugins                                                                  ┊
 ╭ model-http ──────────────────────────────────────────────────────────────────╮┊
 │ state           on · model, context                                          │┊
 │ version         aaaaaaaa                                                     │┊
@@ -170,7 +149,7 @@ expression: "all.join(\"\\n\")"
 ╰──────────────────────────────────────────────────────────────────────────────╯┊
                          ↑↓ scroll   esc list   q leave                         ┊
 
- eft › Plugins                                                              [⚙] ┊
+ eft › Plugins                                                                  ┊
 ╭ tool-old ────────────────────────────────────────────────────────────────────╮┊
 │ An old \u{1b}[2J tool.                                                       │┊
 │                                                                              │┊

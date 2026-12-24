@@ -2,13 +2,13 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
-                                                                                                                    [⚙] ┊
-                 eft                                                                                                    ┊
                                                                                                                         ┊
-            ▀▄█ ╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮                ┊
-             ▄▄▄│ 4 conversations                          ││ 2 envs                                   │                ┊
-            ██▀▀│ 4 this week                              ││ from 1 folder                            │                ┊
-            ████│                                          ││                                          │                ┊
+                 eft                                                                                 [⚙]                ┊
+                                                                                                                        ┊
+            ▀▄█ ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮                ┊
+             ▄▄▄│ 4 conversations                          ││ 3 trajectories                           │                ┊
+            ██▀▀│ 4 this week                              ││ 1 env                                    │                ┊
+            ████│                                          ││ 0 RL envs                                │                ┊
             ██▀▀╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯                ┊
             ▀███╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮                ┊
              ▄▄ │ 2 versions                               ││ 3 plugins                                │                ┊
@@ -26,35 +26,36 @@ expression: "all.join(\"\\n\")"
                                                                               Fix the \u{1b}[2J bui…  3d                ┊
                                                                                                                         ┊
                       n new chat   ←→↑↓ choose   enter open   s settings   r read again   q leave                       ┊
-0 dim|[⚙]
 1 #d65480+1|e
 1 #e288a4+1|f
 1 #fab2c8+1|t
+1 dim|[⚙]
 3 #d65480|▀▄█
 3 you|╭
 3 you+1| Archive 
 3 you|─────────────────────────────────╮
 3 border|╭
-3 dim| Envs 
+3 dim| Data 
 3 border|────────────────────────────────────╮
 4 #fab2c8|▄▄▄
 4 you|│
 4 1|4 conversations
 4 you|│
 4 border|│
-4 1|2 envs
+4 1|3 trajectories
 4 border|│
 5 #fab2c8|██▀▀
 5 you|│
 5 dim|4 this week
 5 you|│
 5 border|│
-5 dim|from 1 folder
+5 dim|1 env
 5 border|│
 6 #fab2c8|████
 6 you|│
 6 you|│
 6 border|│
+6 dim|0 RL envs
 6 border|│
 7 #fab2c8|██▀▀
 7 you|╰──────────────────────────────────────────╯
@@ -115,10 +116,10 @@ expression: "all.join(\"\\n\")"
 23 1|q
 23 dim| leave
 
- eft                                                                        [⚙] ┊
-╭ Archive ─────────────────────────────╮╭ Envs ────────────────────────────────╮┊
-│ 4 conversations                      ││ 2 envs                               │┊
-│ 4 this week                          ││ from 1 folder                        │┊
+ eft                                                                         [⚙]┊
+╭ Archive ─────────────────────────────╮╭ Data ────────────────────────────────╮┊
+│ 4 conversations                      ││ 3 trajectories                       │┊
+│ 4 this week                          ││ 1 env                                │┊
 ╰──────────────────────────────────────╯╰──────────────────────────────────────╯┊
 ╭ Versions ────────────────────────────╮╭ Plugins ─────────────────────────────╮┊
 │ 2 versions                           ││ 3 plugins                            │┊
@@ -129,15 +130,15 @@ expression: "all.join(\"\\n\")"
 ╰ /w/app ──────────────────────────────────────────────────────────────────────╯┊
   n new chat   ←→↑↓ choose   enter open   s settings   r read again   q leave   ┊
 
- eft                                    [⚙] ┊
+ eft                                     [⚙]┊
 ╭ Archive ─────────────────────────────────╮┊
 │ 4 conversations                          │┊
 │ 4 this week                              │┊
 ╰──────────────────────────────────────────╯┊
-╭ Envs ────────────────────────────────────╮┊
-│ 2 envs                                   │┊
-│ from 1 folder                            │┊
-│                                          │┊
+╭ Data ────────────────────────────────────╮┊
+│ 3 trajectories                           │┊
+│ 1 env                                    │┊
+│ 0 RL envs                                │┊
 ╰──────────────────────────────────────────╯┊
 ╭ Versions ────────────────────────────────╮┊
 │ 2 versions                               │┊
@@ -152,10 +153,10 @@ expression: "all.join(\"\\n\")"
 ╰ /w/app ──────────────────────────────────╯┊
 n new chat   ←→↑↓ choose   enter open   s se┊
 
- eft                                    [⚙] ┊
+ eft                                     [⚙]┊
 ╭ Archive ─────────────────────────────────╮┊
 ╰──────────────────────────────────────────╯┊
-╭ Envs ────────────────────────────────────╮┊
+╭ Data ────────────────────────────────────╮┊
 ╰──────────────────────────────────────────╯┊
 ╭ Versions ────────────────────────────────╮┊
 ╭ Plugins ─────────────────────────────────╮┊
@@ -165,11 +166,11 @@ n new chat   ←→↑↓ choose   enter open   s se┊
 ╰ /w/app ──────────────────────────────────╯┊
 n new chat   ←→↑↓ choose   enter open   s se┊
 
- eft                                                                                [⚙] ┊
-╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮┊
-│ 4 conversations                          ││ 2 envs                                   │┊
-│ 4 this week                              ││ from 1 folder                            │┊
-│ 1 log can't be read                      ││                                          │┊
+ eft                                                                                 [⚙]┊
+╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮┊
+│ 4 conversations                          ││ 3 trajectories                           │┊
+│ 4 this week                              ││ 1 env                                    │┊
+│ 1 log can't be read                      ││ 0 RL envs                                │┊
 ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯┊
 ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮┊
 │ /no/source is not a git repo             ││ /no/source is not a git repo             │┊
@@ -182,11 +183,11 @@ n new chat   ←→↑↓ choose   enter open   s se┊
 ╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯┊
       n new chat   ←→↑↓ choose   enter open   s settings   r read again   q leave       ┊
 
- eft                                                                                [⚙] ┊
-╭ Archive ─────────────────────────────────╮╭ Envs ────────────────────────────────────╮┊
-│ 0 conversations                          ││ 0 envs                                   │┊
-│ 0 this week                              ││                                          │┊
-│ 1 log can't be read                      ││                                          │┊
+ eft                                                                                 [⚙]┊
+╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮┊
+│ 0 conversations                          ││ 0 trajectories                           │┊
+│ 0 this week                              ││ 0 envs                                   │┊
+│ 1 log can't be read                      ││ 0 RL envs                                │┊
 ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯┊
 ╭ Versions ────────────────────────────────╮╭ Plugins ─────────────────────────────────╮┊
 │ /no/source is not a git repo             ││ /no/source is not a git repo             │┊

@@ -81,10 +81,10 @@ pub(crate) use exit_codes;
         "  eft log show conv_01JE7Q --inline-blobs\n\n",
         "With no command, in a terminal, eft opens its screen: a box to start a\n",
         "conversation, and a card for each page. Archive has the conversations,\n",
-        "Envs those whose task could be done again, Versions the versions of the\n",
+        "Data what they give to train the agent on, Versions the versions of the\n",
         "agent, and Plugins those it runs with. The last row says what the keys\n",
         "do. A click works too, and a drag over a conversation copies its text.\n",
-        "[⚙] in the corner, or s, opens the agent's settings.\n\n",
+        "[⚙] above the card of Data, or s, opens the agent's settings.\n\n",
         exit_codes!()
     )
 )]

@@ -74,7 +74,7 @@ pub(crate) const LEAVE_ALL: u8 = 10;
 /// How often a running command's output is shown, in milliseconds.
 const REFRESH_MS: i32 = 50;
 
-/// The mark in the status line while a turn runs: one after the other,
+/// The mark above the box while a turn runs: one after the other,
 /// each for `MARK_MS`, so you see that eft is not stuck.
 const MARKS: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const MARK_MS: i32 = 100;
@@ -1000,18 +1000,21 @@ impl Chat {
         self.status();
     }
 
-    /// Shows in the status line what the conversation does, and what waits.
+    /// Shows under the box what the conversation does, and what waits, and
+    /// above it how long the turn runs.
     fn status(&mut self) {
-        let mut status = self.place.clone();
+        let mut counter = String::new();
         if self.log.working() {
             let ms = self.since.elapsed().as_millis();
             let mark = MARKS[(ms / MARK_MS as u128) as usize % MARKS.len()];
             let secs = ms / 1000;
-            match secs / 60 {
-                0 => status.push_str(&format!(" · {mark} {secs}s")),
-                mins => status.push_str(&format!(" · {mark} {mins}m{:02}s", secs % 60)),
-            }
+            counter = match secs / 60 {
+                0 => format!("{mark} {secs}s"),
+                mins => format!("{mark} {mins}m{:02}s", secs % 60),
+            };
         }
+        self.view.counter(&counter);
+        let mut status = self.place.clone();
         match self.log.state {
             ConversationState::Running { step } => {
                 status.push_str(&format!(" · running, step {step} · Ctrl-C stops"))

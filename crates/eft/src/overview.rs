@@ -91,26 +91,15 @@ pub struct Talk {
     pub size: u64,
 }
 
-/// What a conversation lacks to be an env: the files it started from, a
-/// task, and a check that says whether the task was done.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Lacks {
-    /// Its files, and why.
-    Files(String),
-    Task,
-    Check,
-}
-
 impl Talk {
-    pub fn lacks(&self) -> Lacks {
+    /// The files it started from, or why they were not kept.
+    pub fn files(&self) -> Result<&Commit, &str> {
         match &self.snapshot {
-            None => Lacks::Files("it started before eft kept them".into()),
-            Some(s) if s.commit.is_none() => {
-                Lacks::Files(s.error.clone().unwrap_or_else(|| "unknown".into()))
-            }
-            Some(_) if self.said.is_empty() => Lacks::Task,
-            // Nothing can name one yet.
-            Some(_) => Lacks::Check,
+            None => Err("it started before eft kept them"),
+            Some(s) => match &s.commit {
+                Some(commit) => Ok(commit),
+                None => Err(s.error.as_deref().unwrap_or("unknown")),
+            },
         }
     }
 }

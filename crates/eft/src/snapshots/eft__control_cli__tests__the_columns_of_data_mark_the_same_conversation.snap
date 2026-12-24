@@ -1,0 +1,141 @@
+---
+source: crates/eft/src/control_cli.rs
+expression: "all.join(\"\\n\")"
+---
+ eft › Data                                                                                                   ┊
+╭ Trajectories 3 ─────────────────╮   ╭ Envs 1 ────────────────────────╮   ╭ RL envs 0 ──────────────────────╮┊
+│ What the agent did, step by     ┃   │ The files a conversation       │   │ An env with a task and a check. │┊
+│ step.                           ┃   │ started from.                  │   │                                 │┊
+│                                 ┃   │                                │   │ None yet: eft can't add a check.│┊
+│  Sort the photos                ┃   │▌ Write a parser for dates, wi… │   │                                 │┊
+│  9 calls · 4 answers            ┃   │▌ /w/app                        │   │                                 │┊
+│                                 ┃ → │                                │ → │                                 │┊
+│▌ Write a parser for dates, wit… ┃   │                                │   │                                 │┊
+│▌ 9 calls · 4 answers            │   │                                │   │                                 │┊
+│                                 │   │                                │   │                                 │┊
+│                                 │   │                                │   │                                 │┊
+╰─────────────────────────────────╯   ╰────────────────────────────────╯   ╰─────────────────────────────────╯┊
+                    ←→ column   ↑↓ choose   enter open   esc home   r read again   q leave                    ┊
+0 #d65480+1|e
+0 #e288a4+1|f
+0 #fab2c8+1|t
+0 dim| › 
+0 1|Data
+1 you|╭
+1 you+1| Trajectories 3 
+1 you|─────────────────╮
+1 border|╭
+1 dim| Envs 1 
+1 border|────────────────────────╮
+1 border|╭
+1 dim| RL envs 0 
+1 border|──────────────────────╮
+2 you|│
+2 dim|What the agent did, step by
+2 dim|┃
+2 border|│
+2 dim|The files a conversation
+2 border|│
+2 border|│
+2 dim|An env with a task and a check.
+2 border|│
+3 you|│
+3 dim|step.
+3 dim|┃
+3 border|│
+3 dim|started from.
+3 border|│
+3 border|│
+3 border|│
+4 you|│
+4 dim|┃
+4 border|│
+4 border|│
+4 border|│
+4 dim|None yet: eft can't add a check.
+4 border|│
+5 you|│
+5 dim|┃
+5 border|│
+5 border+1|▌
+5 1| Write a parser for dates, wi
+5 dim+1|…
+5 border|│
+5 border|│
+5 border|│
+6 you|│
+6 dim|9 calls · 4 answers
+6 dim|┃
+6 border|│▌
+6 dim|/w/app
+6 border|│
+6 border|│
+6 border|│
+7 you|│
+7 dim|┃
+7 dim|→
+7 border|│
+7 border|│
+7 dim|→
+7 border|│
+7 border|│
+8 you|│
+8 you+1|▌
+8 1| Write a parser for dates, wit
+8 dim+1|…
+8 dim|┃
+8 border|│
+8 border|│
+8 border|│
+8 border|│
+9 you|│▌
+9 dim|9 calls · 4 answers
+9 you|│
+9 border|│
+9 border|│
+9 border|│
+9 border|│
+10 you|│
+10 you|│
+10 border|│
+10 border|│
+10 border|│
+10 border|│
+11 you|│
+11 you|│
+11 border|│
+11 border|│
+11 border|│
+11 border|│
+12 you|╰─────────────────────────────────╯
+12 border|╰────────────────────────────────╯
+12 border|╰─────────────────────────────────╯
+13 1|←→
+13 dim| column
+13 1|↑↓
+13 dim| choose
+13 1|enter
+13 dim| open
+13 1|esc
+13 dim| home
+13 1|r
+13 dim| read again
+13 1|q
+13 dim| leave
+
+ eft › Data                                                                     ┊
+╭ Trajectories 3 ───────╮   ╭ Envs 0 ──────────────╮   ╭ RL envs 0 ────────────╮┊
+│ What the agent did,   │   │ The files a          │   │ An env with a task and│┊
+│ step by step.         │   │ conversation started │   │ a check.              │┊
+│                       │   │ from.                │   │                       │┊
+│  Sort the photos      │   │                      │   │ None yet: eft can't   │┊
+│  9 calls · 4 answers  │   │ None yet.            │   │ add a check.          │┊
+│                       │   │ 3: it started before │   │                       │┊
+│▌ Write a parser for … │ → │ eft kept them        │ → │                       │┊
+│▌ 9 calls · 4 answers  │   │                      │   │                       │┊
+│                       │   │                      │   │                       │┊
+│  Fix the \u{1b}[2J b… │   │                      │   │                       │┊
+│  9 calls · 4 answers  │   │                      │   │                       │┊
+│                       │   │                      │   │                       │┊
+╰───────────────────────╯   ╰──────────────────────╯   ╰───────────────────────╯┊
+     ←→ column   ↑↓ choose   enter open   esc home   r read again   q leave     ┊
