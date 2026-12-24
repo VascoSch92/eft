@@ -1,0 +1,101 @@
+---
+source: crates/eft/src/control_cli.rs
+expression: "all.join(\"\\n\")"
+---
+                                                                                                [⚙] ┊
+                                                                                                    ┊
+               eft › Settings                                                                       ┊
+                                                                                                    ┊
+              ╭──────────────────────────────────────────────────────────────────────╮              ┊
+              │▌ Model             small-model                                       │              ┊
+              │  URL               https://example.com/v1                            │              ┊
+              │  Key               openai                                            │              ┊
+              │  Longest reply     16,000 tokens                                     │              ┊
+              │  Context           64,000 tokens                                     │              ┊
+              │                                                                      │              ┊
+              │  Calls per turn    50                                                │              ┊
+              │  Tokens per turn   4,000,000                                         │              ┊
+              │  Time per turn     1.5 min                                           │              ┊
+              │                                                                      │              ┊
+              │  Wait for you      5 min                                             │              ┊
+              ╰──────────────────────────────────────────────────────────────────────╯              ┊
+                                                                                                    ┊
+                                                                                                    ┊
+                           ↑↓ choose   enter change   esc back   q leave                            ┊
+0 you|[⚙]
+2 #d65480+1|e
+2 #e288a4+1|f
+2 #fab2c8+1|t
+2 dim| › 
+2 1|Settings
+4 you|╭──────────────────────────────────────────────────────────────────────╮
+5 you|│
+5 you+1|▌
+5 dim+1|Model
+5 1|             small-model                                       
+5 you|│
+6 you|│
+6 dim|URL
+6 you|│
+7 you|│
+7 dim|Key
+7 you|│
+8 you|│
+8 dim|Longest reply
+8 you|│
+9 you|│
+9 dim|Context
+9 you|│
+10 you|│
+10 you|│
+11 you|│
+11 dim|Calls per turn
+11 you|│
+12 you|│
+12 dim|Tokens per turn
+12 you|│
+13 you|│
+13 dim|Time per turn
+13 you|│
+14 you|│
+14 you|│
+15 you|│
+15 dim|Wait for you
+15 you|│
+16 you|╰──────────────────────────────────────────────────────────────────────╯
+19 1|↑↓
+19 dim| choose
+19 1|enter
+19 dim| change
+19 1|esc
+19 dim| back
+19 1|q
+19 dim| leave
+
+                                                                            [⚙] ┊
+     eft › Settings                                                             ┊
+                                                                                ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │  Model             small-model                                       │    ┊
+    │  URL               https://example.com/v1                            │    ┊
+    │  Key               openai · not set                                  │    ┊
+    │▌ Longest reply     9                                                 │    ┊
+    │  Context           64,000 tokens                                     │    ┊
+    │                                                                      │    ┊
+    │  Calls per turn    50                                                │    ┊
+    │  Tokens per turn   4,000,000                                         │    ┊
+    │  Time per turn     1.5 min                                           │    ┊
+    │                                                                      │    ┊
+    │  Wait for you      5 min                                             │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                                                                                ┊
+                            enter save   esc cancel                             ┊
+
+ eft › Settings                               [⚙] ┊
+╭────────────────────────────────────────────────╮┊
+│  Tokens per turn   4,000,000                   │┊
+│  Time per turn     1.5 min                     │┊
+│                                                │┊
+│▌ Wait for you      5 min                       │┊
+╰────────────────────────────────────────────────╯┊
+  ↑↓ choose   enter change   esc back   q leave   ┊

@@ -250,7 +250,7 @@ context_tokens = 64000             # the most of the conversation sent with each
 [budget]                           # what one turn may spend before it stops
 model_calls = 50                   # requests to the model
 tokens = 4500000                   # tokens in and out: each request counts all it sends again
-wall_ms = 1800000                  # 30 minutes, waiting for your answers included
+wall_ms = 1800000                  # in milliseconds, waiting for your answers included
 "#,
         models = format!("models = [\"{adapter}\"]"),
         adapter = format!("adapter = \"{adapter}\""),

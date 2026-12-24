@@ -710,10 +710,10 @@ impl Chat {
                 stopped.push(id.clone());
             }
         }
+        self.log.streams.clear();
         for id in &stopped {
             self.sync(id);
         }
-        self.log.streams.clear();
         self.ahead = Allow::Ask;
         self.end_ask();
         self.status();
@@ -834,19 +834,23 @@ impl Chat {
             .get(k)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let calls: Vec<&Call> = group
+        let calls: Vec<(&CallId, &Call)> = group
             .iter()
-            .filter_map(|id| self.log.calls.get(id))
+            .filter_map(|id| Some((id, self.log.calls.get(id)?)))
             .collect();
         let n = calls.len();
         let head = format!("{n} tool call{}", if n == 1 { "" } else { "s" });
         let mut rows = Vec::new();
-        for call in calls {
+        for (id, call) in calls {
             if !rows.is_empty() {
                 rows.push(Default::default());
             }
             let output = call.output.as_ref().map(|o| self.text(o));
             rows.extend(call_rows(call, output));
+            // What it printed so far, while it runs.
+            if let Some(s) = self.log.streams.get(id) {
+                rows.extend(s.tail.rows());
+            }
         }
         tui::Fold { head, rows }
     }
@@ -1361,8 +1365,14 @@ impl Chat {
     }
 
     fn print_streams(&mut self) {
-        for s in self.log.streams.values_mut() {
-            print_stream(&mut *self.view, s);
+        let mut changed = Vec::new();
+        for (id, s) in self.log.streams.iter_mut() {
+            if print_stream(&mut *self.view, s) {
+                changed.push(id.clone());
+            }
+        }
+        for id in &changed {
+            self.sync(id);
         }
     }
 

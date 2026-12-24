@@ -61,6 +61,7 @@ pub(crate) struct Layout {
 
 /// A row of the conversation: the fold it is of if any, whether it is the
 /// fold's line, and its cells.
+#[derive(PartialEq)]
 pub(crate) struct Row {
     pub fold: Option<usize>,
     pub head: bool,
@@ -198,7 +199,7 @@ impl Transcript {
 
     /// Lays the conversation out in `layout` on `width` columns: only from
     /// the last line before what changed since, at the same width.
-    /// Returns the first row that may have changed.
+    /// Returns the first row that is not what it was.
     pub fn lay_out(&mut self, layout: &mut Layout, width: usize) -> usize {
         let width = width.max(1);
         let from = match layout.width == width {
@@ -215,7 +216,8 @@ impl Transcript {
     }
 
     /// Lays out the log from the last place between lines at or before
-    /// `from`, keeping the rows before it, and returns how many it kept.
+    /// `from`, keeping the rows before it, and returns how many of the rows
+    /// are still what they were.
     fn lay_out_from(&self, layout: &mut Layout, from: usize, width: usize) -> usize {
         let width = width.max(1);
         if layout.width != width {
@@ -227,7 +229,7 @@ impl Transcript {
         let keep = layout.marks.partition_point(|&(at, _)| at <= from);
         layout.marks.truncate(keep);
         let (start, rows) = layout.marks.last().copied().unwrap_or((0, 0));
-        layout.rows.truncate(rows);
+        let before = layout.rows.split_off(rows);
         let out = &mut layout.rows;
         let text = |rows: Vec<draw::Row>| {
             rows.into_iter().map(|cells| Row {
@@ -284,7 +286,8 @@ impl Transcript {
         if !line.is_empty() {
             out.extend(text(line.rows(width)));
         }
-        rows
+        let pairs = before.iter().zip(&out[rows..]);
+        rows + pairs.take_while(|(old, new)| old == new).count()
     }
 
     /// The rows of fold `k`: its line, and if it is open, its rows.
@@ -792,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn laying_out_says_the_first_row_that_may_have_changed() {
+    fn laying_out_says_the_first_row_that_changed() {
         let mut t = Transcript::new();
         let mut layout = Layout::default();
         t.text(Style::Plain, "one");
@@ -804,6 +807,18 @@ mod tests {
         // More of the last line: only its rows.
         t.text(Style::Plain, " three");
         assert_eq!(t.lay_out(&mut layout, 20), 1);
+        // An open fold opens on something else: its line is what it was.
+        t.end(Logged::End);
+        t.fold_line(0);
+        let fold = |what: &str| Fold {
+            head: "1 tool call".into(),
+            rows: vec![("shell".into(), what.into())],
+        };
+        t.set_fold(0, fold("one"));
+        t.toggle(0);
+        assert_eq!(t.lay_out(&mut layout, 20), 2);
+        t.set_fold(0, fold("two"));
+        assert_eq!(t.lay_out(&mut layout, 20), 3);
         // Another width: all of them.
         assert_eq!(t.lay_out(&mut layout, 30), 0);
     }
