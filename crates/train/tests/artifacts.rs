@@ -342,6 +342,32 @@ fn a_changed_byte_is_found_wherever_it_is() {
     }
 }
 
+/// A line that is one still, and says something else.
+#[test]
+fn a_line_that_was_edited_is_found() {
+    let s = Store::new();
+    s.conversation("c", 100, '1', &["fix it"]);
+    let made = Case::of(&s, &s.host(&[("c", 100, Train)]), "c", "fix it");
+    let r = s.registry();
+    for (dir, old, new) in [
+        (
+            "conversations/c",
+            "\"workspace\":\"/w\"",
+            "\"workspace\":\"/x\"",
+        ),
+        ("registry", "\"began\":\"1970", "\"began\":\"1960"),
+    ] {
+        let path = s.root().join(dir).join("log/00000000000000000001.jsonl");
+        let was = fs::read_to_string(&path).unwrap();
+        assert!(was.contains(old), "{was}");
+        fs::write(&path, was.replacen(old, new, 1)).unwrap();
+        let e = r.verify(&made.task).unwrap_err();
+        assert!(matches!(e, ArtifactError::Changed(_)), "{e}");
+        fs::write(&path, was).unwrap();
+        r.verify(&made.task).unwrap();
+    }
+}
+
 #[test]
 fn what_a_search_may_not_read_looks_like_what_is_not_there() {
     let s = Store::new();
@@ -568,6 +594,32 @@ fn a_redaction_revokes_all_that_was_made_from_it() {
     r.revoke(&id("none")).unwrap();
     assert_eq!(s.kept(), Vec::<PathBuf>::new());
     revoked(&a);
+}
+
+/// The text is in no conversation that the artifact was made from.
+#[test]
+fn a_file_with_a_text_that_was_redacted_is_neither_read_nor_made() {
+    let s = Store::new();
+    s.conversation("a", 100, '1', &["a"]);
+    s.conversation("b", 200, '1', &["a key"]);
+    let host = s.host(&[("a", 100, Train), ("b", 200, Train)]);
+    let made = Case::of(&s, &host, "a", "a");
+    let r = s.registry();
+    let make = |seed| {
+        let inputs = std::slice::from_ref(&made.trajectory);
+        let call = r.making(host.clone(), maker(seed), inputs).unwrap();
+        let files = [("key.txt", "a key")];
+        call.finish(vec![draft(Environment, json!({}), &files)])
+    };
+    let environment = make(1).unwrap().remove(0);
+    assert!(r.get(&host, &environment).is_ok());
+    redact(&s, "b", "a key");
+    let gone = r.get(&host, &environment);
+    assert!(matches!(gone, Err(ArtifactError::Unavailable)));
+    let lines = s.lines();
+    assert!(matches!(make(2), Err(ArtifactError::Unavailable)));
+    assert_eq!(s.lines(), lines);
+    r.verify(&made.task).unwrap();
 }
 
 #[test]

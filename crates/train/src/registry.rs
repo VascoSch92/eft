@@ -380,8 +380,8 @@ impl Registry {
     fn named(&self, state: &State, access: &Access, r: &ArtifactRef) -> Result<Manifest> {
         // Nothing is read of one that is held back: that an error came up
         // would say that it is there.
-        let (made, family) = state.find(&r.digest).ok_or(Unavailable)?;
-        if made.artifact != *r || !kernel::may_name(access.reader, access.window(family)) {
+        let (_, family) = state.find(&r.digest).ok_or(Unavailable)?;
+        if !kernel::may_name(access.reader, access.window(family)) {
             return Err(Unavailable);
         }
         self.living(state, r).map_err(|e| access.hide(e))
