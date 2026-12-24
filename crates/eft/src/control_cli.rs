@@ -1820,21 +1820,16 @@ impl Control {
             }
             Page::Plugins => match self.plugins() {
                 Ok(all) => {
-                    let steps = &STEPS[..OFF];
-                    let names: Vec<String> = steps.iter().map(|s| s.0.to_lowercase()).collect();
-                    // How many are in each step, under its name.
-                    let many = names.iter().enumerate().map(|(k, name)| {
-                        let there = self.step(k).iter().filter(|p| p.is.is_some()).count();
-                        format!("{there:^0$}", name.len())
-                    });
                     let missing = all.iter().filter(|p| p.is.is_none()).count();
+                    let off = all.iter().filter(|p| p.on.is_empty()).count();
+                    let have = all.len() - missing;
                     [
-                        bold(names.join(" → ")),
-                        dim(many.collect::<Vec<_>>().join("   ")),
-                        match (missing, self.step(OFF).len()) {
-                            (0, 0) => Vec::new(),
-                            (0, off) => dim(format!("{off} off")),
-                            _ => error(format!("{missing} missing")),
+                        bold(count(have, "plugin")),
+                        dim(format!("{} active", have - off)),
+                        if missing > 0 {
+                            error(format!("{missing} missing"))
+                        } else {
+                            Vec::new()
                         },
                     ]
                 }
