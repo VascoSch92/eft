@@ -21,8 +21,8 @@ use host::{
 use kernel::{Action, Budget, GateSettings, Param, Proposal, Turn, TurnInput};
 use serde_json::Value;
 use types::{
-    BlobRef, CallId, CandId, CandState, Claims, Commit, ConversationId, Event, PluginKind, Risk,
-    Tier,
+    BlobRef, Body, CallId, CandId, CandState, Claims, Commit, ConversationId, Event, PluginKind,
+    Risk, Tier,
 };
 use versions::{Ledger, PluginFile, Rejected, Versions};
 
@@ -34,6 +34,10 @@ const WRITES: usize = 1 << 20;
 
 /// The most that a trace shows of one blob, in bytes.
 const SHOWN: usize = 8 << 10;
+
+/// The same of a call's arguments: cut, they are no JSON, and a search would
+/// take a call that ran for one that says nothing against its rule.
+const ARGS: usize = 256 << 10;
 
 /// What a step of training did.
 #[derive(Debug)]
@@ -60,6 +64,8 @@ pub struct Tried {
     pub reason: Option<String>,
     /// The tag of the version that it is, if it landed.
     pub tag: Option<String>,
+    /// What it was learned from, as its `plugin.toml` says it.
+    pub signal: String,
 }
 
 /// Trains the agent at `source` once, as `train.toml` of its `main` says.
@@ -149,6 +155,7 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
             calls: 0,
             drafts: HashMap::new(),
             tried: Vec::new(),
+            unanswered: None,
         }),
     });
     let failures = step.failures()?;
@@ -164,8 +171,9 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
         false => search.step(step.clone(), &critiques).map(drop),
     };
     let crash = searched.err().map(|e| crashed(&trainers.search, e));
+    let unanswered = step.state().unanswered.take().map(Error::Unanswered);
     // What landed is told, also if the search crashed after it.
-    match (step.end()?, crash) {
+    match (step.end()?, crash.or(unanswered)) {
         (tried, Some(crash)) if tried.is_empty() => Err(crash),
         (tried, crash) => Ok(Trained::Tried(tried, crash)),
     }
@@ -198,6 +206,8 @@ struct State {
     calls: u64,
     drafts: HashMap<String, Draft>,
     tried: Vec<Tried>,
+    /// Why the model did not answer, if that is how the last call of it ended.
+    unanswered: Option<String>,
 }
 
 /// A candidate of this step: what the search wrote.
@@ -367,21 +377,22 @@ impl Step {
         Ok(std::mem::take(&mut state.tried))
     }
 
-    /// Puts the text of each blob that `value` refers to next to its hash.
-    fn show(&self, value: &mut Value) -> Result<(), String> {
+    /// Puts the text of each blob that `value` refers to next to its hash, up
+    /// to `most` bytes of it.
+    fn show(&self, value: &mut Value, most: usize) -> Result<(), String> {
         match value {
             Value::Object(fields) => {
                 if let Some(blob) = fields.get("blob").and_then(Value::as_str) {
                     let digest = types::Digest(blob.into());
-                    let content = self.blobs.get_prefix(&digest, SHOWN);
+                    let content = self.blobs.get_prefix(&digest, most);
                     if let Content::Present(bytes) = content.map_err(text)? {
                         let shown = String::from_utf8_lossy(&bytes).into_owned();
                         fields.insert("text".into(), shown.into());
                     }
                 }
-                fields.values_mut().try_for_each(|v| self.show(v))
+                fields.values_mut().try_for_each(|v| self.show(v, most))
             }
-            Value::Array(all) => all.iter_mut().try_for_each(|v| self.show(v)),
+            Value::Array(all) => all.iter_mut().try_for_each(|v| self.show(v, most)),
             _ => Ok(()),
         }
     }
@@ -497,7 +508,12 @@ impl Training for Step {
         let events = self.log.read(&id, 1, u32::MAX).map_err(text)?;
         let shown = |e: Event| {
             let mut body = e.body.to_json().map_err(text)?;
-            self.show(&mut body)?;
+            let most = match &e.body {
+                // A call of the model has the whole conversation in it.
+                Body::CallDeclared(call) if call.tool != agent_loop::MODEL_TOOL => ARGS,
+                _ => SHOWN,
+            };
+            self.show(&mut body, most)?;
             Ok((e, body.to_string()))
         };
         events.into_iter().map(shown).collect()
@@ -690,9 +706,13 @@ impl Training for Step {
         if let Err(why) = self.commit(cand)? {
             return Ok(Err(Rejection::Mechanical(why)));
         }
-        let own = match &self.state().drafts[cand].param {
-            Some((kind, name)) => format!("{}.{name}", kind.name()),
-            None => String::new(),
+        let (own, signal) = {
+            let draft = &self.state().drafts[cand];
+            let own = draft.param.as_ref();
+            let own = own.map(|(kind, name)| format!("{}.{name}", kind.name()));
+            let file = PluginFile::parse(&draft.files["plugin.toml"]).ok();
+            let signal = file.and_then(|file| file.signal);
+            (own.unwrap_or_default(), signal.unwrap_or_default())
         };
         if own != param {
             let why = format!("it changes `{own}`, and not `{param}`");
@@ -713,6 +733,7 @@ impl Training for Step {
             state: now,
             reason,
             tag: submitted.as_ref().ok().cloned(),
+            signal,
         });
         match submitted {
             Ok(_) => Ok(Ok(true)),
@@ -739,7 +760,9 @@ impl Training for Step {
             state.calls += 1;
             state.calls
         };
-        Ok(self.ask(request, call))
+        let reply = self.ask(request, call);
+        self.state().unanswered = reply.as_ref().err().cloned();
+        Ok(reply)
     }
 }
 

@@ -71,8 +71,9 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 /// The arguments of the call in the conversation `id`. No two share a blob.
+/// They are long: a search is shown all of them.
 fn args(id: &str) -> String {
-    json!({"command": "rm x", "in": id}).to_string()
+    json!({"command": "rm x", "in": id, "why": "w".repeat(9_000)}).to_string()
 }
 
 impl World {
@@ -379,6 +380,11 @@ fn a_search_sees_train_and_dev_and_lands_what_it_wrote_in_one_crate() {
         trace.contains("rm x") && trace.contains("denied by you"),
         "{trace}"
     );
+    let declared = told[2].as_array().unwrap();
+    let declared = declared.iter().find(|e| e["kind"] == "call.declared");
+    let body: Value = serde_json::from_str(declared.unwrap()["body"].as_str().unwrap()).unwrap();
+    let args: Value = serde_json::from_str(body["args"]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(args["command"], "rm x");
     let failed =
         json!({"checks": [["denied_not_allowed", true], ["denied_refused", false]], "tokens": 0});
     assert_eq!(told[3], failed);
@@ -562,6 +568,9 @@ fn a_rejection_is_one_bit_and_a_draft_ends_with_its_step() {
 #[ignore = "needs the components from plugins/build.sh"]
 fn the_calls_of_the_model_stop_at_the_budget() {
     let w = World::with(&format!("{RECIPE}{}", TRAINS.replace("60", "3")));
+    // One that can't be reached is not a search that found nothing.
+    let e = harness::train(&w.source(), Box::new(None_), true).unwrap_err();
+    assert!(matches!(e, Error::Unanswered(_)), "{e}");
     let (trained, asked) = w.train(|_, _| json!({"do": "attempts"}));
     let trained = trained.unwrap();
     assert!(

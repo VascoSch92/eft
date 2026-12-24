@@ -5,7 +5,7 @@ use std::process::Command;
 
 #[test]
 fn the_help_of_each_command() {
-    let commands: [&[&str]; 21] = [
+    let commands: [&[&str]; 22] = [
         &[],
         &["bump"],
         &["cand"],
@@ -27,6 +27,7 @@ fn the_help_of_each_command() {
         &["secret", "set"],
         &["secret", "list"],
         &["secret", "rm"],
+        &["train"],
     ];
     let mut all = Vec::new();
     for args in commands {

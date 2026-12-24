@@ -123,7 +123,7 @@ fn open() -> Result<(PathBuf, Versions), String> {
     Ok((source, versions))
 }
 
-fn done(result: Result<(), String>) -> ExitCode {
+pub(crate) fn done(result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -231,7 +231,12 @@ fn cand(command: Cand) -> Result<(), String> {
 }
 
 /// Says that a candidate landed, and what is left to know.
-fn landed(versions: &Versions, ledger: &Ledger, id: &str, tag: &str) -> Result<(), String> {
+pub(crate) fn landed(
+    versions: &Versions,
+    ledger: &Ledger,
+    id: &str,
+    tag: &str,
+) -> Result<(), String> {
     let said = |e: versions::Error| e.to_string();
     println!("Candidate {id} passed. It is on main, as {tag}.");
     if std::env::current_dir().is_err() {
