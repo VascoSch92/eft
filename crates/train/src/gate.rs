@@ -121,7 +121,7 @@ impl Record {
     /// judges a candidate keeps it until the ledger has the answer: the
     /// next eft then finds the candidate where this one brought it.
     pub fn hold(&self) -> Result<Held<'_>, Error> {
-        match lease(&self.store, &self.stream) {
+        match lease(&self.store, &self.stream, WAIT) {
             Ok(fence) => Ok(Held {
                 record: self,
                 fence,
@@ -132,12 +132,16 @@ impl Record {
     }
 }
 
-/// Takes the lease on `stream`, and waits a while for one who has it.
-pub(crate) fn lease(store: &JsonlStore, stream: &ConversationId) -> event_log::Result<Fence> {
+/// Takes the lease on `stream`, and waits up to `wait` for one who has it.
+pub(crate) fn lease(
+    store: &JsonlStore,
+    stream: &ConversationId,
+    wait: Duration,
+) -> event_log::Result<Fence> {
     let start = Instant::now();
     loop {
         match store.acquire(stream) {
-            Err(event_log::Error::Leased) if start.elapsed() < WAIT => {
+            Err(event_log::Error::Leased) if start.elapsed() < wait => {
                 sleep(Duration::from_millis(20));
             }
             done => return done,

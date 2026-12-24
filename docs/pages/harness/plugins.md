@@ -14,7 +14,7 @@ plugin: a policy that tries to reach a file does not load at all.
 | `messages` | builds what the model sees from the log | `context-basic` |
 | `projection` | adds text to the system prompt | none |
 | `policy` | says yes, ask or no to each call | `policy-base` |
-| `tool` | gives the agent something it can do | `tool-fs`, `tool-shell` |
+| `tool` | gives the agent something it can do | `tool-fs`, `tool-shell`, `tool-fetch` |
 | `model-adapter` | talks to a model's server | `model-responses` or `model-http` |
 
 Only a tool can touch files, run commands or use the network, and only through

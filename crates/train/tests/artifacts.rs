@@ -635,6 +635,34 @@ fn what_is_kept_of_a_body_is_what_was_checked() {
     assert_eq!(body, r#"{"note":"x","prompt":"p"}"#);
 }
 
+/// Two that you added can have events of the same number.
+#[test]
+fn what_a_draft_leaves_out_of_an_event_is_of_the_conversation_that_it_names() {
+    let s = Store::new();
+    for (c, ms) in [("x", 100), ("y", 200)] {
+        s.conversation(c, ms, '1', &[]);
+    }
+    let r = s.registry();
+    let add = |c: &str, origin| {
+        let events = s.log().read(&id(c), 1, 1).unwrap();
+        let body = json!({"source": "fresh", "events": events});
+        r.add(draft(Trajectory, body, &[]), origin).unwrap()
+    };
+    let x = add("x", Origin::Window(Train));
+    let y = add("y", Origin::Parents(vec![x.clone()]));
+    let host = s.host(&[]);
+    let inputs = [x, y];
+    let call = r.making(host.clone(), maker(1), &inputs).unwrap();
+    for input in &inputs {
+        assert_eq!(call.shown(input, 1, 9, 99).unwrap().len(), 1);
+    }
+    let event = json!({"seq": 1, "conversation": "y"});
+    let body = json!({"source": "derived", "events": [event]});
+    let made = call.finish(vec![draft(Trajectory, body, &[])]).unwrap();
+    let events = r.events(&host, &made[0], 1, 9).unwrap();
+    assert_eq!(events, s.log().read(&id("y"), 1, 1).unwrap());
+}
+
 fn redact(s: &Store, c: &str, text: &str) {
     let blob = event_log::line_digest(text.as_bytes());
     let log = s.log();
@@ -717,6 +745,140 @@ fn a_file_with_a_text_that_was_redacted_is_neither_read_nor_made() {
     assert!(matches!(make(2), Err(ArtifactError::Unavailable)));
     assert_eq!(s.lines(), lines);
     r.verify(&made.task).unwrap();
+}
+
+/// All is checked before the first byte is written, also of a draft that is
+/// right itself.
+#[test]
+fn nothing_is_left_of_a_call_with_one_draft_that_is_refused() {
+    let s = Store::new();
+    s.conversation("a", 100, '1', &["a"]);
+    s.conversation("b", 200, '1', &["a key"]);
+    redact(&s, "b", "a key");
+    let host = s.host(&[("a", 100, Train)]);
+    let r = s.registry();
+    let input = r.record(&id("a"), 1, 2).unwrap();
+    let kept = s.kept();
+    let call = r.making(host, maker(1), &[input]).unwrap();
+    let files = [("ok.txt", "ok"), ("key.txt", "a key")];
+    let made = call.finish(vec![task("p"), draft(Environment, json!({}), &files)]);
+    assert!(matches!(made, Err(ArtifactError::Unavailable)));
+    assert_eq!(s.kept(), kept);
+}
+
+#[test]
+fn a_path_that_no_system_opens_is_refused() {
+    let s = Store::new();
+    let r = s.registry();
+    let add = |path: String| {
+        let files = [(&*path, "x")];
+        let draft = draft(Environment, json!({}), &files);
+        r.add(draft, Origin::Window(Train))
+    };
+    add("a/".repeat(2047) + "ab").unwrap();
+    let long = add("a/".repeat(2047) + "abc");
+    assert!(matches!(long, Err(ArtifactError::Refused(_))));
+}
+
+/// What eft fills in counts too: a draft of a few bytes can stand for a lot.
+#[test]
+fn a_short_draft_does_not_make_much() {
+    let s = Store::new();
+    for _ in 0..144 {
+        let started = ConversationStarted {
+            workspace: "w".repeat(128 << 10),
+            snapshot: None,
+        };
+        s.append("c", 100, Body::ConversationStarted(started));
+    }
+    let host = s.host(&[("c", 100, Train)]);
+    let r = s.registry();
+    let input = r.record(&id("c"), 1, 144).unwrap();
+    let make = |drafts: &[Value], files: &[NewFile]| {
+        let inputs = std::slice::from_ref(&input);
+        let call = r.making(host.clone(), maker(1), inputs).unwrap();
+        call.events(&input, 1, 999).unwrap();
+        let body = |events: &Value| json!({"source": "derived", "events": events});
+        let draft = |events| draft(Trajectory, body(events), &[]);
+        let mut drafts: Vec<_> = drafts.iter().map(draft).collect();
+        drafts[0].files = files.to_vec();
+        let made = call.finish(drafts);
+        made.map_err(|e| e.to_string())
+    };
+    // 9 MiB each.
+    let events = |all: std::ops::Range<u64>| all.map(|seq| json!({"seq": seq})).collect();
+    let (one, two): (Value, Value) = (events(1..73), events(73..145));
+    let large = NewFile {
+        path: "f".into(),
+        data: vec![0; 8 << 20],
+        executable: false,
+    };
+    let first = std::slice::from_ref(&one);
+    make(first, &[]).unwrap();
+    assert!(make(first, &[large]).unwrap_err().contains("too much"));
+    for drafts in [&[one, two][..], &[events(1..145)]] {
+        assert!(make(drafts, &[]).unwrap_err().contains("too much"));
+    }
+    // Refused by its order, before a second one is filled in.
+    let often = json!(vec![json!({"seq": 2}); 1000]);
+    assert!(make(&[often], &[]).unwrap_err().contains("the order"));
+    // Refused by its length, before it is parsed. All bodies count.
+    let make = |prompts: &[usize]| {
+        let call = r.making(host.clone(), maker(1), std::slice::from_ref(&input));
+        let drafts = prompts.iter().map(|n| task(&"x".repeat(*n)));
+        let made = call.unwrap().finish(drafts.collect());
+        made.map(|_| ()).map_err(|e| e.to_string())
+    };
+    make(&[2000 << 10]).unwrap();
+    let why = make(&[1200 << 10, 1200 << 10]).unwrap_err();
+    assert!(why.contains("2 MiB"), "{why}");
+}
+
+/// An event of a later eft can have anything next to a hash.
+#[test]
+fn an_event_that_is_not_known_is_kept_as_it_is() {
+    let s = Store::new();
+    let [text, other] = ["text", "other"].map(|t| s.blobs().put(t.as_bytes()).unwrap().blob);
+    let odd = json!({"a": {"blob": text, "size": "L"}, "b": {"blob": text, "size": 4},
+                     "c": {"blob": other, "size": "M"}});
+    let body = Body::Unknown {
+        kind: "later.kind".into(),
+        body: odd,
+    };
+    s.append("c", 100, body);
+    let host = s.host(&[("c", 100, Train)]);
+    let r = s.registry();
+    let input = r.record(&id("c"), 1, 1).unwrap();
+    let call = r.making(host.clone(), maker(1), std::slice::from_ref(&input));
+    let call = call.unwrap();
+    let own = call.events(&input, 1, 9).unwrap();
+    let body = json!({"source": "derived", "events": [{"seq": 1}]});
+    let made = call.finish(vec![draft(Trajectory, body, &[])]).unwrap();
+    assert_eq!(r.events(&host, &made[0], 1, 9).unwrap(), own);
+}
+
+/// Whoever reads it sees by its size whether a text was cut.
+#[test]
+fn a_draft_does_not_say_how_large_a_blob_is() {
+    let s = Store::new();
+    s.conversation("c", 100, '1', &["fix it"]);
+    let host = s.host(&[("c", 100, Train)]);
+    let r = s.registry();
+    let input = r.record(&id("c"), 1, 2).unwrap();
+    let own = r.events(&host, &input, 2, 1).unwrap();
+    let blob = event_log::line_digest(b"fix it");
+    for message in [json!({"blob": blob, "size": 7}), json!([blob, 7])] {
+        let inputs = std::slice::from_ref(&input);
+        let call = r.making(host.clone(), maker(1), inputs).unwrap();
+        call.events(&input, 1, 9).unwrap();
+        let event = json!({"seq": 2, "body": {"message": message}});
+        let body = json!({"source": "derived", "events": [event],
+                          "about": {"blob": blob, "size": 7}});
+        let made = call.finish(vec![draft(Trajectory, body, &[])]).unwrap();
+        assert_eq!(r.events(&host, &made[0], 1, 9).unwrap(), own);
+        let body: Value = serde_json::from_str(&r.get(&host, &made[0]).unwrap().body).unwrap();
+        assert_eq!(body["about"]["size"], 6);
+    }
 }
 
 #[test]

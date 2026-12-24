@@ -16,9 +16,9 @@ With the policy that eft ships, the agent may do this without asking:
 - call a tool that touches nothing,
 - read files and folders inside the folder of the conversation.
 
-It asks you about everything else: each change to a file, each command, and
-each read outside that folder. It also asks before it reads a file that often
-holds secrets, such as `.env`, `.ssh` or `*.pem`, wherever it is.
+It asks you about everything else: each change to a file, each command, each
+web page, and each read outside that folder. It also asks before it reads a file
+that often holds secrets, such as `.env`, `.ssh` or `*.pem`, wherever it is.
 
 A question waits 5 minutes for you. With no answer, the call is refused. You
 can change that time in the [settings](../tui/settings.md).
@@ -45,7 +45,9 @@ overrides a policy that says no: that call stays refused.
     in any folder, and that includes `~/.eft/secrets.toml` with your keys. Read
     a command before you say yes, and use `all` only where that is fine.
 
-What the agent reads is sent to your model's provider.
+What the agent reads is sent to your model's provider. A web page is read by the
+model apart from the conversation, and the agent gets only the answer to its
+question. That answer can still repeat what a bad page says.
 
 ## Secrets
 

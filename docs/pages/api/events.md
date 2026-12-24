@@ -47,6 +47,8 @@ Skip a kind or a field that you don't know: new ones may come.
 | `input.user` | you sent a message |
 | `input.allow` | you changed what runs without asking |
 | `model.response` | the model replied; `tokens` says what it cost |
+| `model.request` | a tool asked the model something, such as `fetch` about a page |
+| `model.answer` | the model answered that tool; it has `tokens` too |
 | `model.retry` | the model's server failed, and is asked again |
 | `call.proposed` | the model asked for a call |
 | `call.declared` | the tool said what the call touches |
@@ -55,7 +57,7 @@ Skip a kind or a field that you don't know: new ones may come.
 | `call.result` | the call ended, with its output |
 | `turn.ended` | the turn ended: `Completed`, `BudgetExhausted`, `StoppedByYou` or `Failed` |
 
-A request to the model is a call too, whose tool is `model`. The schema of each
+The agent's own request to the model is a call too, whose tool is `model`. The schema of each
 kind, with a few rarer ones, is in
 [`schema/events/`](https://github.com/VascoSch92/eft/tree/main/schema/events).
 
@@ -81,6 +83,6 @@ eft log show conv_01JE7Q --json --inline-blobs --kind call.proposed |
 How many tokens a conversation used:
 
 ```sh
-eft log show conv_01JE7Q --json --kind model.response |
+eft log show conv_01JE7Q --json --kind model.response,model.answer |
   jq -s 'map(.body.tokens.in + .body.tokens.out) | add'
 ```

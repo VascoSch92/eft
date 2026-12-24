@@ -40,7 +40,7 @@ use types::{
     ConversationState, Decision, Event, Seq,
 };
 
-pub use artifact::{Draft, Maker, Manifest, NewFile, Parent, SourceFile, Span};
+pub use artifact::{Draft, MAKES, Maker, Manifest, NewFile, Parent, SourceFile, Span, show};
 pub use gate::{Asked, Gate, Held, Measure, Record, Recorded};
 pub use recipe::{
     Fresh, GateLimits, NetGain, Objective, Params, ProviderName, Recipe, TrainBudget, Trainers,
@@ -284,10 +284,7 @@ pub fn replay(
     policies: &[LoadedPlugin<Policy>],
 ) -> Result<Replay, Error> {
     let events = log.read(c, 1, u32::try_from(head).unwrap_or(u32::MAX))?;
-    let tokens = |e: &Event| match &e.body {
-        Body::ModelResponse(r) => r.tokens.input + r.tokens.output,
-        _ => 0,
-    };
+    let tokens = |e: &Event| e.body.tokens().map_or(0, |t| t.input + t.output);
     let again = |decided: Decided| {
         let votes = votes(policies, blobs, c, &decided)?;
         let cast: Vec<_> = votes.iter().map(|v| v.1.vote).collect();

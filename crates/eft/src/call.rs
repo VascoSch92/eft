@@ -152,6 +152,15 @@ pub(crate) fn summary(tool: &str, args: &str) -> String {
             let text = line("text").unwrap_or_default();
             format!("fs search {path} for {}", cut(&text, SUMMARY_CHARS))
         }
+        ("fetch", ..) if v["url"].is_string() => {
+            let question = line("question").map(|q| format!(": {}", cut(&q, SUMMARY_CHARS)));
+            let url = line("url").unwrap_or_default();
+            format!(
+                "fetch {}{}",
+                cut(&url, SUMMARY_CHARS),
+                question.unwrap_or_default()
+            )
+        }
         ("shell", _, _, Some(command), Some(cwd)) => {
             let first = command.lines().next().unwrap_or("");
             let more = if first.len() < command.len() {
@@ -361,6 +370,16 @@ mod tests {
                 None,
             ),
             ("waiting", call("fs", read, None, None), None),
+            (
+                "a fetch",
+                call(
+                    "fetch",
+                    json!({"url": "https://docs.rs/serde", "question": "How do I derive Serialize?"}),
+                    None,
+                    None,
+                ),
+                None,
+            ),
         ];
         let all: Vec<String> = cases
             .into_iter()

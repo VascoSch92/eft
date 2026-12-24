@@ -7,8 +7,8 @@ title: What eft is
 # eft
 
 eft is a personal agent that works in your terminal. You talk to it, it reads
-and changes files and runs commands, and it asks you before it does something
-that could matter.
+and changes files, runs commands and reads web pages, and it asks you before it
+does something that could matter.
 
 What makes it different:
 

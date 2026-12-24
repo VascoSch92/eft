@@ -11,13 +11,14 @@ goes through one from start to end.
 | World | You write | You may call |
 |---|---|---|
 | `policy` | `vote_on(proposal) -> vote` | the log |
-| `tool` | `spec()`, `declare(args) -> claims`, `invoke(args, grant) -> output` | the log and the gateway |
+| `tool` | `spec()`, `declare(args) -> claims`, `invoke(args, grant) -> output` | the log, the gateway and the model |
 | `projection` | `view(at, budget_tokens) -> text` | the log |
 | `messages` | `build(at, budget_tokens, system) -> messages` | the log |
 | `model-adapter` | `encode(request)`, `decode(response)`, `piece(events)` | nothing |
 
 `wit/agent.wit` has more worlds, such as `driver` and `verifier`. eft does not
-load those yet. The worlds of training are in `wit/train.wit`.
+load those yet. The worlds of training are in
+`wit/train.wit` and `wit/tasks.wit`.
 
 Name the world of your plugin at the top of its `src/lib.rs`:
 
@@ -73,6 +74,12 @@ cover it:
 | `search_text` | finds a text in the files below a folder |
 | `exec` | runs a command, with your secrets as variables if you name them |
 | `fetch` | sends an HTTP request |
+
+### The model
+
+A tool that reads a lot and gives back little can ask the model that you set,
+with `side_model::ask(grant, instructions, text)`. The model sees only these two
+texts, not the conversation. It counts in the budget of the turn.
 
 ## The log
 

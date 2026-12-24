@@ -46,6 +46,7 @@ cargo test --workspace --tests -- --ignored
 - `plugins/` — the default plugins, each a crate of its own, built for
   `wasm32-unknown-unknown`. `eft init` writes them into the agent's source.
   The `plugin.toml` of each says its kind and its tier.
+  Those named `fixture-` are for tests, and not shipped.
 
 ## These docs
 

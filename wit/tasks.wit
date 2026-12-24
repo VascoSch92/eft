@@ -1,7 +1,8 @@
 package harness:api@0.1.0;
 
 // Training on tasks that the harness can try again (docs/11, 11.13, and
-// docs/17). Specified, and only `resolver` and `task-verifier` are built.
+// docs/17). Specified, and only `transformer`, `generator`, `resolver` and
+// `task-verifier` are built.
 //
 // The worlds of train.wit stay as they are.
 
@@ -135,7 +136,10 @@ interface artifact-read {
   use task-types.{artifact-ref, artifact, file-entry};
 
   get: func(r: artifact-ref) -> option<artifact>;
-  /// The events of a trajectory, from `start` on.
+  /// The events of a trajectory, from `start` on. There can be fewer than
+  /// `limit`, but none only after the last one. In a body, the text of a blob
+  /// is next to its hash, as `text`. It is cut if it is long: `size` is that of
+  /// the whole.
   events: func(r: artifact-ref, start: seqno, limit: u32) -> option<list<event>>;
   /// The files of an artifact. Those of a trajectory are the files that its
   /// workspace started from.
@@ -176,7 +180,8 @@ interface examples {
 }
 
 /// Transformer: makes trajectories from one trajectory, for instance without
-/// a part of it. Calls no model.
+/// a part of it. Calls no model. An event in the body of its draft may be its
+/// `seq` alone: what is left out is as the call read it.
 world transformer {
   import artifact-read;
   use task-types.{artifact-ref, artifact-draft};

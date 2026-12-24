@@ -70,3 +70,6 @@ Install the new eft as above, then bring its plugins into your agent:
 ```sh
 eft bump
 ```
+
+A plugin that is new in eft comes along but is not turned on. Add it to its list
+in `~/.eft/source/eft.toml`, for example `"tool-fetch"` to `tools`, and commit.

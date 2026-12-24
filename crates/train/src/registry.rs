@@ -26,6 +26,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use event_log::{
     BlobStore, Content, EventDraft, Fence, Integrity, JsonlStore, LocalBlobStore, LogStore,
@@ -38,9 +39,15 @@ use types::{
     ConversationId, Digest, Event, Family, Made, Seq, Timestamp, Window,
 };
 
-use crate::artifact::{Read, SCHEMA, blobs_of, checked, content, events_in};
+use crate::artifact::{
+    BODIES, MAKES, Read, SCHEMA, TOO_LARGE, blobs_of, checked, content, events_in, show, sizes_in,
+};
 use crate::gate::{lease, now};
 use crate::{Draft, Held, Maker, Manifest, Parent, Placed, SourceFile, Span};
+
+/// How long to wait for another writer. One call can make 1,000 files, and
+/// each is flushed to the disk: that took 9 s.
+const WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub enum ArtifactError {
@@ -87,6 +94,10 @@ impl From<io::Error> for ArtifactError {
         ArtifactError::Store(e.into())
     }
 }
+
+/// The most that a plugin is shown of one blob, in bytes: a message or the
+/// arguments of a call are whole in it.
+const SHOWN: usize = 256 << 10;
 
 /// Who reads, and where each conversation is now. The windows move, so
 /// whoever reads later makes another one.
@@ -278,7 +289,7 @@ impl Registry {
     }
 
     fn lock(&self) -> Result<Lock<'_>> {
-        Ok(Lock(self, lease(&self.log, &self.stream)?))
+        Ok(Lock(self, lease(&self.log, &self.stream, WAIT)?))
     }
 
     fn state(&self) -> Result<State> {
@@ -490,8 +501,22 @@ impl Registry {
     ) -> Result<Vec<Event>> {
         let mut known = Known::default();
         let manifest = self.readable(access, r, &mut known)?;
-        self.events_of(manifest, start, limit, &mut known)
+        self.events_checked(manifest, start, limit, &mut known)
             .map_err(|e| access.hide(e))
+    }
+
+    fn events_checked(
+        &self,
+        manifest: Manifest,
+        start: Seq,
+        limit: u32,
+        known: &mut Known,
+    ) -> Result<Vec<Event>> {
+        let events = self.events_of(manifest, start, limit, known)?;
+        for blob in blobs_of(&events) {
+            self.bytes(&self.payloads, &blob)?;
+        }
+        Ok(events)
     }
 
     /// The caller looked with the same `known` whether it may be read.
@@ -525,10 +550,25 @@ impl Registry {
         };
         events.retain(|e| e.seq >= start);
         events.truncate(limit as usize);
-        for blob in blobs_of(&events) {
-            self.bytes(&self.payloads, &blob)?;
-        }
         Ok(events)
+    }
+
+    /// The body of an event of an artifact that may be read, with the text of
+    /// what it refers to. The bytes are checked as a whole, and read now: one
+    /// that was redacted since is not there.
+    fn shown(&self, event: &Event) -> Result<String> {
+        let mut body = event.body.to_json();
+        let body = body.as_mut().map_err(|e| Refused(e.to_string()))?;
+        let most = match &event.body {
+            // A call of the model has the whole conversation in it.
+            Body::CallDeclared(call) if call.tool == agent_loop::MODEL_TOOL => 8 << 10,
+            Body::ModelRequest(_) => 8 << 10,
+            _ => SHOWN,
+        };
+        show(body, most, &|blob, _| {
+            self.bytes(&self.payloads, blob).map(Some)
+        })?;
+        Ok(body.to_string())
     }
 
     /// Bytes of a file of `r`, from byte `start` on, `max` at most. Which
@@ -607,7 +647,7 @@ impl Registry {
             }
             left.extend(manifest.parents.iter().map(|p| p.artifact.clone()));
             if manifest.recorded.is_some() {
-                self.events_of(manifest, 1, u32::MAX, &mut known)?;
+                self.events_checked(manifest, 1, u32::MAX, &mut known)?;
             }
         }
         Ok(())
@@ -677,7 +717,8 @@ impl Registry {
         for r in &parents {
             self.living(&state, r, &mut known)?;
         }
-        let body = checked(&draft, false, &parents, &Read::default()).map_err(Refused)?;
+        let body = checked(&draft, false, &parents, &Read::default(), u64::MAX);
+        let body = body.map_err(Refused)?;
         let parent = |artifact| Parent {
             artifact,
             events: None,
@@ -716,7 +757,9 @@ impl Registry {
     }
 
     /// Writes what `drafts` say, and then one line that has them all: if
-    /// eft is stopped before that, none of them is there.
+    /// eft is stopped or can't write before that, none of them is there. The
+    /// bytes that it wrote by then stay until a deletion sweeps them. All
+    /// that can be refused is refused before the first of them.
     fn make(
         &self,
         lock: &Lock,
@@ -743,12 +786,18 @@ impl Registry {
         };
         let mut all = Vec::new();
         let mut new: Vec<Made> = Vec::new();
+        let mut writes = Vec::new();
+        let mut put = |bytes: Vec<u8>| {
+            let blob = self.kept(&bytes)?;
+            writes.push(bytes);
+            Ok::<_, ArtifactError>(blob)
+        };
         for (draft, body) in drafts {
             let mut files = Vec::new();
             for file in draft.files {
                 files.push(SourceFile {
                     path: file.path,
-                    data: self.put(&file.data)?,
+                    data: put(file.data)?,
                     executable: file.executable,
                 });
             }
@@ -760,7 +809,7 @@ impl Registry {
                 schema: draft.schema,
                 // What was checked, and not the text that it came from: that
                 // can have a key twice.
-                body: self.put(body.to_string().as_bytes())?,
+                body: put(body.to_string().into_bytes())?,
                 files,
                 recorded: recorded.clone(),
                 parents: parents.clone(),
@@ -771,7 +820,7 @@ impl Registry {
             let bytes = bytes.map_err(|e| event_log::Error::Corrupt(e.to_string()))?;
             let artifact = ArtifactRef {
                 kind: draft.kind,
-                digest: self.put(&bytes)?.blob,
+                digest: put(bytes)?.blob,
             };
             if let Of::Itself(window) = of {
                 let digest = &artifact.digest;
@@ -791,6 +840,9 @@ impl Registry {
             if !there {
                 new.push(Made { artifact, content });
             }
+        }
+        for bytes in writes {
+            self.blobs.put(&bytes)?;
         }
         if let (Some(family), false) = (family, new.is_empty()) {
             let by = maker.map_or(By::Kernel, |m| By::Plugin {
@@ -827,13 +879,15 @@ impl Registry {
         }
     }
 
-    /// Bytes that a conversation had and that were redacted are not kept
-    /// here either.
-    fn put(&self, bytes: &[u8]) -> Result<BlobRef> {
-        if self.redacted(&line_digest(bytes))? {
+    /// The name of `bytes` if they may be kept. Those that a conversation had
+    /// and that were redacted are not kept here either.
+    fn kept(&self, bytes: &[u8]) -> Result<BlobRef> {
+        let blob = line_digest(bytes);
+        if self.redacted(&blob)? {
             return Err(Unavailable);
         }
-        Ok(self.blobs.put(bytes)?)
+        let size = bytes.len() as u64;
+        Ok(BlobRef { blob, size })
     }
 
     /// Revokes all that was made from the conversation `c`, and deletes it.
@@ -936,7 +990,8 @@ fn one_family(state: &State, all: &[ArtifactRef]) -> Result<Family> {
 pub struct Making {
     registry: Arc<Registry>,
     access: Access,
-    maker: Maker,
+    /// Its settings may still be told until [`finish`](Making::finish).
+    pub maker: Maker,
     inputs: Vec<ArtifactRef>,
     read: Mutex<Read>,
 }
@@ -976,10 +1031,48 @@ impl Making {
     pub fn events(&self, r: &ArtifactRef, start: Seq, limit: u32) -> Result<Vec<Event>> {
         let mut known = Known::default();
         let input = self.input(r, &mut known)?;
-        let events = self.registry.events_of(input, start, limit, &mut known);
+        let events = self
+            .registry
+            .events_checked(input, start, limit, &mut known);
         let events = events.map_err(|e| self.access.hide(e))?;
         self.reads(r, &events);
         Ok(events)
+    }
+
+    /// The same for a plugin: each event with its body as JSON, and next to
+    /// the hash of each blob its text. They end after `bytes` of these, but
+    /// with one event at least if there is one.
+    pub fn shown(
+        &self,
+        r: &ArtifactRef,
+        start: Seq,
+        limit: u32,
+        bytes: usize,
+    ) -> Result<Vec<(Event, String)>> {
+        let mut known = Known::default();
+        let input = self.input(r, &mut known)?;
+        let shown = || {
+            let events = self.registry.events_of(input, start, limit, &mut known)?;
+            let (mut all, mut size) = (Vec::new(), 0);
+            for event in events {
+                if size >= bytes {
+                    break;
+                }
+                let body = self.registry.shown(&event)?;
+                size += body.len();
+                all.push((event, body));
+            }
+            Ok(all)
+        };
+        let shown = shown().map_err(|e| self.access.hide(e))?;
+        let events: Vec<Event> = shown.iter().map(|(event, _)| event.clone()).collect();
+        self.reads(r, &events);
+        Ok(shown)
+    }
+
+    /// The files that it has itself.
+    pub fn files(&self, r: &ArtifactRef) -> Result<Vec<SourceFile>> {
+        Ok(self.input(r, &mut Known::default())?.files)
     }
 
     fn reads(&self, r: &ArtifactRef, events: &[Event]) {
@@ -990,9 +1083,16 @@ impl Making {
         let all = read.spans.entry(r.digest.clone());
         let all = all.or_insert((first.seq, last.seq));
         *all = (all.0.min(first.seq), all.1.max(last.seq));
-        let place = |e: &Event| (e.conversation.clone(), e.seq);
+        let place = |e: &Event| ((e.seq, e.conversation.clone()), e.clone());
         read.events.extend(events.iter().map(place));
         read.blobs.extend(blobs_of(events));
+        for mut body in events.iter().filter_map(|e| e.body.to_json().ok()) {
+            let _ = sizes_in(&mut body, &mut |blob, size| {
+                // In the log or a derived trajectory, eft wrote it.
+                read.sizes.extend(size.as_u64().map(|size| (blob, size)));
+                Ok(())
+            });
+        }
     }
 
     /// As [`Registry::read_file`].
@@ -1017,6 +1117,9 @@ impl Making {
     /// body is, byte for byte, something that was redacted in any
     /// conversation: such bytes are not kept again (F4).
     pub fn finish(self, drafts: Vec<Draft>) -> Result<Vec<ArtifactRef>> {
+        if drafts.iter().map(|d| d.body.len()).sum::<usize>() > BODIES {
+            return Err(Refused("its bodies are more than 2 MiB".into()));
+        }
         let registry = &self.registry;
         let lock = registry.lock()?;
         let state = registry.state()?;
@@ -1025,8 +1128,13 @@ impl Making {
             registry.named(&state, &self.access, r, &mut known)?;
         }
         let read = std::mem::take(&mut *self.read());
+        let mut left = MAKES;
         let checked = |draft: Draft| {
-            let body = checked(&draft, true, &self.inputs, &read).map_err(Refused)?;
+            let body = checked(&draft, true, &self.inputs, &read, left).map_err(Refused)?;
+            let files = draft.files.iter().map(|f| f.path.len() + f.data.len());
+            let size = body.to_string().len() + files.sum::<usize>();
+            let rest = left.checked_sub(size as u64);
+            left = rest.ok_or_else(|| Refused(TOO_LARGE.into()))?;
             Ok((draft, body))
         };
         let drafts = drafts.into_iter().map(checked).collect::<Result<_>>()?;
