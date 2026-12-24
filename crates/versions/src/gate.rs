@@ -43,11 +43,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use host::Host;
+use host::{Host, Validator};
 use kernel::{CandStep, Judged, Lists, Verdict, cand_next, tells_why};
 use types::{CandId, CandState, CandStateChange, Commit, Seq};
 
-use crate::ledger::{At, Held, over};
+use crate::ledger::{At, Held, Record, over, too_late};
 use crate::{Error, Ledger, Shipped, Versions, git};
 
 /// The agent's history.
@@ -97,6 +97,26 @@ pub struct Passed {
     /// Its line in the ledger then. It lands only from there: not once it
     /// was stopped, or submitted again.
     at: Seq,
+    /// Whether it changes what needs your review.
+    review: bool,
+}
+
+/// A candidate that waits for your review, as [`Versions::review`] shows
+/// it to you. Your answer is to this commit on this `main`, and to no
+/// other.
+#[derive(Debug)]
+pub struct Review {
+    id: CandId,
+    commit: Commit,
+    base: Commit,
+    /// Its line in the ledger.
+    at: Seq,
+    /// What it changes, as git shows it, with nothing in it that a
+    /// terminal obeys.
+    pub diff: String,
+    /// The files that it changes, one on each line, each with whether it
+    /// is added (A), modified (M) or deleted (D).
+    pub files: String,
 }
 
 impl Passed {
@@ -111,11 +131,11 @@ impl Passed {
     }
 }
 
-/// What no candidate changes of the plugins, besides what the gate keeps
-/// for you whatever is here: a policy that `main` binds, and the model's
-/// adapter.
+/// What `main` sets for every candidate: what none changes of the plugins,
+/// besides what the gate keeps for you whatever is here (a policy that
+/// `main` binds, and the model's adapter), and your validators.
 #[derive(Clone, Copy)]
-pub struct Frozen<'a> {
+pub struct Rules<'a> {
     /// The commit of `main` that the recipe was read at. The gate checks
     /// against it: what passes lands only if `main` is still there.
     pub main: &'a Commit,
@@ -123,6 +143,8 @@ pub struct Frozen<'a> {
     pub upstream: &'a [&'a str],
     /// `[params]` of the recipe of `main` (T1).
     pub params: Lists<'a>,
+    /// Your validators, by name, from [`Versions::validators`].
+    pub validators: &'a [(String, Validator)],
 }
 
 /// Why a candidate did not pass.
@@ -151,11 +173,17 @@ pub enum Rejected {
     Hash(String),
     /// Its plugins do not load.
     Load(String),
+    /// This validator refused it, or did not answer in time (C2).
+    Validator(String, String),
     /// The gate of training rejected it. That is all it says (T3).
     Gate,
     /// The gate of training has no window for it: the last one is spent,
     /// and the next is not full yet (T4).
     Deferred,
+    /// It passed, and waits for your review.
+    Review,
+    /// The time for your review is over (V2).
+    Expired,
 }
 
 impl fmt::Display for Rejected {
@@ -201,7 +229,18 @@ impl fmt::Display for Rejected {
                  a build differs from what is kept for it"
             ),
             Rejected::Load(why) => f.write_str(&plain(why)),
+            Rejected::Validator(name, why) => {
+                let why = plain(why).replace('\n', "\\n");
+                write!(f, "validator `{name}`: {why}")
+            }
             Rejected::Gate => f.write_str("rejected"),
+            Rejected::Review => f.write_str(
+                "it passed, and changes a gated plugin: it waits for your review. Answer \
+                 with `eft cand review` and its id, within a week of when it began to wait",
+            ),
+            Rejected::Expired => {
+                f.write_str("the time for your review is over: submit it again to be asked again")
+            }
             Rejected::Deferred => f.write_str(
                 "deferred: it waits for the next gate window, which opens when enough \
                  new conversations have an outcome. Submit it again then",
@@ -366,6 +405,7 @@ impl Versions {
             commit: Some(base.clone()),
             main: Some(base.clone()),
             reason: None,
+            deadline: None,
         };
         Ok(Candidate {
             id,
@@ -430,9 +470,9 @@ impl Versions {
         Ok(all)
     }
 
-    /// Checks the candidate `id` against `frozen.main`, a commit of `main`. What
+    /// Checks the candidate `id` against `rules.main`, a commit of `main`. What
     /// passes may be promoted. Each step is a line of the ledger, and so is
-    /// why it was rejected. `frozen` is what no candidate changes.
+    /// why it was rejected.
     pub fn gate(
         &self,
         id: &CandId,
@@ -440,24 +480,25 @@ impl Versions {
         host: &Host,
         kept: &Path,
         shipped: &[Shipped<'_>],
-        frozen: Frozen<'_>,
+        rules: Rules<'_>,
     ) -> Result<Passed, Error> {
+        self.expire(ledger)?;
         let all = self.candidates(ledger)?;
         let Some(cand) = all.iter().find(|c| &c.id == id) else {
             return Err(Error::Source(format!("there is no candidate `{}`", id.0)));
         };
-        let (base, tip) = (frozen.main.clone(), &cand.commit);
+        let (base, tip) = (rules.main.clone(), &cand.commit);
         let refused = |why| Err(Error::Rejected(id.clone(), why));
         let mut last = cand.last.as_ref().map(|(seq, _)| *seq);
         let mut was = cand.last.as_ref().map(|(_, was)| was.state);
         // It landed, and the ledger lacks the line: it has it now.
-        if let Some(landed) = self.landed(cand.last.as_ref().map(|(_, was)| was), &base) {
+        if let Some((landed, step)) = self.landed(cand.last.as_ref().map(|(_, was)| was), &base) {
             let at = At {
                 commit: landed,
                 main: &base,
                 reason: None,
             };
-            last = Some(ledger.step(id, last, CandStep::Pass, at)?);
+            last = Some(ledger.step(id, last, step, at)?);
             was = Some(CandState::Accepted);
         }
         // One that waits, or has nothing to land, may pass later as it
@@ -481,17 +522,21 @@ impl Versions {
             Ok::<Seq, Error>(seq)
         };
         // One that is at the gate of training, or waits for a window of
-        // it, was checked, and goes on from there while neither it nor
-        // `main` changed.
+        // it or for your review, was checked, and goes on from there while
+        // neither it nor `main` changed.
         let starts = self.before(&base, tip)?;
         let checked = cand.last.as_ref().filter(|(_, was)| {
-            matches!(was.state, CandState::Gating | CandState::Deferred)
-                && was.commit.as_ref() == Some(tip)
+            use CandState::*;
+            matches!(was.state, Gating | Deferred | Asking) && was.commit.as_ref() == Some(tip)
         });
         if let Some((at, was)) = checked
             && was.main.as_ref() == Some(&base)
         {
+            if was.state == CandState::Asking {
+                return refused(Rejected::Review);
+            }
             return Ok(Passed {
+                review: self.needs_review(&base, tip)?,
                 id: id.clone(),
                 commit: tip.clone(),
                 base,
@@ -503,11 +548,19 @@ impl Versions {
         // another, of a draft. One that `main` moved under while it was
         // there is superseded, in the same run.
         if was != Some(CandState::Superseded) && (checked.is_none() || starts) {
-            if was.is_some_and(|was| was != CandState::Draft && stops(was)) {
-                take(Some(CandStep::Stop), None)?;
-            }
-            if was != Some(CandState::Draft) {
-                take(None, None)?;
+            match was {
+                Some(CandState::Draft) => {}
+                // Changed while it waited for your review: that run goes
+                // on, as a draft (V3).
+                Some(CandState::Asking) => {
+                    take(Some(CandStep::Edit), None)?;
+                }
+                was => {
+                    if was.is_some_and(stops) {
+                        take(Some(CandStep::Stop), None)?;
+                    }
+                    take(None, None)?;
+                }
             }
             take(Some(CandStep::Submit), None)?;
         }
@@ -525,14 +578,21 @@ impl Versions {
             _ => CandStep::Build,
         };
         take(Some(build), None)?;
-        let why = match self.check(cand, &base, host, kept, shipped, frozen)? {
-            // It builds, and what was built loads. There is no validator
-            // yet, so it is at the gate of training.
+        let mut at = CandState::Building;
+        let mut why = self.check(cand, &base, host, kept, shipped, rules)?;
+        if why.is_ok() {
+            // It builds, and what was built loads.
+            take(Some(CandStep::Pass), None)?;
+            take(Some(CandStep::Pass), None)?;
+            at = CandState::Validating;
+            why = self.validate(id, &base, tip, rules.validators)?;
+        }
+        let why = match why {
             Ok(()) => {
-                take(Some(CandStep::Pass), None)?;
-                take(Some(CandStep::Pass), None)?;
+                let review = self.needs_review(&base, tip)?;
                 let at = take(Some(CandStep::Pass), None)?;
                 return Ok(Passed {
+                    review,
                     id: id.clone(),
                     commit: tip.clone(),
                     base,
@@ -550,7 +610,6 @@ impl Versions {
         };
         let line = line.lines().next().unwrap_or_default().to_string();
         // Its plugins were built, if what failed is to load them.
-        let mut at = CandState::Building;
         if matches!(why, Rejected::Load(_)) {
             take(Some(CandStep::Pass), None)?;
             at = CandState::Mechanical;
@@ -568,7 +627,7 @@ impl Versions {
         host: &Host,
         kept: &Path,
         shipped: &[Shipped<'_>],
-        frozen: Frozen<'_>,
+        rules: Rules<'_>,
     ) -> Result<Result<(), Rejected>, Error> {
         let tip = &cand.commit;
 
@@ -598,7 +657,7 @@ impl Versions {
                 .strip_prefix("plugins/")
                 .and_then(|p| p.split_once('/'));
             match krate {
-                Some((name, _)) if frozen.upstream.contains(&name) || !plain_name(name) => {
+                Some((name, _)) if rules.upstream.contains(&name) || !plain_name(name) => {
                     return Ok(Err(Rejected::Path(shown)));
                 }
                 // A file of a crate has a name that a file system holds.
@@ -658,7 +717,7 @@ impl Versions {
         // What each plugin says it is, and whose it is to change (T1).
         // Nothing is built for a crate that is refused.
         let (was, now) = ((base, &old.plugins), (tip, &new));
-        if let Err(why) = self.plugin_files(was, now, &crates, frozen)? {
+        if let Err(why) = self.plugin_files(was, now, &crates, rules)? {
             return Ok(Err(why));
         }
 
@@ -674,7 +733,7 @@ impl Versions {
             if !bound.contains(&name) {
                 return Ok(Err(Rejected::Unbound(name.clone())));
             }
-            match self.rebuilt(tip, name, &krate, kept) {
+            match self.rebuilt(tip, &format!("plugins/{name}"), &krate, kept) {
                 Ok(true) => {}
                 Ok(false) => return Ok(Err(Rejected::Hash(name.clone()))),
                 Err(Error::Build(_, why)) => return Ok(Err(Rejected::Build(name.clone(), why))),
@@ -688,6 +747,67 @@ impl Versions {
         };
         if let Err(e) = loaded.check(&adapter) {
             return Ok(Err(Rejected::Load(e.to_string())));
+        }
+        Ok(Ok(()))
+    }
+
+    /// The crates of plugins that differ between two commits.
+    pub(crate) fn crates_changed(&self, a: &Commit, b: &Commit) -> Result<BTreeSet<String>, Error> {
+        let mut diff = git(&self.git_dir);
+        diff.args(["diff", "--name-only", "-z", "--no-renames"])
+            .args([&a.0, &b.0, "--", "plugins/"]);
+        let paths = String::from_utf8_lossy(&wrote(diff, "diff")?).into_owned();
+        let name = |path: &str| Some(path.strip_prefix("plugins/")?.split_once('/')?.0.into());
+        Ok(paths.split('\0').filter_map(name).collect())
+    }
+
+    /// What `tip` changes of `base`, as git shows it. Every file is shown
+    /// as text: no setting of yours, and nothing in the candidate, makes
+    /// git leave out what a file holds.
+    fn diff(&self, base: &Commit, tip: &Commit) -> Result<String, Error> {
+        let mut diff = git(&self.git_dir);
+        diff.args(["diff", "--text", "--no-color", "--no-renames", "-U3"])
+            .args(["--src-prefix=a/", "--dst-prefix=b/"])
+            .args(["--no-ext-diff", "--no-textconv", &base.0, &tip.0]);
+        // A byte that is no text is shown too, or a change of it would
+        // look like none.
+        let mut text = String::new();
+        for chunk in wrote(diff, "diff")?.utf8_chunks() {
+            text.push_str(chunk.valid());
+            for byte in chunk.invalid() {
+                text.push_str(&format!("\\x{byte:02x}"));
+            }
+        }
+        Ok(text)
+    }
+
+    /// Asks your validators about a candidate, in the order of the recipe,
+    /// until one refuses it. One that crashes, or does not answer within
+    /// the host's limits, refuses it (C2).
+    fn validate(
+        &self,
+        id: &CandId,
+        base: &Commit,
+        tip: &Commit,
+        validators: &[(String, Validator)],
+    ) -> Result<Result<(), Rejected>, Error> {
+        if validators.is_empty() {
+            return Ok(Ok(()));
+        }
+        let payload = serde_json::json!({
+            "id": id.0,
+            "commit": tip.0,
+            "main": base.0,
+            "diff": self.diff(base, tip)?,
+        })
+        .to_string();
+        for (name, validator) in validators {
+            let why = match validator.check(&payload) {
+                Ok(Ok(())) => continue,
+                Ok(Err(why)) => why,
+                Err(crash) => format!("it did not answer, which counts as a no: {}", crash.kind),
+            };
+            return Ok(Err(Rejected::Validator(name.clone(), why)));
         }
         Ok(Ok(()))
     }
@@ -711,6 +831,7 @@ impl Versions {
             commit,
             base,
             at,
+            ..
         } = passed;
         {
             let held = ledger.hold()?;
@@ -740,9 +861,12 @@ impl Versions {
     /// one that was stopped since (V5). Returns the tag.
     ///
     /// `judged` is what the gate of training said of it, on this `main`.
-    /// It lands only on an accept: a reject ends its run, with no reason in the ledger
-    /// (V6), and a defer lets it wait. `None` is only for a `main` with
-    /// no recipe, which has no such gate.
+    /// It lands only on an accept: a reject ends its run, with no reason in
+    /// the ledger (V6), and a defer lets it wait. `None` is only for a
+    /// `main` with no recipe, which has no such gate.
+    ///
+    /// One that needs your review does not land here: it waits for your
+    /// answer, with [`Rejected::Review`].
     pub fn promote(
         &self,
         passed: Passed,
@@ -754,6 +878,7 @@ impl Versions {
             commit,
             base,
             at: from,
+            review,
         } = passed;
         let verdict = match judged {
             Some(of) if (&of.commit, &of.main) != (&commit, &base) => {
@@ -810,39 +935,185 @@ impl Versions {
             drop(held);
             return Err(Error::Rejected(id, why));
         }
-        let all = self.candidates(ledger)?;
-        self.waits(&id, &all, &base)?;
-        let cand = all.iter().find(|c| c.id == id);
-        // With the ledger held, a stop comes before it lands or after.
-        let (landed, line) = {
+        if review {
+            self.waits(&id, &self.candidates(ledger)?, &base)?;
             let held = ledger.hold()?;
-            let from = resume(&held)?;
-            let landed = self.land(&commit, &base)?;
-            let (step, main) = match landed {
-                true => (CandStep::Pass, commit.clone()),
-                false => (CandStep::Supersede, self.resolve(MAIN)?),
+            let main = self.resolve(MAIN)?;
+            let (step, why) = match main == base {
+                true => (CandStep::Ask, Rejected::Review),
+                false => (CandStep::Supersede, Rejected::Superseded),
             };
             let at = At {
                 commit: &commit,
                 main: &main,
                 reason: None,
             };
-            (landed, held.step(&id, Some(from), step, at))
+            held.step(&id, Some(resume(&held)?), step, at)?;
+            drop(held);
+            return Err(Error::Rejected(id, why));
+        }
+        self.lands(&id, &commit, &base, CandStep::Pass, resume, ledger)
+    }
+
+    /// Ends the run of every candidate whose time for your review is over:
+    /// it is rejected (V2). Nothing of eft runs while you are away, so this
+    /// is done when eft next looks at the candidates. One that landed, and
+    /// whose line the ledger lacks, gets that line.
+    pub fn expire(&self, ledger: &Ledger) -> Result<(), Error> {
+        let late = |r: &Record| r.last.as_ref().is_some_and(|e| too_late(&e.change));
+        if !ledger.records()?.values().any(late) {
+            return Ok(());
+        }
+        let main = self.resolve(MAIN)?;
+        let held = ledger.hold()?;
+        for (id, record) in ledger.records()? {
+            let Some(last) = record.last.filter(|e| too_late(&e.change)) else {
+                continue;
+            };
+            if let (Some(commit), Some(base)) = (&last.change.commit, &last.change.main) {
+                let (step, main) = match self.landed(Some(&last.change), &main) {
+                    Some((_, step)) => (step, &main),
+                    None => (CandStep::Expire, base),
+                };
+                let at = At {
+                    commit,
+                    main,
+                    reason: None,
+                };
+                held.step(&id, Some(last.seq), step, at)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The candidate `id`, to show you what your answer is about. An error
+    /// if it does not wait for your review (V1).
+    pub fn review(&self, id: &CandId, ledger: &Ledger) -> Result<Review, Error> {
+        self.expire(ledger)?;
+        let all = self.candidates(ledger)?;
+        let Some(cand) = all.into_iter().find(|c| &c.id == id) else {
+            return Err(Error::Source(format!("there is no candidate `{}`", id.0)));
+        };
+        let no = |why: String| {
+            let why = format!("candidate `{}` {why}", id.0);
+            Err(Error::Source(why))
+        };
+        let (at, commit, base) = match cand.last {
+            Some((at, was)) if was.state == CandState::Asking => match (was.commit, was.main) {
+                (Some(commit), Some(base)) => (at, commit, base),
+                _ => return no("has no commit in the ledger".into()),
+            },
+            _ => {
+                let state = cand.state.name();
+                return no(format!("does not wait for your review: it is {state}"));
+            }
+        };
+        if commit != cand.commit {
+            return no("has changed since it asked for your review: submit it again".into());
+        }
+        if self.resolve(MAIN)? != base {
+            return no("has to be submitted again: main moved since it asked".into());
+        }
+        let diff = plain(&self.diff(&base, &commit)?);
+        let mut files = git(&self.git_dir);
+        files.args(["diff", "--name-status", "--no-renames", &base.0, &commit.0]);
+        let files = plain(&said(files, "diff")?).replace("\\t", "  ");
+        Ok(Review {
+            id: cand.id,
+            commit,
+            base,
+            at,
+            diff,
+            files,
+        })
+    }
+
+    /// Your answer to what [`review`](Versions::review) showed. A yes lands
+    /// the candidate, as [`promote`](Versions::promote) does, and returns
+    /// its tag. A no rejects it. It counts only while the candidate still
+    /// waits, and in time (V2).
+    pub fn answer(
+        &self,
+        review: Review,
+        yes: bool,
+        ledger: &Ledger,
+    ) -> Result<Option<String>, Error> {
+        let Review {
+            id,
+            commit,
+            base,
+            at,
+            ..
+        } = review;
+        // Where it waits, with the ledger held, and that the time for your
+        // answer is not over.
+        let asking = |held: &Held| -> Result<Seq, Error> {
+            held.state(&id, Some(at))?;
+            match held.last(&id)?.is_some_and(|line| too_late(&line.change)) {
+                true => Err(Error::Rejected(id.clone(), Rejected::Expired)),
+                false => Ok(at),
+            }
+        };
+        if yes {
+            let landed = self.lands(&id, &commit, &base, CandStep::Allow, asking, ledger);
+            return landed.map(Some);
+        }
+        let held = ledger.hold()?;
+        let from = asking(&held)?;
+        let at = At {
+            commit: &commit,
+            main: &base,
+            reason: None,
+        };
+        held.step(&id, Some(from), CandStep::Deny, at)?;
+        Ok(None)
+    }
+
+    /// Moves `main` to `commit`, which passed on `base`, and tags it.
+    /// `pass` is the step that accepts it, taken from the line that `from`
+    /// gives, with the ledger held.
+    fn lands(
+        &self,
+        id: &CandId,
+        commit: &Commit,
+        base: &Commit,
+        pass: CandStep,
+        from: impl FnOnce(&Held) -> Result<Seq, Error>,
+        ledger: &Ledger,
+    ) -> Result<String, Error> {
+        let all = self.candidates(ledger)?;
+        self.waits(id, &all, base)?;
+        let cand = all.iter().find(|c| &c.id == id);
+        // With the ledger held, a stop comes before it lands or after.
+        let (landed, line) = {
+            let held = ledger.hold()?;
+            let from = from(&held)?;
+            let landed = self.land(commit, base)?;
+            let (step, main) = match landed {
+                true => (pass, commit.clone()),
+                false => (CandStep::Supersede, self.resolve(MAIN)?),
+            };
+            let at = At {
+                commit,
+                main: &main,
+                reason: None,
+            };
+            (landed, held.step(id, Some(from), step, at))
         };
         if !landed {
             line?;
-            return Err(Error::Rejected(id, Rejected::Superseded));
+            return Err(Error::Rejected(id.clone(), Rejected::Superseded));
         }
 
         // Its branch and directory have no more use, unless something
         // was changed there since. A directory with files that are not
         // committed stays, and holds nobody up.
-        if cand.is_some_and(|c| c.commit == commit) {
-            let _ = self.drop_candidate(&id, ledger);
+        if cand.is_some_and(|c| &c.commit == commit) {
+            let _ = self.drop_candidate(id, ledger);
         }
         // It landed, whatever becomes of its tag and of its line. The
         // next submit or drop of it writes a line that is not there.
-        let tag = self.tag(&commit).map_err(|e| {
+        let tag = self.tag(commit).map_err(|e| {
             let at = &commit.0[..commit.0.len().min(12)];
             let why = format!(
                 "candidate `{}` is on main, at {at}, without a tag: {e}",
@@ -859,14 +1130,25 @@ impl Versions {
         }
     }
 
-    /// The commit that the ledger has at the gate, if it is on `main`
-    /// now: the candidate landed, and the eft that landed it was stopped
-    /// before the ledger had it. A commit that git no longer has is not
+    /// The commit that the ledger has at the gate, or waiting for your
+    /// review, if it is on `main` now: the candidate landed, and the eft
+    /// that landed it was stopped before the ledger had it. With it, the
+    /// step that the ledger lacks. A commit that git no longer has is not
     /// on `main`.
-    fn landed<'a>(&self, last: Option<&'a CandStateChange>, main: &Commit) -> Option<&'a Commit> {
-        let last = last.filter(|last| last.state == CandState::Gating)?;
+    fn landed<'a>(
+        &self,
+        last: Option<&'a CandStateChange>,
+        main: &Commit,
+    ) -> Option<(&'a Commit, CandStep)> {
+        let last = last?;
+        let step = match last.state {
+            CandState::Gating => CandStep::Pass,
+            CandState::Asking => CandStep::Allow,
+            _ => return None,
+        };
         let commit = last.commit.as_ref()?;
-        self.before(commit, main).unwrap_or(false).then_some(commit)
+        let landed = self.before(commit, main).unwrap_or(false);
+        landed.then_some((commit, step))
     }
 
     /// Moves `main` from `base` forward to `commit`, with the files of
@@ -948,12 +1230,12 @@ impl Versions {
             if let Some(last) = last {
                 let landed = self.landed(Some(&last.change), &main);
                 let step = match landed {
-                    Some(_) => Some(CandStep::Pass),
+                    Some((_, step)) => Some(step),
                     None => stops(last.change.state).then_some(CandStep::Stop),
                 };
                 if let Some(step) = step {
                     let at = At {
-                        commit: landed.unwrap_or(&cand.commit),
+                        commit: landed.map_or(&cand.commit, |(commit, _)| commit),
                         main: &main,
                         reason: None,
                     };

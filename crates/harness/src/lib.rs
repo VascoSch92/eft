@@ -72,8 +72,8 @@ pub use agent_loop::{Model, UserAnswer};
 pub use conversation::{Chunk, Conversation, Watch};
 pub use gateway::Pipe;
 pub use harness::{
-    ASK_MS, ConversationSpec, Harness, agent_store, bump, default_source, delete, ledger, submit,
-    unmatched_params, windows,
+    ASK_MS, ConversationSpec, Harness, agent_store, answer, bump, default_source, delete, ledger,
+    review, submit, unmatched_params, windows,
 };
 #[cfg(unix)]
 pub use secrets::{FileSecrets, default_secrets};

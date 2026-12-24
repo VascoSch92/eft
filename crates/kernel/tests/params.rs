@@ -1,6 +1,6 @@
 //! T1: what a candidate may change of the plugins.
 
-use kernel::{FrozenBy, Lists, Param, frozen, frozen_unknown, is_name, tiers};
+use kernel::{FrozenBy, Lists, Param, frozen, frozen_unknown, is_name, reviewed, tiers};
 use proptest::prelude::*;
 use types::{PluginKind, Tier};
 
@@ -178,5 +178,31 @@ proptest! {
             let fewer = Lists { trainable: Some(&[]), frozen: &listed };
             prop_assert!(frozen(tier, kind, name, fewer).is_some());
         }
+    }
+}
+
+#[test]
+fn a_change_to_a_gated_plugin_needs_your_review_whatever_the_candidate_says() {
+    use PluginKind::*;
+    let (gated, free) = (Some(Tier::Gated), Some(Tier::Free));
+    for (kind, main, now, needs) in [
+        // Its tier on `main` counts.
+        (Projection, gated, free, true),
+        (Projection, free, free, false),
+        // It may ask for a review, and a new one has no way out of it.
+        (Projection, free, gated, true),
+        (Projection, None, free, true),
+        (Messages, gated, None, true),
+        (ModelAdapter, None, gated, true),
+        // A kind that is never gated needs none.
+        (Tool, None, free, false),
+        (Tool, free, free, false),
+        (Policy, None, free, false),
+    ] {
+        assert_eq!(
+            reviewed(kind, main, now),
+            needs,
+            "{kind:?} {main:?} {now:?}"
+        );
     }
 }

@@ -1,0 +1,22 @@
+# A validator as you write one: a crate of its own in the source, at
+# `validators/no-keys/`, built with the source's `wit/`.
+[package]
+name = "no-keys"
+description = "A validator that refuses a candidate with a key in it."
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde_json = "1.0.157"
+wit-bindgen = "0.64.1"
+
+[profile.release]
+opt-level = "s"
+strip = true
+
+# A workspace of its own, whatever directory it is built in.
+[workspace]

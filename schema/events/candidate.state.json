@@ -13,7 +13,8 @@
         "state": { "$ref": "envelope.json#/$defs/candState" },
         "commit": { "$ref": "envelope.json#/$defs/commit" },
         "main": { "$ref": "envelope.json#/$defs/commit" },
-        "reason": { "type": "string" }
+        "reason": { "type": "string" },
+        "deadline": { "$ref": "envelope.json#/$defs/ts" }
       }
     }
   }

@@ -378,10 +378,11 @@ mod tests {
         let host = Host::new(log, Arc::new(LocalBlobStore::new(&store)), limits).unwrap();
         let kept = tmp.path().join("kept");
         let main = versions.resolve("main").unwrap();
-        let frozen = versions::Frozen {
+        let frozen = versions::Rules {
             main: &main,
             upstream: &[],
             params: Default::default(),
+            validators: &[],
         };
         let gate = versions.gate(&cand.id, &ledger, &host, &kept, &[], frozen);
         assert!(gate.is_err());

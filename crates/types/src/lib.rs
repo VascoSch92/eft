@@ -487,6 +487,9 @@ pub struct CandStateChange {
     /// Why it was rejected, if that may be told (V6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// When the time for your review is over (V2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<Timestamp>,
 }
 
 /// A conversation of a gate window, and how far the gate reads it.
