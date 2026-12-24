@@ -26,6 +26,12 @@ nav = [
     { "Settings" = "tui/settings.md" },
     { "Commands" = "tui/commands.md" },
   ] },
+  { "API" = [
+    { "Overview" = "api/index.md" },
+    { "Events" = "api/events.md" },
+    { "Plugins" = "api/plugins.md" },
+    { "Rust" = "api/rust.md" },
+  ] },
   { "Contributing" = "contributing.md" },
 ]
 
@@ -67,5 +73,8 @@ generator = false
 [project.markdown_extensions.tables]
 [project.markdown_extensions.pymdownx.highlight]
 [project.markdown_extensions.pymdownx.superfences]
+[project.markdown_extensions.pymdownx.snippets]
+base_path = ["."]
+check_paths = true
 [project.markdown_extensions.toc]
 permalink = true

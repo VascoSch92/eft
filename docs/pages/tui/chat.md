@@ -64,6 +64,10 @@ eft run -p 'What does this repo do?'
 ```
 
 It exits with `0` if the turn completed, `1` if it failed or ran out of
-budget, and `3` if you stopped it. Without a terminal nobody can answer a
-question, so a call that asks is refused. Say in advance what is fine with
-`--allow edits` or `--allow all`. `--json` prints each event as a line of JSON.
+budget, and `3` if you stopped it.
+
+Without a terminal nobody can answer a question: the turn waits until its time
+is up, 5 minutes if you did not change it, and then the call is refused. So say
+in advance what is fine, with `--allow edits` or `--allow all`.
+
+`--json` prints [each event](../api/events.md) as a line of JSON.

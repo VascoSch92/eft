@@ -27,6 +27,13 @@ It builds every plugin and wraps each one as a component in
 component when it is built, so run it before you build an eft to use, and
 again after a change to a plugin.
 
+The ignored tests need these components, and some of them need Docker, and on
+Linux Podman too:
+
+```sh
+cargo test --workspace --tests -- --ignored
+```
+
 ## Where things are
 
 - `crates/` — the native Rust workspace (`types`, `kernel`, `event-log`,

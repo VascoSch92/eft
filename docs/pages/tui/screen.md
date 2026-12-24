@@ -79,6 +79,12 @@ the messages, outputs and files that no other conversation has too.
 
 To copy text, drag over it.
 
+## Plugins
+
+The plugins are drawn as the steps of a turn, from the context to the tools.
+Under them are the steps of [training](../harness/learning.md). Choose one to
+see what it is and what it did.
+
 ## Data
 
 The page has three columns, and each is made from the one before it:
