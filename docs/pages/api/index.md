@@ -29,7 +29,7 @@ This sends one message and prints the answer. It is
 [`crates/harness/examples/chat.rs`](https://github.com/VascoSch92/eft/blob/main/crates/harness/examples/chat.rs).
 
 ```rust
---8<-- "crates/harness/examples/chat.rs:9"
+--8<-- "crates/harness/examples/chat.rs:6"
 ```
 
 ## What is in it

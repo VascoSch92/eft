@@ -71,3 +71,9 @@
   display: block;
   height: 0.9rem;
 }
+
+/* A name in a table stays in one piece. */
+.md-typeset td code {
+  word-break: normal;
+  overflow-wrap: normal;
+}
