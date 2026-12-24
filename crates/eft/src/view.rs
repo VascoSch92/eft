@@ -140,6 +140,9 @@ pub trait View: Show {
     /// it.
     fn table(&mut self, _title: &str, _rows: &[(&str, &str)]) {}
 
+    /// Says how long the turn runs, above the box, or nothing.
+    fn counter(&mut self, _text: &str) {}
+
     /// Says what goes on, under the box.
     fn status(&mut self, _text: &str) {}
 
@@ -167,7 +170,7 @@ pub trait View: Show {
     fn offer(&mut self, _text: &str) {}
 
     /// Whether you may type at any time, and not only when asked to. Then
-    /// there is a status line too, which moves while a turn runs.
+    /// there is a counter too, which moves while a turn runs.
     fn always_reads(&self) -> bool {
         false
     }
@@ -344,6 +347,10 @@ impl View for Boxed {
 
     fn table(&mut self, title: &str, rows: &[(&str, &str)]) {
         self.frame(title, rows);
+    }
+
+    fn counter(&mut self, text: &str) {
+        self.tui.set_doing(text);
     }
 
     fn status(&mut self, text: &str) {

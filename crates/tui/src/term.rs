@@ -253,6 +253,8 @@ impl Terminal {
 pub struct Tui {
     term: Terminal,
     input: Input,
+    /// What goes on, just above the box, or nothing.
+    doing: String,
     status: String,
     /// What is asked in place of the box, and on which row of the screen its
     /// first choice was last drawn.
@@ -304,6 +306,7 @@ impl Tui {
         let mut tui = Tui {
             term,
             input: Input::default(),
+            doing: String::new(),
             status: String::new(),
             asking: None,
             pressed_choice: None,
@@ -331,6 +334,14 @@ impl Tui {
     pub fn title(&mut self, text: &str) {
         conversation().end(Logged::Title(text.to_string()));
         self.changed = true;
+    }
+
+    /// Sets what is said just above the box; an empty one takes no row.
+    pub fn set_doing(&mut self, doing: &str) {
+        if self.doing != doing {
+            self.doing = doing.into();
+            self.changed = true;
+        }
     }
 
     /// Sets the status line.
@@ -692,8 +703,8 @@ impl Tui {
     }
 
     /// Draws the screen, if something changed since: the conversation from
-    /// the top, then an empty row, the box, the status line, and the menu
-    /// while there is one, as [`screen`] lays them out. Only the rows that
+    /// the top, then an empty row, what goes on, the box, the status line,
+    /// and the menu while there is one, as [`screen`] lays them out. Only the rows that
     /// changed are written. What is printed or set is not seen until then,
     /// or until [`Tui::read`] or [`Tui::signaled`], which draw: so draw
     /// before you wait for anything.
@@ -709,6 +720,7 @@ impl Tui {
                     prompt: "❯ ",
                     prompt_style: Style::Plain,
                     input: &self.input,
+                    doing: &self.doing,
                     status: &self.status,
                 };
                 (draw::frame(&view, self.width, self.height), 0)
