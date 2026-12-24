@@ -84,7 +84,7 @@ pub(crate) use exit_codes;
         "Envs those whose task could be done again, Versions the versions of the\n",
         "agent, and Plugins those it runs with. The last row says what the keys\n",
         "do. A click works too, and a drag over a conversation copies its text.\n",
-        "[⚙] in the corner, or s, opens the agent's settings.\n\n",
+        "[⚙] above the card of Envs, or s, opens the agent's settings.\n\n",
         exit_codes!()
     )
 )]
