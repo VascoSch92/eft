@@ -5,6 +5,7 @@ use std::sync::mpsc::Receiver;
 use gateway::Pipe;
 use harness::Chunk;
 
+use crate::call::Tail;
 use crate::markdown::Markdown;
 use crate::text::clean;
 use crate::view::{Kind, Show};
@@ -15,6 +16,8 @@ pub(crate) struct Stream {
     rx: Receiver<Chunk>,
     /// The end of a character of a command's output that was cut in two.
     cut: Vec<u8>,
+    /// The last lines of that output, for the box.
+    pub tail: Tail,
     /// The part of the model's reply the last piece was of: its reasoning
     /// or its text.
     part: Option<Pipe>,
@@ -36,6 +39,7 @@ impl Stream {
         Stream {
             rx,
             cut: Vec::new(),
+            tail: Tail::default(),
             part: None,
             shown: false,
             held: String::new(),
@@ -47,8 +51,8 @@ impl Stream {
 }
 
 /// Shows what came since last time: what a command printed, stdout and
-/// stderr alike, or what a model wrote.
-pub(crate) fn print_stream(view: &mut dyn Show, s: &mut Stream) {
+/// stderr alike, or what a model wrote. Returns whether its tail changed.
+pub(crate) fn print_stream(view: &mut dyn Show, s: &mut Stream) -> bool {
     let mut text = String::new();
     while let Ok(chunk) = s.rx.try_recv() {
         match chunk.pipe {
@@ -56,7 +60,9 @@ pub(crate) fn print_stream(view: &mut dyn Show, s: &mut Stream) {
             part => print_piece(view, s, part, &String::from_utf8_lossy(&chunk.bytes)),
         }
     }
+    s.tail.push(&text);
     view.printed(&clean(&text));
+    !text.is_empty()
 }
 
 /// Shows a piece of the reply a model writes, as the whole reply is shown

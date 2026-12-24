@@ -2915,6 +2915,95 @@ fn tool_calls_are_counted_on_one_line_and_a_click_opens_them() {
     assert_eq!(server.join().unwrap().len(), 4);
 }
 
+/// A click opens and closes the line of the calls also while its command
+/// prints, between the button going down and coming up too.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_click_opens_a_tool_call_whose_command_keeps_printing() {
+    let h = home();
+    let command = "while [ ! -e end ]; do echo $((n += 1)); sleep 0.02; done";
+    let (port, _, server) = serve(vec![
+        now(reply("", &[shell(&h.work, command)])),
+        now(reply("It ran.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &["--allow", "all"]), Some((60, 120)), false);
+    s.shows("· idle");
+    s.send("Run it.\r");
+    let shown = s.shows("▸ 1 tool call");
+    let y = 1 + shown.iter().position(|r| r == " ▸ 1 tool call").unwrap();
+    for after in ["▾ 1 tool call", "▸ 1 tool call"] {
+        s.send(&format!("\x1b[<0;4;{y}M"));
+        thread::sleep(Duration::from_millis(300));
+        s.send(&format!("\x1b[<0;4;{y}m"));
+        s.shows(after);
+    }
+    fs::write(h.work.join("end"), "").unwrap();
+    s.shows("It ran.");
+    s.shows("· idle");
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+/// The line of the calls opens on what a command printed so far, and once
+/// it ended, on its output as before.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn an_open_tool_call_shows_what_its_command_prints_while_it_runs() {
+    let h = home();
+    let until = |file: &str| format!("while [ ! -e {file} ]; do sleep 0.05; done");
+    let command = format!(
+        "echo first; {}; seq 1 30; printf half; {}; echo ' done' >&2",
+        until("more"),
+        until("end")
+    );
+    let (port, _, server) = serve(vec![
+        now(reply("", &[shell(&h.work, &command)])),
+        now(reply("It ran.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    let mut s = Session::spawn(boxed(&h, &[]), Some((60, 120)), false);
+    s.shows("· idle");
+    s.send("Run it.\r");
+    s.shows("enter confirm");
+    s.send("y");
+    // Closed, it says nothing of it.
+    let shown = s.shows("▸ 1 tool call");
+    assert!(!shown.iter().any(|r| r.trim() == "first"), "{shown:?}");
+    s.send("\x0f");
+    s.shows("▾ 1 tool call");
+    let row = |text: &str| format!("           {text}");
+    let at = |shown: &[String], text: &str| shown.iter().position(|r| *r == row(text));
+    s.until("the first line", |screen| {
+        at(&rows(screen), "first").is_some()
+    });
+    // The last twenty lines, also of one that has not ended yet.
+    fs::write(h.work.join("more"), "").unwrap();
+    let shown = s.until("the last lines", |screen| {
+        at(&rows(screen), "half").is_some()
+    });
+    println!("{}", shown.join("\n"));
+    let half = at(&shown, "half").unwrap();
+    assert_eq!(shown[half - 1], row("30"));
+    assert_eq!(shown[half - 19], row("12"));
+    assert_eq!(shown[half - 20], row("… 12 earlier lines"));
+    assert_eq!(shown[half - 21], row("running"));
+    // Then its first lines, and how many more there are.
+    fs::write(h.work.join("end"), "").unwrap();
+    s.shows("It ran.");
+    let shown = s.shows("· idle");
+    println!("{}", shown.join("\n"));
+    let ended = at(&shown, "done · exit code 0").unwrap();
+    assert_eq!(shown[ended + 1], row("first"));
+    assert_eq!(shown[ended + 21], row("… 12 more lines"));
+    s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_turn_with_a_read_and_an_ask_in_the_box() {

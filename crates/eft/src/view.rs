@@ -290,7 +290,7 @@ impl<T: Print> Show for Boxed<T> {
         self.end_line(Kind::Doing);
     }
 
-    /// The line of the command's group opens on it.
+    /// The line of the command's group opens on the last of it.
     fn printed(&mut self, _text: &str) {}
 }
 
