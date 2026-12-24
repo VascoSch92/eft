@@ -1,7 +1,7 @@
-//! Meet, scheduler, budget, continue rule, the state machines of a call
-//! and of a candidate, the score of a replayed policy, the windows and the
-//! gate of training, who may read what is made for it, and what a candidate
-//! may change, as pure functions.
+//! Meet, scheduler, budget, continue rule, when a model call is tried
+//! again, the state machines of a call and of a candidate, the score of a
+//! replayed policy, the windows and the gate of training, who may read what
+//! is made for it, and what a candidate may change, as pure functions.
 
 mod allow;
 mod artifact;
@@ -11,6 +11,7 @@ mod cand;
 mod decide;
 mod gate;
 mod params;
+mod retry;
 mod schedule;
 mod score;
 mod turn;
@@ -24,6 +25,7 @@ pub use cand::{CandStep, cand_next, tells_why};
 pub use decide::{admits, counts_as, decide, meet};
 pub use gate::{Judged, Measured, Rule, Spent, Verdict, WindowBudget, broken, fixed, gate, passes};
 pub use params::{FrozenBy, Lists, Param, frozen, frozen_unknown, is_name, reviewed, tiers};
+pub use retry::{Failure, RetrySettings, retry};
 pub use schedule::{Schedule, conflict, schedule, undeclared, within};
 pub use score::{CHECKS, DENIED_BY_YOU, Effect, Said, checks, effect, said};
 pub use turn::{

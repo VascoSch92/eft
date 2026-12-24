@@ -278,6 +278,15 @@ fn examples() -> Vec<Event> {
             26,
             None,
             By::Kernel,
+            Body::ModelRetry(ModelRetry {
+                status: Some(429),
+                wait_ms: 8000,
+            }),
+        ),
+        event(
+            27,
+            None,
+            By::Kernel,
             Body::GateShown(GateShown {
                 began: Timestamp::from_ms(1_764_842_400_000),
                 conversation: ConversationId("conv_01JE7Q".into()),
