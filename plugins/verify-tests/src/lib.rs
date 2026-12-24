@@ -38,8 +38,8 @@ pub struct Test {
 
 /// The check of one task.
 pub struct Case {
-    /// The prompt of the task, to the letter. It is no digest: that is
-    /// another one each time the task is made.
+    /// The prompt of the task, to the letter. It is no digest: another seed
+    /// or another eft gives the same task another one.
     pub prompt: &'static str,
     /// What the tests need of the environment.
     pub needs: &'static [&'static str],
