@@ -103,6 +103,29 @@ fn keep(root: &Path, id: &ConversationId, workspace: &Path) -> Result<(Commit, u
     Ok((Commit(hash), left_out))
 }
 
+/// Deletes the files kept for the conversation `id` in the store at `root`,
+/// if it has any: those that no other conversation started from.
+pub(crate) fn forget(root: &Path, id: &ConversationId) -> Result<(), String> {
+    let repo = root.join("snapshots.git");
+    if !repo.join("HEAD").exists() {
+        return Ok(());
+    }
+    let run = |args: &[&str]| {
+        let mut git = git();
+        git.arg("--git-dir").arg(&repo).args(args);
+        let out = git.output().map_err(|e| format!("git: {e}"))?;
+        match out.status.success() {
+            true => Ok(()),
+            false => Err(said(&out.stderr)),
+        }
+    };
+    run(&["update-ref", "-d", &format!("refs/snapshots/{}", id.0)])?;
+    // Not what is newer: another eft may be keeping files now, and it names
+    // them only once they are all there.
+    let old = format!("--prune={}.seconds.ago", 2 * MAX_TIME.as_secs());
+    run(&["gc", "--quiet", &old])
+}
+
 /// Why the files were not all sent: a limit, or git, which then says why.
 enum Failed {
     Limit(String),
@@ -425,6 +448,51 @@ mod tests {
         }
         assert_eq!(fs::read(work.join(".git/index")).unwrap(), index);
         assert_eq!(run(&work, &["count-objects"]), objects);
+    }
+
+    #[test]
+    fn what_is_forgotten_is_gone_but_for_what_another_started_from() {
+        let (_tmp, root, work) = dirs();
+        let id = |id: &str| ConversationId(id.into());
+        // Nothing was kept in this store.
+        forget(&root, &id("conv_1")).unwrap();
+        write(&work, &[("a.txt", "both"), ("b.txt", "only the first")]);
+        let one = snap(&root, "conv_1", &work);
+        fs::remove_file(work.join("b.txt")).unwrap();
+        let two = snap(&root, "conv_2", &work);
+        // They were kept a while ago.
+        let repo = root.join("snapshots.git");
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let mut dirs = vec![repo.join("objects")];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let at = entry.unwrap().path();
+                match at.is_dir() {
+                    true => dirs.push(at),
+                    false => {
+                        // Git makes them read-only.
+                        fs::set_permissions(&at, fs::Permissions::from_mode(0o644)).unwrap();
+                        let file = fs::File::options().write(true).open(&at).unwrap();
+                        file.set_modified(old).unwrap();
+                    }
+                }
+            }
+        }
+        let has = |s: &Snapshot| {
+            let commit = &s.commit.as_ref().unwrap().0;
+            let mut git = git();
+            git.current_dir(&repo).args(["cat-file", "-e", commit]);
+            git.output().unwrap().status.success()
+        };
+        assert!(has(&one) && has(&two));
+        forget(&root, &id("conv_1")).unwrap();
+        assert!(!has(&one));
+        assert_eq!(held(&root, &two), ["100644 a.txt"]);
+        // The second's commit, tree and file are all there is.
+        let all = ["cat-file", "--batch-all-objects", "--batch-check"];
+        assert_eq!(run(&repo, &all).lines().count(), 3);
+        // Again, when there is nothing left of it.
+        forget(&root, &id("conv_1")).unwrap();
     }
 
     #[test]

@@ -1,0 +1,23 @@
+---
+source: crates/eft/src/control_cli.rs
+expression: "[list, asks].join(\"\\n\")"
+---
+ eft › Archive                                                                            ┊
+╭ 4 conversations ───────────────╮╭ Write a parser for dates, with tests for leap yea… ──╮┊
+│  Sort the photos               ┃│ Workspace  /w/app                                    │┊
+│  2026-12-04 10:15 · 9 calls ·… ┃│                                                      │┊
+│                                ┃│ ── Turn 1 · 2026-12-03 10:15 · 0s · 0 tokens ─────── │┊
+│▌ Write a parser for dates, wi… ││ ▸ User  Now run them                                 │┊
+│▌ pinned · 2026-12-03 10:15 · … ││                                                      │┊
+╰────────────────────────────────╯╰──────────────────────────────────────────────────────╯┊
+  ↑↓ choose   enter continue   → read   p pin   R rename   D delete   esc home   q leave  ┊
+
+ eft › Archive                                                                            ┊
+╭ 4 conversations ───────────────╮╭ Write a parser for dates, with tests for leap yea… ──╮┊
+│  Sort the photos               ┃│ Workspace  /w/app                                    │┊
+│  2026-12-04 10:15 · 9 calls ·… ┃│                                                      │┊
+│                                ┃│ ── Turn 1 · 2026-12-03 10:15 · 0s · 0 tokens ─────── │┊
+│▌ Write a parser for dates, wi… ││ ▸ User  Now run them                                 │┊
+│▌ pinned · 2026-12-03 10:15 · … ││                                                      │┊
+╰────────────────────────────────╯╰──────────────────────────────────────────────────────╯┊
+                        Delete it for good?   y delete   esc keep                         ┊

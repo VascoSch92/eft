@@ -4351,7 +4351,7 @@ fn control_goes_through_its_pages_and_gives_the_terminal_back() {
     for (k, _) in s.shown().match_indices("\x1b[K") {
         assert!(s.shown()[..k].ends_with(";1H"));
     }
-    s.send("\r");
+    s.send("\x1b[C");
     s.shows("open or close");
     s.send("\x1b");
     s.shows("home");
@@ -4533,7 +4533,7 @@ fn control_starts_a_conversation_and_goes_on_with_it() {
     s.shows("enter open");
     s.send("1");
     s.shows("▸ User  --say hello");
-    s.send("c");
+    s.send("\r");
     s.shows("· idle");
     // With what was said before.
     s.shows("❯ --say hello");
@@ -4547,6 +4547,15 @@ fn control_starts_a_conversation_and_goes_on_with_it() {
     s.shows("← goes back");
     s.send("\x1b[D");
     s.shows("▸ User  And now?");
+    // Deleted there, once you say yes: it is in no list, nor in the store.
+    s.shows("D delete");
+    s.send("D");
+    s.shows("Delete it for good?");
+    s.send("y");
+    s.shows("0 conversations");
+    let store = h.home.join(".eft/store");
+    let left = fs::read_dir(store.join("conversations")).unwrap().count();
+    assert_eq!(left, 0);
     // One screen all along: it was neither left nor cleared on the way.
     for gone in ["\x1b[?1049l", "\x1b[J"] {
         let times = s.shown().matches(gone).count();

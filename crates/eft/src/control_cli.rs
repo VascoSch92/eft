@@ -1,5 +1,6 @@
 //! `eft` alone: the conversations, the envs and the versions of the agent
-//! on one screen. It only reads.
+//! on one screen. Of all that it only changes the conversations: it names,
+//! pins and deletes them.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -21,7 +22,7 @@ use tui::ratatui::widgets::{
     Widget,
 };
 use tui::{Colors, Panel, Print, Printed, Selection, Spans, Style};
-use types::{Commit, Timestamp};
+use types::{Commit, ConversationId, Timestamp};
 use versions::Version;
 
 use crate::axolotl::{self, Pose};
@@ -115,9 +116,9 @@ fn control(store: Option<PathBuf>) -> Result<(), String> {
                 Then::Read => control.renew(read()?, now_ms()),
                 Then::Chat(chat) => {
                     // Until the chat is drawn over it.
-                    control.opening = true;
+                    control.busy = Some("Starting…");
                     panel.draw(|buffer| control.draw(buffer));
-                    control.opening = false;
+                    control.busy = None;
                     let ran = other_store(&store, source.as_deref()).and_then(|()| {
                         let ran = panel.aside(|| talk_in(&chat));
                         ran.map_err(|e| format!("the terminal: {e}"))?
@@ -130,6 +131,16 @@ fn control(store: Option<PathBuf>) -> Result<(), String> {
                     // What was typed after was for the chat.
                     break;
                 }
+                Then::Delete(id) => {
+                    control.busy = Some("Deleting…");
+                    panel.draw(|buffer| control.draw(buffer));
+                    control.busy = None;
+                    let gone = delete(&store, &id);
+                    control.renew(read()?, now_ms());
+                    control.failed = gone.err();
+                    // What was typed after was for the list as it was.
+                    break;
+                }
                 Then::Copy(text) => {
                     panel.copy(&text);
                     pbcopy(&text);
@@ -138,6 +149,23 @@ fn control(store: Option<PathBuf>) -> Result<(), String> {
             }
         }
     }
+}
+
+/// Deletes the conversation `id` for good, with its name and its pin.
+fn delete(store: &Path, id: &str) -> Result<(), String> {
+    harness::delete(store, &ConversationId(id.into())).map_err(|e| match e {
+        harness::Error::Leased => "It runs in another terminal, so it was not deleted".into(),
+        e => format!("it can't be deleted: {e}"),
+    })?;
+    let mut pins = Pins::read(store);
+    let unpinned = if pins.has(id) {
+        pins.toggle(id)
+    } else {
+        Ok(())
+    };
+    unpinned
+        .and_then(|()| names::forget(store, id))
+        .map_err(|e| format!("it is deleted, but not its pin or its name: {e}"))
 }
 
 /// A chat to open.
@@ -256,6 +284,8 @@ enum Then {
     /// Put this on the clipboard.
     Copy(String),
     Chat(Chat),
+    /// Delete this conversation: you said yes.
+    Delete(String),
     Leave,
 }
 
@@ -300,8 +330,10 @@ struct Control {
     lists: [(Rect, usize); 3],
     /// What the axolotl beside the cards does.
     pose: Pose,
-    /// A chat is about to open.
-    opening: bool,
+    /// The conversation that you are asked about, whether to delete it.
+    deleting: Option<String>,
+    /// What it does now, while it takes no keys.
+    busy: Option<&'static str>,
     /// Why the last chat could not run.
     failed: Option<String>,
     /// When all of it was read.
@@ -385,7 +417,8 @@ impl Control {
             start,
             rename: None,
             pose: Pose::default(),
-            opening: false,
+            deleting: None,
+            busy: None,
             failed: None,
             now,
         }
@@ -476,10 +509,17 @@ impl Control {
     /// another eft runs it, only its page: one at a time writes to it.
     fn open_listed(&mut self) -> Then {
         let is = |t: &Talk| Some(&t.id) == self.listed.as_ref();
-        let Some(k) = self.seen.conversations.iter().position(is) else {
+        match self.seen.conversations.iter().position(is) {
+            Some(k) => self.go_on(k),
+            None => Then::Stay,
+        }
+    }
+
+    /// Opens the chat of the `k`th conversation, or its page.
+    fn go_on(&mut self, k: usize) -> Then {
+        let Some(talk) = self.seen.conversations.get(k) else {
             return Then::Stay;
         };
-        let talk = &self.seen.conversations[k];
         if !talk.live {
             return Then::Chat(Chat::Resume(talk.id.clone()));
         }
@@ -565,6 +605,17 @@ impl Control {
             }
             return Then::Stay;
         }
+        if self.deleting.is_some() {
+            // The wheel does nothing; all but a yes leaves it there.
+            if matches!(&key, Key::Mouse(m) if m.what != MouseDid::Press) {
+                return Then::Stay;
+            }
+            let id = self.deleting.take();
+            return match (key, id) {
+                (Key::Char('y'), Some(id)) => Then::Delete(id),
+                _ => Then::Stay,
+            };
+        }
         if self.home && self.start.typing && !matches!(key, Key::Mouse(_)) {
             return match self.start.key(key) {
                 Asked::Nothing => Then::Stay,
@@ -605,11 +656,12 @@ impl Control {
                 // Where its name is.
                 self.inside = false;
             }
-            Key::Char('c') if !self.home && self.page == Page::Archive => {
+            Key::Char('D') if !self.home && !self.inside && self.page == Page::Archive => {
                 let talk = self.seen.conversations.get(self.chosen[self.at()]);
-                if let Some(talk) = talk {
-                    return Then::Chat(Chat::Resume(talk.id.clone()));
-                }
+                self.deleting = talk.map(|t| t.id.clone());
+            }
+            Key::Enter if !self.home && self.page == Page::Archive => {
+                return self.go_on(self.chosen[self.at()]);
             }
             Key::Char('n') if !self.inside => self.go_home(),
             Key::Char('q') | Key::CtrlD => return Then::Leave,
@@ -656,7 +708,7 @@ impl Control {
             Some((.., Open::Story(story))) => match key {
                 Key::Up => story.step(false),
                 Key::Down => story.step(true),
-                Key::Enter | Key::Right | Key::Char(' ') => story.toggle(),
+                Key::Right | Key::Char(' ') => story.toggle(),
                 Key::Char('a') => story.toggle_all(),
                 Key::Char('n') => story.turn(true),
                 Key::Char('p') => story.turn(false),
@@ -1454,20 +1506,20 @@ impl Control {
             ],
             (true, true) => &[
                 ("↑↓", "part"),
-                ("enter", "open or close"),
+                ("space", "open or close"),
                 ("a", "all"),
                 ("n p", "turn"),
-                ("c", "continue"),
+                ("enter", "continue"),
                 ("esc", "list"),
                 ("q", "leave"),
             ],
             (false, true) => &[
                 ("↑↓", "choose"),
-                ("enter", "open"),
-                ("c", "continue"),
+                ("enter", "continue"),
+                ("→", "read"),
                 ("p", "pin"),
                 ("R", "rename"),
-                ("n", "new"),
+                ("D", "delete"),
                 ("esc", "home"),
                 ("q", "leave"),
             ],
@@ -1480,9 +1532,19 @@ impl Control {
                 ("q", "leave"),
             ],
         };
-        if self.opening {
-            let line = Span::styled("Starting…", look(Style::Ask));
+        if let Some(does) = self.busy {
+            let line = Span::styled(does, look(Style::Ask));
             return in_the_middle(vec![line], area, buffer);
+        }
+        if self.deleting.is_some() {
+            let ask = vec![
+                (Style::Error, "Delete it for good?".into()),
+                (Style::Bold, "   y".into()),
+                (Style::Dim, " delete".into()),
+                (Style::Bold, "   esc".into()),
+                (Style::Dim, " keep".into()),
+            ];
+            return in_the_middle(line(&ask), area, buffer);
         }
         if let Some(why) = &self.failed {
             let why = vec![(Style::Error, clean(why))];
@@ -2101,7 +2163,7 @@ mod tests {
         let all = ['1', '3', '4'].map(|page| after(&mut c, &[Key::Char(page)], 60, 9));
         insta::assert_snapshot!(all.join("\n"));
         // There is nothing to open.
-        c.key(Key::Enter);
+        c.key(Key::Right);
         assert!(!c.inside && c.open.is_none());
     }
 
@@ -2115,7 +2177,7 @@ mod tests {
         assert!(first.contains("Sort the photos"), "{first}");
         // Each page keeps its own, and Escape goes back to it.
         c.key(Key::Down);
-        for key in [Key::Char('2'), Key::Char('1'), Key::Enter] {
+        for key in [Key::Char('2'), Key::Char('1'), Key::Right] {
             c.key(key);
         }
         assert!(c.inside);
@@ -2126,7 +2188,8 @@ mod tests {
         assert!(after(&mut c, &[], 60, 6).contains("Sort the photos"));
         c.seen.conversations.clear();
         c.open = None;
-        after(&mut c, &[Key::Down, Key::Enter], 60, 6);
+        assert_eq!(c.key(Key::Enter), Then::Stay);
+        after(&mut c, &[Key::Down, Key::Right], 60, 6);
         assert!(!c.inside && c.open.is_none());
     }
 
@@ -2188,7 +2251,7 @@ mod tests {
             assert!(page.contains(&format!(" eft › {name}")), "{page}");
             assert!(!c.home && c.at() == k);
             // Escape goes to the list, then to the cards, on the same one.
-            c.key(Key::Enter);
+            c.key(Key::Right);
             c.key(Key::Escape);
             assert!(!c.home && !c.inside);
             assert_eq!(
@@ -2324,7 +2387,7 @@ mod tests {
     }
 
     #[test]
-    fn the_box_starts_a_conversation_and_c_goes_on_with_one() {
+    fn the_box_starts_a_conversation_and_enter_goes_on_with_one() {
         let mut c = home();
         c.start.set_folders(vec![
             Folder {
@@ -2350,10 +2413,10 @@ mod tests {
         };
         assert_eq!(started, Then::Chat(chat));
         // Said until the chat is there.
-        c.opening = true;
+        c.busy = Some("Starting…");
         let shown = after(&mut c, &[], 90, 18);
         assert!(shown.contains("Starting…") && !shown.contains("ctrl-j"));
-        c.opening = false;
+        c.busy = None;
         let Then::Chat(chat) = started else {
             unreachable!()
         };
@@ -2392,14 +2455,16 @@ mod tests {
         c.key(Key::Char('1'));
         c.key(Key::Down);
         let on = || Then::Chat(Chat::Resume("conv_full".into()));
-        assert_eq!(c.key(Key::Char('c')), on());
-        after(&mut c, &[Key::Enter], 90, 18);
-        assert_eq!(c.key(Key::Char('c')), on());
+        assert_eq!(c.key(Key::Enter), on());
+        after(&mut c, &[Key::Right], 90, 18);
+        assert!(c.inside);
+        assert_eq!(c.key(Key::Enter), on());
         let chat = Chat::Resume("conv_full".into());
         c.came_back(&chat, Ok(()), home().seen, now);
         assert_eq!(c.chosen[0], 0);
         assert_eq!(c.key(Key::Char('2')), Then::Stay);
-        assert_eq!(c.key(Key::Char('c')), Then::Stay);
+        assert_eq!(c.key(Key::Enter), Then::Stay);
+        c.key(Key::Escape);
         // From a list, n goes to the box.
         c.key(Key::Char('n'));
         assert!(c.home && c.start.typing);
@@ -2454,7 +2519,7 @@ mod tests {
         assert_eq!((left, 199 - right), (56, 56));
         assert!(top.abs_diff(58 - bottom) <= 1, "{top} {bottom}");
         // The keys too, whatever they are.
-        for keys in [&[][..], &[Key::Up], &[Key::Char('1')], &[Key::Enter]] {
+        for keys in [&[][..], &[Key::Up], &[Key::Char('1')], &[Key::Right]] {
             let shown = after(&mut c, keys, 200, 60);
             let keys = shown.lines().last().unwrap().trim_end_matches('┊');
             let left = keys.len() - keys.trim_start().len();
@@ -2649,6 +2714,76 @@ mod tests {
     }
 
     #[test]
+    fn a_conversation_is_deleted_in_the_archive_once_you_say_yes() {
+        use event_log::{BlobStore, Content, EventDraft, JsonlStore, LocalBlobStore, LogStore};
+        use types::{Body, By, InputBody};
+        let (tmp, mut c) = with_pins();
+        let store = tmp.path();
+        let (log, blobs) = (JsonlStore::new(store), LocalBlobStore::new(store));
+        let id = ConversationId("conv_full".into());
+        let message = blobs.put(b"Now run them").unwrap();
+        let blob = message.blob.clone();
+        let fence = log.acquire(&id).unwrap();
+        let draft = EventDraft {
+            ts: at(3),
+            call: None,
+            cand: None,
+            by: By::Kernel,
+            body: Body::InputUser(InputBody { message }),
+        };
+        log.append(&id, draft, fence).unwrap();
+        c.pin(Some(id.0.clone()));
+        names::set(store, &id.0, "Dates").unwrap();
+
+        // Under the box there is no such key.
+        c.key(Key::Down);
+        c.listed = Some(id.0.clone());
+        c.key(Key::Char('D'));
+        assert!(c.home && c.deleting.is_none());
+        // In the archive it asks, and only a yes is one.
+        c.go(0);
+        let list = after(&mut c, &[Key::Down], 90, 9);
+        let asks = after(&mut c, &[Key::Char('D')], 90, 9);
+        insta::assert_snapshot!([list, asks].join("\n"));
+        for no in [Key::Escape, Key::Enter, Key::Char('D'), press(3, 3)] {
+            c.deleting = Some(id.0.clone());
+            assert_eq!(c.key(no), Then::Stay);
+            assert!(c.deleting.is_none() && !c.home && !c.inside && c.chosen[0] == 1);
+        }
+        c.key(Key::Char('D'));
+        c.key(mouse(MouseDid::WheelDown, 3, 3));
+        assert_eq!(c.key(Key::Char('y')), Then::Delete(id.0.clone()));
+        assert!(c.deleting.is_none());
+        // Nor from inside of one, or on another page.
+        after(&mut c, &[Key::Right, Key::Char('D')], 90, 9);
+        assert!(c.inside && c.deleting.is_none());
+        after(&mut c, &[Key::Char('2'), Key::Char('D')], 90, 9);
+        assert!(c.deleting.is_none());
+
+        // Not while it runs. Then all of it is gone.
+        let why = delete(store, &id.0).unwrap_err();
+        assert!(why.contains("another terminal"), "{why}");
+        assert!(Pins::read(store).has(&id.0));
+        log.release(&id, fence).unwrap();
+        delete(store, &id.0).unwrap();
+        assert!(log.conversations().unwrap().is_empty());
+        assert_eq!(blobs.get(&blob).unwrap(), Content::Missing);
+        assert!(!Pins::read(store).has(&id.0));
+        assert!(names::read(store).unwrap().is_empty());
+        assert!(delete(store, &id.0).is_err());
+    }
+
+    #[test]
+    fn enter_in_the_archive_only_reads_one_that_runs_elsewhere() {
+        let mut c = control();
+        c.seen.conversations[0].live = true;
+        for keys in [&[Key::Enter][..], &[Key::Enter]] {
+            let shown = after(&mut c, keys, 90, 12);
+            assert!(c.inside && shown.contains("another terminal"), "{shown}");
+        }
+    }
+
+    #[test]
     fn no_screen_is_too_small() {
         for (width, height) in [(0, 0), (1, 1), (3, 2), (10, 4), (200, 3), (90, 5)] {
             let mut c = home();
@@ -2661,7 +2796,7 @@ mod tests {
                 c.key(key);
             }
             for page in ['1', '2', '3', '4'] {
-                let open = [Key::Char(page), Key::Enter, Key::End, Key::Down];
+                let open = [Key::Char(page), Key::Right, Key::End, Key::Down];
                 for keys in [&open[..1], &open] {
                     after(&mut c, keys, width, height);
                 }

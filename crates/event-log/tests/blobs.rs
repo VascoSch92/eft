@@ -323,3 +323,54 @@ fn a_shared_blob_redacted_in_one_conversation_is_redacted_in_all() {
     ));
     assert!(!blob_path.exists());
 }
+
+#[test]
+fn a_deleted_conversation_takes_what_no_other_log_names_with_it() {
+    let tmp = TempDir::new().unwrap();
+    let (log, blobs) = (JsonlStore::new(tmp.path()), LocalBlobStore::new(tmp.path()));
+    let id = |id: &str| ConversationId(id.into());
+    let (one, two) = (id("conv_1"), id("conv_2"));
+    let put = |text: &str| blobs.put(text.as_bytes()).unwrap();
+    let send = |log: &JsonlStore, to: &ConversationId, texts: &[&str]| {
+        let fence = log.acquire(to).unwrap();
+        for text in texts {
+            let message = put(text);
+            let body = Body::InputUser(InputBody { message });
+            log.append(to, draft(body), fence).unwrap();
+        }
+        fence
+    };
+    let fence = send(&log, &one, &["mine", "both", "of the ledger", "secret"]);
+    let secret = put("secret").blob;
+    blobs
+        .redact(&log, &one, fence, TS.parse().unwrap(), &secret, "a key")
+        .unwrap();
+    let other = send(&log, &two, &["both", "theirs"]);
+    log.release(&two, other).unwrap();
+    // The ledger is a log of the store too.
+    send(
+        &JsonlStore::ledger(tmp.path()),
+        &id(event_log::LEDGER),
+        &["of the ledger"],
+    );
+
+    // Not while a turn of it runs, also in another process.
+    let elsewhere = JsonlStore::new(tmp.path());
+    assert!(matches!(elsewhere.delete(&one), Err(Error::Leased)));
+    assert_eq!(log.read(&one, 1, 10).unwrap().len(), 5);
+    log.release(&one, fence).unwrap();
+
+    let get = |text: &str| blobs.get(&event_log::line_digest(text.as_bytes())).unwrap();
+    let there = |text: &str| Content::Present(text.into());
+    elsewhere.delete(&one).unwrap();
+    assert_eq!(log.conversations().unwrap(), std::slice::from_ref(&two));
+    assert_eq!(get("mine"), Content::Missing);
+    for kept in ["both", "theirs", "of the ledger"] {
+        assert_eq!(get(kept), there(kept));
+    }
+    // What was redacted can't come back.
+    assert!(matches!(blobs.put(b"secret"), Err(Error::Redacted(_))));
+    elsewhere.delete(&two).unwrap();
+    assert_eq!(get("both"), Content::Missing);
+    assert!(log.conversations().unwrap().is_empty());
+}
