@@ -1422,7 +1422,7 @@ impl Control {
 
     /// What opens the settings, at the end of the row just above the cards, or
     /// of the row of the name if there is no other: over the corner of the last
-    /// card in their first row.
+    /// card in their first row, as far inside it as the name is on the left.
     fn draw_gear(&mut self, row: Rect, buffer: &mut Buffer) {
         let gear = Line::from(Span::styled(GEAR, look(Style::Dim)));
         let wide = gear.width() as u16;
@@ -1430,7 +1430,7 @@ impl Control {
         if row.height == 0 || row.width < 8 * wide {
             return;
         }
-        self.gear = Rect::new(row.right() - wide, row.y, wide, 1);
+        self.gear = Rect::new(row.right() - wide - 1, row.y, wide, 1);
         gear.render(self.gear, buffer);
     }
 

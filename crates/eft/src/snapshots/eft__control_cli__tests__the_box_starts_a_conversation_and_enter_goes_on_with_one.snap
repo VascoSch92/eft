@@ -3,7 +3,7 @@ source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
   eft                                                                                     ┊
-                                                                                      [⚙] ┊
+                                                                                     [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊
@@ -22,7 +22,7 @@ expression: "all.join(\"\\n\")"
             enter start   tab folder   ↑ cards   ↓ conversations   /exit leave            ┊
 
   eft                                                                                     ┊
-                                                                                      [⚙] ┊
+                                                                                     [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊
@@ -106,7 +106,7 @@ expression: "all.join(\"\\n\")"
 17 dim| leave
 
   eft                                                                                     ┊
-                                                                                      [⚙] ┊
+                                                                                     [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊
@@ -125,7 +125,7 @@ expression: "all.join(\"\\n\")"
                       ↑↓ choose   enter take   tab go in   esc back                       ┊
 
   eft                                                                                     ┊
-                                                                                      [⚙] ┊
+                                                                                     [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊

@@ -5,7 +5,7 @@ expression: "all.join(\"\\n\")"
                                                                                           ┊
                                                                                           ┊
   eft                                                                                     ┊
-                                                                                      [⚙] ┊
+                                                                                     [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊
@@ -32,7 +32,7 @@ expression: "all.join(\"\\n\")"
                                                                                           ┊
                                                                                           ┊
   eft                                                                                     ┊
-                                                                                      [⚙] ┊
+                                                                                     [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊
@@ -59,7 +59,7 @@ expression: "all.join(\"\\n\")"
                                                                                           ┊
                                                                                           ┊
   eft                                                                                     ┊
-                                                                                      [⚙] ┊
+                                                                                     [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊
