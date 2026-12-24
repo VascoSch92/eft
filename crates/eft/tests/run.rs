@@ -4415,7 +4415,7 @@ fn a_setting_changed_in_control_is_a_commit() {
     s.shows("enter start");
     // A click on it, above the cards.
     s.shows("[⚙]");
-    s.send("\x1b[<0;88;1M\x1b[<0;88;1m");
+    s.send("\x1b[<0;88;2M\x1b[<0;88;2m");
     s.shows("› Settings");
     s.send("\r");
     s.shows("enter save");

@@ -3,8 +3,8 @@ source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
                                                                                                                         ┊
-                 eft                                                                                 [⚙]                ┊
-                                                                                                                        ┊
+                 eft                                                                                                    ┊
+                                                                                                     [⚙]                ┊
             ▀▄█ ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮                ┊
              ▄▄▄│ 4 conversations                          ││ 3 trajectories                           │                ┊
             ██▀▀│ 4 this week                              ││ 1 env                                    │                ┊
@@ -29,7 +29,7 @@ expression: "all.join(\"\\n\")"
 1 #d65480+1|e
 1 #e288a4+1|f
 1 #fab2c8+1|t
-1 dim|[⚙]
+2 dim|[⚙]
 3 #d65480|▀▄█
 3 you|╭
 3 you+1| Archive 

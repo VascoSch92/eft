@@ -1420,8 +1420,9 @@ impl Control {
         }
     }
 
-    /// What opens the settings, at the end of the row of the name: above the
-    /// cards, over the corner of the last one in their first row.
+    /// What opens the settings, at the end of the row just above the cards, or
+    /// of the row of the name if there is no other: over the corner of the last
+    /// card in their first row.
     fn draw_gear(&mut self, row: Rect, buffer: &mut Buffer) {
         let gear = Line::from(Span::styled(GEAR, look(Style::Dim)));
         let wide = gear.width() as u16;
@@ -1501,7 +1502,7 @@ impl Control {
         let high = (high + lists).min(body.height.max(high));
         let above = body.height.saturating_sub(high) / 2;
         let gap = u16::from(body.height >= high);
-        let [_, name, _, rest] = Layout::vertical([
+        let [_, name, under, rest] = Layout::vertical([
             Constraint::Length(above),
             Constraint::Length(1),
             Constraint::Length(gap),
@@ -1509,7 +1510,7 @@ impl Control {
         ])
         .areas(body);
         self.bar(name, buffer);
-        self.draw_gear(name, buffer);
+        self.draw_gear(if gap > 0 { under } else { name }, buffer);
         self.draw_cards(rest, buffer);
         self.keys(keys, buffer);
     }
