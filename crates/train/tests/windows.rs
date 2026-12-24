@@ -3,10 +3,11 @@
 
 use event_log::{EventDraft, GATE, JsonlStore, LogStore};
 use kernel::{DENIED_BY_YOU, Measured, Said, Verdict, Window};
-use train::{Asked, Error, NetGain, Placed, Recipe, Record, Recorded, windows};
+use train::{Asked, Error, NetGain, Placed, ProviderName, Recipe, Record, Recorded, windows};
 use types::{
-    BlobRef, Body, By, CallDeclared, CallId, CallState, CallStateChange, CandId, Claims, Commit,
-    ConversationId, ConversationStarted, Decision, Digest, GateClosing, Risk, Seq, Timestamp,
+    Allow, BlobRef, Body, By, CallDeclared, CallId, CallState, CallStateChange, CandId, Claims,
+    Commit, ConversationId, ConversationStarted, Decision, Digest, GateClosing, Risk, Seq,
+    Timestamp,
 };
 
 use std::cell::{Cell, RefCell};
@@ -108,6 +109,39 @@ fn the_recipe_is_read_whole_or_not_at_all() {
     assert!(e.contains("denied_not_allowed, denied_refused, allowed_not_refused"));
     let all = r#"["denied_not_allowed", "denied_refused", "allowed_not_refused"]"#;
     assert!(why(all, "[]").contains("names no check"));
+}
+
+#[test]
+fn a_recipe_says_what_runs_a_task_again_and_what_a_run_may_do() {
+    let trains = "\n[plugins]\nattributor = \"plugins/a\"\nsearch = \"plugins/s\"\n";
+    let resolver = "resolver = \"plugins/r\"\n";
+    let fresh = "\n[fresh]\nprovider = \"container\"\n";
+    let runtimes = "\n[fresh.runtimes]\n\"oci:py\" = [\"python-3.13\"]\n";
+    let least = format!("{RECIPE}{trains}{resolver}{fresh}{runtimes}");
+    let r = Recipe::parse(&least).unwrap();
+    assert_eq!(r.plugins.unwrap().resolver.as_deref(), Some("r"));
+    let f = r.fresh.unwrap();
+    assert_eq!(f.provider, ProviderName::Container);
+    // Nothing is allowed that it does not say.
+    assert_eq!((f.hosts, f.allow), (vec![], Allow::Ask));
+    assert_eq!(f.runtimes["oci:py"], ["python-3.13"]);
+    assert_eq!(Recipe::parse(RECIPE).unwrap().fresh, None);
+
+    for (text, why) in [
+        (
+            format!("{RECIPE}{trains}{fresh}{runtimes}"),
+            "plugins.resolver",
+        ),
+        (format!("{RECIPE}{trains}{resolver}{fresh}"), "runtimes"),
+        (least.replace("container", "none"), "none"),
+        (
+            least.replace("provider", "alow = \"all\"\nprovider"),
+            "alow",
+        ),
+    ] {
+        let e = Recipe::parse(&text).unwrap_err().to_string();
+        assert!(e.contains(why), "{why}: {e}");
+    }
 }
 
 /// A recipe with these sizes and outcomes.

@@ -283,6 +283,28 @@ fn examples() -> Vec<Event> {
                 conversation: ConversationId("conv_01JE7Q".into()),
             }),
         ),
+        event(
+            27,
+            None,
+            By::Kernel,
+            Body::RunStarted(RunStarted {
+                task: digest('2'),
+                environment: digest('3'),
+                plan: blob('5', 412),
+                commit: Commit("6".repeat(40)),
+                allow: Allow::All,
+            }),
+        ),
+        event(
+            28,
+            None,
+            By::Kernel,
+            Body::RunEnded(RunEnded {
+                end: RunEnd::Limit,
+                tokens: 4214,
+                wall_ms: 900_012,
+            }),
+        ),
     ]
 }
 

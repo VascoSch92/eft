@@ -121,7 +121,12 @@ pub fn submit(source: &Path, id: &CandId) -> Result<String, Error> {
         .as_ref()
         .map_or(&[][..], |(r, _)| &r.validators.extra);
     let trainers = recipe.as_ref().and_then(|(r, _)| r.plugins.clone());
-    let trainers = trainers.map_or(Vec::new(), |t| vec![t.attributor, t.search]);
+    let trainers = trainers.map_or(Vec::new(), |t| {
+        [t.attributor, t.search]
+            .into_iter()
+            .chain(t.resolver)
+            .collect()
+    });
     let validators = versions.validators(&main, extra, &host, &kept)?;
     let rules = Rules {
         main: &main,
@@ -271,7 +276,7 @@ pub(crate) struct Shared {
 /// One version of the agent, with its plugins loaded and its log store
 /// open. Two versions side by side are two `Harness` values.
 pub struct Harness {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
 }
 
 /// How to start a conversation.
@@ -305,6 +310,17 @@ impl Harness {
         version: Option<&Commit>,
         secrets: Arc<dyn Secrets>,
     ) -> Result<Harness, Error> {
+        Harness::load_in(source, version, secrets, |store| store)
+    }
+
+    /// The same with its logs in the store that `logs` makes of the
+    /// agent's. The plugins that were built stay in the agent's.
+    pub(crate) fn load_in(
+        source: &Path,
+        version: Option<&Commit>,
+        secrets: Arc<dyn Secrets>,
+        logs: impl FnOnce(PathBuf) -> PathBuf,
+    ) -> Result<Harness, Error> {
         let versions = Versions::open(source)?;
         let commit = match version {
             Some(v) => versions.resolve(&v.0)?,
@@ -319,15 +335,16 @@ impl Harness {
         };
         check(&budget)?;
 
+        // A plugin that is a crate is built once, and kept with the log.
+        // One that eft ships is not built.
         let root = store(source, m.store)?;
+        let kept = root.join("artifacts");
+        let root = logs(root);
         let store = Arc::new(JsonlStore::new(&root));
         let log = Arc::new(Log::new(store));
         let blobs = Arc::new(LocalBlobStore::new(&root));
         let host = Host::new(log.clone(), blobs.clone(), PLUGIN_LIMITS)
             .map_err(|e| Error::Host(format!("{e:#}")))?;
-        // A plugin that is a crate is built once, and kept with the log.
-        // One that eft ships is not built.
-        let kept = root.join("artifacts");
         let plugins = versions.plugins(&commit, &host, &kept, &shipped::built())?;
 
         let config = Config {
@@ -475,7 +492,7 @@ fn check(budget: &Budget) -> Result<(), Error> {
 
 /// `conv_` and 16 characters: the time in milliseconds, then random bits,
 /// in Crockford's base32, so ids sort by when they started.
-fn new_id() -> ConversationId {
+pub(crate) fn new_id() -> ConversationId {
     const DIGITS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let ms = now_ms();
     let random = RandomState::new().hash_one(ms);

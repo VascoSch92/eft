@@ -348,7 +348,7 @@ pub enum ConversationState {
 pub struct ConversationStarted {
     pub workspace: String,
     /// The files the workspace held. `None` in a log from before they were
-    /// kept.
+    /// kept, and in a fresh run, whose `run.started` names its environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Snapshot>,
 }
@@ -575,6 +575,42 @@ pub struct TurnEnded {
     pub error: Option<String>,
 }
 
+/// How a fresh run ended (docs/17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunEnd {
+    /// The agent's turn ended, also if it failed.
+    Finished,
+    /// The run reached its limit of time or tokens.
+    Limit,
+    /// The workspace could not be set up. The agent did nothing, so this
+    /// is in a report and in no log.
+    SetupFailed,
+}
+
+/// Body of `run.started`: the conversation is a fresh run of a task, in a
+/// workspace of its own (docs/17).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunStarted {
+    pub task: Digest,
+    pub environment: Digest,
+    /// The execution plan. Its digest is that of the blob.
+    pub plan: BlobRef,
+    /// The version of the agent.
+    pub commit: Commit,
+    /// The recipe's answer to every ask: nobody is there to give one.
+    pub allow: Allow,
+}
+
+/// Body of `run.ended`: how a fresh run ended, and what it spent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunEnded {
+    pub end: RunEnd,
+    /// In and out.
+    pub tokens: u64,
+    pub wall_ms: u64,
+}
+
 /// Body of `redacted`: a blob was deleted (F4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Redacted {
@@ -649,5 +685,7 @@ kinds! {
     "gate.query" => GateQuery(GateQuery),
     "gate.closed" => GateClosed(GateClosed),
     "gate.shown" => GateShown(GateShown),
+    "run.started" => RunStarted(RunStarted),
+    "run.ended" => RunEnded(RunEnded),
     "redacted" => Redacted(Redacted),
 }

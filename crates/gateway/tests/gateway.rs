@@ -917,6 +917,57 @@ fn a_path_that_is_not_canonical_is_refused() {
     assert!(!outside.join("new").exists());
 }
 
+/// Even with a grant for everything, as a recipe that allows all gives.
+#[test]
+fn a_fresh_run_touches_its_workspace_and_its_hosts_and_gets_no_secret() {
+    let (_d, dir) = dir();
+    let (work, beside) = (dir.join("work"), dir.join("work-2"));
+    for of in [&work, &beside] {
+        fs::create_dir(of).unwrap();
+        fs::write(of.join("a"), b"a").unwrap();
+    }
+    std::os::unix::fs::symlink(&beside, work.join("link")).unwrap();
+    let pipe = std::ffi::CString::new(s(&work.join("pipe"))).unwrap();
+    // SAFETY: `pipe` is a string that ends in a NUL.
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let gw = gateway().with_bounds(s(&work), &["localhost".into()]);
+    let all = [
+        "workspace:*",
+        "secret:api",
+        "host:127.0.0.1",
+        "host:localhost",
+    ];
+    let (turn, g) = grant(claims(&[&dir_key(&dir)], &all));
+
+    assert_eq!(gw.read_file(&turn, &g, s(&work.join("a"))).unwrap().0, b"a");
+    assert!(
+        gw.write_file(&turn, &g, s(&work.join("b")), b"b", None)
+            .is_ok()
+    );
+    assert!(gw.list_dir(&turn, &g, s(&work), 9).is_ok());
+    for path in ["work-2/a", "work/../work-2/a", "work/link/a", "work/pipe"] {
+        let path = dir.join(path);
+        assert!(not_granted(gw.read_file(&turn, &g, s(&path))), "{path:?}");
+        let write = gw.write_file(&turn, &g, s(&path), b"x", None);
+        assert!(not_granted(write), "{path:?}");
+    }
+    assert!(not_granted(gw.list_dir(&turn, &g, s(&beside), 9)));
+    assert!(not_granted(gw.search_text(&turn, &g, s(&beside), "a", 9)));
+    assert_eq!(fs::read(beside.join("a")).unwrap(), b"a");
+
+    let (port, server) = serve(1, "200 OK");
+    assert!(not_granted(gw.fetch(&turn, &g, get(port, "/"))));
+    let mut allowed = get(port, "/");
+    allowed.url = allowed.url.replace("127.0.0.1", "localhost");
+    assert_eq!(gw.fetch(&turn, &g, allowed).unwrap().status, 200);
+    server.join().unwrap();
+
+    let secret = sh(&work, "echo $KEY", &[("KEY", "api")]);
+    let refused = gw.exec(&turn, &g, &secret);
+    assert!(matches!(refused, Err(GatewayError::SandboxRefused(_))));
+    assert!(gw.exec(&turn, &g, &sh(&work, "true", &[])).is_ok());
+}
+
 #[test]
 fn a_stale_write_fails_loudly() {
     let gw = gateway();

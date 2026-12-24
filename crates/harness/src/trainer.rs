@@ -292,7 +292,9 @@ impl Step {
     fn frozen(&self, kind: PluginKind, name: &str) -> Result<Option<String>, Error> {
         let slots = self.versions.manifest(&self.main)?.plugins;
         let trainers = self.recipe.plugins.as_ref();
-        let trains = trainers.is_some_and(|t| t.attributor == name || t.search == name);
+        let trains = trainers.is_some_and(|t| {
+            t.attributor == name || t.search == name || t.resolver.as_deref() == Some(name)
+        });
         let why = if own()?.iter().any(|plugin| plugin.0 == name) {
             "eft ships it"
         } else if trains {
