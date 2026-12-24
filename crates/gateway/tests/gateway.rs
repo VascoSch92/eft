@@ -952,6 +952,14 @@ fn a_fresh_run_touches_its_workspace_and_its_hosts_and_gets_no_secret() {
         assert!(not_granted(write), "{path:?}");
     }
     assert!(not_granted(gw.list_dir(&turn, &g, s(&beside), 9)));
+    // It takes no space, and would take all of eft's memory.
+    let vast = work.join("vast");
+    let sparse = fs::File::create(&vast).unwrap();
+    sparse.set_len(gateway::FILE_LIMIT + 1).unwrap();
+    assert!(not_granted(gw.read_file(&turn, &g, s(&vast))));
+    let write = gw.write_file(&turn, &g, s(&vast), b"x", None);
+    assert!(not_granted(write));
+    fs::remove_file(&vast).unwrap();
     assert!(not_granted(gw.search_text(&turn, &g, s(&beside), "a", 9)));
     assert_eq!(fs::read(beside.join("a")).unwrap(), b"a");
 

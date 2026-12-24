@@ -173,7 +173,8 @@ pub struct Fresh {
     /// Your answer to every ask of a run, given in advance.
     #[serde(default)]
     pub allow: Allow,
-    /// The runtimes, each with what you say that it has.
+    /// The runtimes, each with what you say that it has. They are offered in
+    /// the order of their names, not in that of the file.
     pub runtimes: BTreeMap<String, Vec<String>>,
 }
 

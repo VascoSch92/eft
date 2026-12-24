@@ -1,5 +1,6 @@
 //! Default resolver: picks the first runtime of the offer that has all that
-//! an environment requires. The host checks the pick.
+//! an environment requires. The offer is in the order of the names of the
+//! runtimes. The host checks the pick.
 
 // The generated glue passes a flattened environment and offer.
 #![allow(clippy::too_many_arguments)]

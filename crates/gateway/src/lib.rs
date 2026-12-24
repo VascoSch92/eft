@@ -324,6 +324,10 @@ pub const LINE_LIMIT: usize = 4 << 10;
 pub const ENTRY_LIMIT: u32 = 10_000;
 pub const MATCH_LIMIT: u32 = 1_000;
 
+/// How large a file may be that a fresh run reads or writes through the
+/// gateway. A command can make one of any size.
+pub const FILE_LIMIT: u64 = 64 << 20;
+
 /// How many bytes the text of a search has at most. A search checks its
 /// grant once for each megabyte it reads, and matching a megabyte takes
 /// time in proportion to the text's length: with this limit a stop is
@@ -586,6 +590,10 @@ impl Gateway {
             )));
         }
         match fs::symlink_metadata(path) {
+            // eft would have it all in memory.
+            Ok(m) if m.is_file() && m.len() > FILE_LIMIT => Err(GatewayError::NotGranted(format!(
+                "{path} is larger than {FILE_LIMIT} bytes"
+            ))),
             Ok(m) if !m.is_file() && !m.is_dir() => Err(GatewayError::NotGranted(format!(
                 "{path} is neither a file nor a directory"
             ))),

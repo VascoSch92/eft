@@ -11,7 +11,7 @@
 //! workspace and `/tmp`, no capability of the kernel, and your user, so that
 //! what it writes can be removed. It gets no variable of your environment.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process;
 use std::time::{Duration, Instant};
 
@@ -68,12 +68,21 @@ impl Engine {
         Ok(String::from_utf8_lossy(&said.stdout).trim().into())
     }
 
-    /// Kills and removes a container. Podman would first wait 10 seconds for
+    /// Its version, and the platform that it runs programs on.
+    fn about(self) -> Result<String> {
+        let format = match self {
+            Engine::Docker => "{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}",
+            Engine::Podman => "{{.Client.Version}} {{.Client.OsArch}}",
+        };
+        self.ask(&["version", "--format", format], ANSWERS)
+    }
+
+    /// Kills and removes a container, with the volumes it has. Podman would first wait 10 seconds for
     /// a program that does not end when it is asked to.
     fn remove(self, id: &str) -> Result<()> {
         let args: &[&str] = match self {
-            Engine::Docker => &["rm", "--force", id],
-            Engine::Podman => &["rm", "--force", "--time=0", id],
+            Engine::Docker => &["rm", "--force", "--volumes", id],
+            Engine::Podman => &["rm", "--force", "--volumes", "--time=0", id],
         };
         self.ask(args, ANSWERS).map(drop)
     }
@@ -122,11 +131,7 @@ impl Provider for Container {
     /// The engine's too, and what it runs on: an image may hold other files
     /// for another processor, under the same digest.
     fn version(&self) -> Result<String> {
-        let format = match self.engine {
-            Engine::Docker => "{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}",
-            Engine::Podman => "{{.Client.Version}} {{.Client.OsArch}}",
-        };
-        let engine = self.engine.ask(&["version", "--format", format], ANSWERS)?;
+        let engine = self.engine.about()?;
         let (eft, program) = (env!("CARGO_PKG_VERSION"), self.engine.program());
         Ok(format!("{eft} ({program} {engine})"))
     }
@@ -147,14 +152,31 @@ impl Provider for Container {
         let bad = |why: String| failed(format!("the runtime `{}`: {why}", spec.runtime));
         let image = image(spec.runtime).ok_or_else(|| bad("no digest pins an image".into()))?;
         let engine = self.engine;
-        if engine.ask(&["image", "inspect", image], ANSWERS).is_err() {
-            engine.ask(&["pull", "--quiet", image], FETCHES)?;
+        // The one that the version of the plan names, whatever your
+        // environment has as the default.
+        let about = engine.about()?;
+        let platform = about.rsplit(' ').next().unwrap_or_default();
+        let platform = format!("--platform={platform}");
+        let format = "--format={{range $at, $_ := .Config.Volumes}}{{$at}} {{end}}";
+        let volumes = || engine.ask(&["image", "inspect", format, image], ANSWERS);
+        let volumes = volumes().or_else(|_| {
+            engine.ask(&["pull", "--quiet", &platform, image], FETCHES)?;
+            volumes()
+        })?;
+        if !volumes.is_empty() {
+            let why = format!("it declares a volume, a place to write outside: {volumes}");
+            return Err(bad(why));
         }
         let opened = Box::new(Opened {
             engine,
             image: image.into(),
+            platform,
             memory_mb: spec.memory_mb,
-            dir: Dir::new(&self.root, spec.files, |name| engine.reap(name))?,
+            dir: Dir::new(
+                &self.root,
+                spec.files,
+                Box::new(move |name| engine.reap(name)),
+            )?,
         });
         opened.check()?;
         Ok(opened)
@@ -164,6 +186,8 @@ impl Provider for Container {
 struct Opened {
     engine: Engine,
     image: String,
+    /// As an argument of the engine.
+    platform: String,
     memory_mb: u32,
     dir: Dir,
 }
@@ -206,12 +230,14 @@ impl Opened {
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let mut args: Vec<String> = vec![
             "create".into(),
+            self.platform.clone(),
             "--interactive".into(),
             "--init".into(),
             format!("--label={LABEL}={}", self.dir.name),
             "--network=none".into(),
             "--read-only".into(),
-            "--tmpfs=/tmp".into(),
+            // Compilers build programs there, and run them.
+            "--tmpfs=/tmp:exec".into(),
             "--cap-drop=ALL".into(),
             "--security-opt=no-new-privileges".into(),
             format!("--user={uid}:{gid}"),
@@ -301,16 +327,6 @@ impl Workspace for Opened {
     }
 
     fn close(self: Box<Self>) -> Result<()> {
-        self.engine.reap(&self.dir.name)?;
         self.dir.remove()
-    }
-}
-
-impl Drop for Opened {
-    /// Then `dir` is dropped, which removes the files, unless `close` did.
-    fn drop(&mut self) {
-        if Path::new(&self.dir.path).exists() {
-            let _ = self.engine.reap(&self.dir.name);
-        }
     }
 }

@@ -26,6 +26,10 @@ use types::{Claims, Risk};
 const PYTHON: &str = "docker.io/library/python@sha256:\
                       2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e";
 
+/// A small image that declares a volume.
+const VOLUME: &str = "oci:docker.io/library/registry@sha256:\
+                      b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586";
+
 fn file(path: &str, text: &str) -> File {
     File {
         path: path.into(),
@@ -166,16 +170,38 @@ fn lifecycle(provider: &dyn Provider, runtime: &str, root: &Path) {
         assert_eq!(left(), 0, "after {leaves}");
     }
 
+    // Nor do those that run at the same time get in each other's way.
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                let ws = provider.open(&spec).unwrap();
+                let dir = Path::new(ws.dir());
+                assert_eq!(holds(dir), of(&files));
+                sh(&*ws, WRITES);
+                assert_eq!(fs::read(dir.join("total.py")).unwrap(), b"no\n");
+            });
+        }
+    });
+    assert_eq!(left(), 0);
+
     let ws = provider.open(&spec).unwrap();
-    let outside = Command {
-        argv: vec!["sh".into(), "-c".into(), WRITES.into()],
-        cwd: root.to_str().unwrap().into(),
-        stdin: Vec::new(),
-        secrets: Vec::new(),
-    };
-    let claims = kernel::undeclared();
-    let refused = ws.exec(&outside, &claims, &[], &|| None, &|_, _| {});
-    assert!(matches!(refused, Err(GatewayError::SandboxRefused(_))));
+    let dir = Path::new(ws.dir());
+    std::os::unix::fs::symlink(root, dir.join("link")).unwrap();
+    // An engine might make the one that is not there, as root.
+    let missing = dir.join("missing");
+    for cwd in [root, &missing, &dir.join("total.py"), &dir.join("link")] {
+        let cmd = Command {
+            argv: vec!["sh".into(), "-c".into(), WRITES.into()],
+            cwd: cwd.to_str().unwrap().into(),
+            stdin: Vec::new(),
+            secrets: Vec::new(),
+        };
+        let claims = kernel::undeclared();
+        let refused = ws.exec(&cmd, &claims, &[], &|| None, &|_, _| {});
+        let refused = matches!(refused, Err(GatewayError::SandboxRefused(_)));
+        assert!(refused, "{cwd:?}");
+    }
+    assert!(!missing.exists());
     drop(ws);
 
     for path in ["../out", "/out", "a/../../out", "", "total.py/x"] {
@@ -236,6 +262,137 @@ fn the_fixture_starts_and_ends_a_workspace_as_the_others_do() {
     fs::write(tmp.path().join("answers.json"), "[]").unwrap();
     let e = provider.open(&spec).err().unwrap();
     assert!(e.to_string().contains("is now sha256:"), "{e}");
+}
+
+/// More directories in each other than eft may open files, or than a path
+/// has room for. It is made on this machine: no container gets to see it,
+/// since one of those may bring down what the engine runs in.
+#[test]
+fn a_deep_tree_is_removed_as_any_other() {
+    let (tmp, root) = root();
+    let runtime = fixture(tmp.path(), &serde_json::json!([]));
+    let provider = Fixture::new(&root, tmp.path());
+    let spec = WorkspaceSpec {
+        files: &[],
+        runtime: &runtime,
+        memory_mb: 64,
+    };
+    let ws = provider.open(&spec).unwrap();
+    let dir = PathBuf::from(ws.dir());
+    let (tree, around) = (dir.join("tree"), dir.join("around"));
+    fs::create_dir(&tree).unwrap();
+    // From the inside out, so that no path is long.
+    for n in 0..2_500 {
+        fs::create_dir(&around).unwrap();
+        fs::rename(&tree, around.join("d")).unwrap();
+        if n % 100 == 0 {
+            fs::set_permissions(&around, fs::Permissions::from_mode(0o300)).unwrap();
+        }
+        fs::rename(&around, &tree).unwrap();
+    }
+    ws.close().unwrap();
+    assert!(!dir.exists());
+}
+
+/// It stays, with its lock, until one that opens can remove it.
+#[test]
+fn a_workspace_that_can_not_be_removed_is_in_nobodys_way() {
+    let (tmp, root) = root();
+    let runtime = fixture(tmp.path(), &serde_json::json!([]));
+    let provider = Fixture::new(&root, tmp.path());
+    let spec = WorkspaceSpec {
+        files: &[],
+        runtime: &runtime,
+        memory_mb: 64,
+    };
+    fs::create_dir(&root).unwrap();
+    let (dead, lock) = (root.join("run-dead"), root.join("run-dead.lock"));
+    fs::write(&lock, "").unwrap();
+    // It is no directory, which is an error for every user.
+    fs::write(&dead, "").unwrap();
+    drop(provider.open(&spec).unwrap());
+    assert!(dead.exists() && lock.exists());
+
+    fs::remove_file(&dead).unwrap();
+    fs::create_dir(&dead).unwrap();
+    drop(provider.open(&spec).unwrap());
+    assert!(!dead.exists() && !lock.exists());
+}
+
+/// The part of Docker that a workspace needs, with one container that is
+/// there until `rm` is asked for it. `rm` fails while the file `down` is
+/// there, and an image that has `volume` in its name declares one.
+const STAND_IN: &str = r#"#!/bin/sh
+cd "${0%/*}" && echo "$*" >> asked || exit 1
+case "$1" in
+version) echo "1.0 linux/test" ;;
+image) case "$*" in *volume*) echo "/data " ;; esac ;;
+create) echo c1 > made; echo c1 ;;
+start) echo 67108864 ;;
+ps) cat made 2>/dev/null; exit 0 ;;
+rm) [ ! -e down ] && rm -f made ;;
+esac
+"#;
+
+/// Without an engine: how one is asked, and what is left when it fails.
+#[test]
+fn a_container_that_was_not_removed_is_not_forgotten() {
+    if let Some(bin) = std::env::var_os("STAND_IN") {
+        let (_tmp, root) = root();
+        let provider = Container::new(Engine::Docker, &root);
+        let runtime = |name: &str| format!("oci:{name}@sha256:{}", "0".repeat(64));
+        let (plain, volume) = (runtime("plain"), runtime("volume"));
+        let open = |runtime| {
+            provider.open(&WorkspaceSpec {
+                files: &[],
+                runtime,
+                memory_mb: 64,
+            })
+        };
+        let left = || fs::read_dir(&root).unwrap().count();
+        let bin = Path::new(&bin);
+
+        // Closed or dropped, it stays with its lock, since that alone says
+        // that there is a container.
+        let (one, two) = (open(&plain).unwrap(), open(&plain).unwrap());
+        fs::write(bin.join("made"), "c1\n").unwrap();
+        fs::write(bin.join("down"), "").unwrap();
+        assert!(one.close().is_err());
+        drop(two);
+        assert_eq!(left(), 5);
+        fs::remove_file(bin.join("down")).unwrap();
+        drop(open(&plain).unwrap());
+        assert!(!bin.join("made").exists());
+        assert_eq!(left(), 1);
+
+        let e = open(&volume).err().unwrap();
+        assert!(e.to_string().contains("/data"), "{e}");
+        let asked = fs::read_to_string(bin.join("asked")).unwrap();
+        let all = |verb: &str, has: &str| {
+            let mut of = asked.lines().filter(|line| line.starts_with(verb));
+            assert!(of.all(|line| line.contains(has)), "{asked}");
+        };
+        all("create ", "--platform=linux/test");
+        all("rm ", "--volumes");
+        return;
+    }
+    // The same test, in a process that finds the stand-in first.
+    let tmp = tempfile::tempdir().unwrap();
+    let docker = tmp.path().join("docker");
+    fs::write(&docker, STAND_IN).unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let out = process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_container_that_was_not_removed_is_not_forgotten",
+        ])
+        .env("PATH", format!("{}:{path}", tmp.path().display()))
+        .env("STAND_IN", tmp.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(text(&out.stdout).contains("1 passed"), "{out:?}");
 }
 
 /// The named checks of the tests of [`initial`], with their results.
@@ -401,6 +558,9 @@ impl Real {
         // Not only since you may not write there.
         let mounted = sh(&*ws, "grep -c ' / [^ ]* ro[, ]' /proc/mounts");
         assert_eq!(text(&mounted.stdout), "1");
+        // What a compiler built there runs.
+        let built = sh(&*ws, "cp /bin/busybox /tmp/ && /tmp/busybox echo runs");
+        assert_eq!(text(&built.stdout), "runs");
         let secret = gateway::Secret::new("s3cr3t");
         let cmd = Command {
             argv: vec!["env".into()],
@@ -440,6 +600,7 @@ impl Real {
         for (runtime, why) in [
             (none.as_str(), "pull"),
             ("oci:docker.io/library/python:3.13", "no digest"),
+            (VOLUME, "/var/lib/registry"),
         ] {
             let spec = WorkspaceSpec {
                 files: &[],

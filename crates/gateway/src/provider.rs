@@ -62,12 +62,16 @@ pub trait Workspace: SandboxBackend {
     fn close(self: Box<Self>) -> Result<()>;
 }
 
+pub(crate) type Reap = Box<dyn Fn(&str) -> Result<()> + Send + Sync>;
+
 /// The directory of an open workspace, `<root>/<name>/`. A lock on
 /// `<root>/<name>.lock` says that its eft is alive.
 pub(crate) struct Dir {
     pub path: String,
     pub name: String,
     lock: PathBuf,
+    /// Stops what runs in the workspace of a name.
+    reap: Reap,
     /// Held as long as the workspace is open.
     _held: fs::File,
 }
@@ -76,7 +80,7 @@ impl Dir {
     /// A new directory in `root` with `files`. First it removes those whose
     /// eft was stopped before it could: `reap` stops what runs in the one
     /// of a name.
-    pub fn new(root: &Path, files: &[File], reap: impl Fn(&str) -> Result<()>) -> Result<Dir> {
+    pub fn new(root: &Path, files: &[File], reap: Reap) -> Result<Dir> {
         let at = |path: &Path, e: io::Error| failed(format!("{}: {e}", path.display()));
         fs::create_dir_all(root).map_err(|e| at(root, e))?;
         let root = fs::canonicalize(root).map_err(|e| at(root, e))?;
@@ -93,8 +97,9 @@ impl Dir {
                 continue;
             };
             if fs::File::open(&lock).is_ok_and(|held| held.try_lock().is_ok()) {
-                reap(name)?;
-                remove(&root.join(name), &lock)?;
+                // One that can't be removed keeps its lock, for the next to
+                // open. It is in nobody's way.
+                let _ = reap(name).and_then(|()| remove(&root.join(name), &lock));
             }
         }
 
@@ -117,6 +122,7 @@ impl Dir {
             path: text.ok_or_else(|| failed(format!("{} is not UTF-8", path.display())))?,
             name,
             lock,
+            reap,
             _held: held,
         };
         fs::create_dir(&path).map_err(|e| at(&path, e))?;
@@ -126,43 +132,71 @@ impl Dir {
         Ok(dir)
     }
 
+    /// Stops what runs in it and removes it. If that fails its lock stays,
+    /// which is all that says what is left, and the next one to open tries
+    /// again.
     pub fn remove(&self) -> Result<()> {
+        (self.reap)(&self.name)?;
         remove(Path::new(&self.path), &self.lock)
     }
 }
 
 impl Drop for Dir {
     fn drop(&mut self) {
-        let _ = self.remove();
+        if self.lock.exists() {
+            let _ = self.remove();
+        }
     }
 }
 
-/// Removes a workspace, and its lock last: until then the next one to open
-/// tries again.
+/// Removes a workspace, and its lock last.
 fn remove(dir: &Path, lock: &Path) -> Result<()> {
     let gone = |removed: io::Result<()>| match removed {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         removed => removed,
     };
-    gone(fs::remove_dir_all(dir))
-        .or_else(|_| {
-            // A program may have made a directory that nobody writes in.
-            unlock(dir);
-            gone(fs::remove_dir_all(dir))
-        })
+    gone(clear(dir))
         .and_then(|()| gone(fs::remove_file(lock)))
         .map_err(|e| failed(format!("{}: {e}", dir.display())))
 }
 
-/// Lets the owner change every directory at or below `dir`. It follows no
-/// link.
-fn unlock(dir: &Path) {
-    let _ = fs::set_permissions(dir, Permissions::from_mode(0o700));
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            unlock(&entry.path());
+/// Removes the directory `top` with all that is in it, also where nobody may
+/// write. `fs::remove_dir_all` has a file open for each level, and a program
+/// may have made more levels than eft may open files, or than a path has
+/// room for. So each directory that is deeper is first moved up into `top`.
+/// It follows no link.
+fn clear(top: &Path) -> io::Result<()> {
+    let mine = |dir: &Path| fs::set_permissions(dir, Permissions::from_mode(0o700));
+    mine(top)?;
+    // No program knows the time now, so none has made such a name.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut moved = 0u64;
+    let mut dirs = vec![top.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()? {
+            let path = entry.path();
+            if !entry.file_type()?.is_dir() {
+                fs::remove_file(path)?;
+                continue;
+            }
+            mine(&path)?;
+            if dir == top {
+                dirs.push(path);
+                continue;
+            }
+            moved += 1;
+            let up = top.join(format!("{now:x}-{moved:x}"));
+            fs::rename(path, &up)?;
+            dirs.push(up);
+        }
+        if dir != top {
+            fs::remove_dir(&dir)?;
         }
     }
+    fs::remove_dir(top)
 }
 
 /// Writes a new file below `dir`, and the directories above it.
@@ -184,14 +218,13 @@ pub(crate) fn inside(dir: &Path, path: &str) -> Result<PathBuf> {
     Ok(dir.join(path))
 }
 
-/// Refuses a command that starts outside the workspace `dir`.
+/// Refuses a command that does not start in a directory of the workspace
+/// `dir`. An engine might make one that is not there, as another user.
 pub(crate) fn starts_in(dir: &str, cwd: &str) -> Result<()> {
-    let below = cwd.strip_prefix(dir);
-    let below = below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-    if below && !cwd.split('/').any(|name| name == "..") {
+    if fs::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(dir) && cwd.is_dir()) {
         return Ok(());
     }
     Err(GatewayError::SandboxRefused(format!(
-        "{cwd} is outside the workspace {dir}"
+        "{cwd} is no directory in the workspace {dir}"
     )))
 }
