@@ -144,6 +144,23 @@ fn a_recipe_says_what_runs_a_task_again_and_what_a_run_may_do() {
     }
 }
 
+#[test]
+fn a_recipe_names_what_makes_artifacts_in_its_order() {
+    let trains = "\n[plugins]\nattributor = \"plugins/a\"\nsearch = \"plugins/s\"\n";
+    let old = Recipe::parse(&format!("{RECIPE}{trains}")).unwrap().plugins;
+    let old = old.unwrap();
+    assert_eq!((old.transformers.len(), old.generators.len()), (0, 0));
+    let makes = "transformers = [\"plugins/t\"]\ngenerators = [\"plugins/z\", \"plugins/b\"]\n";
+    let new = Recipe::parse(&format!("{RECIPE}{trains}{makes}")).unwrap();
+    let new = new.plugins.unwrap();
+    assert_eq!(new.generators, ["z", "b"]);
+    // No candidate changes one of these.
+    assert_eq!(new.names().collect::<Vec<_>>(), ["a", "s", "t", "z", "b"]);
+    let wrong = format!("{RECIPE}{trains}generators = [\"z\"]\n");
+    let e = Recipe::parse(&wrong).unwrap_err().to_string();
+    assert!(e.contains("`z` names no plugin"), "{e}");
+}
+
 /// A recipe with these sizes and outcomes.
 fn recipe(dev: u32, gate: u32, test: u32, outcomes: &[&str]) -> Recipe {
     let text = format!(
