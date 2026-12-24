@@ -735,7 +735,7 @@ impl Registry {
         let says = |named: &str| {
             let digest = Digest(named.into());
             let content = state.find(&digest)?.0.content.0.clone();
-            Some(self.started(&digest).map_or(content, |commit| commit.0))
+            Some(self.started(&digest).unwrap_or(content))
         };
         let mut family = match &of {
             Of::Family(family) => Some(family.clone()),
@@ -806,20 +806,24 @@ impl Registry {
         Ok(all)
     }
 
-    /// The files that the trajectory `digest` started from, if they were kept:
-    /// those of the recorded one that it was made from. The same files are
-    /// the same commit.
-    fn started(&self, digest: &Digest) -> Option<Commit> {
-        let manifest = self.manifest(digest).ok()??;
-        if manifest.kind != ArtifactKind::Trajectory || !manifest.files.is_empty() {
+    /// What says which files the trajectory `digest` started from, if they
+    /// were kept: the hash of its own, or else those of what it was made from,
+    /// up to the commit of the recorded one. All parents are of one
+    /// conversation, so the first will do.
+    fn started(&self, digest: &Digest) -> Option<String> {
+        let mut manifest = self.manifest(digest).ok()??;
+        if manifest.kind != ArtifactKind::Trajectory {
             return None;
         }
-        match manifest.recorded {
-            Some(span) => span.snapshot,
-            None => {
-                let mut parents = manifest.parents.iter();
-                parents.find_map(|p| self.started(&p.artifact.digest))
+        loop {
+            if manifest.kind == ArtifactKind::Trajectory && !manifest.files.is_empty() {
+                return Some(line_digest(json!(manifest.files).to_string().as_bytes()).0);
             }
+            if let Some(span) = manifest.recorded {
+                return span.snapshot.map(|commit| commit.0);
+            }
+            let parent = &manifest.parents.first()?.artifact.digest;
+            manifest = self.manifest(parent).ok()??;
         }
     }
 
@@ -864,14 +868,18 @@ impl Registry {
         let mut keep = HashSet::new();
         for (made, _) in &state.made {
             let digest = &made.artifact.digest;
-            // One that was changed, or can't be read, is not revoked: what it
+            // One whose conversation can't be read is not revoked: what it
             // names stays, and the others go on.
             if let Ok(false) = self.alive(state, digest, &mut known) {
                 continue;
             }
             keep.insert(digest.clone());
-            if let Ok(Some(manifest)) = self.manifest(digest) {
-                keep.extend(manifest.blobs().map(|blob| blob.blob.clone()));
+            match self.manifest(digest) {
+                Ok(Some(m)) => keep.extend(m.blobs().map(|blob| blob.blob.clone())),
+                // It is lost: nothing says what it names.
+                Ok(None) | Err(Changed(_)) => {}
+                // It may be there the next time, and still names something.
+                Err(e) => return Err(e),
             }
         }
         let mut dirs = vec![self.root.join(REGISTRY).join("blobs")];

@@ -213,6 +213,10 @@ pub(crate) fn checked(
         if source == Some("recorded") || by_plugin && source != Some("derived") {
             return Err("its `source` is not for it to say".into());
         }
+        let span = ["conversation", "first", "last"];
+        if by_plugin && span.iter().any(|field| body.get(field).is_some()) {
+            return Err("it has events of its own, and is no part of a conversation".into());
+        }
         if by_plugin || body.get("events").is_some() {
             let events = events_in(&body)?;
             // As they are read: a list can stand for an object there.

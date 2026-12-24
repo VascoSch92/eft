@@ -503,6 +503,11 @@ fn a_plugin_does_not_say_where_its_artifacts_come_from() {
         draft(Trajectory, recorded, &[]),
         draft(Trajectory, json!({"source": "fresh", "events": []}), &[]),
         draft(Trajectory, json!({"source": "derived"}), &[]),
+        draft(
+            Trajectory,
+            json!({"source": "derived", "events": [], "conversation": "held"}),
+            &[],
+        ),
         // What they refer to was not read: of another conversation, or of
         // its own input.
         derived(&theirs),
@@ -810,6 +815,31 @@ fn a_broken_log_does_not_stop_the_deletion_of_another() {
     assert_eq!(r.events(&host, &all, 3, 1).unwrap().len(), 1);
 }
 
+/// Then nothing says which bytes it still names.
+#[test]
+fn a_deletion_waits_for_an_artifact_that_can_not_be_read_now() {
+    let s = Store::new();
+    let place = [("a", 100, Train), ("b", 200, Train)];
+    s.conversation("a", 100, '1', &["a"]);
+    s.conversation("b", 200, '1', &["b"]);
+    let host = s.host(&place);
+    let a = Case::of(&s, &host, "a", "a");
+    Case::of(&s, &host, "b", "b");
+    let name = a.environment.digest.0.strip_prefix("sha256:").unwrap();
+    let kept = files(&s.root().join("registry/blobs"));
+    let path = kept.iter().find(|p| p.ends_with(name)).unwrap();
+    // A directory in its place is an error for every user.
+    let aside = path.with_extension("aside");
+    fs::rename(path, &aside).unwrap();
+    fs::create_dir(path).unwrap();
+    let r = s.registry();
+    assert!(r.revoke(&id("b")).is_err());
+    fs::remove_dir(path).unwrap();
+    fs::rename(&aside, path).unwrap();
+    assert!(r.revoke(&id("b")).unwrap());
+    a.all().iter().for_each(|a| r.verify(a).unwrap());
+}
+
 /// The first artifact of a store can be made while its conversation is
 /// being deleted: the first call finds no registry.
 #[test]
@@ -1001,14 +1031,32 @@ fn files_that_came_by_way_of_a_derived_trajectory_are_the_same_files() {
     s.conversation("b", 200, '1', &["b"]);
     let place = [("a", 100, Dev), ("b", 200, Gate)];
     let host = s.host(&place);
+    let (f, g) = (&[("a.txt", "f")][..], &[("a.txt", "g")][..]);
+    for (text, files) in [("without", [&[][..]; 2]), ("with", [f, f])] {
+        let e = by_way_of_derived(&s, &host, text, files);
+        assert!(matches!(e, Err(ArtifactError::Unavailable)), "{e:?}");
+    }
+    // Files of its own are the ones that count.
+    let window = by_way_of_derived(&s, &host, "others", [f, g]);
+    assert_eq!(window.unwrap(), Gate);
+}
+
+/// The window of a case of `b`, after the same case of `a`: each takes its
+/// files from a derived trajectory, which has its `files` of its own.
+fn by_way_of_derived(
+    s: &Store,
+    host: &Access,
+    text: &str,
+    files: [&[(&str, &str)]; 2],
+) -> Result<Window, ArtifactError> {
     let r = s.registry();
-    let [_, derived] = ["a", "b"].map(|c| {
-        let made = Case::of(&s, &host, c, "the same");
+    let [_, derived] = [("a", files[0]), ("b", files[1])].map(|(c, files)| {
+        let made = Case::of(s, host, c, text);
         let inputs = std::slice::from_ref(&made.trajectory);
         let call = r.making(host.clone(), maker(1), inputs).unwrap();
         let some = call.events(&made.trajectory, 2, 1).unwrap();
         let body = json!({"source": "derived", "events": some});
-        let derived = call.finish(vec![draft(Trajectory, body, &[])]).unwrap();
+        let derived = call.finish(vec![draft(Trajectory, body, files)]).unwrap();
         let call = r.making(host.clone(), maker(1), &derived).unwrap();
         let of = json!({ "files_from": derived[0].digest });
         let environment = call.finish(vec![draft(Environment, of, &[])]);
@@ -1017,8 +1065,7 @@ fn files_that_came_by_way_of_a_derived_trajectory_are_the_same_files() {
             ..made
         }
     });
-    let e = r.case(&host, derived.case()).unwrap_err();
-    assert!(matches!(e, ArtifactError::Unavailable), "{e}");
+    r.case(host, derived.case())
 }
 
 #[test]
