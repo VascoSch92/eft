@@ -11,18 +11,21 @@ pub(super) struct Slash {
     menu: tui::Command,
     /// The same, as `/help` says it.
     help: (&'static str, &'static str),
-    /// What the menu offers after it. A command with none takes nothing.
+    /// What the menu offers after it.
     choices: &'static [tui::Command],
+    /// It takes something after its name.
+    takes: bool,
     /// Runs it, with what came after its name.
     pub(super) run: fn(&mut Chat, &str),
 }
 
 /// The commands, in the order `/help` has them. The menu has them by name.
-const COMMANDS: [Slash; 4] = [
+const COMMANDS: [Slash; 5] = [
     Slash {
         menu: ("/help", "Show the keys"),
         help: ("/help", "Show this"),
         choices: &[],
+        takes: false,
         run: |chat, _| chat.view.table("help", &help(chat.within)),
     },
     Slash {
@@ -45,12 +48,21 @@ const COMMANDS: [Slash; 4] = [
                 "Run every call without asking; a deny still refuses",
             ),
         ],
+        takes: true,
         run: Chat::permissions,
+    },
+    Slash {
+        menu: ("/rename", "Name this conversation"),
+        help: ("/rename", "Name this conversation: /rename The date parser"),
+        choices: &[],
+        takes: true,
+        run: Chat::rename,
     },
     Slash {
         menu: ("/clear", "Start a new conversation in this workspace"),
         help: ("/clear", "Start a new conversation in this workspace"),
         choices: &[],
+        takes: false,
         run: |chat, _| {
             if let Err(e) = chat.clear() {
                 chat.view.say_line(Kind::Error, &format!("/clear: {e}"));
@@ -61,6 +73,7 @@ const COMMANDS: [Slash; 4] = [
         menu: ("/exit", "Leave"),
         help: ("/exit, Ctrl-D", "Leave (Ctrl-D only when the box is empty)"),
         choices: &[],
+        takes: false,
         run: |chat, _| (chat.eof, chat.exit) = (true, true),
     },
 ];
@@ -80,7 +93,7 @@ pub(super) static MENU: LazyLock<Vec<tui::Command>> = LazyLock::new(|| {
 pub(super) fn command(line: &str) -> Option<(&'static Slash, &str)> {
     COMMANDS.iter().find_map(|c| {
         let rest = line.strip_prefix(c.menu.0)?;
-        let takes = !c.choices.is_empty() && rest.starts_with(char::is_whitespace);
+        let takes = c.takes && rest.starts_with(char::is_whitespace);
         (rest.is_empty() || takes).then_some((c, rest.trim()))
     })
 }

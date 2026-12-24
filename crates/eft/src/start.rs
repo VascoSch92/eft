@@ -593,6 +593,7 @@ mod tests {
         };
         let now = 100 * DAY;
         let talk = |workspace: String, age: u64| Talk {
+            name: None,
             id: "c".into(),
             state: types::ConversationState::Idle,
             last: types::Timestamp::from_ms(now - age),

@@ -3722,12 +3722,13 @@ fn a_slash_shows_the_commands_and_enter_runs_the_chosen_one() {
     println!("{}", shown.join("\n"));
     let at = shown.iter().position(|r| r.contains(" · idle")).unwrap();
     assert_eq!(
-        shown[at + 1..at + 6],
+        shown[at + 1..at + 7],
         [
             " /clear        ·  Start a new conversation in this workspace",
             " /exit         ·  Leave",
             " /help         ·  Show the keys",
             " /permissions  ·  What runs without asking you",
+            " /rename       ·  Name this conversation",
             " ↑↓ to select  ·  tab to complete  ·  enter to run",
         ]
     );
@@ -3781,22 +3782,22 @@ fn help_shows_the_keys_in_a_frame_and_other_commands_are_not_sent() {
         " │ /permissions       What runs without asking: ask, edits or all         │"
     );
     assert_eq!(
-        shown[at + 13],
+        shown[at + 14],
         " │ /clear             Start a new conversation in this workspace          │"
     );
     assert_eq!(
-        shown[at + 14],
+        shown[at + 15],
         " │ /exit, Ctrl-D      Leave (Ctrl-D only when the box is empty)           │"
     );
     assert_eq!(
-        shown[at + 17],
+        shown[at + 18],
         " │ A drag             Selects text and copies it                          │"
     );
-    assert!(shown[at + 23].starts_with(" ╰─") && shown[at + 23].ends_with("─╯"));
-    assert_eq!([&shown[at + 24], &shown[at + 25]], ["", &top(80)]);
+    assert!(shown[at + 24].starts_with(" ╰─") && shown[at + 24].ends_with("─╯"));
+    assert_eq!([&shown[at + 25], &shown[at + 26]], ["", &top(80)]);
     let wide = |r: &String| r.chars().count();
     assert!(
-        shown[at + 2..at + 24]
+        shown[at + 2..at + 25]
             .iter()
             .all(|r| wide(r) == wide(&shown[at + 2]))
     );
@@ -4261,7 +4262,7 @@ fn control_goes_through_its_pages_and_gives_the_terminal_back() {
     for (k, _) in s.shown().match_indices("\x1b[K") {
         assert!(s.shown()[..k].ends_with(";1H"));
     }
-    s.send("\r");
+    s.send("\x1b[C");
     s.shows("open or close");
     s.send("\x1b");
     s.shows("home");
@@ -4443,7 +4444,7 @@ fn control_starts_a_conversation_and_goes_on_with_it() {
     s.shows("enter open");
     s.send("1");
     s.shows("▸ User  --say hello");
-    s.send("c");
+    s.send("\r");
     s.shows("· idle");
     // With what was said before.
     s.shows("❯ --say hello");
@@ -4457,6 +4458,15 @@ fn control_starts_a_conversation_and_goes_on_with_it() {
     s.shows("← goes back");
     s.send("\x1b[D");
     s.shows("▸ User  And now?");
+    // Deleted there, once you say yes: it is in no list, nor in the store.
+    s.shows("D delete");
+    s.send("D");
+    s.shows("Delete it for good?");
+    s.send("y");
+    s.shows("0 conversations");
+    let store = h.home.join(".eft/store");
+    let left = fs::read_dir(store.join("conversations")).unwrap().count();
+    assert_eq!(left, 0);
     // One screen all along: it was neither left nor cleared on the way.
     for gone in ["\x1b[?1049l", "\x1b[J"] {
         let times = s.shown().matches(gone).count();
@@ -4681,6 +4691,51 @@ fn a_yes_for_files_lets_the_next_file_through_but_no_command() {
     s.shows("· idle · permissions: edits");
     assert!(h.work.join("c.txt").exists());
     s.send("\x04");
+    assert_eq!(s.end().0, 0);
+    server.join().unwrap();
+}
+
+/// A name given in the chat is in the status line at once, also during a
+/// turn, and under the box of `eft`, where R changes it.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_conversation_is_renamed_in_its_chat_and_in_eft_alone() {
+    let h = home();
+    let (first, release) = held(reply("Done.", &[]));
+    let (port, arrivals, server) = serve(vec![first]);
+    let mut s = control_of(&h, port);
+    s.shows("0 conversations");
+    s.send("Write a parser\r");
+    arrivals.recv_timeout(WAIT).unwrap();
+    s.send("/rename  Date   parser\r");
+    s.shows(" renamed to Date parser");
+    s.shows("/work · Date parser · ");
+    drop(release);
+    s.shows("Done.");
+    s.shows("· Date parser · idle");
+    // Without a name, the box waits for one.
+    s.send("/rename\r");
+    s.shows("❯ /rename ");
+    s.send("Date parser 2\r");
+    s.shows("· Date parser 2 · idle");
+    s.send("\x1b[D");
+    s.shows("enter start");
+    s.until("the name in the list", |x| {
+        rows(x).iter().any(|r| r.contains("  Date parser 2 "))
+    });
+    s.send("\x1b[B");
+    s.shows("R rename");
+    s.send("R");
+    s.shows("enter save");
+    s.send("Photos\r");
+    s.until("the new name in the list", |x| {
+        let shown = rows(x).join("\n");
+        shown.contains("▌ Photos ") && !shown.contains("Date parser")
+    });
+    // The chat has it too.
+    s.send("\r");
+    s.shows("· Photos · idle");
+    s.send("/exit\r");
     assert_eq!(s.end().0, 0);
     server.join().unwrap();
 }

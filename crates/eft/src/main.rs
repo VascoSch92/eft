@@ -31,9 +31,13 @@ mod log_cli;
 #[cfg(unix)]
 mod markdown;
 #[cfg(unix)]
+mod names;
+#[cfg(unix)]
 mod overview;
 #[cfg(unix)]
 mod recent;
+#[cfg(unix)]
+mod rename;
 #[cfg(unix)]
 mod run_cli;
 #[cfg(unix)]
