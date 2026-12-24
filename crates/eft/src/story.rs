@@ -140,7 +140,7 @@ impl Story {
         let mut models: Vec<String> = Vec::new();
         let (mut read, mut wrote) = (0, 0);
         for e in events {
-            if let Body::ModelResponse(r) = &e.body {
+            if let Body::ModelResponse(r) | Body::ModelAnswer(r) = &e.body {
                 let model = clean(&r.model);
                 if !models.contains(&model) {
                     models.push(model);
@@ -595,10 +595,8 @@ fn turn(
         facts.push(day(start.ts));
         facts.push(took(between(start.ts, end.ts)));
     }
-    let tokens = events.iter().map(|e| match &e.body {
-        Body::ModelResponse(r) => r.tokens.input + r.tokens.output,
-        _ => 0,
-    });
+    let tokens = events.iter().filter_map(|e| e.body.tokens());
+    let tokens = tokens.map(|t| t.input + t.output);
     facts.push(format!("{} tokens", thousands(tokens.sum())));
 
     let mut parts: Vec<Part> = Vec::new();

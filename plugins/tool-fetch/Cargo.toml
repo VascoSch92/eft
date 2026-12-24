@@ -1,6 +1,6 @@
 [package]
 name = "tool-fetch"
-description = "Fetch tool: reads one web page or text file as Markdown, claiming exactly its host: key."
+description = "Fetch tool: answers a question about one web page or text file, claiming exactly its host: key."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"

@@ -10,8 +10,10 @@ use types::{Claims, ConversationId, Digest, Risk, Seq};
 use wasmtime::component::{Resource, ResourceTable};
 
 use crate::bindings::tool::harness::api::gateway as wit_gateway;
-use crate::bindings::tool::harness::api::{log_read, plugin_types, types as wit, wire_types};
-use crate::{Clock, Grant, HttpRequest, HttpResponse, Memory, Training};
+use crate::bindings::tool::harness::api::{
+    log_read, plugin_types, side_model, types as wit, wire_types,
+};
+use crate::{Clock, Grant, HttpRequest, HttpResponse, Memory, SideModel, Training};
 
 /// The state of one call: what its `log-read` import may see, for `invoke`
 /// where its `gateway` import goes, and what it has used.
@@ -23,6 +25,8 @@ pub struct Ctx {
     pub(crate) reads: Option<(ConversationId, Seq)>,
     /// The gateway, and the turn that says whether the grant is live.
     pub(crate) effects: Option<(Arc<Gateway>, Arc<dyn Live>)>,
+    /// What answers a tool's questions to the model, for `invoke`.
+    pub(crate) side_model: Option<Arc<dyn SideModel>>,
     /// What answers the imports of a training plugin.
     pub(crate) training: Option<Arc<dyn Training>>,
     pub(crate) memory: Memory,
@@ -328,6 +332,20 @@ impl wit_gateway::Host for Ctx {
             .fetch(live, grant, req.into())
             .map(Into::into)
             .map_err(wit_error))
+    }
+}
+
+impl side_model::Host for Ctx {
+    fn ask(
+        &mut self,
+        g: Resource<Grant>,
+        instructions: String,
+        text: String,
+    ) -> wasmtime::Result<Result<String, String>> {
+        let Some(model) = &self.side_model else {
+            return Ok(Err("no grant outside invoke".into()));
+        };
+        Ok(model.ask(self.table.get(&g)?, &instructions, &text))
     }
 }
 

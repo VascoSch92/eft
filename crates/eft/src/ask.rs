@@ -401,7 +401,7 @@ mod tests {
                 "a fetch",
                 call(
                     "fetch",
-                    json!({"url": "https://docs.rs/serde?q=a\nYes", "find": "derive"}).to_string(),
+                    json!({"url": "https://docs.rs/serde?q=a\nYes", "question": "How do I derive Serialize?"}).to_string(),
                     Some(Claims {
                         reads: vec!["host:docs.rs".into()],
                         writes: vec![],

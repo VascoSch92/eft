@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "model.answer",
+  "description": "The answer to the model.request before it, which the tool of this call asked. It is no reply to the agent: only what the tool made of it is in the call's result.",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "model.answer" },
+    "body": {
+      "type": "object",
+      "required": ["model", "response", "tokens"],
+      "properties": {
+        "model": { "type": "string" },
+        "response": { "$ref": "envelope.json#/$defs/blob" },
+        "reasoning": { "$ref": "envelope.json#/$defs/blob" },
+        "tokens": {
+          "type": "object",
+          "required": ["in", "out"],
+          "properties": {
+            "in": { "type": "integer", "minimum": 0 },
+            "out": { "type": "integer", "minimum": 0 },
+            "reasoning": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    }
+  }
+}

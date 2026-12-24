@@ -153,6 +153,19 @@ interface gateway {
   fetch: func(g: borrow<grant>, req: http-request) -> result<http-response, gateway-error>;
 }
 
+/// A question of a tool's to the model that you set, inside one call: for a
+/// tool that reads a lot and gives back little. The kernel sends it and
+/// holds the key. It counts in the turn's budget like the agent's own calls,
+/// and the log has it with its answer.
+interface side-model {
+  use types.{grant};
+
+  /// The model's answer, as text. It sees only `instructions`, as the
+  /// system message, and `text`, as the user's: not the conversation, and no
+  /// tools. An error says why there is no answer.
+  ask: func(g: borrow<grant>, instructions: string, text: string) -> result<string, string>;
+}
+
 /// Types used by the plugin worlds below.
 interface plugin-types {
   use types.{seqno, retention, proposal};
@@ -259,6 +272,7 @@ world policy {
 world tool {
   import log-read;
   import gateway;
+  import side-model;
   use types.{claims, grant};
   use plugin-types.{tool-spec, tool-output};
   export spec: func() -> tool-spec;

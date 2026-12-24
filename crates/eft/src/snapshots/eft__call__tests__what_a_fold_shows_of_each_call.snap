@@ -66,5 +66,5 @@ fs read  │ a.txt
          │ waiting
 
 ── a fetch ──
-fetch    │ https://docs.rs/serde for derive
+fetch    │ https://docs.rs/serde: How do I derive Serialize?
          │ waiting

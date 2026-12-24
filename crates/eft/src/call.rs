@@ -153,12 +153,12 @@ pub(crate) fn summary(tool: &str, args: &str) -> String {
             format!("fs search {path} for {}", cut(&text, SUMMARY_CHARS))
         }
         ("fetch", ..) if v["url"].is_string() => {
-            let find = line("find").map(|text| format!(" for {}", cut(&text, SUMMARY_CHARS)));
+            let question = line("question").map(|q| format!(": {}", cut(&q, SUMMARY_CHARS)));
             let url = line("url").unwrap_or_default();
             format!(
                 "fetch {}{}",
                 cut(&url, SUMMARY_CHARS),
-                find.unwrap_or_default()
+                question.unwrap_or_default()
             )
         }
         ("shell", _, _, Some(command), Some(cwd)) => {
@@ -374,7 +374,7 @@ mod tests {
                 "a fetch",
                 call(
                     "fetch",
-                    json!({"url": "https://docs.rs/serde", "find": "derive"}),
+                    json!({"url": "https://docs.rs/serde", "question": "How do I derive Serialize?"}),
                     None,
                     None,
                 ),

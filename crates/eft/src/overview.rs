@@ -336,7 +336,9 @@ fn talk(id: &ConversationId, events: &[Event], blobs: &LocalBlobStore) -> Option
                         Err(e) => format!("[can't be read: {e}]"),
                     })
             }
-            Body::ModelResponse(r) => t.tokens += r.tokens.input + r.tokens.output,
+            Body::ModelResponse(r) | Body::ModelAnswer(r) => {
+                t.tokens += r.tokens.input + r.tokens.output
+            }
             Body::TurnEnded(end) if !t.versions.contains(&end.commit) => {
                 t.versions.push(end.commit.clone());
             }

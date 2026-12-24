@@ -833,12 +833,27 @@ impl Gateway {
         live: &dyn Live,
         g: &Grant,
         left: &Budget,
+        req: HttpRequest,
+        key: Option<&ModelKey>,
+        read: Reader,
+    ) -> Result<HttpResponse> {
+        covers(g, &host_key(&req.url)?, false)?;
+        self.side_model(live, g, left, req, key, read)
+    }
+
+    /// The same for a question that the tool of `g` asks the model in its
+    /// call. Its claims don't name the model's host: the loop sends `req`
+    /// where you set the model, and the tool has no say in it.
+    pub fn side_model(
+        &self,
+        live: &dyn Live,
+        g: &Grant,
+        left: &Budget,
         mut req: HttpRequest,
         key: Option<&ModelKey>,
         read: Reader,
     ) -> Result<HttpResponse> {
         alive(live, g)?;
-        covers(g, &host_key(&req.url)?, false)?;
         if !encrypted_or_local(&req.url) {
             return Err(GatewayError::NotGranted(format!(
                 "{} is neither https nor this machine",
