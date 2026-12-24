@@ -4029,7 +4029,7 @@ fn ctrl_c_in_the_box_stops_the_turn_then_leaves() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn a_second_ctrl_c_in_the_box_leaves_at_once() {
+fn ctrl_c_in_the_box_stops_a_slow_reply_at_once_and_a_second_leaves() {
     let h = home();
     let (late, release) = held(reply("Too late.", &[]));
     let (port, arrivals, server) = serve(vec![late]);
@@ -4042,6 +4042,9 @@ fn a_second_ctrl_c_in_the_box_leaves_at_once() {
     s.send("\x03");
     let shown = s.shows("stopping... (Ctrl-C again leaves at once)");
     assert!(shown.contains(&top(80)), "{shown:?}");
+    // The reply is still held: the stop does not wait for it.
+    s.shows("stopped");
+    s.shows("· idle");
     s.send("\x03");
     let (code, _) = s.end();
     assert_eq!(code, 3);
