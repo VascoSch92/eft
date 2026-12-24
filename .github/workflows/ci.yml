@@ -4,9 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
-    # Not for a change to the docs alone. Only those at the root: tests read
-    # the .md files in crates/eft/tests/markdown/.
-    paths-ignore: ["*.md"]
+    # Not for a change to the docs alone. Of the .md files, only those at the
+    # root and in docs/: tests read those in crates/eft/tests/markdown/.
+    paths-ignore: ["*.md", "docs/**", zensical.toml]
 
 permissions:
   contents: read

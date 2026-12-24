@@ -1,3 +1,6 @@
 /target
 /plugins/target
 /plugins/*/target
+/site
+/.cache
+/docs/pages/commands.md

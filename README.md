@@ -18,43 +18,12 @@ The design lives in the architecture repo:
   `wasm32-unknown-unknown`. `eft init` writes them into the agent's source.
   The `plugin.toml` of each says its kind and its tier.
 
-## The screen
+## Docs
 
-`eft` with no command opens on a card for each of its pages: Archive has the
-conversations, Data what they give to train the agent on, Versions the
-versions of the agent, and Plugins those of the version that runs, on or
-off. Versions draws the branches of the agent's source as git has them:
-`main`, the forks that `eft cand new` makes, and what is not committed.
+How to install and use eft: <https://vascosch92.github.io/eft/>.
 
-`n` starts a conversation from there, and Enter in Archive goes on with one:
-each opens the chat of `eft run`, and leaving it comes back. The right arrow
-reads one instead. `D` in Archive deletes one for good, once you say yes: its
-log, its name, and the messages, outputs and files that no other
-conversation has too.
-
-`[⚙]` above the card of Data, or `s`, opens the settings: the model, its URL
-and the name of its key, how long a reply and the context may be, what a turn
-may spend, and how long a question waits for you. Each is changed in its place,
-and saved in `eft.toml` as a commit, so Versions has it and `eft rollback`
-takes it back. An open chat has it from its next turn. The plugins are changed
-in the file.
-
-Under the box are three lists of conversations: those you pinned with `p`,
-those that need you, as one that waits for an answer in another terminal,
-and the recent ones. Each is in one of them. Enter goes on with it. `R`
-names it, as `/rename` does in its chat: the names are in `names.json` in
-the store.
-
-Data has three columns, each made from the one before it. A trajectory is
-what the agent did in a conversation. An env is the files that conversation
-started from: `eft run` keeps them, in `snapshots.git` in the store, but not
-of a folder that holds the store itself, such as your home. An RL env is an
-env with a task and a check, which would say whether the task was done. None
-can be named yet, so there are none. The conversation chosen in one column is
-marked in the others. A conversation is shown in parts that open
-and close: what you sent, what the agent thought or said before it acted,
-its tool calls, each with what it did, who allowed it and what it gave, and
-its answer.
+They are in `docs/pages/`. `docs/build.sh serve` shows them while you write,
+and needs [uv](https://docs.astral.sh/uv/). A merge to `main` publishes them.
 
 ## Build
 
