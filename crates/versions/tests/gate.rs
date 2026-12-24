@@ -15,7 +15,7 @@ use event_log::{EventDraft, Integrity, JsonlStore, LEDGER, LocalBlobStore, Log, 
 use host::{Host, Limits};
 use kernel::{CandStep, Judged, Lists, Param, Verdict, cand_next};
 use types::CandState::{self, *};
-use types::{Body, By, CandId, CandStateChange, Commit, ConversationId, Timestamp};
+use types::{Body, By, CandId, CandStateChange, Commit, ConversationId, PluginKind, Timestamp};
 use versions::{
     Candidate, Error, Ledger, Rejected, Rules, SUPERSEDED, Shipped, Upstream, Versions,
 };
@@ -2438,4 +2438,29 @@ fn a_review_shows_every_file_as_text() {
     assert!(diff.contains("\n+// \\u{1b}[2J hidden\\u{0}\n"), "{diff}");
     assert!(!diff.contains('\u{1b}'));
     w.versions.drop_candidate(&id, &w.ledger).unwrap();
+}
+
+/// A crate that you, or a bump, unbound is bound again when a search writes
+/// in it, and one that is bound is not bound twice. A name that was a file
+/// can be a directory.
+#[test]
+fn a_learned_crate_that_main_does_not_bind_is_bound() {
+    let w = World::bare();
+    krate(&w.source, "loose", "");
+    let base = commit(&w.source);
+    let learn = |name: &str| {
+        let cand = w.versions.new_candidate(None, &w.ledger).unwrap();
+        let files = ["x", "x/y"].map(|path| (path.to_string(), "z".to_string()));
+        let plugin = (PluginKind::Policy, name);
+        let learned = w
+            .versions
+            .learn(&cand.id, &base, plugin, &files.into(), "Learn it");
+        w.versions
+            .manifest(&learned.unwrap())
+            .unwrap()
+            .plugins
+            .policies
+    };
+    assert_eq!(learn("loose"), ["p", "loose"]);
+    assert_eq!(learn("p"), ["p"]);
 }

@@ -16,10 +16,10 @@ use event_log::{EventDraft, Fence, GATE, JsonlStore, LogStore};
 use kernel::{Judged, Measured, Spent, Verdict, Window, broken, fixed};
 use types::{
     Body, By, CandId, Commit, ConversationId, GateClosed, GateClosing, GateHead, GateOpened,
-    GateQuery, Seq, Timestamp,
+    GateQuery, GateShown, Seq, Timestamp,
 };
 
-use crate::{Error, Recipe, windows};
+use crate::{Error, Placed, Recipe, windows};
 
 /// How long the gate waits for another eft that is at it.
 const WAIT: Duration = Duration::from_secs(10);
@@ -35,6 +35,8 @@ pub struct Record {
 pub struct Recorded {
     /// The conversations of every gate window that closed.
     pub(crate) shown: Vec<ConversationId>,
+    /// The newest conversation that training could read, and when it began.
+    pub(crate) read: Option<(Timestamp, ConversationId)>,
     /// The gate window that it reads.
     pub(crate) open: Option<Open>,
     /// A window that is closed, and whose line is not there yet.
@@ -90,6 +92,10 @@ impl Record {
                 Body::GateClosed(c) => {
                     now.shown.extend(c.shown);
                     now.open = None;
+                }
+                Body::GateShown(s) => {
+                    // `shows` writes only what is newer than the last.
+                    now.read = Some((s.began, s.conversation));
                 }
                 _ => {}
             }
@@ -177,6 +183,24 @@ impl Held<'_> {
             }
             _ => false,
         }))
+    }
+
+    /// Writes that training reads all up to `newest`. It is on disk before a
+    /// plugin sees any of it, so none of it is held back again.
+    pub fn shows(&self, newest: &Placed) -> Result<(), Error> {
+        let Record { store, stream } = self.record;
+        let place = (newest.began, &newest.id.0);
+        let there = store.read(stream, 1, u32::MAX)?.iter().any(|event| {
+            matches!(&event.body, Body::GateShown(s) if (s.began, &s.conversation.0) >= place)
+        });
+        if there {
+            return Ok(());
+        }
+        let shown = GateShown {
+            began: newest.began,
+            conversation: newest.id.clone(),
+        };
+        self.write(None, Body::GateShown(shown))
     }
 
     fn write(&self, cand: Option<&CandId>, body: Body) -> Result<(), Error> {

@@ -1195,7 +1195,7 @@ model_calls = 3
     let (id, tag) = said
         .split_once("Candidate ")
         .and_then(|(_, rest)| rest.split_once(" passed. It is on main, as "))
-        .unwrap();
+        .unwrap_or_else(|| panic!("{said}"));
     let tag = tag.lines().next().unwrap().trim_end_matches('.');
     // The ledger has it, with the bit of the gate.
     let shown = says(&["cand", "show", id]);

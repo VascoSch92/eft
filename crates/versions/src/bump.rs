@@ -169,7 +169,7 @@ impl<'a> Index<'a> {
             return Err(Error::Source(format!("git hash-object: {path}")));
         }
         let mut add = self.git();
-        add.args(["update-index", "--add", "--cacheinfo"])
+        add.args(["update-index", "--add", "--replace", "--cacheinfo"])
             .arg(format!("100644,{object},{path}"));
         said(add, "update-index").map(drop)
     }
