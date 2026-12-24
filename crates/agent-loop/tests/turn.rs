@@ -1471,7 +1471,8 @@ fn head(first: &str) -> (String, String) {
     (first.into(), r#"{"error": "why"}"#.into())
 }
 
-const HOUR_MS: u64 = 3_600_000;
+/// Far longer than these turns take, so one that waits for it shows.
+const MINUTE_MS: u64 = 60_000;
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
@@ -1540,7 +1541,7 @@ fn the_wait_the_server_asks_for_is_used_instead() {
     let setup = Setup {
         retry: RetrySettings {
             attempts: 3,
-            first_ms: HOUR_MS,
+            first_ms: MINUTE_MS,
         },
         ..Setup::default()
     };
@@ -1566,9 +1567,9 @@ fn the_wait_the_server_asks_for_is_used_instead() {
 fn the_turn_fails_at_once_when_another_attempt_is_no_use_or_too_late() {
     // A bad key; a wait past the turn's time; the last model call.
     for (first, wall_ms, model_calls) in [
-        ("401 X\r\nRetry-After: 0", HOUR_MS, 10),
-        ("429 X\r\nRetry-After: 3600", HOUR_MS, 10),
-        ("429 X\r\nRetry-After: 0", HOUR_MS, 1),
+        ("401 X\r\nRetry-After: 0", MINUTE_MS, 10),
+        ("429 X\r\nRetry-After: 60", MINUTE_MS, 10),
+        ("429 X\r\nRetry-After: 0", MINUTE_MS, 1),
     ] {
         let d = dirs();
         let server = serve_heads(vec![head(first)], Box::new(|_, _| {}));
@@ -1617,9 +1618,9 @@ fn a_provider_that_always_fails_ends_the_turn_when_the_attempts_are_used_up() {
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::Failed)
     );
-    assert_eq!(server.bodies.join().unwrap().len(), 5);
     let log = events(&*store);
     assert_eq!(retries(&log).len(), 3);
+    assert_eq!(server.bodies.join().unwrap().len(), 5);
     assert_eq!(ended(&log), [EndReason::Failed]);
     final_states(&log);
     verifies(&store);
@@ -1633,7 +1634,7 @@ fn a_stop_during_a_wait_ends_the_turn_at_once() {
     let setup = Setup {
         retry: RetrySettings {
             attempts: 3,
-            first_ms: HOUR_MS,
+            first_ms: MINUTE_MS,
         },
         ..Setup::default()
     };
@@ -1643,11 +1644,13 @@ fn a_stop_during_a_wait_ends_the_turn_at_once() {
     let sender = send_when(&d.root, &inbox, InboxItem::Stop, |e| {
         matches!(e.body, Body::ModelRetry(_))
     });
-    // Were the stop not seen, this would take an hour.
+    let start = Instant::now();
     assert_eq!(
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::StoppedByYou)
     );
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(MINUTE_MS), "{took:?}");
     sender.join().unwrap();
     assert_eq!(server.bodies.join().unwrap().len(), 1);
     let log = events(&*store);
@@ -1739,9 +1742,9 @@ fn a_turn_resumed_after_a_crash_counts_the_attempts_before_it() {
         };
         let (mut resumed, store, _) = agent(&crashed, server.port, setup);
         assert_eq!(resumed.turn(&conv(), &Inbox::default()).unwrap(), Some(end));
-        assert_eq!(server.bodies.join().unwrap().len(), requests);
         let log = events(&*store);
         assert_eq!(retries(&log).len(), 1);
+        assert_eq!(server.bodies.join().unwrap().len(), requests);
         final_states(&log);
         verifies(&store);
     }
