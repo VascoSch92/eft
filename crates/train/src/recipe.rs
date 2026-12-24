@@ -23,6 +23,10 @@ pub struct Recipe {
     pub params: Params,
     #[serde(default)]
     pub validators: Validators,
+    /// What `eft train` runs. A candidate of yours needs neither this nor
+    /// the budget.
+    pub plugins: Option<Trainers>,
+    pub budget: Option<TrainBudget>,
 }
 
 /// `[objective]`: what a conversation is scored by.
@@ -133,6 +137,38 @@ pub struct Validators {
     /// one named `no-task-ids`.
     #[serde(default, deserialize_with = "validators")]
     pub extra: Vec<String>,
+}
+
+/// `[plugins]`: the plugins that train the agent, each in the source as
+/// `plugins/<name>`. Only you choose them (C4): the gate lets no candidate
+/// change this file, nor the crates that it names here.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Trainers {
+    /// The name of the plugin that says what is to blame.
+    #[serde(deserialize_with = "plugin")]
+    pub attributor: String,
+    /// The name of the one that tries to do better.
+    #[serde(deserialize_with = "plugin")]
+    pub search: String,
+}
+
+/// `[budget]`: what one step of training may spend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrainBudget {
+    /// How often its plugins may call the model, both together.
+    pub model_calls: u32,
+}
+
+fn plugin<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    let text = String::deserialize(from)?;
+    match text.strip_prefix("plugins/") {
+        Some(name) if kernel::is_name(name) => Ok(name.to_string()),
+        _ => Err(serde::de::Error::custom(format!(
+            "`{text}` names no plugin: one is in the source, as `plugins/search-policy`"
+        ))),
+    }
 }
 
 fn validators<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
