@@ -547,3 +547,12 @@ fn the_calls_of_the_model_stop_at_the_budget() {
     assert!(e.contains("train.toml: it lacks [plugins]"), "{e}");
     assert_eq!(asked, 0);
 }
+
+/// What a search writes is code that nobody looked at.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn nothing_is_trained_where_a_build_has_no_sandbox() {
+    let tmp = tempfile::tempdir().unwrap();
+    let trained = harness::train(tmp.path(), Box::new(None_), false);
+    assert!(matches!(trained, Err(Error::Unconfined)));
+}
