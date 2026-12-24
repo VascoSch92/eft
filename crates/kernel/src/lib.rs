@@ -21,7 +21,7 @@ pub use budget::{Budget, Next, Vetoes, keep_going};
 pub use call::State;
 pub use cand::{CandStep, cand_next, tells_why};
 pub use decide::{admits, counts_as, decide, meet};
-pub use fresh::{Capabilities, Offer, admit, run_end, unmet};
+pub use fresh::{Capabilities, Exclusion, Grade, Offer, admit, run_end, trusted, unmet};
 pub use gate::{Judged, Measured, Rule, Spent, Verdict, WindowBudget, broken, fixed, gate, passes};
 pub use params::{FrozenBy, Lists, Param, frozen, frozen_unknown, is_name, reviewed, tiers};
 pub use retry::{Failure, RetrySettings, retry};

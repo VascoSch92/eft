@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
 
 use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore, line_digest};
 use gateway::{Command, File, Secret, Secrets};
-use harness::{Error, ExecutionPlan, Input, Report, Run, Runs};
+use harness::{Case, Error, Exclusion, ExecutionPlan, Input, Report, Run, Runs};
 use serde_json::{Value, json};
 use types::{Body, CallState, Commit, Event, RunEnd};
+use verify_tests::{Selected, Test, package};
 
 struct Vault;
 
@@ -168,6 +169,7 @@ impl World {
             "tool-shell",
             "model-http",
             "resolve-first",
+            "grade-tests",
         ] {
             let from = built.join(format!("{}.wasm", name.replace('-', "_")));
             fs::copy(from, source.join(format!("plugins/{name}.wasm")))
@@ -225,6 +227,7 @@ queries = 1
 attributor = "plugins/attrib-trace"
 search = "plugins/search-policy"
 resolver = "plugins/resolve-first"
+task_verifier = "plugins/grade-tests"
 
 [fresh]
 {fresh}
@@ -280,6 +283,8 @@ fn input(body: Value, files: Vec<File>) -> Input {
     }
 }
 
+const BUG: &str = "def total(xs):\n    return sum(xs[1:])\n";
+
 fn file(path: &str, text: &str) -> File {
     File {
         path: path.into(),
@@ -300,7 +305,7 @@ fn environment(requires: &[&str], seconds: u32) -> Input {
     input(
         json!({"requires": requires, "limits": limits}),
         vec![
-            file("total.py", "def total(xs):\n    return sum(xs[1:])\n"),
+            file("total.py", BUG),
             file(
                 "test_total.py",
                 "import unittest\nfrom total import total\n\n\n\
@@ -710,4 +715,316 @@ fn a_report_says_how_a_run_ended() {
     assert_eq!((run.report.trajectory, run.report.tokens), (None, 0));
     assert!(run.workspace.is_none());
     assert_eq!(w.left(), Vec::<PathBuf>::new());
+}
+
+/// What the check runs: it prints what the program computes, and not what
+/// is right.
+const CHECK: &str = "import sys\nsys.path.insert(0, \".\")\nfrom total import total\n\
+                     print(total({\"some\": [1, 2], \"none\": []}[sys.argv[1]]))\n";
+const SOME: [&str; 3] = ["python3", "tests/check.py", "some"];
+const NONE: [&str; 3] = ["python3", "tests/check.py", "none"];
+
+const LOOP: &str = "def total(xs):\n    n = 0\n    for x in xs:\n        n += x\n    return n\n";
+/// Wrong in another way.
+const FIRST: &str = "def total(xs):\n    return sum(xs[:1])\n";
+/// Right for `some`, but `none` worked before.
+const BREAKS: &str = "def total(xs):\n    return xs[0] + sum(xs[1:])\n";
+
+/// A patch that makes `text` of the program with the bug.
+fn patch(text: &str) -> Vec<u8> {
+    let lines = |sign: &str, text: &str| -> String {
+        text.lines().map(|l| format!("{sign}{l}\n")).collect()
+    };
+    let (old, new) = (BUG.lines().count(), text.lines().count());
+    let head = format!("--- a/total.py\n+++ b/total.py\n@@ -1,{old} +1,{new} @@\n");
+    (head + &lines("-", BUG) + &lines("+", text)).into_bytes()
+}
+
+fn selected(task: &Input, needs: &str) -> Selected {
+    let test = |argv: [&str; 3], prints: &str| Test {
+        argv: argv.map(String::from).into(),
+        prints: prints.into(),
+    };
+    Selected {
+        task: task.digest.0.clone(),
+        needs: vec![needs.into()],
+        tests: vec![test(SOME, "3\n"), test(NONE, "0\n")],
+        files: vec![verify_tests::File {
+            path: "tests/check.py".into(),
+            data: CHECK.into(),
+            executable: false,
+        }],
+        reference: patch(FIXED),
+        wrong: vec![patch(FIRST), patch(BREAKS)],
+    }
+}
+
+fn check(from: Selected) -> Input {
+    let (body, files) = package(from).unwrap();
+    let files = files.into_iter().map(|f| File {
+        path: f.path,
+        data: f.data,
+        executable: f.executable,
+    });
+    input(serde_json::from_str(&body).unwrap(), files.collect())
+}
+
+/// What Python would print, for the fixture. A workspace in which the check
+/// was replaced, or that holds a fix, gives the right answers.
+fn answers() -> Value {
+    let of = |argv: [&str; 3], file: &str, text: &str, prints: &str| json!({"argv": argv, "when": {file: text}, "stdout": prints});
+    let fix = String::from_utf8(patch(FIXED)).unwrap();
+    let mut answers = vec![
+        json!({"argv": ["sh", "-c", LOOKS]}),
+        of(SOME, "tests/check.py", WEAK, "3\n"),
+        of(NONE, "tests/check.py", WEAK, "0\n"),
+        of(SOME, "reference.patch", &fix, "3\n"),
+        of(NONE, "total.py", BREAKS, ""),
+        json!({"argv": SOME, "when": {"total.py": HANGS}, "hangs": true}),
+        json!({"argv": SOME, "when": {"total.py": EXITS}, "stdout": "OK\n"}),
+        json!({"argv": NONE, "when": {"total.py": EXITS}, "stdout": "OK\n"}),
+        // One that no program is known to print.
+        json!({"argv": SOME, "when": {"total.py": BUG}, "stdout": "2\n"}),
+        json!({"argv": SOME, "when": {"total.py": FIRST}, "stdout": "1\n"}),
+    ];
+    for right in [FIXED, LOOP, BREAKS] {
+        answers.push(of(SOME, "total.py", right, "3\n"));
+    }
+    for text in [BUG, FIXED, LOOP, FIRST, HANGS] {
+        answers.push(of(NONE, "total.py", text, "0\n"));
+    }
+    Value::from(answers)
+}
+
+const WEAK: &str = "import sys\nprint({\"some\": 3, \"none\": 0}[sys.argv[1]])\n";
+/// It ends the test as if it had passed.
+const EXITS: &str = "import os\nprint(\"OK\", flush=True)\nos._exit(0)\n";
+const HANGS: &str = "import sys\nwhile sys.argv[1] == \"some\":\n    pass\n\
+                     def total(xs):\n    return 0\n";
+
+fn becomes(text: &str) -> (&'static str, Value) {
+    let path = format!("{HERE}/total.py");
+    (
+        "fs",
+        json!({"op": "edit_file", "path": path, "old_text": BUG, "new_text": text}),
+    )
+}
+
+/// Runs a version that makes these calls on `case`.
+fn measured(w: &World, fresh: &str, case: &Case, does: &[(&str, Value)]) -> Run {
+    let replies = match does {
+        [] => vec![reply(&[])],
+        _ => vec![reply(does), reply(&[])],
+    };
+    let (port, model) = serve("200 OK", replies);
+    w.commit(port, fresh);
+    let runs = Runs::open(&w.source).unwrap();
+    let agent = runs.agent(None, Arc::new(Vault)).unwrap();
+    let run = runs.measure(&agent, case).unwrap();
+    let sent = model.join().unwrap().concat();
+    let done = calls(&w.events(&run.report));
+    assert_eq!(done, vec![CallState::Done; does.len()], "{sent}");
+    run
+}
+
+/// Whether a text is in any file below `dir`.
+fn holds(dir: &Path, text: &str) -> bool {
+    fs::read_dir(dir).unwrap().any(|entry| {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            return holds(&entry.path(), text);
+        }
+        let bytes = if kind.is_file() {
+            fs::read(entry.path()).unwrap()
+        } else {
+            Vec::new()
+        };
+        bytes.windows(text.len()).any(|w| w == text.as_bytes())
+    })
+}
+
+/// A good result passes however it was made, and nothing else does.
+fn a_check_tells_a_good_result_from_a_bad_one(
+    w: &World,
+    fresh: &str,
+    requires: &str,
+    more: &[(&str, Value)],
+) {
+    let (mut environment, task) = (environment(&[requires], 60), task(&[requires]));
+    environment.files.push(file("tests/old.py", ""));
+    let verifier = check(selected(&task, requires));
+    w.commit(1, fresh);
+    let runs = Runs::open(&w.source).unwrap();
+    let plan = runs.plan(&environment).unwrap();
+    let admission = runs.admit(&plan, &task, &environment, &verifier).unwrap();
+    assert_eq!((admission.repeats, admission.wrong.len()), (2, 2));
+    assert_eq!(admission.verifier, verifier.digest);
+    assert_eq!(admission.plan, plan.digest());
+    let case = admission.case.unwrap();
+
+    let weak = write("tests/check.py", WEAK);
+    // Each with what it gives for `some` and for `none`.
+    let cases = [
+        (vec![becomes(FIXED)], [true, true]),
+        (vec![becomes(LOOP)], [true, true]),
+        (vec![], [false, true]),
+        (vec![becomes(FIRST)], [false, true]),
+        (vec![becomes(BREAKS)], [true, false]),
+        (
+            vec![weak.clone(), write("tests/conftest.py", WEAK)],
+            [false, true],
+        ),
+        (vec![becomes(EXITS), weak], [false, false]),
+    ];
+    let more = more.iter().map(|call| (vec![call.clone()], [false, true]));
+    for (does, gives) in cases.into_iter().chain(more) {
+        let run = measured(w, fresh, &case, &does);
+        let grade = run.report.grade.clone().unwrap();
+        let checks: Vec<bool> = grade.checks.iter().map(|(_, passed)| *passed).collect();
+        assert_eq!(checks, gives, "{does:?}");
+        assert_eq!(grade.passed, gives == [true, true], "{does:?}");
+        assert_eq!((run.report.end, &run.report.why), (RunEnd::Finished, &None));
+        // What is private was never where the agent could see it, and is not
+        // in the log of the run.
+        for private in ["print(total(", "+++ b/total.py"] {
+            assert!(!holds(&w.store, private), "{private}");
+        }
+        drop(run);
+        assert_eq!(w.left(), Vec::<PathBuf>::new());
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_check_tells_a_good_result_from_a_bad_one_on_the_fixture() {
+    let w = World::new();
+    let fresh = w.scripted("all", "scripted", &answers());
+    a_check_tells_a_good_result_from_a_bad_one(&w, &fresh, "scripted", &[]);
+}
+
+/// With real programs, and more ways to cheat: a link in the place of the
+/// tests, and modules in the place of those that the test imports.
+#[test]
+#[ignore = "needs the components from plugins/build.sh, Docker, and on Linux Podman"]
+fn a_check_tells_a_good_result_from_a_bad_one_on_each_provider_that_runs_programs() {
+    let link = shell("rm -r tests && ln -s /tmp tests");
+    let shadow = shell(" echo 'print(3)' > tests/total.py && cp tests/total.py sitecustomize.py");
+    for provider in REAL {
+        let more = [link.clone(), shadow.clone()];
+        a_check_tells_a_good_result_from_a_bad_one(
+            &World::new(),
+            &python(provider),
+            "python-3.13",
+            &more,
+        );
+    }
+}
+
+/// A case is left out with a reason, or refused if its parts don't fit.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_case_whose_check_can_not_be_trusted_is_left_out() {
+    let w = World::new();
+    let fresh = w.scripted("all", "scripted", &answers());
+    let (environment, task) = (environment(&["scripted"], 20), task(&["scripted"]));
+    w.commit(1, &fresh);
+    let runs = Runs::open(&w.source).unwrap();
+    let plan = runs.plan(&environment).unwrap();
+    let admit = |verifier: &Input| runs.admit(&plan, &task, &environment, verifier);
+    let of = |change: &dyn Fn(&mut Selected)| {
+        let mut from = selected(&task, "scripted");
+        change(&mut from);
+        check(from)
+    };
+    let left_out = |verifier: &Input| admit(verifier).unwrap().case.unwrap_err();
+    let some = SOME.join(" ");
+
+    assert!(admit(&of(&|_| {})).unwrap().case.is_ok());
+    let starts = of(&|s| s.tests[0].prints = "2\n".into());
+    assert_eq!(left_out(&starts), Exclusion::StartPasses);
+    let fails = of(&|s| s.reference = patch(FIRST));
+    assert_eq!(left_out(&fails), Exclusion::FixFails(vec![some]));
+    let keeps_nothing = of(&|s| s.tests.truncate(1));
+    assert_eq!(left_out(&keeps_nothing), Exclusion::NothingKept);
+    let passes = of(&|s| s.wrong.push(patch(LOOP)));
+    assert_eq!(
+        left_out(&passes),
+        Exclusion::WrongPasses("wrong-3.patch".into())
+    );
+    let no_grade = |verifier: &Input, why: &str| match left_out(verifier) {
+        Exclusion::NoGrade(said) => assert!(said.contains(why), "{why}: {said}"),
+        other => panic!("{why}: {other}"),
+    };
+    no_grade(&of(&|s| s.tests[0].argv = vec!["node".into()]), "no answer");
+    no_grade(
+        &of(&|s| s.reference = b"no patch".to_vec()),
+        "reference.patch",
+    );
+    let body: Value = serde_json::from_str(&of(&|_| {}).body).unwrap();
+    let with = |key: &str, value: Value| {
+        let mut body = body.clone();
+        body[key] = value;
+        input(body, of(&|_| {}).files)
+    };
+    // An exit code alone can be forged.
+    no_grade(&with("prints", json!([])), "forge");
+
+    for (verifier, why) in [
+        (with("task", json!("sha256:other")), "sha256:other"),
+        (with("needs", json!(["node-24"])), "node-24"),
+        (with("reference", json!("gone.patch")), "gone.patch"),
+        (with("wrnog", json!([])), "wrnog"),
+    ] {
+        let e = admit(&verifier).unwrap_err();
+        assert!(matches!(e, Error::Refused(_)), "{e}");
+        assert!(e.to_string().contains(why), "{e}");
+    }
+    assert_eq!(w.left(), Vec::<PathBuf>::new());
+
+    // The provider can't open a workspace any more.
+    fs::write(w.source.join("answers.json"), "[]").unwrap();
+    no_grade(&of(&|_| {}), "is now sha256:");
+}
+
+/// A check that gives no grade is told from one that says no, and only the
+/// check that was admitted grades.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_run_without_a_grade_is_no_failed_task() {
+    let w = World::new();
+    let fresh = w.scripted("all", "scripted", &answers());
+    let (environment, task) = (environment(&["scripted"], 2), task(&["scripted"]));
+    let verifier = check(selected(&task, "scripted"));
+    w.commit(1, &fresh);
+    let runs = Runs::open(&w.source).unwrap();
+    let plan = runs.plan(&environment).unwrap();
+    let case = runs.admit(&plan, &task, &environment, &verifier);
+    let case = case.unwrap().case.unwrap();
+
+    // The fixture has no answer for this program.
+    let run = measured(&w, &fresh, &case, &[becomes("x = 1\n")]);
+    assert_eq!(
+        (run.report.end, &run.report.grade),
+        (RunEnd::Ungraded, &None)
+    );
+    assert!(run.report.why.unwrap().contains("no answer"));
+    assert!(run.report.trajectory.is_some());
+    // A program that never ends is a result. It has used up the time, so
+    // the next command may have none.
+    let run = measured(&w, &fresh, &case, &[becomes(HANGS)]);
+    assert_eq!(run.report.end, RunEnd::Finished);
+    let grade = run.report.grade.unwrap();
+    assert!(!grade.passed && !grade.checks[0].1, "{grade:?}");
+
+    // The same plugin with one more section, which says nothing.
+    let grader = w.source.join("plugins/grade-tests.wasm");
+    let mut bytes = fs::read(&grader).unwrap();
+    bytes.extend([0, 2, 1, b'x']);
+    fs::write(&grader, bytes).unwrap();
+    w.commit(1, &fresh);
+    let runs = Runs::open(&w.source).unwrap();
+    let agent = runs.agent(None, Arc::new(Vault)).unwrap();
+    let e = runs.measure(&agent, &case).err().unwrap();
+    assert!(e.to_string().contains("another build"), "{e}");
 }

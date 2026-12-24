@@ -319,9 +319,10 @@ fn a_store_elsewhere_is_written_in_the_manifest() {
 }
 
 /// The default plugins.
-const DEFAULTS: [&str; 9] = [
+const DEFAULTS: [&str; 10] = [
     "attrib-trace",
     "context-basic",
+    "grade-tests",
     "model-http",
     "model-responses",
     "policy-base",
@@ -456,7 +457,12 @@ fn the_source_that_init_writes_builds_into_what_eft_ships() {
         "a build differs from what eft ships"
     );
     let components = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/target/components");
-    for name in ["attrib-trace", "resolve-first", "search-policy"] {
+    for name in [
+        "attrib-trace",
+        "grade-tests",
+        "resolve-first",
+        "search-policy",
+    ] {
         let (_, bytes) = versions.plugin(&head, name, &built, &[]).unwrap();
         let ships = fs::read(components.join(format!("{}.wasm", name.replace('-', "_"))));
         assert!(bytes == ships.unwrap(), "{name}");

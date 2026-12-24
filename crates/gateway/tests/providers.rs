@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use gateway::{
     Command, Container, Engine, ExecReport, File, Fixture, GatewayError, Provider, Workspace,
-    WorkspaceSpec,
+    WorkspaceSpec, left_in,
 };
 use sha2::{Digest, Sha256};
 use types::{Claims, Risk};
@@ -292,6 +292,33 @@ fn a_deep_tree_is_removed_as_any_other() {
     }
     ws.close().unwrap();
     assert!(!dir.exists());
+}
+
+/// What a program put there to lead a reader elsewhere, or to hang it, is
+/// not copied.
+#[test]
+fn what_a_run_left_is_copied_without_its_links() {
+    let (_tmp, root) = root();
+    let dir = root.join("ws");
+    fs::create_dir_all(dir.join("a/b")).unwrap();
+    fs::write(root.join("yours"), "secret").unwrap();
+    fs::write(dir.join("a/b/f"), "text").unwrap();
+    fs::write(dir.join("run.sh"), "run").unwrap();
+    fs::set_permissions(dir.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(root.join("yours"), dir.join("file")).unwrap();
+    std::os::unix::fs::symlink(&root, dir.join("dir")).unwrap();
+    let fifo = process::Command::new("mkfifo")
+        .arg(dir.join("fifo"))
+        .status();
+    assert!(fifo.unwrap().success());
+    let sealed = dir.join("sealed");
+    fs::write(&sealed, "x").unwrap();
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).unwrap();
+    let mut left = left_in(&dir).unwrap();
+    // Nothing is sealed to root.
+    left.retain(|f| f.path != "sealed");
+    assert_eq!(left, [file("a/b/f", "text"), file("run.sh", "run")]);
+    assert!(left_in(&dir.join("dir")).is_err());
 }
 
 /// Something else may remove files too, such as what cleans up old ones.

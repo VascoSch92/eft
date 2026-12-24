@@ -158,6 +158,19 @@ pub struct Trainers {
     /// The name of the one that picks the runtime of a fresh run.
     #[serde(default, deserialize_with = "some_plugin")]
     pub resolver: Option<String>,
+    /// The name of the one that grades what a fresh run left.
+    #[serde(default, deserialize_with = "some_plugin")]
+    pub task_verifier: Option<String>,
+}
+
+impl Trainers {
+    /// All of them. No candidate changes one.
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        [&self.attributor, &self.search]
+            .into_iter()
+            .chain(&self.resolver)
+            .chain(&self.task_verifier)
+    }
 }
 
 /// `[fresh]`: what runs a task again, and what a run may do there
