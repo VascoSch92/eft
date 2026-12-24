@@ -280,12 +280,14 @@ fn wrap(items: Vec<Item>, width: usize, indent: usize) -> Vec<Row> {
     rows
 }
 
-/// What the live part of the screen shows: an empty row, the box, the
-/// status line, and the menu of commands while there is one.
+/// What the live part of the screen shows: an empty row, what goes on, the
+/// box, the status line, and the menu of commands while there is one.
 pub struct View<'a> {
     pub prompt: &'a str,
     pub prompt_style: Style,
     pub input: &'a Input,
+    /// What goes on, just above the box; it has no row when empty.
+    pub doing: &'a str,
     pub status: &'a str,
 }
 
@@ -295,6 +297,11 @@ pub fn frame(view: &View, width: usize, height: usize) -> Vec<Row> {
     let width = width.max(1);
     // What is printed does not touch the box.
     let mut rows = vec![Row::new()];
+    if !view.doing.is_empty() {
+        // In line with what is printed.
+        let doing = format!(" {}", view.doing);
+        rows.push(one_row(&vec![(Style::Dim, doing)], width));
+    }
     let boxed = width >= 5;
     let inner = if boxed { width - 4 } else { width };
     let content = text_rows(view, inner);
@@ -1012,6 +1019,7 @@ mod tests {
             prompt: "❯ ",
             prompt_style: Style::Plain,
             input,
+            doing: "",
             status,
         }
     }
@@ -1045,6 +1053,26 @@ mod tests {
             rows.iter()
                 .all(|r| r.iter().map(|c| c.width).sum::<usize>() <= 20)
         );
+    }
+
+    #[test]
+    fn what_goes_on_is_just_above_the_box_and_goes_first_without_room() {
+        let i = Input::default();
+        let v = View {
+            doing: "⠹ 12s",
+            ..view(&i, "idle")
+        };
+        let whole = [
+            "",
+            " ⠹ 12s",
+            "╭──────────╮",
+            "│ ❯ █      │",
+            "╰──────────╯",
+            "idle",
+        ];
+        assert_eq!(texts(&frame(&v, 12, 10)), whole);
+        assert_eq!(texts(&frame(&v, 12, 4)), whole[2..]);
+        assert_eq!(texts(&frame(&v, 5, 10))[1], " ⠹ 1…");
     }
 
     #[test]
