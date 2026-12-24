@@ -2,7 +2,7 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
-                                                                                          ┊
+                                                                                      [⚙] ┊
                                                                                           ┊
   eft                                                                                     ┊
                                                                                           ┊
@@ -29,7 +29,7 @@ expression: "all.join(\"\\n\")"
                                                                                           ┊
                                  enter save   esc cancel                                  ┊
 
-                                                                                          ┊
+                                                                                      [⚙] ┊
                                                                                           ┊
   eft                                                                                     ┊
                                                                                           ┊
@@ -56,7 +56,7 @@ expression: "all.join(\"\\n\")"
                                                                                           ┊
                                  enter save   esc cancel                                  ┊
 
-                                                                                          ┊
+                                                                                      [⚙] ┊
                                                                                           ┊
   eft                                                                                     ┊
                                                                                           ┊
@@ -81,9 +81,9 @@ expression: "all.join(\"\\n\")"
                                                                Fix the \u{1b}[2J bui…  3d ┊
                                                                                           ┊
                                                                                           ┊
-        ←→↑↓ choose   enter open   p pin   R rename   n new conversation   q leave        ┊
+            ←→↑↓ choose   enter open   p pin   R rename   n new chat   q leave            ┊
 
- eft › Archive                                                                            ┊
+ eft › Archive                                                                        [⚙] ┊
 ╭ 4 conversations ───────────────╮╭ Date parser q ───────────────────────────────────────╮┊
 │  Sort the photos               ││ Workspace  /w/app                                    │┊
 │  2026-12-04 10:15 · 9 calls ·… ││                                                      │┊

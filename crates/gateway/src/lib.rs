@@ -1013,7 +1013,7 @@ pub fn host_key(url: &str) -> Result<String> {
 }
 
 /// Whether `url` is `https`, or `http` to a loopback address.
-fn encrypted_or_local(url: &str) -> bool {
+pub fn encrypted_or_local(url: &str) -> bool {
     let Ok(u) = reqwest::Url::parse(url) else {
         return false;
     };

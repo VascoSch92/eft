@@ -43,6 +43,8 @@ mod run_cli;
 #[cfg(unix)]
 mod secret_cli;
 #[cfg(unix)]
+mod settings;
+#[cfg(unix)]
 mod start;
 #[cfg(unix)]
 mod story;
@@ -81,7 +83,8 @@ pub(crate) use exit_codes;
         "conversation, and a card for each page. Archive has the conversations,\n",
         "Envs those whose task could be done again, Versions the versions of the\n",
         "agent, and Plugins those it runs with. The last row says what the keys\n",
-        "do. A click works too, and a drag over a conversation copies its text.\n\n",
+        "do. A click works too, and a drag over a conversation copies its text.\n",
+        "[⚙] in the corner, or s, opens the agent's settings.\n\n",
         exit_codes!()
     )
 )]
