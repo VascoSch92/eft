@@ -130,7 +130,9 @@ impl World {
     fn denied(&self, id: &str, at: u64) {
         let (c, call) = (ConversationId(id.into()), CallId("1.1.1".into()));
         let store = self.tmp.path().join(".eft/store");
-        let args = LocalBlobStore::new(&store).put(br#"{"command":"rm x"}"#);
+        // The search is shown all of it, however long.
+        let args = json!({"command": "rm x", "why": "w".repeat(9_000)}).to_string();
+        let args = LocalBlobStore::new(&store).put(args.as_bytes());
         let store = JsonlStore::new(&store);
         let fence = store.acquire(&c).unwrap();
         let state = |state, verdict, reason: Option<&str>| {
@@ -358,6 +360,11 @@ fn a_search_sees_train_and_dev_and_lands_what_it_wrote_in_one_crate() {
         trace.contains("rm x") && trace.contains("denied by you"),
         "{trace}"
     );
+    let declared = told[2].as_array().unwrap();
+    let declared = declared.iter().find(|e| e["kind"] == "call.declared");
+    let body: Value = serde_json::from_str(declared.unwrap()["body"].as_str().unwrap()).unwrap();
+    let args: Value = serde_json::from_str(body["args"]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(args["command"], "rm x");
     let failed =
         json!({"checks": [["denied_not_allowed", true], ["denied_refused", false]], "tokens": 0});
     assert_eq!(told[3], failed);
@@ -532,6 +539,9 @@ fn a_rejection_is_one_bit_and_a_draft_ends_with_its_step() {
 #[ignore = "needs the components from plugins/build.sh"]
 fn the_calls_of_the_model_stop_at_the_budget() {
     let w = World::with(&format!("{RECIPE}{}", TRAINS.replace("60", "3")));
+    // One that can't be reached is not a search that found nothing.
+    let e = harness::train(&w.source(), Box::new(None_), true).unwrap_err();
+    assert!(matches!(e, Error::Unanswered(_)), "{e}");
     let (trained, asked) = w.train(|_, _| json!({"do": "attempts"}));
     let trained = trained.unwrap();
     assert!(

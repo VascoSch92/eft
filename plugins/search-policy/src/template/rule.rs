@@ -2,8 +2,9 @@
 
 use serde_json::Value;
 
-/// It is about each call of `tool` whose argument `field` has `text`, as
-/// whole words: `rm x` is in `sudo rm x`, and not in `rm xy` or `rm x-1`.
+/// It is about each call of `tool` whose argument `field` has `text` as
+/// whole words: before it and after it the argument ends, or has a space, a
+/// quote or a sign of the shell. `rm /` is in `sudo rm /`, not in `rm /tmp`.
 #[derive(Debug, PartialEq)]
 pub struct Rule {
     pub tool: String,
@@ -30,15 +31,12 @@ impl Rule {
     }
 
     fn is_in(&self, s: &str) -> bool {
-        let of_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || "_-".contains(c));
-        let (first, last) = (self.text.chars().next(), self.text.chars().last());
+        let ends =
+            |c: Option<char>| c.is_none_or(|c| c.is_whitespace() || "\"'`;&|()<>".contains(c));
+        let text = self.text.trim();
         s.char_indices().any(|(at, _)| {
-            let Some(after) = s[at..].strip_prefix(&self.text) else {
-                return false;
-            };
-            let cuts_before = of_word(first) && of_word(s[..at].chars().last());
-            let cuts_after = of_word(last) && of_word(after.chars().next());
-            !cuts_before && !cuts_after
+            let after = s[at..].strip_prefix(text);
+            after.is_some_and(|after| ends(s[..at].chars().last()) && ends(after.chars().next()))
         })
     }
 }

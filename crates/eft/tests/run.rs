@@ -1127,6 +1127,8 @@ fn the_agent_learns_to_refuse_what_you_denied() {
     // The first rule is about nothing that was denied, so it asks again.
     steps.extend([rule("rm"), rule("git push --force")]);
     steps.extend(push("d"));
+    let plain = [shell(&h.work, "git push nowhere")];
+    steps.extend([now(reply("", &plain)), now(reply("Done.", &[]))]);
     steps.extend(push("e"));
     let (port, _, server) = serve(steps);
 
@@ -1188,6 +1190,8 @@ model_calls = 3
     let said = says(&train);
     let learned = "Tried policy.no-git-push-force-";
     assert!(said.starts_with(learned), "{said}");
+    let why = "You denied `git push --force` in `command` of shell, ";
+    assert!(said.contains(why), "{said}");
     let (id, tag) = said
         .split_once("Candidate ")
         .and_then(|(_, rest)| rest.split_once(" passed. It is on main, as "))
@@ -1209,12 +1213,18 @@ model_calls = 3
     assert!(!stderr.contains("ask"), "{stderr}");
     // There is nothing more to learn from what you denied so far.
     assert!(says(&train).contains("has 0 of the 1 conversations"));
+    // What you did not deny is asked about as before, and runs.
+    let mut s = Session::start(&h, &["-p", "Push it."]);
+    s.expect(CHOOSE);
+    s.send("allow\n");
+    s.expect("Done.\n");
+    assert_eq!(s.end().0, 0);
 
     // The version before it asks you again.
     says(&["rollback", &format!("{tag}^")]);
     denies();
     let bodies = server.join().unwrap();
-    assert_eq!(bodies.len(), 12);
+    assert_eq!(bodies.len(), 14);
     assert!(bodies[6].contains("git push --force a"), "{}", bodies[6]);
     let again = "it refuses none of the calls that the user denied";
     assert!(bodies[7].contains(again), "{}", bodies[7]);

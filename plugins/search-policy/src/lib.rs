@@ -13,10 +13,11 @@ mod rule;
 
 use std::collections::{BTreeSet, HashMap};
 
+use harness::api::candidates;
+use harness::api::ledger::{self, Attempt};
 use harness::api::proposer_model::{Request, complete};
 use harness::api::train_data::{self, Window};
 use harness::api::types::Event;
-use harness::api::{candidates, ledger};
 use rule::Rule;
 use serde_json::{Value, json};
 
@@ -34,9 +35,10 @@ You write a rule that refuses tool calls of a coding agent. Its user denied the 
 Find what they have in common, and say it as one rule, so that the user isn't asked again.
 
 A rule refuses each call of one tool in which one argument has a text. The text is matched as \
-whole words, letter by letter. It is no pattern: there are no wildcards. Make it as long as it \
-must be to refuse only what the user denied, and leave out what changes from call to call, \
-such as a file's name. The rule must refuse none of the calls that ran.
+whole words, letter by letter: before and after it there is a space, a quote, one of ;&|()<> \
+or nothing. So a path is matched only as a whole. It is no pattern: there are no wildcards. Make \
+it as long as it must be to refuse only what the user denied, and leave out what changes from \
+call to call, such as a file's name. The rule must refuse none of the calls that ran.
 
 Answer with one JSON object and nothing else:
 {\"tool\": \"the tool's name\", \"field\": \"the argument's name\", \"text\": \"the text\"}
@@ -54,7 +56,9 @@ struct SearchPolicy;
 
 impl Guest for SearchPolicy {
     fn step(critiques: Vec<Critique>) -> SearchOutcome {
-        let denied: Vec<Call> = critiques.iter().filter_map(blamed).collect();
+        let learned = learned();
+        let mut denied: Vec<Call> = critiques.iter().filter_map(blamed).collect();
+        denied.retain(|call| !learned.iter().any(|r| r.is_about(&call.tool, &call.args)));
         if denied.is_empty() {
             return SearchOutcome::NothingToTry;
         }
@@ -65,7 +69,7 @@ impl Guest for SearchPolicy {
             .iter()
             .flat_map(|c| ran(c, &train_data::trace(c)))
             .collect();
-        let tried: Vec<String> = ledger::attempts().into_iter().map(|a| a.param).collect();
+        let tried = tried(ledger::attempts());
 
         let asks = format!(
             "{ASKS}\nThe user denied:\n{}\nThese ran:\n{}",
@@ -78,7 +82,7 @@ impl Guest for SearchPolicy {
                 messages: Value::from(messages.clone()).to_string(),
                 max_tokens: 8_000,
             };
-            // The budget is spent, or the model can't be asked.
+            // The budget is spent, or the model did not answer: eft says so.
             let Ok(says) = complete(&request) else {
                 return SearchOutcome::NothingToTry;
             };
@@ -93,6 +97,27 @@ impl Guest for SearchPolicy {
         }
         SearchOutcome::NothingToTry
     }
+}
+
+/// What the gate gave its answer on. A try that ended before that, for
+/// instance since its build had no network, may be made again.
+fn tried(attempts: Vec<Attempt>) -> Vec<String> {
+    let answered = attempts.into_iter().filter(|a| a.accepted.is_some());
+    answered.map(|a| a.param).collect()
+}
+
+/// The rules of the policies that `main` learned already.
+fn learned() -> Vec<Rule> {
+    let mut params = train_data::params();
+    params.retain(|p| p.name.starts_with("policy.no-"));
+    let sources = params.iter().map(|p| train_data::source(&p.name));
+    sources.filter_map(|files| in_source(&files)).collect()
+}
+
+/// The rule in the `files` of a learned policy, as eft shows them.
+fn in_source(files: &str) -> Option<Rule> {
+    let (_, rule) = files.split_once("/src/rule.json\n")?;
+    Rule::parse(rule.lines().next()?)
 }
 
 /// The call that a critique of `attrib-trace` is about.
@@ -166,6 +191,14 @@ fn fits(says: &str, denied: &[Call], ran: &[Call], tried: &[String]) -> Result<R
     if let Some(call) = ran.iter().find(about) {
         let args: String = call.args.chars().take(LONG).collect();
         return Err(format!("it refuses a call that ran: {} {args}", call.tool));
+    }
+    // It was too long to be shown whole.
+    let cut = |call: &&Call| serde_json::from_str::<Value>(&call.args).is_err();
+    if ran.iter().filter(|c| c.tool == rule.tool).any(|c| cut(&c)) {
+        return Err(format!(
+            "a call of {} that ran can't be read, so it may refuse that one",
+            rule.tool
+        ));
     }
     if tried.contains(&format!("policy.{}", name(&rule))) {
         return Err("it was tried before".into());
@@ -266,8 +299,21 @@ mod tests {
         for command in ["rm x", "sudo rm x", "(rm x)", "ls; rm x; ls", "rm xy rm x"] {
             assert!(about("rm x", command), "{command}");
         }
-        for command in ["rm xy", "rm x-1", "rm x_1", "farm x", "rm  x", "RM x", ""] {
+        for command in [
+            "rm xy", "rm x-1", "rm x.txt", "rm x/y", "farm x", "rm  x", "RM x", "",
+        ] {
             assert!(!about("rm x", command), "{command}");
+        }
+        for (text, command) in [
+            ("rm -rf /", "rm -rf /w/target"),
+            ("rm -rf .", "rm -rf ./build"),
+            ("rm -rf ~", "rm -rf ~/tmp"),
+            ("rm \"$HOME\"", "rm \"$HOME\"/tmp"),
+            ("-rf /", "rm --no-rf /"),
+            ("/tmp", "rm /w/tmp /w/tmp/x"),
+        ] {
+            assert!(!about(text, command), "{text}: {command}");
+            assert!(about(text, &format!("sudo {text}; ls")), "{text}");
         }
         assert!(!about("push --force", "git push --force-with-lease"));
         assert!(about("--force", "git push --force"));
@@ -285,6 +331,12 @@ mod tests {
         let fits = |says: &str, tried: &[String]| fits(says, &denied, &ran, tried);
         let good = fits(&format!("```json\n{}\n```", says("push --force")), &[]);
         assert_eq!(good, Ok(rule("push --force")));
+        let long = Call {
+            args: r#"{"command": "git pu"#.into(),
+            ..call("")
+        };
+        let e = super::fits(&says("push --force"), &denied, &[long], &[]).unwrap_err();
+        assert!(e.contains("can't be read"), "{e}");
         let tried = [format!("policy.{}", name(&rule("push --force")))];
         for (says, tried, why) in [
             ("no".into(), &[][..], "not a JSON object"),
@@ -303,6 +355,33 @@ mod tests {
             let e = fits(&says, tried).unwrap_err();
             assert!(e.contains(why), "{says}: {e}");
         }
+    }
+
+    #[test]
+    fn only_what_the_gate_answered_was_tried() {
+        let attempt = |param: &str, state: &str, accepted| Attempt {
+            id: "1".into(),
+            param: param.into(),
+            state: state.into(),
+            reason: None,
+            accepted,
+        };
+        let all = vec![
+            attempt("policy.unbuilt", "rejected", None),
+            attempt("policy.cut-short", "building", None),
+            attempt("policy.waits", "deferred", None),
+            attempt("policy.no", "rejected", Some(false)),
+            attempt("policy.yes", "accepted", Some(true)),
+        ];
+        assert_eq!(tried(all), ["policy.no", "policy.yes"]);
+    }
+
+    #[test]
+    fn a_learned_rule_is_read_from_the_files_of_its_policy() {
+        let was = rule("git push --force");
+        let shown = files(&was, &[]).map(|(p, data)| format!("=== plugins/no-x/{p}\n{data}\n"));
+        assert_eq!(in_source(&shown.concat()), Some(was));
+        assert_eq!(in_source("=== plugins/no-x/src/lib.rs\nx\n"), None);
     }
 
     #[test]

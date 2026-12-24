@@ -5,9 +5,11 @@ use std::process::ExitCode;
 
 use clap::Args;
 use harness::{Error, FileSecrets, Trained};
-use versions::Versions;
+use types::CandState;
+use versions::{Rejected, Versions};
 
 use crate::cand_cli::{done, landed, listed};
+use crate::text::clean;
 
 #[derive(Args)]
 pub struct TrainArgs {
@@ -36,11 +38,13 @@ fn train(args: TrainArgs) -> Result<(), String> {
     match trained? {
         Trained::Waits { has, needs } => println!(
             "Nothing is trained yet: the gate has {has} of the {needs} conversations it needs. \
-             A conversation counts if you were asked about a call in it."
+             A conversation counts if you were asked about a call in it, and the newest are \
+             set aside first, for the test."
         ),
         Trained::NoFailure => println!(
-            "There is nothing to learn: the agent already decides as you did, in every \
-             conversation it may learn from."
+            "There is nothing to learn: in no conversation that it may learn from does the \
+             agent decide otherwise than you did. The newest ones are set aside for the gate and \
+             the test."
         ),
         Trained::Tried(tried, crash) => {
             if tried.is_empty() {
@@ -49,12 +53,19 @@ fn train(args: TrainArgs) -> Result<(), String> {
             let versions = Versions::open(&source).map_err(|e| e.to_string())?;
             let ledger = harness::ledger(&source).map_err(|e| e.to_string())?;
             for t in tried {
-                println!("Tried {}.", t.param);
+                println!("Tried {}. {}", t.param, clean(&t.signal));
                 match t.tag {
-                    Some(tag) => landed(&versions, &ledger, &t.id.0, &tag)?,
+                    Some(tag) => {
+                        landed(&versions, &ledger, &t.id.0, &tag)?;
+                        println!("`eft rollback {tag}^` goes back to the version before it.");
+                    }
                     None => {
-                        let state = listed(t.state, t.reason.as_deref(), 0);
-                        println!("Candidate {} is {state}.", t.id.0);
+                        let state = match t.state {
+                            CandState::Asking => Rejected::Review.to_string(),
+                            CandState::Deferred => Rejected::Deferred.to_string(),
+                            state => listed(state, t.reason.as_deref(), 0),
+                        };
+                        println!("Candidate {}: {state}.", t.id.0);
                     }
                 }
             }

@@ -99,6 +99,8 @@ pub enum Error {
     Rejected(CandId, versions::Rejected),
     /// The plugin with this name, which trains the agent, crashed.
     Trainer(String, String),
+    /// The model did not answer what trains the agent: why.
+    Unanswered(String),
     /// This system has no sandbox for the build of what a search writes.
     Unconfined,
     /// The ledger can't be read or written, or it refused a step.
@@ -161,6 +163,7 @@ impl fmt::Display for Error {
             Error::Build(name, why) => write!(f, "plugin `{name}` was not built: {why}"),
             Error::Rejected(id, why) => write!(f, "candidate `{}`: {why}", id.0),
             Error::Trainer(name, why) => write!(f, "the plugin `{name}` crashed: {why}"),
+            Error::Unanswered(why) => write!(f, "the model did not answer: {why}"),
             Error::Unconfined => f.write_str(
                 "training builds code that no one looked at, and eft has no sandbox for a \
                  build on this system yet",
