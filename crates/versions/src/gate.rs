@@ -47,7 +47,7 @@ use host::{Host, Validator};
 use kernel::{CandStep, Judged, Lists, Verdict, cand_next, tells_why};
 use types::{CandId, CandState, CandStateChange, Commit, Seq};
 
-use crate::ledger::{At, Held, over, too_late};
+use crate::ledger::{At, Held, Record, over, too_late};
 use crate::{Error, Ledger, Shipped, Versions, git};
 
 /// The agent's history.
@@ -114,6 +114,9 @@ pub struct Review {
     /// What it changes, as git shows it, with nothing in it that a
     /// terminal obeys.
     pub diff: String,
+    /// The files that it changes, one on each line, each with whether it
+    /// is added (A), modified (M) or deleted (D).
+    pub files: String,
 }
 
 impl Passed {
@@ -479,7 +482,7 @@ impl Versions {
         shipped: &[Shipped<'_>],
         rules: Rules<'_>,
     ) -> Result<Passed, Error> {
-        ledger.expire()?;
+        self.expire(ledger)?;
         let all = self.candidates(ledger)?;
         let Some(cand) = all.iter().find(|c| &c.id == id) else {
             return Err(Error::Source(format!("there is no candidate `{}`", id.0)));
@@ -763,9 +766,19 @@ impl Versions {
     /// git leave out what a file holds.
     fn diff(&self, base: &Commit, tip: &Commit) -> Result<String, Error> {
         let mut diff = git(&self.git_dir);
-        diff.args(["diff", "--text", "--no-color", "--no-renames"])
+        diff.args(["diff", "--text", "--no-color", "--no-renames", "-U3"])
+            .args(["--src-prefix=a/", "--dst-prefix=b/"])
             .args(["--no-ext-diff", "--no-textconv", &base.0, &tip.0]);
-        Ok(String::from_utf8_lossy(&wrote(diff, "diff")?).into_owned())
+        // A byte that is no text is shown too, or a change of it would
+        // look like none.
+        let mut text = String::new();
+        for chunk in wrote(diff, "diff")?.utf8_chunks() {
+            text.push_str(chunk.valid());
+            for byte in chunk.invalid() {
+                text.push_str(&format!("\\x{byte:02x}"));
+            }
+        }
+        Ok(text)
     }
 
     /// Asks your validators about a candidate, in the order of the recipe,
@@ -942,10 +955,41 @@ impl Versions {
         self.lands(&id, &commit, &base, CandStep::Pass, resume, ledger)
     }
 
+    /// Ends the run of every candidate whose time for your review is over:
+    /// it is rejected (V2). Nothing of eft runs while you are away, so this
+    /// is done when eft next looks at the candidates. One that landed, and
+    /// whose line the ledger lacks, gets that line.
+    pub fn expire(&self, ledger: &Ledger) -> Result<(), Error> {
+        let late = |r: &Record| r.last.as_ref().is_some_and(|e| too_late(&e.change));
+        if !ledger.records()?.values().any(late) {
+            return Ok(());
+        }
+        let main = self.resolve(MAIN)?;
+        let held = ledger.hold()?;
+        for (id, record) in ledger.records()? {
+            let Some(last) = record.last.filter(|e| too_late(&e.change)) else {
+                continue;
+            };
+            if let (Some(commit), Some(base)) = (&last.change.commit, &last.change.main) {
+                let (step, main) = match self.landed(Some(&last.change), &main) {
+                    Some((_, step)) => (step, &main),
+                    None => (CandStep::Expire, base),
+                };
+                let at = At {
+                    commit,
+                    main,
+                    reason: None,
+                };
+                held.step(&id, Some(last.seq), step, at)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The candidate `id`, to show you what your answer is about. An error
     /// if it does not wait for your review (V1).
     pub fn review(&self, id: &CandId, ledger: &Ledger) -> Result<Review, Error> {
-        ledger.expire()?;
+        self.expire(ledger)?;
         let all = self.candidates(ledger)?;
         let Some(cand) = all.into_iter().find(|c| &c.id == id) else {
             return Err(Error::Source(format!("there is no candidate `{}`", id.0)));
@@ -971,12 +1015,16 @@ impl Versions {
             return no("has to be submitted again: main moved since it asked".into());
         }
         let diff = plain(&self.diff(&base, &commit)?);
+        let mut files = git(&self.git_dir);
+        files.args(["diff", "--name-status", "--no-renames", &base.0, &commit.0]);
+        let files = plain(&said(files, "diff")?).replace("\\t", "  ");
         Ok(Review {
             id: cand.id,
             commit,
             base,
             at,
             diff,
+            files,
         })
     }
 

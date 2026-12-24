@@ -54,8 +54,8 @@ pub struct Entry {
 pub(crate) struct Record {
     /// Its last line.
     pub last: Option<Entry>,
-    /// How often `main` moved under it since it was made, landed or was
-    /// stopped: once for each commit it moved to.
+    /// How often `main` moved under it since it was made, landed, was
+    /// stopped or its review ended: once for each commit it moved to.
     pub superseded: u32,
     /// The last commit of `main` that was counted for that, or that it
     /// was made at.
@@ -119,6 +119,7 @@ impl Ledger {
         for entry in self.entries()? {
             let record = all.entry(entry.id.clone()).or_default();
             let change = &entry.change;
+            let was = record.last.as_ref().map(|last| last.change.state);
             match change.state {
                 // It was made here, with no commit of its own: `main` has
                 // not moved under it.
@@ -130,8 +131,12 @@ impl Ledger {
                     record.seen = change.main.clone();
                 }
                 // The others wait for it until it lands or is stopped
-                // (W5).
+                // (W5), or until its review ends.
                 CandState::Accepted | CandState::Cancelled => {
+                    record.superseded = 0;
+                    record.seen = None;
+                }
+                CandState::Rejected if was == Some(CandState::Asking) => {
                     record.superseded = 0;
                     record.seen = None;
                 }
@@ -140,31 +145,6 @@ impl Ledger {
             record.last = Some(entry);
         }
         Ok(all)
-    }
-
-    /// Ends the run of every candidate whose time for your review is over:
-    /// it is rejected (V2). Nothing of eft runs while you are away, so this
-    /// is done when eft next looks at the candidates.
-    pub fn expire(&self) -> Result<(), Error> {
-        let late = |r: &Record| r.last.as_ref().is_some_and(|e| too_late(&e.change));
-        if !self.records()?.values().any(late) {
-            return Ok(());
-        }
-        let held = self.hold()?;
-        for (id, record) in self.records()? {
-            let Some(last) = record.last.filter(|e| too_late(&e.change)) else {
-                continue;
-            };
-            if let (Some(commit), Some(main)) = (&last.change.commit, &last.change.main) {
-                let at = At {
-                    commit,
-                    main,
-                    reason: None,
-                };
-                held.step(&id, Some(last.seq), CandStep::Expire, at)?;
-            }
-        }
-        Ok(())
     }
 
     /// Takes the ledger: until what it returns is dropped, no other eft
