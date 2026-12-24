@@ -3683,7 +3683,7 @@ fn up_skips_your_answers_and_the_commands() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn the_status_line_moves_and_counts_the_seconds_while_a_turn_runs() {
+fn the_seconds_are_counted_above_the_box_while_a_turn_runs() {
     let h = home();
     let (first, release) = held(reply("Done.", &[]));
     let (port, arrivals, _server) = serve(vec![first]);
@@ -3695,30 +3695,33 @@ fn the_status_line_moves_and_counts_the_seconds_while_a_turn_runs() {
     arrivals.recv_timeout(WAIT).unwrap();
     // The model has not answered: the mark moves and the seconds go up.
     let is_mark = |c: char| ('⠀'..='⣿').contains(&c);
-    let status = |rows: &Vec<String>| -> Option<(char, u32)> {
-        let running = "s · running, step 1 · Ctrl-C stops";
-        let (before, _) = rows.last_non_empty().split_once(running)?;
-        let mut words = before.rsplit(' ');
-        let seconds = words.next()?.parse().ok()?;
-        let mark = words.next()?.chars().next().filter(|&c| is_mark(c))?;
-        Some((mark, seconds))
+    let counter = |rows: &Vec<String>| -> Option<(char, u32)> {
+        let top = rows.iter().rposition(|r| r.starts_with('╭'))?;
+        let (mark, seconds) = rows[top - 1].trim().split_once(' ')?;
+        let mark = mark.chars().next().filter(|&c| is_mark(c))?;
+        Some((mark, seconds.strip_suffix('s')?.parse().ok()?))
     };
     let shown = s.until("the mark and the seconds", |screen| {
-        status(&rows(screen)).is_some()
+        counter(&rows(screen)).is_some()
     });
-    let (mark, seconds) = status(&shown).unwrap();
+    let (mark, seconds) = counter(&shown).unwrap();
+    // Under the box there is no counter, and above it an empty line.
+    let status = shown.last_non_empty();
+    assert!(status.ends_with(" · running, step 1 · Ctrl-C stops"));
+    assert!(!status.contains(is_mark), "{shown:?}");
+    let top = shown.iter().rposition(|r| r.starts_with('╭')).unwrap();
+    assert_eq!(shown[top - 2], "", "{shown:?}");
     s.until("another mark", |screen| {
-        status(&rows(screen)).is_some_and(|(m, _)| m != mark)
+        counter(&rows(screen)).is_some_and(|(m, _)| m != mark)
     });
     s.until("more seconds", |screen| {
-        status(&rows(screen)).is_some_and(|(_, n)| n > seconds)
+        counter(&rows(screen)).is_some_and(|(_, n)| n > seconds)
     });
     drop(release);
     s.shows("Done.");
     // At rest there is neither.
     let shown = s.shows("· idle");
-    assert!(!shown.last_non_empty().contains(is_mark), "{shown:?}");
-    assert!(!shown.last_non_empty().contains("s · idle"), "{shown:?}");
+    assert!(!shown.iter().any(|r| r.contains(is_mark)), "{shown:?}");
     s.send("\x04");
     assert_eq!(s.end().0, 0);
 }

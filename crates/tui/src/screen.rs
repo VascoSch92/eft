@@ -112,6 +112,7 @@ mod tests {
             prompt: "❯ ",
             prompt_style: Style::Plain,
             input: &input,
+            doing: "",
             status: "~/app · conv_1 · idle",
         };
         SIZES

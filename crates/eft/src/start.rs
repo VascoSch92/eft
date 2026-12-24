@@ -232,6 +232,7 @@ impl Start {
             prompt: "❯ ",
             prompt_style: Style::You,
             input: &self.message,
+            doing: "",
             status: "",
         };
         let mut rows = text_rows(&view, width);
@@ -320,6 +321,7 @@ impl Start {
             prompt: "❯ ",
             prompt_style: Style::You,
             input: &picker.typed,
+            doing: "",
             status: "",
         };
         // On one row, its end.
