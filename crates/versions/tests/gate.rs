@@ -2349,7 +2349,7 @@ fn a_review_that_nobody_answers_ends_as_rejected() {
     w.asks_until(&id, &tip, in_ms(0));
     let ended = [&TO_REVIEW[..], &[Rejected]].concat();
     for _ in 0..2 {
-        w.ledger.expire().unwrap();
+        w.versions.expire(&w.ledger).unwrap();
         assert_eq!(w.states(&id), ended);
     }
     let e = w.versions.review(&id, &w.ledger).unwrap_err().to_string();
@@ -2364,7 +2364,7 @@ fn a_review_that_nobody_answers_ends_as_rejected() {
         let e = w.versions.answer(review, yes, &w.ledger).unwrap_err();
         assert!(matches!(e, Error::Rejected(_, Rejected::Expired)), "{e}");
     }
-    w.ledger.expire().unwrap();
+    w.versions.expire(&w.ledger).unwrap();
     assert_eq!((w.main(), w.states(&id)), (main, ended));
 }
 
@@ -2376,6 +2376,39 @@ fn a_yes_that_landed_without_its_line_is_accepted() {
     git(&w.source, &["merge", "-q", "--ff-only", &tip.0]);
     assert_eq!(w.refused(&id), Rejected::Empty);
     assert_eq!(w.states(&id), [&TO_REVIEW[..], &[Accepted]].concat());
+
+    // Also if the time for the review is over by then: it is on main.
+    let (id, dir) = w.candidate();
+    fs::write(dir.join("eft.toml"), manifest("")).unwrap();
+    let tip = commit(&dir);
+    w.gate(&id).unwrap();
+    w.asks_until(&id, &tip, in_ms(0));
+    git(&w.source, &["merge", "-q", "--ff-only", &tip.0]);
+    assert_eq!(w.refused(&id), Rejected::Empty);
+    assert_eq!(w.states(&id), [&TO_REVIEW[..], &[Accepted]].concat());
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_review_that_ended_holds_no_other_candidate_up() {
+    let w = World::two_models();
+    // Main moved under it three times, so the others wait for it (W5).
+    let (first, dir) = w.candidate();
+    let now = fs::read_to_string(dir.join("eft.toml")).unwrap();
+    let two = now.replace("[\"model-http\"]", "[\"model-http\", \"other\"]");
+    fs::write(dir.join("eft.toml"), two).unwrap();
+    commit(&dir);
+    for n in 0..3 {
+        w.you_commit(n);
+        assert_eq!(w.refused(&first), Rejected::Superseded);
+    }
+    git(&dir, &["rebase", "-q", "main"]);
+    w.to_review(&first);
+    let (other, _) = w.binds_tools();
+    assert_eq!(w.refused(&other), Rejected::Waits(first.clone()));
+    let review = w.versions.review(&first, &w.ledger).unwrap();
+    w.versions.answer(review, false, &w.ledger).unwrap();
+    w.gate(&other).unwrap();
 }
 
 #[test]
@@ -2390,12 +2423,18 @@ fn a_review_shows_every_file_as_text() {
         "// \u{1b}[2J hidden\0\n",
     )
     .unwrap();
+    fs::write(dir.join("plugins/mine/data"), [0xff, b'\n']).unwrap();
     fs::write(w.source.join(".git/info/attributes"), "* -diff\n").unwrap();
     git(&w.source, &["config", "diff.external", "false"]);
     git(&w.source, &["config", "color.diff", "always"]);
+    git(&w.source, &["config", "diff.noprefix", "true"]);
     let tip = commit(&dir);
     w.writes(&id, &tip, &TO_REVIEW[1..], in_ms(60_000));
-    let diff = w.versions.review(&id, &w.ledger).unwrap().diff;
+    let review = w.versions.review(&id, &w.ledger).unwrap();
+    assert!(review.files.contains("A  plugins/mine/src/lib.rs"));
+    let diff = review.diff;
+    assert!(diff.contains("\n+++ b/plugins/mine/src/lib.rs\n"));
+    assert!(diff.contains("\n+\\xff\n"), "{diff}");
     assert!(diff.contains("\n+// \\u{1b}[2J hidden\\u{0}\n"), "{diff}");
     assert!(!diff.contains('\u{1b}'));
     w.versions.drop_candidate(&id, &w.ledger).unwrap();

@@ -255,7 +255,7 @@ fn read_marker(blob_path: &Path) -> Result<Option<Marker>> {
 }
 
 /// Delete a blob's bytes, if they are there.
-fn remove(path: &Path) -> Result<()> {
+pub(crate) fn remove(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => sync_dir(path.parent().expect("a blob path has a parent"))?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}

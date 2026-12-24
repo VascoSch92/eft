@@ -141,8 +141,6 @@ fn cand(command: Cand) -> Result<(), String> {
     let (source, versions) = open()?;
     let said = |e: versions::Error| e.to_string();
     let ledger = harness::ledger(&source).map_err(|e| e.to_string())?;
-    // A review that nobody answered in time ends here, before it is shown.
-    ledger.expire().map_err(said)?;
     match command {
         Cand::New => {
             // Next to the source: `~/.eft/candidates/<id>`.
@@ -160,6 +158,7 @@ fn cand(command: Cand) -> Result<(), String> {
             println!("Then:\n  eft cand submit {id}");
         }
         Cand::List => {
+            versions.expire(&ledger).map_err(said)?;
             for cand in versions.candidates(&ledger).map_err(said)? {
                 let state = listed(cand.state, cand.rejected.as_deref(), cand.superseded);
                 let dir = cand.dir.unwrap_or_default();
@@ -182,7 +181,13 @@ fn cand(command: Cand) -> Result<(), String> {
             }
             let review = harness::review(&source, &CandId(id.clone()));
             let review = review.map_err(|e| e.to_string())?;
-            println!("{}", review.diff);
+            println!("{}\n{}\n", review.diff, review.files);
+            // Nothing typed before the question answers it.
+            #[cfg(unix)]
+            // SAFETY: tcflush takes no pointers.
+            unsafe {
+                libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+            }
             print!("Candidate {id} passed the gate. Land this on main? [y/n] ");
             stdout().flush().map_err(|e| e.to_string())?;
             let mut line = String::new();
@@ -203,6 +208,7 @@ fn cand(command: Cand) -> Result<(), String> {
                 let why = format!("the ledger was changed, at its line {}", at.seq);
                 return Err(why);
             }
+            versions.expire(&ledger).map_err(said)?;
             let history = ledger.history(&CandId(id.clone())).map_err(said)?;
             if history.is_empty() {
                 return Err(format!("the ledger has no candidate `{id}`"));

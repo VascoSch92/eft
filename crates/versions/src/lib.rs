@@ -513,9 +513,10 @@ impl Versions {
         kept: &Path,
     ) -> Result<Vec<(String, Validator)>, Error> {
         let load = |name: &String| {
-            let (_, bytes) = self.component(main, &format!("validators/{name}"), kept, &[])?;
+            let path = format!("validators/{name}");
+            let (_, bytes) = self.component(main, &path, kept, &[])?;
             let loaded = host.validator(&bytes);
-            let loaded = loaded.map_err(|e| Error::Plugin(name.clone(), e))?;
+            let loaded = loaded.map_err(|e| Error::Plugin(path, e))?;
             Ok((name.clone(), loaded))
         };
         names.iter().map(load).collect()

@@ -241,6 +241,22 @@ pub fn bump(source: &Path) -> Result<Option<Bumped>, Error> {
     Ok(versions.bump(&upstream, &host, &kept, &shipped::built())?)
 }
 
+/// Deletes the conversation `id` of the store at `root` for good: its log,
+/// and the messages, outputs and files that no other conversation has too.
+/// Fails with [`Error::Leased`] while a turn of it runs.
+pub fn delete(root: &Path, id: &ConversationId) -> Result<(), Error> {
+    let log = JsonlStore::new(root);
+    if !log.exists(id)? {
+        return Err(Error::NotFound(id.clone()));
+    }
+    if log.held(id)? {
+        return Err(Error::Leased);
+    }
+    // First, as the log is what says that there is something to delete.
+    snapshot::forget(root, id).map_err(Error::Snapshot)?;
+    Ok(log.delete(id)?)
+}
+
 /// What a harness shares with its conversations.
 pub(crate) struct Shared {
     /// The store, where the snapshots of workspaces are too.

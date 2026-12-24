@@ -73,8 +73,8 @@ pub use agent_loop::{Model, UserAnswer};
 pub use conversation::{Chunk, Conversation, Watch};
 pub use gateway::Pipe;
 pub use harness::{
-    ConversationSpec, Harness, agent_store, answer, bump, default_source, ledger, review, submit,
-    unmatched_params, windows,
+    ConversationSpec, Harness, agent_store, answer, bump, default_source, delete, ledger, review,
+    submit, unmatched_params, windows,
 };
 #[cfg(unix)]
 pub use secrets::{FileSecrets, default_secrets};
@@ -121,6 +121,8 @@ pub enum Error {
     ArgsGone(CallId),
     /// The workspace is not a directory.
     Workspace(PathBuf, io::Error),
+    /// The files kept for a conversation can't be deleted.
+    Snapshot(String),
     /// The secrets file can't be used. Never names a value.
     Secrets(String),
 }
@@ -180,6 +182,7 @@ impl fmt::Display for Error {
                 )
             }
             Error::Workspace(path, e) => write!(f, "workspace {}: {e}", path.display()),
+            Error::Snapshot(why) => write!(f, "the files it started from: {why}"),
             Error::Secrets(why) => write!(f, "secrets: {why}"),
         }
     }

@@ -215,9 +215,10 @@ impl Versions {
     }
 }
 
-/// The name of the crate at `path`: `mine` for `plugins/mine`.
+/// The name of the crate at `path`: `mine` for `plugins/mine`. A validator
+/// is named by its path.
 fn named(path: &str) -> String {
-    path.rsplit('/').next().unwrap_or(path).into()
+    path.strip_prefix("plugins/").unwrap_or(path).into()
 }
 
 /// Whether the files of a commit are those that eft ships, no more and no

@@ -13,8 +13,8 @@ use std::process::{Command, Output, Stdio};
 
 use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
 use types::{
-    Body, By, CallDeclared, CallId, CallState, CallStateChange, Claims, Commit, ConversationId,
-    ConversationStarted, Decision, GateOpened, Risk, Timestamp,
+    Body, By, CallDeclared, CallId, CallState, CallStateChange, CandId, CandStateChange, Claims,
+    Commit, ConversationId, ConversationStarted, Decision, GateOpened, Risk, Timestamp,
 };
 
 /// Runs eft with `home` as its home, and this machine's compiler.
@@ -911,6 +911,8 @@ fn reviewed(home: &Path, id: &str, answer: &str) -> (String, Option<i32>) {
     review
         .stdout(terminal.try_clone().unwrap())
         .stderr(terminal);
+    // A yes that is there before there is anything to answer.
+    controller.write_all(b"y\n").unwrap();
     let mut child = review.spawn().unwrap();
     // It holds the terminal's end too, and the read would not end.
     drop(review);
@@ -970,6 +972,36 @@ fn a_review_is_answered_on_a_terminal_and_a_yes_lands_the_candidate() {
     assert_eq!(states(home, &id), format!("{GATING} asking"));
     assert_eq!(git(&source, &["rev-parse", "main"]), first);
 
+    // One that nobody answered in a week is rejected when eft next looks.
+    let ledger = versions::Ledger::open(&home.join(".eft/store"));
+    let change = ledger.entries().unwrap().pop().unwrap().change;
+    let late = CandStateChange {
+        deadline: Some(Timestamp::from_ms(1)),
+        ..change
+    };
+    let (store, stream) = (
+        JsonlStore::ledger(home.join(".eft/store")),
+        ConversationId("ledger".into()),
+    );
+    let fence = store.acquire(&stream).unwrap();
+    let draft = EventDraft {
+        ts: Timestamp::from_ms(0),
+        call: None,
+        cand: Some(CandId(id.clone())),
+        by: By::Kernel,
+        body: Body::CandidateState(late),
+    };
+    store.append(&stream, draft, fence).unwrap();
+    store.release(&stream, fence).unwrap();
+    assert!(says(home, &["cand", "list"]).contains("  rejected  "));
+    assert_eq!(
+        states(home, &id),
+        format!("{GATING} asking asking rejected")
+    );
+    let e = fails(home, &["cand", "submit", &id]);
+    assert!(e.contains("waits for your review"), "{e}");
+    let was = states(home, &id);
+
     let (no, _) = asks();
     let (shown, code) = reviewed(home, &no, "n");
     assert!(
@@ -988,5 +1020,5 @@ fn a_review_is_answered_on_a_terminal_and_a_yes_lands_the_candidate() {
         "{shown}"
     );
     assert_eq!(git(&source, &["rev-parse", "main"]), tip);
-    assert_eq!(states(home, &id), format!("{GATING} asking accepted"));
+    assert_eq!(states(home, &id), format!("{was} accepted"));
 }
