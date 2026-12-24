@@ -37,6 +37,15 @@ world validator-with-log {
     import harness:api/log-read@0.1.0;
 }
 
+world transformer-with-model {
+    include harness:api/transformer@0.1.0;
+    import harness:api/proposer-model@0.1.0;
+}
+world generator-with-index {
+    include harness:api/generator@0.1.0;
+    import harness:api/artifact-index@0.1.0;
+}
+
 world projection-with-gateway {
     include harness:api/projection@0.1.0;
     import harness:api/gateway@0.1.0;
@@ -415,6 +424,34 @@ fn a_model_adapter_importing_the_log_fails_to_load() {
         ),
         other => panic!("loaded or wrong error: {:?}", other.err()),
     }
+}
+
+#[test]
+fn a_transformer_asks_no_model_and_a_generator_lists_nothing() {
+    let (_d, _s, host) = fuel_bound();
+    let refused = |e: Option<LoadError>, import: &str| match e {
+        Some(LoadError::Import(name)) => {
+            // It brings types with it that the world has not either.
+            let known = [import, "harness:api/train-data@0.1.0"];
+            assert!(known.contains(&&*name), "{name}");
+        }
+        other => panic!("loaded or wrong error: {other:?}"),
+    };
+    let transformer = component(
+        "transformer-with-model",
+        r#"(import "harness:api/proposer-model@0.1.0" "complete" (func (param i32 i32 i32 i32)))
+        (func (export "transform") (param i32 i32 i32 i64) (result i32) (i32.const 32))"#,
+    );
+    let model = "harness:api/proposer-model@0.1.0";
+    refused(host.transformer(&transformer).err(), model);
+    let generator = component(
+        "generator-with-index",
+        r#"(import "harness:api/artifact-index@0.1.0" "find" (func (param i32 i32 i32)))
+        (func (export "kinds") (result i32) (i32.const 32))
+        (func (export "generate") (param i32 i32 i64) (result i32) (i32.const 32))"#,
+    );
+    let index = "harness:api/artifact-index@0.1.0";
+    refused(host.generator(&generator).err(), index);
 }
 
 #[test]

@@ -1,0 +1,365 @@
+//! The plugins of the recipe that make training artifacts: transformers and
+//! generators (docs/17, "Fresh runs").
+//!
+//! [`Makers::make`] is one call of one plugin. [`Makers::make_all`] calls all
+//! of them for one family, in the order of the recipe, so that order and what
+//! is made are yours to choose there.
+//!
+//! A plugin reads through a [`Call`] and proposes. What it took, what it was
+//! refused and what it proposes is checked here and in the registry, which
+//! writes all that one call made or nothing of it. Nothing here admits a
+//! case or decides on a candidate, whatever a verifier says of itself.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use gateway::Secrets;
+use host::{ArtifactDraft, FileEntry, Generator, Request, Transformer};
+use kernel::MakeLimits;
+use serde_json::json;
+use train::{Access, ArtifactError, Draft, Maker, NewFile, Registry};
+use types::{ArtifactKind, ArtifactRef, Digest, Event};
+use versions::Versions;
+
+use crate::harness::{loader, store};
+use crate::trainer::Asks;
+use crate::{Error, shipped};
+
+/// What one call may read of its inputs, in bytes. Its memory holds no more.
+const READS: u64 = 64 << 20;
+
+/// What one call may make.
+const MAKES: MakeLimits = MakeLimits {
+    drafts: 16,
+    bytes: train::MAKES,
+};
+
+/// What [`Makers::make_all`] makes for one family at most.
+const FAMILY: usize = 64;
+
+/// About what one answer to `events` holds, in bytes.
+const PAGE: usize = 1 << 20;
+
+/// The transformers and generators of a recipe, with one budget of model
+/// calls for all that is asked of them.
+pub struct Makers {
+    registry: Arc<Registry>,
+    transformers: Vec<Loaded>,
+    generators: Vec<Loaded>,
+    asks: Arc<Asks>,
+}
+
+struct Loaded {
+    name: String,
+    build: Digest,
+    plugin: Kind,
+}
+
+enum Kind {
+    Transformer(Transformer),
+    Generator(Generator),
+}
+
+impl Loaded {
+    fn takes(&self) -> &[ArtifactKind] {
+        match &self.plugin {
+            Kind::Transformer(_) => &[ArtifactKind::Trajectory],
+            Kind::Generator(g) => g.takes(),
+        }
+    }
+
+    fn makes(&self) -> &[ArtifactKind] {
+        match &self.plugin {
+            Kind::Transformer(_) => &[ArtifactKind::Trajectory],
+            Kind::Generator(g) => g.makes(),
+        }
+    }
+}
+
+impl Makers {
+    /// Those that `train.toml` of the `main` of the agent at `source` names.
+    /// The model that a generator asks is the agent's own, with the key from
+    /// `secrets`, and `[budget] model_calls` times at most. Without that key
+    /// it may ask none.
+    pub fn open(source: &Path, secrets: Box<dyn Secrets>) -> Result<Makers, Error> {
+        let versions = Versions::open(source)?;
+        let main = versions.resolve("refs/heads/main")?;
+        let recipe = train::Recipe::parse(&versions.recipe_file(&main)?.text)?;
+        let manifest = versions.manifest(&main)?;
+        let root = store(source, manifest.store.clone())?;
+        let (host, kept) = loader(source, &versions)?;
+        let built = shipped::built();
+        let component = |name: &String| versions.plugin(&main, name, &kept, &built);
+        let bad = |name: &str, e| Error::Plugin(name.into(), e);
+        let load = |names: &[String], transforms: bool| {
+            let load = |name: &String| {
+                let (build, bytes) = component(name)?;
+                let plugin = match transforms {
+                    true => host.transformer(&bytes).map(Kind::Transformer),
+                    false => host.generator(&bytes).map(Kind::Generator),
+                };
+                Ok::<_, Error>(Loaded {
+                    name: name.clone(),
+                    build,
+                    plugin: plugin.map_err(|e| bad(name, e))?,
+                })
+            };
+            names.iter().map(load).collect::<Result<Vec<_>, _>>()
+        };
+        let (transformers, generators) = match &recipe.plugins {
+            Some(all) => (
+                load(&all.transformers, true)?,
+                load(&all.generators, false)?,
+            ),
+            None => (vec![], vec![]),
+        };
+        let adapter = &manifest.model.adapter;
+        let adapter = host
+            .model_adapter(&component(adapter)?.1)
+            .map_err(|e| bad(adapter, e))?;
+        let calls = recipe.budget.map_or(0, |budget| budget.model_calls);
+        Ok(Makers {
+            registry: Arc::new(Registry::open(&root)),
+            transformers,
+            generators,
+            asks: Arc::new(Asks::new(secrets, manifest.model, adapter, calls)?),
+        })
+    }
+
+    /// Where all that they make is kept.
+    pub fn registry(&self) -> &Arc<Registry> {
+        &self.registry
+    }
+
+    /// Calls the plugin that the recipe names `name` once. It gets `inputs`,
+    /// which are of one family and which `access` may name. All that it
+    /// proposes is made, or nothing: [`Error::Makes`] says why. The reason can
+    /// have what the plugin read in it, so of a window that is held back it is
+    /// for you alone.
+    pub fn make(
+        &self,
+        access: &Access,
+        name: &str,
+        inputs: &[ArtifactRef],
+        seed: u64,
+    ) -> Result<Vec<ArtifactRef>, Error> {
+        let mut all = self.transformers.iter().chain(&self.generators);
+        let maker = all.find(|maker| maker.name == name);
+        let maker = maker.ok_or_else(|| {
+            let why = "the recipe has no transformer and no generator of that name";
+            Error::Makes(name.into(), why.into())
+        })?;
+        self.call(access, maker, inputs, seed, MAKES.drafts)
+    }
+
+    /// Calls every transformer and then every generator, in the order of the
+    /// recipe, for the family that `from` are of. Each gets what there is by
+    /// then, `from` and what was made here, of the kinds that it takes: a
+    /// generator all at once, a transformer one trajectory for each call. One
+    /// that finds nothing to take is not called.
+    ///
+    /// It ends with the first call that fails. What the calls before it made
+    /// is whole, and stays.
+    pub fn make_all(
+        &self,
+        access: &Access,
+        from: &[ArtifactRef],
+        seed: u64,
+    ) -> Result<Vec<ArtifactRef>, Error> {
+        let (mut family, mut made) = (from.to_vec(), Vec::new());
+        for maker in self.transformers.iter().chain(&self.generators) {
+            let mut takes = family.clone();
+            takes.retain(|r| maker.takes().contains(&r.kind));
+            let calls = match maker.plugin {
+                Kind::Transformer(_) => takes.into_iter().map(|r| vec![r]).collect(),
+                Kind::Generator(_) if takes.is_empty() => vec![],
+                Kind::Generator(_) => vec![takes],
+            };
+            for inputs in calls {
+                let most = MAKES.drafts.min(FAMILY - made.len());
+                for new in self.call(access, maker, &inputs, seed, most)? {
+                    if !family.contains(&new) {
+                        family.push(new.clone());
+                        made.push(new);
+                    }
+                }
+            }
+        }
+        Ok(made)
+    }
+
+    fn call(
+        &self,
+        access: &Access,
+        maker: &Loaded,
+        inputs: &[ArtifactRef],
+        seed: u64,
+        drafts: usize,
+    ) -> Result<Vec<ArtifactRef>, Error> {
+        let failed = |why: String| Error::Makes(maker.name.clone(), why);
+        let refused = |e: ArtifactError| failed(e.to_string());
+        if let Some(r) = inputs.iter().find(|r| !maker.takes().contains(&r.kind)) {
+            return Err(failed(format!("it does not take a {:?}", r.kind)));
+        }
+        if let (Kind::Transformer(_), false) = (&maker.plugin, inputs.len() == 1) {
+            return Err(failed("it takes one trajectory for each call".into()));
+        }
+        let by = Maker {
+            plugin: maker.name.clone(),
+            artifact: maker.build.clone(),
+            config: json!({}),
+            seed,
+        };
+        let making = self.registry.making(access.clone(), by, inputs);
+        let call = Arc::new(Call {
+            making: making.map_err(refused)?,
+            asks: self.asks.clone(),
+            left: Mutex::new(READS),
+            forbidden: AtomicBool::new(false),
+            asked: AtomicBool::new(false),
+        });
+        let proposed = match &maker.plugin {
+            Kind::Transformer(t) => t.transform(call.clone(), &inputs[0], seed),
+            Kind::Generator(g) => g.generate(call.clone(), inputs, seed),
+        };
+        let proposed = proposed.map_err(|e| failed(e.to_string()))?;
+        let proposed = proposed.map_err(failed)?;
+        // The plugin's instance is gone, and with it the other handle.
+        let call = Arc::into_inner(call).ok_or_else(|| failed("it still runs".into()))?;
+        if call.forbidden.into_inner() {
+            let why = "it asked for an artifact that it may not read";
+            return Err(failed(why.into()));
+        }
+        let sizes: Vec<_> = proposed.iter().map(sizes).collect();
+        let limits = MakeLimits { drafts, ..MAKES };
+        if let Some(why) = kernel::refuses(maker.makes(), &sizes, limits) {
+            return Err(failed(why));
+        }
+        let mut making = call.making;
+        if call.asked.into_inner() {
+            making.maker.config = json!({ "model": self.asks.model.name });
+        }
+        let drafts = proposed.into_iter().map(draft).collect();
+        making.finish(drafts).map_err(refused)
+    }
+}
+
+/// The kind of a draft, and the size of its body and of each file.
+fn sizes(draft: &ArtifactDraft) -> (ArtifactKind, Vec<u64>) {
+    let files = draft.files.iter().map(|f| f.path.len() + f.data.len());
+    let sizes = [draft.body.len()].into_iter().chain(files);
+    (draft.kind.into(), sizes.map(|size| size as u64).collect())
+}
+
+fn draft(draft: ArtifactDraft) -> Draft {
+    let file = |f: host::NewFile| NewFile {
+        path: f.path,
+        data: f.data,
+        executable: f.executable,
+    };
+    Draft {
+        kind: draft.kind.into(),
+        schema: draft.schema,
+        body: draft.body,
+        files: draft.files.into_iter().map(file).collect(),
+    }
+}
+
+/// What one call of a plugin is answered with.
+struct Call {
+    making: train::Making,
+    asks: Arc<Asks>,
+    /// The bytes that it may still read.
+    left: Mutex<u64>,
+    /// Whether it asked for what is not among its inputs, or was revoked.
+    forbidden: AtomicBool,
+    /// Whether it asked the model.
+    asked: AtomicBool,
+}
+
+impl Call {
+    /// What the plugin gets: nothing for what it may not read, and then
+    /// nothing is made of the call either. `size` counts against what it may
+    /// read.
+    fn answer<T>(
+        &self,
+        read: Result<T, ArtifactError>,
+        size: impl FnOnce(&T) -> usize,
+    ) -> Result<Option<T>, String> {
+        let bytes = read.as_ref().map_or(0, |read| size(read) as u64);
+        let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+        *left = kernel::spend(*left, bytes)
+            .ok_or_else(|| format!("it read more than {READS} bytes"))?;
+        match read {
+            Ok(read) => Ok(Some(read)),
+            Err(ArtifactError::Unavailable) => {
+                self.forbidden.store(true, Relaxed);
+                Ok(None)
+            }
+            // It has no such file, or is no trajectory.
+            Err(ArtifactError::Refused(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+impl host::Making for Call {
+    fn get(&self, r: &ArtifactRef) -> Result<Option<host::Artifact>, String> {
+        let artifact = self.answer(self.making.get(r), |a| a.body.len())?;
+        Ok(artifact.map(|a| host::Artifact {
+            schema: a.manifest.schema,
+            body: a.body,
+            parents: a
+                .manifest
+                .parents
+                .iter()
+                .map(|p| (&p.artifact).into())
+                .collect(),
+        }))
+    }
+
+    fn events(
+        &self,
+        r: &ArtifactRef,
+        start: u64,
+        limit: u32,
+    ) -> Result<Option<Vec<(Event, String)>>, String> {
+        let shown = self.making.shown(r, start, limit, PAGE);
+        self.answer(shown, |all| all.iter().map(|(_, body)| body.len()).sum())
+    }
+
+    fn files(&self, r: &ArtifactRef) -> Result<Option<Vec<FileEntry>>, String> {
+        let files = self.answer(self.making.files(r), |files| {
+            files.iter().map(|f| f.path.len()).sum()
+        })?;
+        // Those of a trajectory are in the snapshot of its conversation,
+        // which nothing reads yet. To say that there are none would be wrong.
+        let files = files.filter(|f| r.kind != ArtifactKind::Trajectory || !f.is_empty());
+        let entry = |f: train::SourceFile| FileEntry {
+            path: f.path,
+            size: f.data.size,
+            executable: f.executable,
+        };
+        Ok(files.map(|files| files.into_iter().map(entry).collect()))
+    }
+
+    fn read_file(
+        &self,
+        r: &ArtifactRef,
+        path: &str,
+        start: u64,
+        max: u32,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let read = self.making.read_file(r, path, start, max as usize);
+        self.answer(read, Vec::len)
+    }
+
+    fn complete(&self, request: &Request) -> Result<String, String> {
+        self.asked.store(true, Relaxed);
+        // A plugin that went on without the model would make something else
+        // than with it, and the manifest would still name the model.
+        let spent = || "the budget of model calls is spent".to_string();
+        self.asks.complete(request).ok_or_else(spent)?
+    }
+}

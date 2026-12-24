@@ -13,7 +13,7 @@ use crate::bindings::tool::harness::api::gateway as wit_gateway;
 use crate::bindings::tool::harness::api::{
     log_read, plugin_types, side_model, types as wit, wire_types,
 };
-use crate::{Clock, Grant, HttpRequest, HttpResponse, Memory, SideModel, Training};
+use crate::{Clock, Grant, HttpRequest, HttpResponse, Making, Memory, SideModel, Training};
 
 /// The state of one call: what its `log-read` import may see, for `invoke`
 /// where its `gateway` import goes, and what it has used.
@@ -29,6 +29,8 @@ pub struct Ctx {
     pub(crate) side_model: Option<Arc<dyn SideModel>>,
     /// What answers the imports of a training plugin.
     pub(crate) training: Option<Arc<dyn Training>>,
+    /// The same for a plugin that makes artifacts.
+    pub(crate) making: Option<Arc<dyn Making>>,
     pub(crate) memory: Memory,
     pub(crate) clock: Clock,
     pub(crate) table: ResourceTable,

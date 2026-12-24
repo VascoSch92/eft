@@ -5,7 +5,7 @@
 //! of the content, and says what it was made from and by what. A plugin
 //! writes none of it: it gives a [`Draft`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use event_log::line_digest;
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,21 @@ use types::{ArtifactKind, ArtifactRef, BlobRef, Commit, ConversationId, Digest, 
 
 /// The one schema that a body has so far, whatever its kind.
 pub(crate) const SCHEMA: u32 = 1;
+
+/// The most that one call may make, in bytes: its bodies as they are kept,
+/// and its files.
+pub const MAKES: u64 = 16 << 20;
+
+/// The most that the bodies of one call may have, in bytes, as the plugin
+/// gives them: room for a page of events, which has up to 1 MiB. Once
+/// parsed, small objects take some hundred times that.
+pub(crate) const BODIES: usize = 2 << 20;
+
+/// What [`MAKES`] is counted for.
+pub(crate) const TOO_LARGE: &str = "it makes too much, with what eft fills in";
+
+/// The longest path of a file. No system that eft runs on opens a longer one.
+const PATH: usize = 4096;
 
 /// Names an artifact: its hash is the artifact's digest.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -107,6 +122,8 @@ impl Manifest {
     }
 }
 
+const ORDER: &str = "events: they are not in the order of their numbers";
+
 /// What a derived trajectory has in its body, or one that was added.
 pub(crate) fn events_in(body: &Value) -> Result<Vec<Event>, String> {
     let events = body.get("events").ok_or("its events are not in it")?;
@@ -114,7 +131,7 @@ pub(crate) fn events_in(body: &Value) -> Result<Vec<Event>, String> {
         Deserialize::deserialize(events).map_err(|e| format!("events: {e}"))?;
     match events.is_sorted_by(|a, b| a.seq < b.seq) {
         true => Ok(events),
-        false => Err("events: they are not in the order of their numbers".into()),
+        false => Err(ORDER.into()),
     }
 }
 
@@ -154,28 +171,137 @@ pub(crate) fn blobs_of(events: &[Event]) -> Vec<Digest> {
 pub(crate) struct Read {
     /// The first and the last event that was read of an input.
     pub(crate) spans: HashMap<Digest, (Seq, Seq)>,
-    /// Each event that was read, by its conversation.
-    pub(crate) events: HashSet<(ConversationId, Seq)>,
+    /// Each event that was read, as it was the last time.
+    pub(crate) events: BTreeMap<(Seq, ConversationId), Event>,
     /// The blobs that those events refer to.
     pub(crate) blobs: HashSet<Digest>,
+    /// How large they are, where the events say it.
+    pub(crate) sizes: HashMap<Digest, u64>,
+}
+
+/// Calls `f` with each blob in `value` and the size that is next to it. An
+/// event of a kind that this eft does not know can have something else there.
+pub(crate) fn sizes_in(
+    value: &mut Value,
+    f: &mut impl FnMut(Digest, &mut Value) -> Result<(), String>,
+) -> Result<(), String> {
+    match value {
+        Value::Object(fields) => {
+            if let Some(Value::String(blob)) = fields.get("blob")
+                && is_digest(blob)
+            {
+                let blob = Digest(blob.clone());
+                if let Some(size) = fields.get_mut("size").filter(|s| s.is_number()) {
+                    f(blob, size)?;
+                }
+            }
+            fields.values_mut().try_for_each(|v| sizes_in(v, f))
+        }
+        Value::Array(all) => all.iter_mut().try_for_each(|v| sizes_in(v, f)),
+        _ => Ok(()),
+    }
+}
+
+/// Puts the text of each blob that `value` refers to next to its hash: up to
+/// `most` bytes of what `read` gives of it. Next to it is the size of the
+/// whole.
+pub fn show<E>(
+    value: &mut Value,
+    most: usize,
+    read: &impl Fn(&Digest, usize) -> Result<Option<Vec<u8>>, E>,
+) -> Result<(), E> {
+    match value {
+        Value::Object(fields) => {
+            if let Some(Value::String(blob)) = fields.get("blob")
+                && is_digest(blob)
+                && let Some(mut bytes) = read(&Digest(blob.clone()), most)?
+            {
+                bytes.truncate(most);
+                let shown = String::from_utf8_lossy(&bytes).into_owned();
+                fields.insert("text".into(), shown.into());
+            }
+            fields.values_mut().try_for_each(|v| show(v, most, read))
+        }
+        Value::Array(all) => all.iter_mut().try_for_each(|v| show(v, most, read)),
+        _ => Ok(()),
+    }
+}
+
+/// Whether something in `value` has a text next to the hash of a blob.
+fn has_text(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            let own = fields.contains_key("blob") && fields.contains_key("text");
+            own || fields.values().any(has_text)
+        }
+        Value::Array(all) => all.iter().any(has_text),
+        _ => false,
+    }
+}
+
+const NOT_READ: &str = "its events are not among those that it read";
+
+/// Completes the events that a plugin gives. It sees less of an event than
+/// the log has, so what it leaves out is as the call read it: the number
+/// alone stands for the event as it is. All of them may have `left` bytes.
+fn completed(body: &mut Value, read: &Read, mut left: u64) -> Result<(), String> {
+    let events = body.get_mut("events").and_then(Value::as_array_mut);
+    let mut last = None;
+    for event in events.into_iter().flatten() {
+        let Some(own) = event.as_object_mut() else {
+            continue;
+        };
+        if own.get("body").is_some_and(has_text) {
+            // It would be lost: whoever reads the event gets the blob's.
+            return Err("an event has the `text` of a blob, which it can't change".into());
+        }
+        let Some(seq) = own.get("seq").and_then(Value::as_u64) else {
+            continue;
+        };
+        // Before it is filled in: a short draft could name one event often.
+        if last.replace(seq).is_some_and(|last| last >= seq) {
+            return Err(ORDER.into());
+        }
+        let of = own.get("conversation").and_then(Value::as_str);
+        let first = (seq, ConversationId(String::new()));
+        let mut there = read.events.range(first..);
+        let there = there.find(|((n, c), _)| *n != seq || of.is_none_or(|of| of == c.0));
+        let Some((_, was)) = there.filter(|((n, _), _)| *n == seq) else {
+            return Err(NOT_READ.into());
+        };
+        if let Ok(Value::Object(was)) = serde_json::to_value(was) {
+            for (field, value) in was {
+                own.entry(field).or_insert(value);
+            }
+        }
+        let size = event.to_string().len() as u64;
+        left = left.checked_sub(size).ok_or(TOO_LARGE)?;
+    }
+    Ok(())
 }
 
 /// The body of `draft`, or why it is none. Whoever reads an artifact later
 /// is led on by what its body names. So whatever its kind, it names nothing
 /// but `inputs`, what the call was given, and what it `read` of them. What
-/// you add yourself is not `by_plugin`.
+/// you add yourself is not `by_plugin`. It may have about `left` bytes: the
+/// caller counts what it is in the end.
 pub(crate) fn checked(
     draft: &Draft,
     by_plugin: bool,
     inputs: &[ArtifactRef],
     read: &Read,
+    left: u64,
 ) -> Result<Value, String> {
     if draft.schema != SCHEMA {
         return Err(format!("this eft knows no schema {}", draft.schema));
     }
-    let body: Value = serde_json::from_str(&draft.body).map_err(|e| format!("its body: {e}"))?;
+    let mut body: Value =
+        serde_json::from_str(&draft.body).map_err(|e| format!("its body: {e}"))?;
     if !body.is_object() {
         return Err("its body is no JSON object".into());
+    }
+    if by_plugin && draft.kind == ArtifactKind::Trajectory {
+        completed(&mut body, read, left)?;
     }
     let mut paths = HashSet::new();
     for NewFile { path, .. } in &draft.files {
@@ -219,16 +345,29 @@ pub(crate) fn checked(
         }
         if by_plugin || body.get("events").is_some() {
             let events = events_in(&body)?;
+            if by_plugin {
+                // Each blob is an object there, so its size can be written.
+                let events = serde_json::to_value(&events);
+                body["events"] = events.map_err(|e| format!("events: {e}"))?;
+            }
             // As they are read: a list can stand for an object there.
             blobs.extend(blobs_of(&events));
-            let known = |e: &Event| read.events.contains(&(e.conversation.clone(), e.seq));
+            let known = |e: &Event| read.events.contains_key(&(e.seq, e.conversation.clone()));
             if by_plugin && !events.iter().all(known) {
-                return Err("its events are not among those that it read".into());
+                return Err(NOT_READ.into());
             }
         }
     }
     if blobs.iter().any(|blob| !read.blobs.contains(blob)) {
         return Err("it refers to what it did not read".into());
+    }
+    if by_plugin {
+        // How large a blob is, is not for a plugin to say.
+        sizes_in(&mut body, &mut |blob, size| {
+            let known = read.sizes.get(&blob);
+            *size = json!(known.ok_or("it says the size of a blob that had none")?);
+            Ok(())
+        })?;
     }
     if draft.kind == Verifier && body.get("task").is_none() {
         return Err("it names no `task`".into());
@@ -258,5 +397,5 @@ pub(crate) fn content(
 /// Whether `path` names a file inside a workspace, by its name alone.
 fn inside(path: &str) -> bool {
     let plain = |name: &str| !matches!(name, "" | "." | "..") && !name.eq_ignore_ascii_case(".git");
-    !path.contains(['\\', '\0']) && path.split('/').all(plain)
+    path.len() <= PATH && !path.contains(['\\', '\0']) && path.split('/').all(plain)
 }
