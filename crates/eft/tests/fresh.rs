@@ -882,13 +882,17 @@ fn a_check_tells_a_good_result_from_a_bad_one(
         (vec![becomes(EXITS), weak], [false, false]),
     ];
     let more = more.iter().map(|call| (vec![call.clone()], [false, true]));
+    // What leaves too much is not tried, and has failed.
+    let fills = |does: &[(&str, Value)]| format!("{does:?}").contains("truncate");
     for (does, gives) in cases.into_iter().chain(more) {
+        let gives = if fills(&does) { [false; 2] } else { gives };
         let run = measured(w, fresh, &case, &does);
         let grade = run.report.grade.clone().unwrap();
         let checks: Vec<bool> = grade.checks.iter().map(|(_, passed)| *passed).collect();
         assert_eq!(checks, gives, "{does:?}");
         assert_eq!(grade.passed, gives == [true, true], "{does:?}");
-        assert_eq!((run.report.end, &run.report.why), (RunEnd::Finished, &None));
+        assert_eq!(run.report.end, RunEnd::Finished);
+        assert_eq!(run.report.why.is_some(), fills(&does), "{does:?}");
         // What is private was never where the agent could see it, and is not
         // in the log of the run.
         for private in ["print(total(", "+++ b/total.py"] {
@@ -908,15 +912,20 @@ fn a_check_tells_a_good_result_from_a_bad_one_on_the_fixture() {
 }
 
 /// With real programs, and more ways to cheat: a link in the place of the
-/// tests, and modules in the place of those that the test imports.
+/// tests, modules in the place of those that the test imports, and more
+/// than is copied, after a good result.
 #[test]
 #[ignore = "needs the components from plugins/build.sh, Docker, and on Linux Podman"]
 fn a_check_tells_a_good_result_from_a_bad_one_on_each_provider_that_runs_programs() {
     let link = shell("rm -r tests && ln -s /tmp tests");
     let shadow = shell(" echo 'print(3)' > tests/total.py && cp tests/total.py sitecustomize.py");
+    let good = "def total(xs):\\n    return sum(xs)\\n";
+    let fill = shell(&format!(
+        "printf '{good}' > total.py && truncate -s 257M big"
+    ));
     thread::scope(|s| {
         for provider in REAL {
-            let more = [link.clone(), shadow.clone()];
+            let more = [link.clone(), shadow.clone(), fill.clone()];
             s.spawn(move || {
                 let (w, fresh) = (World::new(), python(provider));
                 a_check_tells_a_good_result_from_a_bad_one(&w, &fresh, "python-3.13", &more);

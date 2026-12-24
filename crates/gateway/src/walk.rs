@@ -259,30 +259,33 @@ const COPY_FILES: usize = 100_000;
 /// What a run left in the workspace at `root`: every regular file, to be
 /// copied into another one. A link is left out, wherever it leads, and so is
 /// what can't be opened, has a name that is not UTF-8 or lies deeper than
-/// [`DEPTH_LIMIT`]: a program that is not trusted made these. An error says
-/// that there is too much, or that reading failed.
-pub fn left_in(root: &Path) -> Result<Vec<crate::File>> {
+/// [`DEPTH_LIMIT`]: a program that is not trusted made these. `None` if that
+/// is more than 256 MiB or 100,000 files.
+pub fn left_in(root: &Path) -> Result<Option<Vec<crate::File>>> {
     let mut left = Vec::new();
     let mut size = 0;
     let dir = rustix::fs::open(root, DIR, Mode::empty()).map_err(failed)?;
-    copy(&dir, "", 0, &mut size, &mut left)?;
-    Ok(left)
+    let all = copy(&dir, "", 0, &mut size, &mut left)?;
+    Ok(all.then_some(left))
 }
 
+/// Whether there was room for all of it.
 fn copy(
     dir: &OwnedFd,
     rel: &str,
     depth: usize,
     size: &mut u64,
     left: &mut Vec<crate::File>,
-) -> Result<()> {
+) -> Result<bool> {
     for (name, kind) in entries(dir).map_err(failed)? {
         let Some(path) = name.to_str().map(|name| format!("{rel}{name}")) else {
             continue;
         };
         if kind == EntryKind::Dir && depth < DEPTH_LIMIT {
-            if let Ok(inside) = rustix::fs::openat(dir, &name, DIR, Mode::empty()) {
-                copy(&inside, &format!("{path}/"), depth + 1, size, left)?;
+            if let Ok(inside) = rustix::fs::openat(dir, &name, DIR, Mode::empty())
+                && !copy(&inside, &format!("{path}/"), depth + 1, size, left)?
+            {
+                return Ok(false);
             }
         } else if kind == EntryKind::File
             && let Some(file) = open_file(dir, &name)
@@ -292,10 +295,7 @@ fn copy(
             let mut most = file.take(COPY_LIMIT + 1 - *size);
             *size += most.read_to_end(&mut data).map_err(failed)? as u64;
             if *size > COPY_LIMIT || left.len() == COPY_FILES {
-                let mib = COPY_LIMIT >> 20;
-                return Err(failed(format!(
-                    "the workspace holds more than {mib} MiB or {COPY_FILES} files"
-                )));
+                return Ok(false);
             }
             left.push(crate::File {
                 path,
@@ -305,7 +305,7 @@ fn copy(
             });
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The entries of the open directory `dir`, by name, and what each one

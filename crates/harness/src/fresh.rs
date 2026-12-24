@@ -166,8 +166,8 @@ impl ExecutionPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
     pub end: RunEnd,
-    /// Why the workspace could not be set up, or why there is no grade, if
-    /// that is how it ended.
+    /// Why the workspace could not be set up, why there is no grade, or why
+    /// what the run left was not even tried.
     pub why: Option<String>,
     /// Of [`Runs::measure`] alone, if the check gave one.
     pub grade: Option<Grade>,

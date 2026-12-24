@@ -318,7 +318,7 @@ fn what_a_run_left_is_copied_without_its_links() {
     let sealed = dir.join("sealed");
     fs::write(&sealed, "x").unwrap();
     fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).unwrap();
-    let mut left = left_in(&dir).unwrap();
+    let mut left = left_in(&dir).unwrap().unwrap();
     // Nothing is sealed to root.
     left.retain(|f| f.path != "sealed");
     // When it was changed is kept, also in the next workspace.
@@ -327,6 +327,11 @@ fn what_a_run_left_is_copied_without_its_links() {
     left[1].modified = None;
     assert_eq!(left, [file("a/b/f", "text"), file("run.sh", "run")]);
     assert!(left_in(&dir.join("dir")).is_err());
+
+    // Too much, though it takes no room here.
+    let big = fs::File::create(dir.join("a/b/big")).unwrap();
+    big.set_len((256 << 20) + 1).unwrap();
+    assert_eq!(left_in(&dir).unwrap(), None);
 }
 
 /// What goes under the files of a workspace gives way to them, as the file

@@ -140,7 +140,7 @@ impl Runs {
                     return Err(super::other_plan());
                 }
                 let fixed = |patch: &[u8]| self.patched(&case, patch);
-                let grade = |files: &[File]| self.grade(&case, files);
+                let grade = |files: &[File]| self.grade(&case, Some(files));
                 try_check(&environment.files, known, &wrong, repeats, &fixed, &grade)
             }
         };
@@ -158,7 +158,8 @@ impl Runs {
 
     /// Runs `agent` on `case` once, as [`Runs::run`] does, and grades what
     /// it left. A check that gives no grade is no failed task: the report
-    /// says so.
+    /// says so. A run that left too much to copy is one: it could else hide
+    /// that it failed.
     pub fn measure(&self, agent: &Agent, case: &Case) -> Result<Run, Error> {
         if self.grader()?.1 != case.grader {
             let why = "the case was admitted with another build of the task verifier";
@@ -167,17 +168,20 @@ impl Runs {
         let mut run = self.run(agent, &case.plan, &case.task, &case.environment)?;
         if let Some(workspace) = &run.workspace {
             let left = left_in(Path::new(workspace.dir())).map_err(|e| e.to_string());
-            match left.and_then(|left| self.grade(case, &left)) {
-                Ok(grade) => run.report.grade = Some(grade),
+            match left.and_then(|left| Ok((left.is_some(), self.grade(case, left.as_deref())?))) {
+                Ok((all, grade)) => {
+                    run.report.grade = Some(grade);
+                    run.report.why = (!all).then(|| TOO_MUCH.into());
+                }
                 Err(why) => (run.report.end, run.report.why) = (RunEnd::Ungraded, Some(why)),
             }
         }
         Ok(run)
     }
 
-    /// The grade of a result, which is `files`, in a new workspace. An
-    /// error is no grade.
-    fn grade(&self, case: &Case, files: &[File]) -> Result<Grade, String> {
+    /// The grade of a result, which is `files`, in a new workspace. Without
+    /// them it is that of a program that never ends. An error is no grade.
+    fn grade(&self, case: &Case, files: Option<&[File]>) -> Result<Grade, String> {
         let (_, _, grader) = self.grader().map_err(|e| e.to_string())?;
         let check = Artifact {
             schema: case.verifier.schema,
@@ -191,7 +195,7 @@ impl Runs {
         }
         let spec = WorkspaceSpec {
             files: &case.tests,
-            under: files,
+            under: files.unwrap_or_default(),
             runtime: &case.plan.runtime,
             memory_mb: case.plan.limits.memory_mb.get(),
         };
@@ -222,7 +226,7 @@ impl Runs {
                 stdout: Vec::new(),
                 stderr: Vec::new(),
             };
-            if time.is_zero() {
+            if time.is_zero() || files.is_none() {
                 reports.push(stopped());
                 continue;
             }
@@ -277,9 +281,12 @@ impl Runs {
             true => format!("git took more than {} s", APPLIES.as_secs()),
             false => why,
         })?;
-        left_in(dir).map_err(|e| e.to_string())
+        let left = left_in(dir).map_err(|e| e.to_string())?;
+        left.ok_or_else(|| TOO_MUCH.into())
     }
 }
+
+const TOO_MUCH: &str = "the workspace holds more than 256 MiB or 100,000 files";
 
 /// The first `most` bytes, and that there were more. So what was cut is
 /// never what a check asks for.
