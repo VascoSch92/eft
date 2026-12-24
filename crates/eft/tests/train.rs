@@ -72,6 +72,10 @@ fn fixture(name: &str) -> PathBuf {
 
 impl World {
     fn new() -> World {
+        World::with(&format!("{RECIPE}{TRAINS}"))
+    }
+
+    fn with(recipe: &str) -> World {
         let w = World {
             tmp: tempfile::tempdir().unwrap(),
         };
@@ -97,7 +101,7 @@ impl World {
         for name in ["tells", "scripted"] {
             copy(&fixture(name), &source.join("plugins").join(name));
         }
-        w.recipe(&format!("{RECIPE}{TRAINS}"));
+        w.recipe(recipe);
         // One in the train window, one in dev, two that the gate holds
         // back, and the newest, which is sealed.
         for (n, id) in ["old", "dev", "held-1", "held-2", "sealed"]
@@ -449,9 +453,8 @@ fn a_search_sees_train_and_dev_and_lands_what_it_wrote_in_one_crate() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn a_search_is_told_one_bit_and_nothing_of_what_is_held_back() {
+fn what_is_held_back_looks_like_what_is_not_there() {
     let w = World::new();
-    let first = w.main();
     // The same words for one that is held back and for one that is not
     // there, and the search is over.
     let mut words = Vec::new();
@@ -476,7 +479,13 @@ fn a_search_is_told_one_bit_and_nothing_of_what_is_held_back() {
     let why = "no conversation of the train or dev window is named `it`";
     assert_eq!(words[0], why);
     assert!(words.iter().all(|w| *w == words[0]), "{words:?}");
+}
 
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_rejection_is_one_bit_and_a_draft_ends_with_its_step() {
+    let w = World::new();
+    let first = w.main();
     // A policy that denies all is no better: it is rejected, and that is
     // all. The gate broke nothing here, so it is one that catches none.
     let mut ops = vec![new()];
@@ -517,15 +526,22 @@ fn a_search_is_told_one_bit_and_nothing_of_what_is_held_back() {
     assert_eq!(w.candidates(), [CandState::Rejected]);
     let moved = git(&w.source(), &["diff", "--name-only", &first, "main"]);
     assert_eq!(moved, "eft.toml");
+}
 
-    // The model's calls stop at the budget.
-    w.recipe(&format!("{RECIPE}{}", TRAINS.replace("60", "3")));
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn the_calls_of_the_model_stop_at_the_budget() {
+    let w = World::with(&format!("{RECIPE}{}", TRAINS.replace("60", "3")));
     let (trained, asked) = w.train(|_, _| json!({"do": "attempts"}));
-    assert!(matches!(trained.unwrap(), Trained::Tried(tried, None) if tried.is_empty()));
+    let trained = trained.unwrap();
+    assert!(
+        matches!(&trained, Trained::Tried(tried, None) if tried.is_empty()),
+        "{trained:?}"
+    );
     assert_eq!(asked, 3);
 
     // A recipe that names no plugin trains nothing.
-    w.recipe(RECIPE);
+    let w = World::with(RECIPE);
     let (e, asked) = w.train(|_, _| unreachable!());
     let e = e.unwrap_err().to_string();
     assert!(e.contains("train.toml: it lacks [plugins]"), "{e}");
