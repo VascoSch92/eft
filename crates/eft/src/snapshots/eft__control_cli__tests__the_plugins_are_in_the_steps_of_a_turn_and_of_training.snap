@@ -1,0 +1,140 @@
+---
+source: crates/eft/src/control_cli.rs
+expression: "all.join(\"\\n\")"
+---
+                                                                                                              ┊
+            eft › Plugins                                                                                     ┊
+                                                                                                              ┊
+           ╭ Chat ────────────────────────────────────────────────────────────────────────────────╮           ┊
+           │  context            →  model             →  policies           →  tools              │           ┊
+           │  model-http            model-http         ▌ policy-base           tool-typo          │           ┊
+           │                                                                   tool-a             │           ┊
+           │                                                                   tool-b             │           ┊
+           ╰──────────────────────────────────────────────────────────────────────────────────────╯           ┊
+           ╭ Training ────────────────────────────────────────────────────────────────────────────╮           ┊
+           │  attributor         →  search            →  validators            off                │           ┊
+           │  attrib-trace          search-policy        no-task-ids           tool-old           │           ┊
+           ╰──────────────────────────────────────────────────────────────────────────────────────╯           ┊
+           ╭ policy-base ─────────────────────────────────────────────────────────────────────────╮           ┊
+           │ Allow the call, ask you, or deny it: the strictest vote wins.                        │           ┊
+           │                                                                                      │           ┊
+           │ Allows reads in the workspace.                                                       │           ┊
+           │ allowed 4 · asked you 2, in 2 conversations                                          │           ┊
+           │ /no/source/plugins/policy-base                                                       │           ┊
+           │                                                                                      │           ┊
+           ╰──────────────────────────────────────────────────────────────────────────────────────╯           ┊
+                                                                                                              ┊
+                                                                                                              ┊
+                               ←→↑↓ choose   esc home   r read again   q leave                                ┊
+1 #d65480+1|e
+1 #e288a4+1|f
+1 #fab2c8+1|t
+1 dim| › 
+1 1|Plugins
+3 you|╭
+3 you+1| Chat 
+3 you|────────────────────────────────────────────────────────────────────────────────╮
+4 you|│
+4 dim|context
+4 dim|→
+4 dim|model
+4 dim|→
+4 1|policies
+4 dim|→
+4 dim|tools
+4 you|│
+5 you|│
+5 you|▌
+5 1|policy-base
+5 error|tool-typo
+5 you|│
+6 you|│
+6 you|│
+7 you|│
+7 you|│
+8 you|╰──────────────────────────────────────────────────────────────────────────────────────╯
+9 border|╭
+9 dim| Training 
+9 border|────────────────────────────────────────────────────────────────────────────╮
+10 border|│
+10 dim|attributor
+10 dim|→
+10 dim|search
+10 dim|→
+10 dim|validators
+10 dim|off
+10 border|│
+11 border|│
+11 error|no-task-ids
+11 border|│
+12 border|╰──────────────────────────────────────────────────────────────────────────────────────╯
+13 border|╭
+13 dim| policy-base 
+13 border|─────────────────────────────────────────────────────────────────────────╮
+14 border|│
+14 dim|Allow the call, ask you, or deny it: the strictest vote wins.
+14 border|│
+15 border|│
+15 border|│
+16 border|│
+16 border|│
+17 border|│
+17 border|│
+18 border|│
+18 dim|/no/source/plugins/policy-base
+18 border|│
+19 border|│
+19 border|│
+20 border|╰──────────────────────────────────────────────────────────────────────────────────────╯
+23 1|←→↑↓
+23 dim| choose
+23 1|esc
+23 dim| home
+23 1|r
+23 dim| read again
+23 1|q
+23 dim| leave
+
+ eft › Plugins                                    ┊
+                                                  ┊
+╭ Chat ──────────────────────────────────────────╮┊
+│  context  →  model    →  policies →  tools     │┊
+│  model-ht…   model-ht…   policy-b… ▌ tool-b    │┊
+╰────────────────────────────────────────────────╯┊
+╭ Training ──────────────────────────────────────╮┊
+│  attributo→  search   →  validator   off       │┊
+│  attrib-t…   search-p…   no-task-…   tool-old  │┊
+╰────────────────────────────────────────────────╯┊
+╭ tool-b ────────────────────────────────────────╮┊
+│ Run the call. Then the model goes on.          │┊
+│                                                │┊
+│ /no/source/plugins/tool-b                      │┊
+│                                                │┊
+│                                                │┊
+╰────────────────────────────────────────────────╯┊
+ ←→↑↓ choose   esc home   r read again   q leave  ┊
+
+                                                                                ┊
+                                                                                ┊
+ eft › Plugins                                                                  ┊
+                                                                                ┊
+╭ Chat ────────────────────────────────────────────────────────────────────────╮┊
+│  context          →  model           →  policies         →  tools            │┊
+│  chat                none               none                none             │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+╭ Training ────────────────────────────────────────────────────────────────────╮┊
+│  attributor       →  search          →  validators                           │┊
+│▌ none                none               none                                 │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+╭──────────────────────────────────────────────────────────────────────────────╮┊
+│ Finds what is to blame in your conversations.                                │┊
+│                                                                              │┊
+│ train.toml: it lacks gate.cap                                                │┊
+│                                                                              │┊
+│                                                                              │┊
+│                                                                              │┊
+╰──────────────────────────────────────────────────────────────────────────────╯┊
+                                                                                ┊
+                                                                                ┊
+                                                                                ┊
+                ←→↑↓ choose   esc home   r read again   q leave                 ┊

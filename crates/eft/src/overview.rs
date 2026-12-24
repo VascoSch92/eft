@@ -8,6 +8,7 @@ use crate::names;
 use agent_loop::is_model_call;
 use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore};
 use kernel::Said;
+use train::Recipe;
 use types::{
     Body, By, Commit, ConversationId, ConversationState, Event, Snapshot, Timestamp, Vote,
 };
@@ -38,6 +39,8 @@ pub struct Agent {
     pub changes: Vec<Changes>,
     /// The plugins of the version that runs: those that are on first.
     pub plugins: Result<Vec<Plugin>, String>,
+    /// Why `train.toml` can't be read, if it is there and can't.
+    pub untrained: Option<String>,
 }
 
 /// A plugin, and what its version uses it for: nothing if it is off.
@@ -180,8 +183,13 @@ fn agent(source: &Path, shown: &Path) -> Result<Agent, versions::Error> {
         .iter()
         .filter_map(|c| changes(c.dir.as_deref()?, &c.commit));
     let changes = changes(source, &live).into_iter().chain(of_cands).collect();
+    let (recipe, untrained) = match recipe(&versions, &live) {
+        Ok(recipe) => (recipe, None),
+        Err(e) => (None, Some(e)),
+    };
     Ok(Agent {
-        plugins: plugins(&versions, &live).map_err(|e| e.to_string()),
+        plugins: plugins(&versions, &live, recipe).map_err(|e| e.to_string()),
+        untrained,
         live,
         versions: versions.history()?,
         graph: versions.graph()?,
@@ -190,39 +198,61 @@ fn agent(source: &Path, shown: &Path) -> Result<Agent, versions::Error> {
     })
 }
 
-/// The plugins of `version`, in the order of its `eft.toml`, then those it
-/// does not name.
-fn plugins(versions: &Versions, version: &Commit) -> Result<Vec<Plugin>, versions::Error> {
+/// `train.toml` of `version`, if it has one.
+fn recipe(versions: &Versions, version: &Commit) -> Result<Option<Recipe>, String> {
+    let text = versions.recipe_text(version).map_err(|e| e.to_string())?;
+    text.map(|text| Recipe::parse(&text).map_err(|e| e.to_string()))
+        .transpose()
+}
+
+/// The plugins of `version`, in the order of its `eft.toml`, then those of
+/// `recipe`, then those that neither names.
+fn plugins(
+    versions: &Versions,
+    version: &Commit,
+    recipe: Option<Recipe>,
+) -> Result<Vec<Plugin>, versions::Error> {
     let slots = versions.manifest(version)?.plugins;
-    let messages = [slots.messages];
-    let named = [
-        ("messages", &messages[..]),
-        ("context", &slots.context),
-        ("policy", &slots.policies),
-        ("tool", &slots.tools),
-        ("model", &slots.models),
-    ];
-    let uses: Vec<(&'static str, &String)> = named
-        .iter()
-        .flat_map(|(what, names)| names.iter().map(move |name| (*what, name)))
-        .collect();
-    let on = |plugin: &str| -> Vec<&'static str> {
-        let uses = uses.iter().filter(|(_, name)| *name == plugin);
-        uses.map(|(what, _)| *what).collect()
-    };
+    let mut uses = vec![("messages", slots.messages)];
+    let mut name = |what, names: Vec<String>| uses.extend(names.into_iter().map(|n| (what, n)));
+    name("context", slots.context);
+    name("policy", slots.policies);
+    name("tool", slots.tools);
+    name("model", slots.models);
+    let mut validators = Vec::new();
+    if let Some(recipe) = recipe {
+        if let Some(trainers) = recipe.plugins {
+            name("attributor", vec![trainers.attributor]);
+            name("search", vec![trainers.search]);
+        }
+        validators = recipe.validators.extra;
+    }
     let mut installed = versions.installed(version)?;
     let mut all: Vec<Plugin> = Vec::new();
-    for (_, name) in &uses {
-        if all.iter().any(|p| p.name == **name) {
+    for (what, name) in uses {
+        if let Some(p) = all.iter_mut().find(|p| p.name == name) {
+            p.on.push(what);
             continue;
         }
-        let at = installed.iter().position(|is| is.name == **name);
+        let at = installed.iter().position(|is| is.name == name);
         all.push(Plugin {
-            name: name.to_string(),
             is: at.map(|k| installed.remove(k)),
-            on: on(name),
+            name,
+            on: vec![what],
         });
     }
+    // They are in a place of their own.
+    let mut there = versions.installed_validators(version)?;
+    all.extend(validators.into_iter().map(|name| {
+        Plugin {
+            is: there
+                .iter()
+                .position(|is| is.name == name)
+                .map(|k| there.remove(k)),
+            name,
+            on: vec!["validator"],
+        }
+    }));
     all.extend(installed.into_iter().map(|is| Plugin {
         name: is.name.clone(),
         is: Some(is),
@@ -475,6 +505,66 @@ mod tests {
     }
 
     #[test]
+    fn the_plugins_of_training_are_those_of_train_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, store) = (tmp.path().join("source"), tmp.path().join("store"));
+        for dir in ["source/plugins", "source/validators", "store"] {
+            fs::create_dir_all(tmp.path().join(dir)).unwrap();
+        }
+        git(&source, &["init", "-q", "-b", "main"]);
+        for file in [
+            "plugins/chat",
+            "plugins/m",
+            "plugins/blame",
+            "validators/mine",
+        ] {
+            fs::write(source.join(format!("{file}.wasm")), "x").unwrap();
+        }
+        let toml = "[plugins]\nmessages = \"chat\"\nmodels = [\"m\"]\n[model]\nadapter = \"m\"\nname = \"m\"\n\
+                    max_tokens = 1\ncontext_tokens = 1000\n[budget]\nmodel_calls = 1\n";
+        fs::write(source.join("eft.toml"), toml).unwrap();
+        let recipe = "[objective]\noutcomes = [\"denied_not_allowed\"]\n\
+                      [windows]\ndev = 1\ngate = 1\ntest = 1\n\
+                      [gate]\nrule = \"net_gain >= 1\"\nregressions = 0\nreproduce = 1\n\
+                      cap = 1\nqueries = 1\n\
+                      [plugins]\nattributor = \"plugins/blame\"\nsearch = \"plugins/gone\"\n\
+                      [validators]\nextra = [\"./validators/mine\"]\n";
+        fs::write(source.join("train.toml"), recipe).unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-q", "-m", "one"]);
+        let agent = Overview::read(&store, Some(&source))
+            .unwrap()
+            .agent
+            .unwrap();
+        assert_eq!(agent.untrained, None);
+        let all = agent.plugins.unwrap();
+        let seen: Vec<_> = all
+            .iter()
+            .map(|p| (p.name.as_str(), p.is.is_some(), p.on.join(" ")))
+            .collect();
+        let row = |name, is, on: &str| (name, is, on.to_string());
+        assert_eq!(
+            seen,
+            [
+                row("chat", true, "messages"),
+                row("m", true, "model"),
+                row("blame", true, "attributor"),
+                row("gone", false, "search"),
+                row("mine", true, "validator"),
+            ]
+        );
+        // One that can't be read leaves the plugins of a turn.
+        fs::write(source.join("train.toml"), "no").unwrap();
+        git(&source, &["commit", "-q", "-a", "-m", "two"]);
+        let agent = Overview::read(&store, Some(&source))
+            .unwrap()
+            .agent
+            .unwrap();
+        assert!(agent.untrained.is_some());
+        assert_eq!(agent.plugins.unwrap()[0].name, "chat");
+    }
+
+    #[test]
     fn the_plugins_are_in_the_order_of_eft_toml_with_what_is_off_or_missing() {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path();
@@ -492,7 +582,7 @@ mod tests {
         git(source, &["commit", "-q", "-m", "one"]);
         let versions = Versions::open(source).unwrap();
         let live = versions.head().unwrap();
-        let all = plugins(&versions, &live).unwrap();
+        let all = plugins(&versions, &live, None).unwrap();
         let seen: Vec<_> = all
             .iter()
             .map(|p| (p.name.as_str(), p.is.is_some(), p.on.join(" ")))
