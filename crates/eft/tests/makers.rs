@@ -477,15 +477,19 @@ fn a_call_that_does_what_it_may_not_leaves_nothing() {
     let host = w.host();
     let kept = w.kept();
     let other = w.conversation("held", &[]);
-    for (name, inputs) in [
-        ("fixture-first", vec![environment.clone()]),
-        ("fixture-first", vec![input.clone(), other]),
-        ("fixture-first", vec![none]),
-        ("fixture-first", vec![]),
-        ("fixture-none", vec![input.clone()]),
+    for (name, inputs, says) in [
+        (
+            "fixture-first",
+            vec![environment.clone()],
+            "it does not take",
+        ),
+        ("fixture-first", vec![input.clone(), other], "one source"),
+        ("fixture-first", vec![none], "no such artifact"),
+        ("fixture-first", vec![], "made from nothing"),
+        ("fixture-none", vec![input.clone()], "of that name"),
     ] {
-        let made = makers.make(&host, name, &inputs, 1);
-        assert!(matches!(made, Err(Error::Makes(..))), "{name} {inputs:?}");
+        let why = makers.make(&host, name, &inputs, 1).unwrap_err();
+        assert!(why.to_string().contains(says), "{name}: {why}");
     }
     let search = w.access(false, &[("c", Window::Train), ("held", Window::Gate)]);
     let made = makers.make(&search, "fixture-first", &[held], 1);
@@ -592,6 +596,10 @@ fn a_plugin_is_shown_the_text_of_what_it_may_read_and_no_other() {
         Value::Null,
     ];
     assert_eq!((&said[0], &said[1..]), (&got, &rest[..]));
+    let own = w.add(&all, Trajectory, json!({"source": "fresh"}), "text");
+    let steps = json!([step("files", &own, json!({}))]);
+    let (said, _) = w.tells(&makers, &[&own], steps).unwrap();
+    assert_eq!(said, [json!([["a.txt", 4]])]);
 
     // Long pages end early, and the next goes on. All of it is there.
     let texts: Vec<String> = (0..9).map(|i| i.to_string().repeat(200 << 10)).collect();

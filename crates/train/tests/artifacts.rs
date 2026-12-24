@@ -635,6 +635,34 @@ fn what_is_kept_of_a_body_is_what_was_checked() {
     assert_eq!(body, r#"{"note":"x","prompt":"p"}"#);
 }
 
+/// Two that you added can have events of the same number.
+#[test]
+fn what_a_draft_leaves_out_of_an_event_is_of_the_conversation_that_it_names() {
+    let s = Store::new();
+    for (c, ms) in [("x", 100), ("y", 200)] {
+        s.conversation(c, ms, '1', &[]);
+    }
+    let r = s.registry();
+    let add = |c: &str, origin| {
+        let events = s.log().read(&id(c), 1, 1).unwrap();
+        let body = json!({"source": "fresh", "events": events});
+        r.add(draft(Trajectory, body, &[]), origin).unwrap()
+    };
+    let x = add("x", Origin::Window(Train));
+    let y = add("y", Origin::Parents(vec![x.clone()]));
+    let host = s.host(&[]);
+    let inputs = [x, y];
+    let call = r.making(host.clone(), maker(1), &inputs).unwrap();
+    for input in &inputs {
+        assert_eq!(call.shown(input, 1, 9, 99).unwrap().len(), 1);
+    }
+    let event = json!({"seq": 1, "conversation": "y"});
+    let body = json!({"source": "derived", "events": [event]});
+    let made = call.finish(vec![draft(Trajectory, body, &[])]).unwrap();
+    let events = r.events(&host, &made[0], 1, 9).unwrap();
+    assert_eq!(events, s.log().read(&id("y"), 1, 1).unwrap());
+}
+
 fn redact(s: &Store, c: &str, text: &str) {
     let blob = event_log::line_digest(text.as_bytes());
     let log = s.log();
