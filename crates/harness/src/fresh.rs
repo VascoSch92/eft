@@ -3,10 +3,14 @@
 //!
 //! [`Runs::plan`] turns an environment into an execution plan, with the
 //! runtime that the resolver picked and the kernel admitted. [`Runs::run`]
-//! carries it out: one turn of one version, and a report.
+//! carries it out: one turn of one version, and a report. [`Runs::admit`]
+//! says whether the check of a task can be trusted, and [`Runs::measure`]
+//! runs a version on a case whose check can, and grades what it left.
 //!
 //! The logs of the runs are in a store of their own, `runs` in the agent's
 //! store. So no window of training holds one, and no list of yours.
+
+mod check;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -19,24 +23,28 @@ use gateway::{
     Command, Container, Engine, ExecReport, File, Fixture, Gateway, Out, Provider, SandboxBackend,
     Secret, Secrets, Stop, Workspace, WorkspaceSpec,
 };
-use host::{Artifact, ProviderOffer, Resolver, RuntimeOffer};
+use host::{Artifact, ProviderOffer, Resolver, RuntimeOffer, TaskVerifier};
+use kernel::Grade;
 use serde::{Deserialize, Serialize};
-use train::ProviderName;
+use train::{Access, ArtifactError, ProviderName, Registry};
 use types::{
-    Body, By, Claims, Commit, ConversationId, ConversationStarted, Digest, RunEnd, RunEnded,
-    RunStarted, Timestamp,
+    ArtifactRef, Body, By, Claims, Commit, ConversationId, ConversationStarted, Digest, RunEnd,
+    RunEnded, RunStarted, Timestamp,
 };
 use versions::Versions;
 
 use crate::harness::{loader, new_id, now_ms, store};
 use crate::{Error, Harness, shipped};
 
-/// The version of the schema of a task and of an environment that this eft
-/// reads.
+pub use check::{Admission, Case};
+
+/// The version of the schema of a task, of an environment and of a verifier
+/// that this eft reads.
 const SCHEMA: u32 = 1;
 
-/// A task or an environment, as it is stored: the digest is that of its
-/// manifest, which is taken as given.
+/// A task, an environment or a verifier, as it is stored: the digest is that
+/// of its manifest. [`Input::stored`] checks it, and else it is taken as
+/// given.
 #[derive(Clone, Debug)]
 pub struct Input {
     pub digest: Digest,
@@ -44,11 +52,40 @@ pub struct Input {
     pub schema: u32,
     /// JSON.
     pub body: String,
-    /// All that an environment starts from. A task has none.
+    /// All that an environment starts from, or the tests and the fixes of a
+    /// verifier. A task has none.
     pub files: Vec<File>,
 }
 
 impl Input {
+    /// The artifact `r` of the registry, if `access` may read it: its bytes
+    /// are those that its digest names.
+    pub fn stored(registry: &Registry, access: &Access, r: &ArtifactRef) -> Result<Input, Error> {
+        let refused =
+            |e: ArtifactError| Error::Refused(format!("the artifact {}: {e}", r.digest.0));
+        let artifact = registry.get(access, r).map_err(refused)?;
+        let body: serde_json::Value = serde_json::from_str(&artifact.body).unwrap_or_default();
+        if body.get("files_from").is_some() {
+            let why = "eft can't take files from another artifact yet";
+            return Err(refused(ArtifactError::Refused(why.into())));
+        }
+        let files = artifact.manifest.files.into_iter().map(|file| {
+            let data = registry.read_file(access, r, &file.path, 0, usize::MAX)?;
+            Ok(File {
+                path: file.path,
+                data,
+                executable: file.executable,
+                modified: None,
+            })
+        });
+        Ok(Input {
+            digest: r.digest.clone(),
+            schema: artifact.manifest.schema,
+            body: artifact.body,
+            files: files.collect::<Result<_, _>>().map_err(refused)?,
+        })
+    }
+
     /// The body, if it is of the schema that this eft reads.
     fn read<'a, T: Deserialize<'a>>(&'a self, what: &str) -> Result<T, Error> {
         let wrong = |why: String| Error::Refused(format!("the {what} {}: {why}", self.digest.0));
@@ -129,8 +166,11 @@ impl ExecutionPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
     pub end: RunEnd,
-    /// Why the workspace could not be set up, if that is how it ended.
+    /// Why the workspace could not be set up, why there is no grade, or why
+    /// what the run left was not even tried.
     pub why: Option<String>,
+    /// Of [`Runs::measure`] alone, if the check gave one.
+    pub grade: Option<Grade>,
     /// Its log in the store of the runs, if the agent began.
     pub trajectory: Option<ConversationId>,
     pub plan: Digest,
@@ -156,14 +196,35 @@ pub struct Runs {
     /// The store of their logs.
     root: PathBuf,
     recipe: train::Fresh,
+    /// How often the recipe has each conversation measured.
+    reproduce: u32,
     provider: Box<dyn Provider>,
     /// The resolver's name, its build and the plugin.
     resolver: (String, Digest, Resolver),
+    /// The same of the task verifier, if the recipe names one.
+    grader: Option<(String, Digest, TaskVerifier)>,
 }
 
 /// The store of the runs of the agent whose store is `store`.
 fn runs(store: PathBuf) -> PathBuf {
     store.join("runs")
+}
+
+fn other_plan() -> Error {
+    let why = "the plan is not what the recipe and the provider would carry out now";
+    Error::Refused(why.into())
+}
+
+/// Refuses a task or a verifier whose `needs` the environment does not
+/// require.
+fn fits(what: &str, needs: &[String], environment: &Input) -> Result<(), Error> {
+    let requires = environment.read::<EnvironmentBody>("environment")?.requires;
+    match kernel::unmet(needs, &requires) {
+        None => Ok(()),
+        Some(name) => Err(Error::Refused(format!(
+            "the {what} needs `{name}`, which the environment does not require"
+        ))),
+    }
 }
 
 impl Runs {
@@ -174,12 +235,23 @@ impl Runs {
         let recipe = train::Recipe::parse(&versions.recipe_file(&main)?.text)?;
         let lacks = || Error::Recipe("it lacks [fresh], which a fresh run needs".into());
         let fresh = recipe.fresh.ok_or_else(lacks)?;
-        let name = recipe.plugins.and_then(|p| p.resolver).ok_or_else(lacks)?;
+        let plugins = recipe.plugins.ok_or_else(lacks)?;
+        let name = plugins.resolver.ok_or_else(lacks)?;
         let (host, kept) = loader(source, &versions)?;
-        let (build, bytes) = versions.plugin(&main, &name, &kept, &shipped::built())?;
+        let plugin = |name: &str| versions.plugin(&main, name, &kept, &shipped::built());
+        let (build, bytes) = plugin(&name)?;
         let resolver = host
             .resolver(&bytes)
             .map_err(|e| Error::Plugin(name.clone(), e))?;
+        let grader = match plugins.task_verifier {
+            Some(name) => {
+                let (build, bytes) = plugin(&name)?;
+                let grader = host.task_verifier(&bytes);
+                let grader = grader.map_err(|e| Error::Plugin(name.clone(), e))?;
+                Some((name, build, grader))
+            }
+            None => None,
+        };
         let root = runs(store(source, versions.manifest(&main)?.store)?);
         let workspaces = root.join("workspaces").join(fresh.provider.name());
         let provider: Box<dyn Provider> = match fresh.provider {
@@ -191,8 +263,10 @@ impl Runs {
             source: source.into(),
             root,
             recipe: fresh,
+            reproduce: recipe.gate.reproduce.get(),
             provider,
             resolver: (name, build, resolver),
+            grader,
         })
     }
 
@@ -293,15 +367,12 @@ impl Runs {
         environment: &Input,
     ) -> Result<Run, Error> {
         let body: TaskBody = task.read("task")?;
-        let requires = environment.read::<EnvironmentBody>("environment")?.requires;
-        if let Some(name) = kernel::unmet(&body.needs, &requires) {
-            let why = format!("the task needs `{name}`, which the environment does not require");
-            return Err(Error::Refused(why));
-        }
+        fits("task", &body.needs, environment)?;
         let not_set_up = |why: gateway::GatewayError| Run {
             report: Report {
                 end: RunEnd::SetupFailed,
                 why: Some(why.to_string()),
+                grade: None,
                 trajectory: None,
                 plan: plan.digest(),
                 tokens: 0,
@@ -314,11 +385,11 @@ impl Runs {
             Err(why) => return Ok(not_set_up(why)),
         };
         if self.planned(environment, version, &plan.runtime)? != *plan {
-            let why = "the plan is not what the recipe and the provider would carry out now";
-            return Err(Error::Refused(why.into()));
+            return Err(other_plan());
         }
         let spec = WorkspaceSpec {
             files: &environment.files,
+            under: &[],
             runtime: &plan.runtime,
             memory_mb: plan.limits.memory_mb.get(),
         };
@@ -421,6 +492,7 @@ impl Runs {
         Ok(Report {
             end: ended.end,
             why: None,
+            grade: None,
             trajectory: Some(id),
             plan: plan.digest(),
             tokens: ended.tokens,

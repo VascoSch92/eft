@@ -685,6 +685,9 @@ pub enum RunEnd {
     /// The workspace could not be set up. The agent did nothing, so this
     /// is in a report and in no log.
     SetupFailed,
+    /// What checks the task gave no answer, so this is no failed task. The
+    /// log ends before the check: this is in a report too, and in no log.
+    Ungraded,
 }
 
 /// Body of `run.started`: the conversation is a fresh run of a task, in a

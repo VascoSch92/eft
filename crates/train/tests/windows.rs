@@ -120,6 +120,10 @@ fn a_recipe_says_what_runs_a_task_again_and_what_a_run_may_do() {
     let least = format!("{RECIPE}{trains}{resolver}{fresh}{runtimes}");
     let r = Recipe::parse(&least).unwrap();
     assert_eq!(r.plugins.unwrap().resolver.as_deref(), Some("r"));
+    // No candidate changes one of these.
+    let grades = least.replace("plugins/r\"", "plugins/r\"\ntask_verifier = \"plugins/g\"");
+    let trainers = Recipe::parse(&grades).unwrap().plugins.unwrap();
+    assert_eq!(trainers.names().collect::<Vec<_>>(), ["a", "s", "r", "g"]);
     let f = r.fresh.unwrap();
     assert_eq!(f.provider, ProviderName::Container);
     // Nothing is allowed that it does not say.

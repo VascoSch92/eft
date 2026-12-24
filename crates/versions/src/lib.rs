@@ -396,7 +396,16 @@ impl Versions {
     /// Every plugin that is in `commit`, by name, whether its `eft.toml`
     /// names it or not.
     pub fn installed(&self, commit: &Commit) -> Result<Vec<Installed>, Error> {
-        let dir = self.at(commit, "plugins")?;
+        self.installed_in(commit, "plugins")
+    }
+
+    /// The same for the validators.
+    pub fn installed_validators(&self, commit: &Commit) -> Result<Vec<Installed>, Error> {
+        self.installed_in(commit, "validators")
+    }
+
+    fn installed_in(&self, commit: &Commit, place: &str) -> Result<Vec<Installed>, Error> {
+        let dir = self.at(commit, place)?;
         let Some(dir) = dir.filter(|dir| dir.kind == "tree") else {
             return Ok(Vec::new());
         };
@@ -412,7 +421,7 @@ impl Versions {
             if !is_name(name) {
                 continue;
             }
-            let path = format!("plugins/{file}");
+            let path = format!("{place}/{file}");
             let description = if mode == "40000" {
                 // Without one it is no crate.
                 let Some(krate) = self.at(commit, &format!("{path}/Cargo.toml"))? else {

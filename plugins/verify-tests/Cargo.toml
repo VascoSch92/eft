@@ -1,0 +1,13 @@
+[package]
+name = "verify-tests"
+description = "Makes the check of a task from chosen regression tests."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+serde_json = "1.0.157"
+
+# A crate of its own, as the other plugins are.
+[workspace]

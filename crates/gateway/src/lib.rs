@@ -64,7 +64,7 @@ pub use fixture::Fixture;
 #[cfg(unix)]
 pub use provider::{File, Provider, Workspace, WorkspaceSpec};
 #[cfg(unix)]
-pub use walk::files_in;
+pub use walk::{files_in, left_in};
 
 use std::fmt;
 use std::fs::{self, OpenOptions};

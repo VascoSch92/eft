@@ -32,4 +32,5 @@ libc = "0.2.191"
 host = { path = "../host" }
 insta = { version = "1.49.0", features = ["glob"] }
 tempfile = "3.27.0"
+verify-tests = { path = "../../plugins/verify-tests" }
 vt100 = "0.18.1"

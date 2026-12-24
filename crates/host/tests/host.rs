@@ -438,6 +438,9 @@ fn a_plugin_of_another_kind_fails_to_load() {
     assert!(host.projection(&policy(false)).is_err());
     assert!(host.model_adapter(&tool("tool", false)).is_err());
     assert!(host.tool(&model_adapter("model-adapter", false)).is_err());
+    // Nor does what checks a candidate grade a task.
+    let checks = validator("validator", "(i32.const 32)");
+    assert!(host.task_verifier(&checks).is_err());
 }
 
 #[test]

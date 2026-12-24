@@ -21,6 +21,7 @@ const NAMES: [&str; 10] = [
     "attrib-trace",
     "search-policy",
     "resolve-first",
+    "grade-tests",
 ];
 
 fn main() {

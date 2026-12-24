@@ -74,12 +74,15 @@ use types::{CallId, CandId, ConversationId};
 pub use agent_loop::{Model, UserAnswer};
 pub use conversation::{Chunk, Conversation, Watch};
 #[cfg(unix)]
-pub use fresh::{Agent, ExecutionPlan, Input, Limits, ProviderVersion, Report, Run, Runs};
+pub use fresh::{
+    Admission, Agent, Case, ExecutionPlan, Input, Limits, ProviderVersion, Report, Run, Runs,
+};
 pub use gateway::Pipe;
 pub use harness::{
     ASK_MS, ConversationSpec, Harness, agent_store, answer, bump, default_source, delete, ledger,
     review, submit, unmatched_params, windows,
 };
+pub use kernel::{Exclusion, Grade};
 #[cfg(unix)]
 pub use secrets::{FileSecrets, default_secrets};
 pub use trainer::{Trained, Tried, train};
