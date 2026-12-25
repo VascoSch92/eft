@@ -16,6 +16,9 @@ const FILE: &str = "AGENTS.md";
 /// most a quarter of the budget.
 const MAX_BYTES: u64 = 32 << 10;
 
+/// The most that is dropped of a file that is cut, to end at a whole line.
+const LINE_BYTES: usize = 1 << 10;
+
 /// Events read at a time.
 const PAGE: u32 = 256;
 
@@ -39,13 +42,13 @@ fn logged(at: Seqno) -> Option<Value> {
 /// What the prompt says of the file, whose start is `text`. With `cut`,
 /// more comes after it.
 fn section(text: &str, cut: bool) -> String {
-    // The last line may be cut in the middle.
+    // The last line may be cut in the middle. A very long one stays so.
     let text = match text.rfind('\n') {
-        Some(end) if cut => &text[..end],
+        Some(end) if cut && text.len() - end <= LINE_BYTES => &text[..end],
         _ => text,
     };
     let text = text.trim();
-    if text.is_empty() {
+    if text.is_empty() && !cut {
         return String::new();
     }
     let more = if cut {
@@ -99,5 +102,11 @@ mod tests {
         assert!(cut.contains("# Rules\n[eft cut AGENTS.md here."), "{cut}");
         assert!(!cut.contains("Use ta"), "{cut}");
         assert_eq!(section(" \n", false), "");
+        // The cut is in a line too long to drop.
+        let long = "x".repeat(LINE_BYTES + 1);
+        for start in ["", "\n", "# Rules\n"] {
+            let cut = section(&format!("{start}{long}"), true);
+            assert!(cut.contains(&format!("{long}\n[eft cut")), "{cut}");
+        }
     }
 }

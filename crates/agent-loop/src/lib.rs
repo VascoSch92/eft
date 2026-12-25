@@ -7,6 +7,8 @@
 //!
 //! - **wake**: the queued messages open a turn;
 //! - **budget**: the turn ends once a meter is spent (L4);
+//! - **load files**: the loop reads the files of the workspace that the
+//!   context plugins ask for, and logs those that the log does not have;
 //! - **assemble**: the messages plugin builds the messages from the log,
 //!   with the context plugins' views in the system message, and the loop
 //!   checks that every call in them is answered once, right after it;
@@ -684,6 +686,9 @@ impl AgentLoop {
                 .gateway
                 .workspace_file(&workspace, path, CONTEXT_FILE_BYTES)
             {
+                Ok(Some((data, left_out))) if !is_text(&data, left_out > 0) => {
+                    file.error = Some(format!("{path} is not UTF-8 text"));
+                }
                 Ok(Some((data, left_out))) => {
                     file.content = Some(self.blobs.put(&data)?);
                     file.left_out = left_out;
@@ -1349,6 +1354,16 @@ fn response(
     })
 }
 
+/// Whether `data`, the start of a file or all of it, is text that a prompt
+/// can hold as it is. With `cut`, its last character may be split.
+fn is_text(data: &[u8], cut: bool) -> bool {
+    let utf8 = match std::str::from_utf8(data) {
+        Ok(_) => true,
+        Err(e) => cut && e.error_len().is_none(),
+    };
+    utf8 && !data.contains(&0)
+}
+
 fn now_ms() -> u64 {
     let since = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1390,7 +1405,22 @@ fn parse_calls(tool_calls: &str) -> Result<(Value, Vec<(String, String)>), Strin
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use super::{parse_calls, retry_after_ms};
+    use super::{is_text, parse_calls, retry_after_ms};
+
+    #[test]
+    fn a_text_may_be_cut_in_a_character_but_holds_no_other_bytes() {
+        let e = "é".as_bytes();
+        for (data, cut, text) in [
+            (e, false, true),
+            (&e[..1], true, true),
+            (&e[..1], false, false),
+            // Latin-1, then UTF-16.
+            (b"\xe9t\xe9", true, false),
+            (b"U\0s\0e\0", false, false),
+        ] {
+            assert_eq!(is_text(data, cut), text, "{data:?} {cut}");
+        }
+    }
 
     #[test]
     fn retry_after_is_a_number_of_seconds_or_a_date() {

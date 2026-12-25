@@ -22,7 +22,10 @@
 //! is followed, and so is a link put in place of a file before `read_file`
 //! opens it. For a listing or a search, only a directory above theirs is
 //! on that path. A command is not bound by any of this: what it reaches is
-//! up to the sandbox backend. [`confine`] holds a program to a few
+//! up to the sandbox backend. One read has no grant, for no call makes it:
+//! [`Gateway::workspace_file`], with which the kernel reads what a context
+//! plugin names. It has limits of its own, and follows a link that stays in
+//! the workspace. [`confine`] holds a program to a few
 //! directories by the system's sandbox; no backend uses it yet.
 //!
 //! A claim to a directory reads what is below it, but no name
@@ -545,7 +548,8 @@ static NET: LazyLock<io::Result<Runtime>> = LazyLock::new(|| {
         .build()
 });
 
-/// Makes every effect, each one checked against its grant.
+/// Makes every effect, each one checked against its grant, except
+/// [`Gateway::workspace_file`].
 pub struct Gateway {
     sandbox: Box<dyn SandboxBackend>,
     secrets: Box<dyn Secrets>,
@@ -659,8 +663,9 @@ impl Gateway {
     /// absolute, canonical directory, and how many come after them. `None`
     /// if nothing is there. For the kernel, which reads what a context
     /// plugin names: with no grant, it reads only a file inside the
-    /// workspace, and none that often holds secrets. A symlink is followed
-    /// if it leads to such a file.
+    /// workspace, and none that often holds secrets or is eft's own
+    /// (`.eft`). A symlink is followed if it leads to such a file. Nothing
+    /// is inside a workspace that is `/` or not known.
     pub fn workspace_file(
         &self,
         workspace: &str,
@@ -669,26 +674,29 @@ impl Gateway {
     ) -> Result<Option<(Vec<u8>, u64)>> {
         let no = |why: &str| Err(GatewayError::NotGranted(format!("{path} {why}")));
         let secret = |p: &Path| {
-            p.iter()
-                .any(|name| may_hold_secret(&name.to_string_lossy()))
+            p.iter().any(|name| {
+                may_hold_secret(&name.to_string_lossy()) || name.eq_ignore_ascii_case(".eft")
+            })
         };
         let inside = |c: Component| matches!(c, Component::Normal(_));
         let named = Path::new(path);
-        if path.is_empty() || !named.components().all(inside) {
+        let root = Path::new(workspace);
+        let no_root = !root.is_absolute() || root.parent().is_none();
+        if no_root || path.is_empty() || !named.components().all(inside) {
             return no("is not a path inside the workspace");
         }
-        let real = match fs::canonicalize(Path::new(workspace).join(named)) {
+        let real = match fs::canonicalize(root.join(named)) {
             Ok(real) => real,
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                 return Ok(None);
             }
             Err(e) => return Err(failed(e)),
         };
-        let Ok(below) = real.strip_prefix(workspace) else {
+        let Ok(below) = real.strip_prefix(root) else {
             return no("leads outside the workspace");
         };
         if secret(named) || secret(below) {
-            return no("has a name that often holds secrets");
+            return no("has a name that often holds secrets, or is eft's own");
         }
         self.in_bounds(&real.to_string_lossy())?;
         // To open a pipe may wait forever.

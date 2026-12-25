@@ -874,6 +874,27 @@ fn the_model_sees_the_agents_md_that_the_conversation_began_with() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
+fn an_agents_md_that_is_not_text_is_not_loaded_and_the_model_is_told() {
+    let d = dirs();
+    std::fs::write(d.work.join("AGENTS.md"), b"U\0s\0e\0 \0t\0a\0b\0s\0").unwrap();
+    let server = serve(vec![reply("ok", &[])], Strict { reasoning: false });
+    let setup = Setup {
+        agents_md: true,
+        ..Setup::default()
+    };
+    let (mut agent, store) = start(&d, server.port, setup);
+    let inbox = Inbox::default();
+    inbox.send(InboxItem::Message("Hello.".into()));
+    assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
+    let ms = messages(&server.bodies()[0]);
+    let system = ms[0]["content"].as_str().unwrap();
+    let end = "\n\n[eft did not load the workspace's AGENTS.md: AGENTS.md is not UTF-8 text]";
+    assert!(system.ends_with(end), "{system}");
+    assert_eq!(context_files(&store), [[("AGENTS.md".to_string(), false)]]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
 fn a_workspace_with_no_agents_md_adds_nothing_and_a_long_one_is_cut() {
     for (text, context_tokens) in [(None, 32_000), (Some("Use tabs.\n".repeat(10_000)), 8_000)] {
         let d = dirs();

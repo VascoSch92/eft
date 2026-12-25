@@ -141,6 +141,9 @@ fn a_workspace_file_is_read_only_inside_it_and_never_a_secret_or_a_pipe() {
     symlink("../outside.md", work.join("out.md")).unwrap();
     symlink(".env", work.join("env.md")).unwrap();
     symlink("nothing", work.join("dangling.md")).unwrap();
+    fs::create_dir(work.join(".eft")).unwrap();
+    fs::write(work.join(".eft/log.jsonl"), "{}").unwrap();
+    symlink(".eft/log.jsonl", work.join("log.md")).unwrap();
     let pipe = process::Command::new("mkfifo")
         .arg(work.join("pipe"))
         .status();
@@ -163,12 +166,22 @@ fn a_workspace_file_is_read_only_inside_it_and_never_a_secret_or_a_pipe() {
         "out.md",
         ".env",
         "env.md",
+        "log.md",
         "docs",
         "pipe",
     ];
     for path in refused {
         assert!(not_granted(read(path)), "{path}");
     }
+    // The tests run in the crate's directory, which has a Cargo.toml.
+    for (root, path) in [("", "Cargo.toml"), (".", "Cargo.toml"), ("/", "etc/hosts")] {
+        assert!(not_granted(gw.workspace_file(root, path, 4)), "{root}");
+    }
+    // A fresh run reads only below its own directory.
+    let bound = gateway().with_bounds(s(&work), &[]);
+    let read = |root: &Path, path: &str| bound.workspace_file(s(root), path, 4);
+    assert!(read(&work, "AGENTS.md").unwrap().is_some());
+    assert!(not_granted(read(&dir, "outside.md")));
 }
 
 #[test]
