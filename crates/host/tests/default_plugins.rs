@@ -1251,3 +1251,26 @@ fn model_http_translates_chat_completions() {
         assert!(a.decode(&resp).unwrap().is_err(), "{message}");
     }
 }
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn tool_mcp_names_its_servers_and_claims_the_host_of_the_one_it_asks() {
+    let (_d, _store, host) = host();
+    let t = host.tool(&wasm("tool_mcp")).unwrap();
+    assert_eq!(t.spec().name, "mcp");
+    assert!(t.spec().description.contains("\n- deepwiki: "));
+    let args = json!({"server": "deepwiki", "action": "list"});
+    assert_eq!(
+        t.declare(&conv(), &args.to_string()).unwrap(),
+        claims(&["host:mcp.deepwiki.com"], &[], Risk::ReadOnly)
+    );
+    let args = json!({"server": "deepwiki", "action": "call", "tool": "x"});
+    assert_eq!(
+        t.declare(&conv(), &args.to_string()).unwrap(),
+        claims(
+            &["host:mcp.deepwiki.com"],
+            &["host:mcp.deepwiki.com"],
+            Risk::Destructive
+        )
+    );
+}
