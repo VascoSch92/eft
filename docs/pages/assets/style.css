@@ -1,0 +1,79 @@
+/* The two pinks are those of the axolotl in the terminal. */
+[data-md-color-primary="custom"] {
+  --md-primary-fg-color: #fff;
+  --md-primary-bg-color: #1c1a20;
+  --md-primary-bg-color--light: #1c1a2099;
+  --md-typeset-a-color: #b83a66;
+}
+
+[data-md-color-accent="custom"] {
+  --md-accent-fg-color: #d65480;
+  --md-accent-fg-color--transparent: #d654801a;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-hue: 265;
+  --md-default-bg-color: #16141a;
+  --md-code-bg-color: #1f1c24;
+  --md-primary-fg-color: #16141a;
+  --md-primary-bg-color: #ece9f0;
+  --md-primary-bg-color--light: #ece9f099;
+  --md-typeset-a-color: #fab2c8;
+}
+
+[data-md-color-scheme="slate"][data-md-color-accent="custom"] {
+  --md-accent-fg-color: #e288a4;
+}
+
+.md-header,
+.md-header--shadow {
+  box-shadow: none;
+  border-bottom: 1px solid var(--md-default-fg-color--lightest);
+}
+
+/* A screen of the terminal: its boxes are drawn with characters. */
+.screen pre > code {
+  font-size: 0.6rem;
+  line-height: 1.25;
+}
+
+/* The button to copy would hide [⚙]. */
+.screen .md-code__nav { display: none; }
+.screen i { font-style: normal; }
+.screen .gill { color: #d65480; }
+.screen .lid { color: #e288a4; }
+.screen .skin { color: #fab2c8; }
+
+/* A light page keeps the screen dark, as a terminal. */
+[data-md-color-scheme="default"] .screen pre > code {
+  color: #ece9f0;
+  background: #16141a;
+}
+
+/* Only the top of its face is seen, as in the terminal: it looks over the
+   line under it, here and in the header. */
+.md-typeset .face {
+  display: block;
+  box-sizing: content-box;
+  width: 7rem;
+  margin: 0.5rem 0 1.5rem;
+  padding: 0 1rem;
+  border-bottom: 1px solid var(--md-default-fg-color--light);
+}
+
+.md-header__button.md-logo {
+  align-self: flex-end;
+  margin-bottom: 0;
+  padding-bottom: 0;
+}
+
+.md-header__button.md-logo img {
+  display: block;
+  height: 0.9rem;
+}
+
+/* A name in a table stays in one piece. */
+.md-typeset td code {
+  word-break: normal;
+  overflow-wrap: normal;
+}

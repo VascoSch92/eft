@@ -1,0 +1,82 @@
+[project]
+docs_dir = "docs/pages"
+site_name = "eft"
+site_description = "A personal, self-improving, plugin-based agent harness."
+site_url = "https://vascosch92.github.io/eft/"
+repo_url = "https://github.com/VascoSch92/eft"
+repo_name = "eft"
+extra_css = ["assets/style.css"]
+nav = [
+  { "About" = [
+    { "What eft is" = "index.md" },
+    { "Get started" = "start.md" },
+  ] },
+  { "Harness" = [
+    { "How it works" = "harness/index.md" },
+    { "A turn" = "harness/turn.md" },
+    { "Permissions and secrets" = "harness/permissions.md" },
+    { "Plugins" = "harness/plugins.md" },
+    { "Plugin API" = "harness/plugin-api.md" },
+    { "Versions" = "harness/versions.md" },
+    { "The log" = "harness/log.md" },
+    { "Learning" = "harness/learning.md" },
+    { "API" = [
+      { "Quickstart" = "harness/api/index.md" },
+      { "Harness" = "harness/api/harness.md" },
+      { "Conversation" = "harness/api/conversation.md" },
+      { "Events" = "harness/api/events.md" },
+      { "Change the agent" = "harness/api/versions.md" },
+    ] },
+  ] },
+  { "TUI" = [
+    { "The screen" = "tui/screen.md" },
+    { "Chat" = "tui/chat.md" },
+    { "Settings" = "tui/settings.md" },
+    { "Commands" = "tui/commands.md" },
+  ] },
+  { "Contributing" = "contributing.md" },
+]
+
+[project.theme]
+variant = "classic"
+logo = "assets/logo.svg"
+favicon = "assets/favicon.svg"
+# The fonts of your system, so that none is loaded from another site.
+font = false
+features = [
+  "content.code.copy",
+  "navigation.footer",
+  "navigation.instant",
+  "navigation.tabs",
+  "navigation.top",
+  "toc.follow",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+primary = "custom"
+accent = "custom"
+toggle = { icon = "material/brightness-7", name = "Switch to dark mode" }
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+primary = "custom"
+accent = "custom"
+toggle = { icon = "material/brightness-4", name = "Switch to light mode" }
+
+[project.extra]
+generator = false
+
+[project.markdown_extensions.admonition]
+[project.markdown_extensions.attr_list]
+[project.markdown_extensions.md_in_html]
+[project.markdown_extensions.tables]
+[project.markdown_extensions.pymdownx.highlight]
+[project.markdown_extensions.pymdownx.superfences]
+[project.markdown_extensions.pymdownx.snippets]
+base_path = ["."]
+check_paths = true
+[project.markdown_extensions.toc]
+permalink = true
