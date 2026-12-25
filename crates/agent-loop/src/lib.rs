@@ -213,6 +213,10 @@ impl Open {
     }
 }
 
+/// The most of one file of the workspace that the log keeps for the context
+/// plugins.
+const CONTEXT_FILE_BYTES: u64 = 64 << 10;
+
 const NOTHING: Budget = Budget {
     tokens: 0,
     cost_micro_usd: 0,
@@ -296,6 +300,9 @@ pub struct AgentLoop {
     /// workspace it is about: from the log, as recovery found it, then as
     /// the loop logs it.
     allowed: Mutex<HashMap<ConversationId, (Allow, String)>>,
+    /// The files of the workspace that each conversation's log has for the
+    /// context plugins, kept as `allowed` is.
+    files: Mutex<HashMap<ConversationId, HashSet<String>>>,
     /// The tools as the model sees them, and each tool's index by name.
     tool_list: String,
     tool_index: HashMap<String, usize>,
@@ -346,6 +353,7 @@ impl AgentLoop {
             fences: HashMap::new(),
             open: HashMap::new(),
             allowed: Mutex::default(),
+            files: Mutex::default(),
             tool_list: Value::from(tools).to_string(),
             tool_index,
         })
@@ -507,6 +515,7 @@ impl AgentLoop {
         let mut open: Option<Open> = None;
         let mut unfinished: Vec<CallId> = Vec::new();
         let mut allowed = (Allow::Ask, String::new());
+        let mut files = HashSet::new();
         let mut next = 1;
         loop {
             let events = self.log.read(c, next, 1024)?;
@@ -522,6 +531,9 @@ impl AgentLoop {
                 match &e.body {
                     Body::ConversationStarted(s) => allowed.1 = s.workspace.clone(),
                     Body::InputAllow(a) => allowed.0 = a.allow,
+                    Body::ContextFiles(f) => {
+                        files.extend(f.files.iter().map(|f| f.path.clone()));
+                    }
                     _ => {}
                 }
                 match (&e.body, &e.call) {
@@ -535,6 +547,7 @@ impl AgentLoop {
             }
         }
         lock(&self.allowed).insert(c.clone(), allowed);
+        lock(&self.files).insert(c.clone(), files);
         if open.is_none() && unfinished.is_empty() {
             return Ok(false);
         }
@@ -639,9 +652,60 @@ impl AgentLoop {
         self.log(run.c, &mut run.open, None, By::Kernel, body)
     }
 
+    /// Reads the files of the workspace that the context plugins ask for and
+    /// the log does not have, and logs them: a view is a function of the log
+    /// (I2), so what the model saw of a file stays when the file changes.
+    fn load_files(&self, run: &mut Run) -> Result<(), Error> {
+        let mut paths: Vec<String> = Vec::new();
+        {
+            let files = lock(&self.files);
+            let logged = files.get(run.c);
+            for path in self.plugins.context.iter().flat_map(|p| p.plugin.files()) {
+                if !paths.contains(path) && !logged.is_some_and(|l| l.contains(path)) {
+                    paths.push(path.clone());
+                }
+            }
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let workspace = lock(&self.allowed)
+            .get(run.c)
+            .map_or_else(String::new, |(_, workspace)| workspace.clone());
+        let mut files = Vec::new();
+        for path in &paths {
+            let mut file = types::ContextFile {
+                path: path.clone(),
+                content: None,
+                left_out: 0,
+                error: None,
+            };
+            match self
+                .gateway
+                .workspace_file(&workspace, path, CONTEXT_FILE_BYTES)
+            {
+                Ok(Some((data, left_out))) => {
+                    file.content = Some(self.blobs.put(&data)?);
+                    file.left_out = left_out;
+                }
+                Ok(None) => {}
+                Err(e) => file.error = Some(e.to_string()),
+            }
+            files.push(file);
+        }
+        let body = Body::ContextFiles(types::ContextFiles { files });
+        self.log(run.c, &mut run.open, None, By::Kernel, body)?;
+        lock(&self.files)
+            .entry(run.c.clone())
+            .or_default()
+            .extend(paths);
+        Ok(())
+    }
+
     /// Starts a step: assembles the context, runs the model call through
     /// the gate, and proposes the calls it parsed.
     fn start_step(&self, run: &mut Run) -> Result<StepStart, Error> {
+        self.load_files(run)?;
         let (req, http) = match self.assemble(run.c)? {
             Ok(assembled) => assembled,
             Err(error) => return Ok(StepStart::End(EndReason::Failed, Some(error))),

@@ -72,7 +72,7 @@ use std::future::Future;
 use std::io::{self, ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::pin::pin;
 use std::process::{self, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -653,6 +653,54 @@ impl Gateway {
         let data = fs::read(path).map_err(failed)?;
         let v = version(&data);
         Ok((data, v))
+    }
+
+    /// The first `limit` bytes of the file at `path` in `workspace`, an
+    /// absolute, canonical directory, and how many come after them. `None`
+    /// if nothing is there. For the kernel, which reads what a context
+    /// plugin names: with no grant, it reads only a file inside the
+    /// workspace, and none that often holds secrets. A symlink is followed
+    /// if it leads to such a file.
+    pub fn workspace_file(
+        &self,
+        workspace: &str,
+        path: &str,
+        limit: u64,
+    ) -> Result<Option<(Vec<u8>, u64)>> {
+        let no = |why: &str| Err(GatewayError::NotGranted(format!("{path} {why}")));
+        let secret = |p: &Path| {
+            p.iter()
+                .any(|name| may_hold_secret(&name.to_string_lossy()))
+        };
+        let inside = |c: Component| matches!(c, Component::Normal(_));
+        let named = Path::new(path);
+        if path.is_empty() || !named.components().all(inside) {
+            return no("is not a path inside the workspace");
+        }
+        let real = match fs::canonicalize(Path::new(workspace).join(named)) {
+            Ok(real) => real,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(failed(e)),
+        };
+        let Ok(below) = real.strip_prefix(workspace) else {
+            return no("leads outside the workspace");
+        };
+        if secret(named) || secret(below) {
+            return no("has a name that often holds secrets");
+        }
+        self.in_bounds(&real.to_string_lossy())?;
+        // To open a pipe may wait forever.
+        let meta = fs::metadata(&real).map_err(failed)?;
+        if !meta.is_file() {
+            return no("is not a file");
+        }
+        let mut data = Vec::new();
+        let file = fs::File::open(&real).map_err(failed)?;
+        file.take(limit).read_to_end(&mut data).map_err(failed)?;
+        let left = meta.len().saturating_sub(data.len() as u64);
+        Ok(Some((data, left)))
     }
 
     /// The entries of the directory at `path`, not of those below it: the
