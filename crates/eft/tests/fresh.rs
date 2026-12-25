@@ -6,9 +6,9 @@
 
 #![cfg(unix)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -16,12 +16,17 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore, line_digest};
+use event_log::{
+    BlobStore, Content, EventDraft, JsonlStore, LocalBlobStore, LogStore, line_digest,
+};
 use gateway::{Command, File, Secret, Secrets};
 use harness::{Case, Error, Exclusion, ExecutionPlan, Input, Makers, Report, Run, Runs};
 use serde_json::{Value, json};
 use train::{Access, Draft, NewFile, Origin, Record, Registry};
-use types::{ArtifactKind, ArtifactRef, Body, CallState, Commit, Event, RunEnd};
+use types::{
+    ArtifactKind, ArtifactRef, Body, By, CallState, Commit, ConversationId, ConversationStarted,
+    Event, InputBody, RunEnd, Timestamp,
+};
 
 struct Vault;
 
@@ -267,8 +272,20 @@ task_verifier = "plugins/grade-tests"
 
     fn events(&self, report: &Report) -> Vec<Event> {
         let id = report.trajectory.as_ref().unwrap();
-        let log = JsonlStore::new(self.store.join("runs"));
+        let log = JsonlStore::new(self.store_of(id));
         log.read(id, 1, u32::MAX).unwrap()
+    }
+
+    /// The store of the run `id`.
+    fn store_of(&self, id: &ConversationId) -> PathBuf {
+        self.store.join("runs/logs").join(&id.0)
+    }
+
+    /// The runs that there are.
+    fn runs(&self) -> BTreeSet<String> {
+        let entries = fs::read_dir(self.store.join("runs/logs"));
+        let name = |e: io::Result<fs::DirEntry>| e.unwrap().file_name().into_string().unwrap();
+        entries.into_iter().flatten().map(name).collect()
     }
 }
 
@@ -401,7 +418,7 @@ fn two_versions_go_their_own_way(w: &World, fresh: &str, requires: &str) {
         assert_eq!(began.task, task.digest);
         assert_eq!(began.environment, environment.digest);
         assert_eq!((&began.commit, &began.plan.blob), (&version, &report.plan));
-        let blobs = LocalBlobStore::new(w.store.join("runs"));
+        let blobs = LocalBlobStore::new(w.store_of(report.trajectory.as_ref().unwrap()));
         let Content::Present(kept) = blobs.get(&began.plan.blob).unwrap() else {
             panic!("the plan is not kept");
         };
@@ -1390,4 +1407,383 @@ fn a_slow_engine_does_not_fail_a_right_program() {
     let plan = runs.plan(&environment).unwrap();
     let admission = runs.admit(&plan, &task, &environment, &check(from));
     admission.unwrap().case.unwrap();
+}
+
+impl World {
+    /// The conversation `c`, whose one message is `text`, and a task and an
+    /// environment that were made from it, each with that text too.
+    fn made_from(&self, c: &str, text: &str) -> [ArtifactRef; 2] {
+        let (id, log) = (ConversationId(c.into()), JsonlStore::new(&self.store));
+        let message = LocalBlobStore::new(&self.store)
+            .put(text.as_bytes())
+            .unwrap();
+        let fence = log.acquire(&id).unwrap();
+        for body in [
+            Body::ConversationStarted(ConversationStarted {
+                workspace: "/w".into(),
+                snapshot: None,
+            }),
+            Body::InputUser(InputBody { message }),
+        ] {
+            let draft = EventDraft {
+                ts: Timestamp::from_ms(1),
+                call: None,
+                cand: None,
+                by: By::Kernel,
+                body,
+            };
+            log.append(&id, draft, fence).unwrap();
+        }
+        log.release(&id, fence).unwrap();
+        let registry = Registry::open(&self.store);
+        let from = registry.record(&id, 1, 2).unwrap();
+        let limits = json!({"seconds": 300, "memory_mb": 64});
+        let bodies = [
+            (
+                ArtifactKind::Task,
+                json!({"prompt": format!("do: {text}"), "needs": ["scripted"]}),
+            ),
+            (
+                ArtifactKind::Environment,
+                json!({"requires": ["scripted"], "limits": limits}),
+            ),
+        ];
+        bodies.map(|(kind, body)| {
+            let files = (kind == ArtifactKind::Environment).then(|| NewFile {
+                path: "notes.txt".into(),
+                data: format!("about: {text}").into(),
+                executable: false,
+            });
+            let draft = Draft {
+                kind,
+                schema: 1,
+                body: body.to_string(),
+                files: files.into_iter().collect(),
+            };
+            let origin = Origin::Parents(vec![from.clone()]);
+            registry.add(draft, origin).unwrap()
+        })
+    }
+
+    fn stored(&self, all: &[ArtifactRef; 2]) -> [Input; 2] {
+        let placed = fs::read_dir(self.store.join("conversations"))
+            .unwrap()
+            .map(|c| train::Placed {
+                id: ConversationId(c.unwrap().file_name().into_string().unwrap()),
+                counts: true,
+                window: kernel::Window::Train,
+                began: Timestamp::from_ms(1),
+            });
+        let placed: Vec<_> = placed.collect();
+        let access = Access::host(&Record::open(&self.store).hold().unwrap(), &placed).unwrap();
+        let registry = Registry::open(&self.store);
+        [&all[0], &all[1]].map(|r| Input::stored(&registry, &access, r).unwrap())
+    }
+
+    /// How many files of the store have `text` in them.
+    fn hold(&self, text: &str) -> usize {
+        let out = process::Command::new("grep")
+            .args(["-rlF", text])
+            .arg(&self.store)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().lines().count()
+    }
+
+    fn redact(&self, c: &str, text: &str) {
+        let (id, store) = (ConversationId(c.into()), JsonlStore::new(&self.store));
+        let fence = store.acquire(&id).unwrap();
+        let blob = line_digest(text.as_bytes());
+        LocalBlobStore::new(&self.store)
+            .redact(&store, &id, fence, Timestamp::from_ms(2), &blob, "test")
+            .unwrap();
+        store.release(&id, fence).unwrap();
+    }
+
+    fn delete(&self, c: &str) -> Result<(), Error> {
+        harness::delete(&self.store, &ConversationId(c.into()))
+    }
+}
+
+/// Runs each of these pairs once.
+fn ran(w: &World, all: &[&[Input; 2]]) -> Vec<ConversationId> {
+    let (port, model) = serve("200 OK", vec![reply(&[]); all.len()]);
+    let version = w.commit(port, &w.scripted("all", "scripted", &json!([])));
+    let runs = Runs::open(&w.source).unwrap();
+    let agent = runs.agent(Some(&version), Arc::new(Vault)).unwrap();
+    let run = |[task, environment]: &&[Input; 2]| {
+        let plan = runs.plan(environment).unwrap();
+        let run = runs.run(&agent, &plan, task, environment).unwrap();
+        run.report.trajectory.unwrap()
+    };
+    let ids = all.iter().map(run).collect();
+    model.join().unwrap();
+    ids
+}
+
+/// The text of a conversation is in its runs too: in the message to the
+/// agent, in what the model was sent, and in the files.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_deletion_reaches_the_runs_of_what_was_made_from_a_conversation() {
+    let (c, other) = ("the first secret", "the second secret");
+    for cut_short in [false, true] {
+        let w = World::new();
+        let first = w.stored(&w.made_from("c", c));
+        let second = w.stored(&w.made_from("other", other));
+        // Neither was ever in the registry.
+        let given = [task(&["scripted"]), environment(&["scripted"], 60)];
+        // One of the two is enough.
+        let mixed = [given[0].clone(), first[1].clone()];
+        let ids = ran(&w, &[&first, &mixed, &second, &given]);
+        // A run whose eft was killed left its workspace.
+        let left = w.store.join("runs/workspaces/fixture/run-dead");
+        fs::create_dir_all(&left).unwrap();
+        fs::write(left.join("notes.txt"), c).unwrap();
+        fs::write(left.with_file_name("run-dead.lock"), "").unwrap();
+        assert_eq!(w.runs().len(), 4);
+
+        if cut_short {
+            let registry = Registry::open(&w.store);
+            registry.revoke(&ConversationId("c".into())).unwrap();
+            assert!(w.hold(c) > 0);
+        }
+        w.delete("c").unwrap();
+        assert_eq!(w.hold(c), 0);
+        assert_eq!(w.left(), Vec::<PathBuf>::new());
+        let stay = |all: &[ConversationId]| {
+            assert_eq!(w.runs(), all.iter().map(|id| id.0.clone()).collect());
+            // With all that it had: each had the same plan.
+            for id in all {
+                let events = JsonlStore::new(w.store_of(id)).read(id, 1, 2).unwrap();
+                let Body::RunStarted(began) = &events[1].body else {
+                    panic!("{events:?}");
+                };
+                let plan = LocalBlobStore::new(w.store_of(id)).get(&began.plan.blob);
+                assert!(matches!(plan.unwrap(), Content::Present(_)));
+            }
+        };
+        stay(&ids[2..]);
+
+        // What a redaction revoked goes with the next deletion.
+        assert!(w.hold(other) > 0);
+        w.redact("other", other);
+        w.made_from("third", "nothing");
+        w.delete("third").unwrap();
+        assert_eq!(w.hold(other), 0);
+        stay(&ids[3..]);
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_conversation_is_not_deleted_while_a_run_of_it_goes_on() {
+    let w = World::new();
+    let made = w.made_from("c", "the secret");
+    let [task, environment] = w.stored(&made);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let version = w.commit(port, &w.scripted("all", "scripted", &json!([])));
+    let runs = Runs::open(&w.source).unwrap();
+    let agent = runs.agent(Some(&version), Arc::new(Vault)).unwrap();
+    let plan = runs.plan(&environment).unwrap();
+    thread::scope(|s| {
+        let run = s.spawn(|| runs.run(&agent, &plan, &task, &environment).unwrap().report);
+        // The model does not answer before the deletion was refused.
+        let mut stream = accept(&listener);
+        let deleted = w.delete("c");
+        let read = s.spawn(|| w.stored(&made)).join();
+        // If it is revoked by a redaction, the deletion of another does not
+        // wait for it.
+        w.redact("c", "the secret");
+        w.made_from("third", "nothing");
+        let (third, left) = (w.delete("third"), w.runs().len());
+        let mut some = [0; 1];
+        stream.read_exact(&mut some).unwrap();
+        stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .unwrap();
+        drop(stream);
+        run.join().unwrap();
+        read.unwrap();
+        third.unwrap();
+        assert_eq!(left, 1);
+        let why = deleted.unwrap_err();
+        assert!(matches!(why, Error::Running), "{why}");
+        assert!(!why.to_string().contains("refused"), "{why}");
+    });
+    w.delete("c").unwrap();
+    assert_eq!(w.hold("the secret"), 0);
+}
+
+/// What can't be read, or is not there now, says not that it was deleted.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_deletion_takes_no_run_of_another_conversation() {
+    let w = World::new();
+    let names = ["away", "empty", "damaged", "lost"];
+    let made = names.map(|c| w.made_from(c, &format!("the secret of {c}")));
+    let inputs = made.each_ref().map(|made| w.stored(made));
+    let ids = ran(&w, &inputs.each_ref());
+    let all = w.runs();
+    assert_eq!(all.len(), 4);
+
+    let of = |c: &str| w.store.join("conversations").join(c);
+    let log = |c: &str| {
+        let log = fs::read_dir(of(c).join("log")).unwrap();
+        let mut log = log.map(|e| e.unwrap().path());
+        log.find(|p| p.extension().is_some_and(|x| x == "jsonl"))
+            .unwrap()
+    };
+    fs::rename(of("away"), w.source.with_file_name("away")).unwrap();
+    fs::write(log("empty"), "").unwrap();
+    let text = fs::read_to_string(log("damaged")).unwrap();
+    fs::write(log("damaged"), text.replacen('{', "", 1)).unwrap();
+    let hash = made[3][0].digest.0.strip_prefix("sha256:").unwrap();
+    let (a, b) = (&hash[..2], &hash[2..4]);
+    let blobs = w.store.join("registry/blobs/sha256");
+    fs::remove_file(blobs.join(a).join(b).join(hash)).unwrap();
+    w.made_from("c", "nothing");
+    w.delete("c").unwrap();
+    assert_eq!(w.runs(), all);
+
+    // A log of a run that is damaged stands in nobody's way.
+    let run = |i: usize| {
+        let id = &ids[i];
+        let log = w.store_of(id).join("conversations").join(&id.0).join("log");
+        let log = fs::read_dir(log).unwrap().map(|e| e.unwrap().path());
+        let mut log = log.filter(|p| p.extension().is_some_and(|x| x == "jsonl"));
+        log.next().unwrap()
+    };
+    fs::write(
+        run(0),
+        "no log
+",
+    )
+    .unwrap();
+    w.made_from("d", "nothing");
+    w.delete("d").unwrap();
+    // One that can't be read now may be of what is deleted. A directory in its
+    // place is that for every user.
+    fs::remove_file(run(1)).unwrap();
+    fs::create_dir(w.store_of(&ids[1]).join("x")).unwrap();
+    let at = w.store_of(&ids[1]).join("conversations").join(&ids[1].0);
+    fs::create_dir(at.join("log").join(format!("{:020}.jsonl", 1))).unwrap();
+    let e = w.made_from("e", "nothing");
+    let why = w.delete("e").unwrap_err().to_string();
+    assert!(why.contains(&ids[1].0), "{why}");
+    w.stored(&e);
+    assert_eq!(w.runs(), all);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_workspace_that_can_not_be_removed_holds_up_no_deletion() {
+    let w = World::new();
+    w.made_from("c", "the secret");
+    let root = w.store.join("runs/workspaces/fixture");
+    fs::create_dir_all(&root).unwrap();
+    for name in ["run-a", "run-b", "run-c"] {
+        // A file in place of the directory of one: it can't be read as such.
+        match name {
+            "run-b" => fs::write(root.join(name), "").unwrap(),
+            _ => fs::create_dir(root.join(name)).unwrap(),
+        }
+        fs::write(root.join(format!("{name}.lock")), "").unwrap();
+    }
+    let why = w.delete("c").unwrap_err();
+    assert!(
+        matches!(&why, Error::Left(why) if why.contains("run-b")),
+        "{why}"
+    );
+    assert_eq!(w.hold("the secret"), 0);
+    assert!(matches!(w.delete("c"), Err(Error::NotFound(_))));
+    assert!(w.left().is_empty());
+}
+
+/// The run and the deletion start together. Whichever is first, no text is
+/// left.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_deletion_while_a_run_starts_leaves_no_text() {
+    struct None;
+    impl Secrets for None {
+        fn resolve(&self, _: &str) -> Option<Secret> {
+            Option::None
+        }
+    }
+    let w = World::new();
+    let version = w.commit(9, &w.scripted("all", "scripted", &json!([])));
+    let runs = Runs::open(&w.source).unwrap();
+    let agent = runs.agent(Some(&version), Arc::new(None)).unwrap();
+    for i in 0..12 {
+        let c = format!("c{i}");
+        let [task, environment] = w.stored(&w.made_from(&c, "the secret"));
+        let plan = runs.plan(&environment).unwrap();
+        thread::scope(|s| {
+            let run = s.spawn(|| runs.run(&agent, &plan, &task, &environment).map(drop));
+            while w.runs().is_empty() && !run.is_finished() {}
+            thread::sleep(Duration::from_millis(i));
+            let deleted = w.delete(&c);
+            let ran = run.join().unwrap();
+            match deleted {
+                Ok(()) => {}
+                Err(Error::Running) => w.delete(&c).unwrap(),
+                Err(e) => panic!("{e}, and the run: {ran:?}"),
+            }
+        });
+        assert_eq!(w.hold("the secret"), 0, "{i}");
+        let _ = fs::remove_dir_all(w.store.join("runs/logs"));
+    }
+}
+
+/// The inputs of a run were read before their conversation was deleted. It
+/// may be deleted before the run starts, or while its workspace is opened.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_run_of_what_was_deleted_meanwhile_writes_nothing() {
+    for late in [false, true] {
+        let w = World::new();
+        let [task, environment] = w.stored(&w.made_from("c", "the secret"));
+        let version = w.commit(9, &w.scripted("all", "scripted", &json!([])));
+        let runs = Runs::open(&w.source).unwrap();
+        let agent = runs.agent(Some(&version), Arc::new(Vault)).unwrap();
+        let plan = runs.plan(&environment).unwrap();
+        let run = || match runs.run(&agent, &plan, &task, &environment) {
+            Err(Error::Refused(why)) => why,
+            Err(why) => panic!("{why}"),
+            Ok(run) => panic!("{:?}", run.report),
+        };
+        let why = if late {
+            // The fixture reads its answers when it opens a workspace: here
+            // it waits for them.
+            let answers = w.source.join("answers.json");
+            fs::remove_file(&answers).unwrap();
+            let made = process::Command::new("mkfifo").arg(&answers).status();
+            assert!(made.unwrap().success());
+            thread::scope(|s| {
+                let run = s.spawn(run);
+                let mut to = fs::File::options().write(true).open(&answers).unwrap();
+                w.delete("c").unwrap();
+                to.write_all(b"[]").unwrap();
+                drop(to);
+                run.join().unwrap()
+            })
+        } else {
+            w.delete("c").unwrap();
+            // A workspace can't be opened now, and none is.
+            fs::remove_file(w.source.join("answers.json")).unwrap();
+            let verifier = check(selected(&task, "scripted"));
+            let admitted = runs.admit(&plan, &task, &environment, &verifier);
+            let why = admitted.unwrap_err().to_string();
+            assert!(why.contains("there is no such artifact"), "{why}");
+            run()
+        };
+        assert!(why.contains("there is no such artifact"), "{why}");
+        assert_eq!(w.hold("the secret"), 0);
+        assert!(w.runs().is_empty());
+        assert!(w.left().is_empty());
+    }
 }

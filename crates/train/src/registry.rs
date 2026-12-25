@@ -337,7 +337,9 @@ impl Registry {
 
     /// Whether it may be read as far as redactions and deletions go: its
     /// own, and those of all that it was made from. `known` has what was
-    /// worked out so far.
+    /// worked out so far. That something is missing is an error, and does not
+    /// say that it was revoked: a deletion writes that down first, and a
+    /// redaction leaves a mark.
     fn alive(&self, state: &State, digest: &Digest, known: &mut Known) -> Result<bool> {
         if let Some(alive) = known.alive.get(digest) {
             return Ok(*alive);
@@ -351,18 +353,15 @@ impl Registry {
         if state.find(digest).is_none_or(|m| state.revoked(&m.1)) {
             return Ok(false);
         }
-        let Some(manifest) = self.manifest(digest)? else {
-            return Ok(false);
-        };
+        let manifest = self.manifest(digest)?.ok_or(Unavailable)?;
         for blob in manifest.blobs() {
             if self.redacted(&blob.blob)? {
                 return Ok(false);
             }
         }
         if let Some(span) = &manifest.recorded {
-            let Some(log) = self.log_of(&span.conversation, known)? else {
-                return Ok(false);
-            };
+            let log = self.log_of(&span.conversation, known)?;
+            let log = log.ok_or(Unavailable)?;
             let part = log.part(span.first, span.last);
             if log.gone[part.clone()].contains(&true) {
                 return Ok(false);
@@ -414,6 +413,32 @@ impl Registry {
         });
         known.logs.insert(c.clone(), log.clone());
         Ok(log)
+    }
+
+    /// The first of `all` that may not be used: it was revoked, or it can't be
+    /// read now. One that was never here may be.
+    pub fn unusable<'a>(&self, all: &[&'a Digest]) -> Result<Option<&'a Digest>> {
+        let state = self.state()?;
+        let mut known = Known::default();
+        for digest in all.iter().filter(|d| state.find(d).is_some()) {
+            match self.alive(&state, digest, &mut known) {
+                Ok(true) => {}
+                Ok(false) | Err(Unavailable) => return Ok(Some(digest)),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Of each artifact that `all` names, whether it was made from the
+    /// conversation `c`.
+    pub fn made_from(&self, all: &[&Digest], c: &ConversationId) -> Result<Vec<bool>> {
+        let state = self.state()?;
+        let of = |digest: &&Digest| {
+            let family = state.find(digest).map(|m| &m.1);
+            matches!(family, Some(Family::Conversation { conversation, .. }) if conversation == c)
+        };
+        Ok(all.iter().map(of).collect())
     }
 
     /// Whether the reader may name `r` now, and its manifest.
@@ -899,7 +924,19 @@ impl Registry {
     /// nothing. Something can be made until the conversation is deleted, so
     /// call it again after that.
     pub fn revoke(&self, c: &ConversationId) -> Result<bool> {
-        if !self.log.exists(&self.stream)? {
+        self.revoke_after(c, |_| Ok(()))
+    }
+
+    /// The same, but first `before` deletes what is kept elsewhere of the
+    /// artifacts that are deleted here: it can ask of each whether it is one.
+    /// Later nothing says so of one that a redaction revoked.
+    pub fn revoke_after<E: From<ArtifactError>>(
+        &self,
+        c: &ConversationId,
+        before: impl FnOnce(&mut dyn FnMut(&Digest) -> bool) -> std::result::Result<(), E>,
+    ) -> std::result::Result<bool, E> {
+        let there = self.log.exists(&self.stream);
+        if !there.map_err(ArtifactError::from)? {
             return Ok(false);
         }
         let lock = self.lock()?;
@@ -910,21 +947,25 @@ impl Registry {
             };
             lock.write(By::Kernel, Body::ArtifactRevoked(revoked))?;
         }
-        self.sweep(&state)?;
+        let mut known = Known::default();
+        before(&mut |digest| {
+            state.find(digest).is_some()
+                && matches!(self.alive(&state, digest, &mut known), Ok(false))
+        })?;
+        self.sweep(&state, &mut known)?;
         Ok(true)
     }
 
     /// Deletes every blob that no artifact has which may still be read: also
     /// those of one that a redaction revoked, and of a call that was cut
     /// short. The caller holds the registry.
-    fn sweep(&self, state: &State) -> Result<()> {
-        let mut known = Known::default();
+    fn sweep(&self, state: &State, known: &mut Known) -> Result<()> {
         let mut keep = HashSet::new();
         for (made, _) in &state.made {
             let digest = &made.artifact.digest;
             // One whose conversation can't be read is not revoked: what it
             // names stays, and the others go on.
-            if let Ok(false) = self.alive(state, digest, &mut known) {
+            if let Ok(false) = self.alive(state, digest, known) {
                 continue;
             }
             keep.insert(digest.clone());
@@ -936,6 +977,7 @@ impl Registry {
                 Err(e) => return Err(e),
             }
         }
+        let mut drop = Vec::new();
         let mut dirs = vec![self.root.join(REGISTRY).join("blobs")];
         while let Some(dir) = dirs.pop() {
             let entries = match fs::read_dir(&dir) {
@@ -946,12 +988,19 @@ impl Registry {
             for entry in entries {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
+                let blob = Digest(format!("sha256:{name}"));
                 if entry.file_type()?.is_dir() {
                     dirs.push(entry.path());
-                } else if !keep.contains(&Digest(format!("sha256:{name}"))) {
-                    fs::remove_file(entry.path())?;
+                } else if !keep.contains(&blob) {
+                    drop.push((state.at.get(&blob), entry.path()));
                 }
             }
+        }
+        // What was made from an artifact goes before it: if this is cut short,
+        // that still says that all of it was revoked.
+        drop.sort_by(|a, b| b.cmp(a));
+        for (_, path) in drop {
+            fs::remove_file(path)?;
         }
         Ok(())
     }

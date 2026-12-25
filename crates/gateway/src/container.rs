@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use kernel::Capabilities;
 use types::Claims;
 
-use crate::provider::{Dir, Provider, Workspace, WorkspaceSpec, starts_in};
+use crate::provider::{Dir, Provider, Workspace, WorkspaceSpec, clean, starts_in};
 use crate::{
     Command, ExecReport, GatewayError, Out, Result, SandboxBackend, Secret, Stop, failed, run,
 };
@@ -186,6 +186,10 @@ impl Provider for Container {
         });
         opened.check()?;
         Ok(opened)
+    }
+
+    fn clean(&self) -> Result<()> {
+        clean(&self.root, &|name| self.engine.reap(name))
     }
 }
 
