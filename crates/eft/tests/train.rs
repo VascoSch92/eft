@@ -786,7 +786,7 @@ impl World {
         let log = |dir: std::io::Result<fs::DirEntry>| {
             let dir = dir.unwrap();
             let id = ConversationId(dir.file_name().into_string().unwrap());
-            JsonlStore::new(&dir.path()).read(&id, 1, u32::MAX).unwrap()
+            JsonlStore::new(dir.path()).read(&id, 1, u32::MAX).unwrap()
         };
         dirs.into_iter().flatten().map(log).collect()
     }

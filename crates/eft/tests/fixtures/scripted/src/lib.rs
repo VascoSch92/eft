@@ -5,13 +5,13 @@ wit_bindgen::generate!({ path: "../../wit", world: "harness:api/task-search" });
 
 use harness::api::candidates::{self, Rejection};
 use harness::api::examples::{self, Evaluation};
+use harness::api::ledger;
+use harness::api::proposer_model::{Request, complete};
 use harness::api::task_types::{
     ArtifactKind, ArtifactRef, Example, RequestError, RunCase, Version,
 };
-use harness::api::{artifact_index, artifact_read};
-use harness::api::proposer_model::{Request, complete};
 use harness::api::train_data::{self, Outcome, Window};
-use harness::api::ledger;
+use harness::api::{artifact_index, artifact_read};
 use serde_json::{Value, json};
 
 struct Scripted;

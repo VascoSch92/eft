@@ -397,7 +397,7 @@ impl Registry {
             return Ok(log.clone());
         }
         let lines = match run {
-            true => JsonlStore::new(&run_store(&self.root, c)).read_raw(c, 1, u32::MAX)?,
+            true => JsonlStore::new(run_store(&self.root, c)).read_raw(c, 1, u32::MAX)?,
             false => self.conversations.read_raw(c, 1, u32::MAX)?,
         };
         let parse = |line: &Vec<u8>| {
