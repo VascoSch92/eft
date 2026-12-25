@@ -64,11 +64,14 @@ fn fixed_view(text: &str) -> Vec<u8> {
           (core module $m
             (memory (export "memory") 1)
             (data (i32.const 16) {text:?})
+            (func (export "files") (result i32) (i32.const 8))
             (func (export "view") (param i64 i32) (result i32)
               (i32.store (i32.const 0) (i32.const 16))
               (i32.store (i32.const 4) (i32.const {len}))
               (i32.const 0)))
           (core instance $i (instantiate $m))
+          (func (export "files") (result (list string))
+            (canon lift (core func $i "files") (memory (core memory $i "memory"))))
           (func (export "view") (param "at" u64) (param "budget-tokens" u32) (result string)
             (canon lift (core func $i "view") (memory (core memory $i "memory")))))"#
     ))
@@ -326,6 +329,8 @@ struct Setup {
     ask_ms: u64,
     /// The view of each context plugin.
     views: Vec<&'static str>,
+    /// With context-agents-md after them.
+    agents_md: bool,
     /// What the messages plugin builds, in place of context-basic.
     built: Option<String>,
     /// Bytes the loop's blob store refuses to keep, as a full disk would.
@@ -340,6 +345,7 @@ impl Default for Setup {
             model_calls: 10,
             ask_ms: 10_000,
             views: vec![],
+            agents_md: false,
             built: None,
             refused_blob: None,
         }
@@ -413,6 +419,10 @@ fn start(d: &Dirs, port: u16, s: Setup) -> (AgentLoop, Arc<JsonlStore>) {
             .views
             .iter()
             .map(|text| named_bytes("view", &fixed_view(text), |b| host.projection(b).unwrap()))
+            .chain(
+                s.agents_md
+                    .then(|| named("context-agents-md", |b| host.projection(b).unwrap())),
+            )
             .collect(),
         models: HashMap::from([(
             "model-http".to_string(),
@@ -805,6 +815,117 @@ fn the_model_sees_what_the_context_plugins_say() {
     let workspace = format!("The workspace is {}.", d.work.display());
     let end = format!("{workspace}\n\nYou prefer tabs.\n\nThe tests are slow.");
     assert!(system.ends_with(&end), "{system}");
+}
+
+/// The files that each `context.files` event of the log names, with whether
+/// it has their content.
+fn context_files(store: &JsonlStore) -> Vec<Vec<(String, bool)>> {
+    let log = store.read(&conv(), 1, u32::MAX).unwrap();
+    log.iter()
+        .filter_map(|e| match &e.body {
+            Body::ContextFiles(f) => Some(&f.files),
+            _ => None,
+        })
+        .map(|files| {
+            let of = files.iter().map(|f| (f.path.clone(), f.content.is_some()));
+            of.collect()
+        })
+        .collect()
+}
+
+/// The prompt has the file as it was when the conversation began, also in
+/// a loop that starts later from the log.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn the_model_sees_the_agents_md_that_the_conversation_began_with() {
+    let d = dirs();
+    std::fs::write(d.work.join("AGENTS.md"), "Use tabs.\n").unwrap();
+    let replies = vec![reply("ok", &[]), reply("ok", &[]), reply("ok", &[])];
+    let server = serve(replies, Strict { reasoning: false });
+    let setup = || Setup {
+        views: vec!["You are kind."],
+        agents_md: true,
+        ..Setup::default()
+    };
+    let inbox = Inbox::default();
+    let (mut agent, store) = start(&d, server.port, setup());
+    for _ in 0..2 {
+        inbox.send(InboxItem::Message("Hello.".into()));
+        assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
+        std::fs::write(d.work.join("AGENTS.md"), "Use spaces.\n").unwrap();
+    }
+    drop(agent);
+    let (mut agent, _) = start(&d, server.port, setup());
+    inbox.send(InboxItem::Message("Hello.".into()));
+    assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
+
+    let bodies = server.bodies();
+    assert_eq!(bodies.len(), 3);
+    for body in &bodies {
+        let ms = messages(body);
+        let system = ms[0]["content"].as_str().unwrap();
+        let end = "\n\nYou are kind.\n\nThe workspace's AGENTS.md says how to work in it. \
+                   Follow it, but what the user says comes first.\n\
+                   <AGENTS.md>\nUse tabs.\n</AGENTS.md>";
+        assert!(system.ends_with(end), "{system}");
+    }
+    assert_eq!(context_files(&store), [[("AGENTS.md".to_string(), true)]]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn an_agents_md_that_is_not_text_is_not_loaded_and_the_model_is_told() {
+    let d = dirs();
+    std::fs::write(d.work.join("AGENTS.md"), b"U\0s\0e\0 \0t\0a\0b\0s\0").unwrap();
+    let server = serve(vec![reply("ok", &[])], Strict { reasoning: false });
+    let setup = Setup {
+        agents_md: true,
+        ..Setup::default()
+    };
+    let (mut agent, store) = start(&d, server.port, setup);
+    let inbox = Inbox::default();
+    inbox.send(InboxItem::Message("Hello.".into()));
+    assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
+    let ms = messages(&server.bodies()[0]);
+    let system = ms[0]["content"].as_str().unwrap();
+    let end = "\n\n[eft did not load the workspace's AGENTS.md: AGENTS.md is not UTF-8 text]";
+    assert!(system.ends_with(end), "{system}");
+    assert_eq!(context_files(&store), [[("AGENTS.md".to_string(), false)]]);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_workspace_with_no_agents_md_adds_nothing_and_a_long_one_is_cut() {
+    for (text, context_tokens) in [(None, 32_000), (Some("Use tabs.\n".repeat(10_000)), 8_000)] {
+        let d = dirs();
+        if let Some(text) = &text {
+            std::fs::write(d.work.join("AGENTS.md"), text).unwrap();
+        }
+        let server = serve(vec![reply("ok", &[])], Strict { reasoning: false });
+        let setup = Setup {
+            agents_md: true,
+            context_tokens,
+            ..Setup::default()
+        };
+        let (mut agent, store) = start(&d, server.port, setup);
+        let inbox = Inbox::default();
+        inbox.send(InboxItem::Message("Hello.".into()));
+        assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
+        let ms = messages(&server.bodies()[0]);
+        let system = ms[0]["content"].as_str().unwrap();
+        if text.is_some() {
+            let end = "\nUse tabs.\n[eft cut AGENTS.md here. Read the file for the rest.]\n\
+                       </AGENTS.md>";
+            assert!(system.ends_with(end), "{system}");
+            // A quarter of the budget, and eft's own words.
+            assert!(system.len() < 8_000 + 600, "{}", system.len());
+        } else {
+            let end = format!("The workspace is {}.", d.work.display());
+            assert!(system.ends_with(&end), "{system}");
+        }
+        let found = ("AGENTS.md".to_string(), text.is_some());
+        assert_eq!(context_files(&store), [[found]]);
+    }
 }
 
 #[test]
