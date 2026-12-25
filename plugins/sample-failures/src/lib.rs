@@ -91,7 +91,9 @@ mod tests {
 
     #[test]
     fn what_failed_comes_first_and_the_seed_orders_the_rest() {
-        let all = || (0..20).map(|n| (n % 5 == 0, format!("{n}"), n)).collect();
+        let all = || -> Vec<(bool, String, u32)> {
+            (0..20).map(|n| (n % 5 == 0, format!("{n}"), n)).collect()
+        };
         for seed in 0..9 {
             let some = chosen(all(), 6, seed);
             assert_eq!(some, chosen(all(), 6, seed));
@@ -101,7 +103,7 @@ mod tests {
             assert_eq!(failed, [0, 5, 10, 15], "{seed}");
         }
         assert_ne!(chosen(all(), 6, 1), chosen(all(), 6, 2));
-        assert_eq!(chosen(all(), 0, 1), []);
+        assert!(chosen(all(), 0, 1).is_empty());
         assert_eq!(chosen(all(), 99, 1).len(), 20);
     }
 }
