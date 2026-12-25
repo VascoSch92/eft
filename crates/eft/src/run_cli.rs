@@ -112,7 +112,8 @@ const NO_PASTE: &str = "a paste never answers an ask, so it was dropped";
     "the conversation: edits covers reading and writing files inside the\n",
     "workspace, except those that often hold secrets, as .env; all covers\n",
     "every call. A policy's deny stays a deny. A resumed conversation keeps\n",
-    "what it allowed, unless you say again.\n\n",
+    "what it allowed, unless you say again. Without --allow, a new one starts\n",
+    "with the permissions in the settings of eft.\n\n",
     exit_codes!()
 ))]
 pub struct RunArgs {
@@ -147,7 +148,7 @@ pub struct RunArgs {
     within: bool,
 }
 
-fn allowed(what: &str) -> Result<Allow, String> {
+pub(crate) fn allowed(what: &str) -> Result<Allow, String> {
     [Allow::Ask, Allow::Edits, Allow::All]
         .into_iter()
         .find(|a| a.name() == what)
@@ -296,8 +297,9 @@ struct Log {
     /// message: sent with it, as sending takes the lease, and with it a
     /// turn left open by a crash runs, which is shown only then.
     allow: Option<Allow>,
-    /// What the conversation allows without asking, as its log says.
-    allowed: Allow,
+    /// What the conversation allows without asking, as its log says. `None`
+    /// before its first message: then it is what the settings say.
+    allowed: Option<Allow>,
     /// Why the last call failed, for a turn that fails without saying why.
     failure: Option<String>,
     /// Whether the model call that just ended showed its reasoning, and
@@ -317,7 +319,7 @@ impl Log {
             groups: Vec::new(),
             streams: HashMap::new(),
             allow: None,
-            allowed: Allow::Ask,
+            allowed: None,
             failure: None,
             streamed: (false, false),
             state: ConversationState::Idle,
@@ -528,8 +530,12 @@ impl Chat {
                 Poll::Pending => Ok(None),
                 Poll::Ready(Some(Ok(SubscriptionItem::Event(e)))) => {
                     self.log.seen = e.seq;
-                    if let Body::InputAllow(a) = &e.body {
-                        self.log.allowed = a.allow;
+                    match &e.body {
+                        Body::InputAllow(a) => self.log.allowed = Some(a.allow),
+                        Body::InputUser(_) => {
+                            self.log.allowed.get_or_insert_default();
+                        }
+                        _ => {}
                     }
                     Ok(Some(e))
                 }
@@ -638,7 +644,9 @@ impl Chat {
         self.view.draw();
         ctrl_c::turn_starts();
         self.since = Instant::now();
-        if let Some(allow) = self.log.allow.take() {
+        let first = self.log.allowed.is_none();
+        let starts = Some(self.harness.allow()).filter(|&a| first && a != Allow::Ask);
+        if let Some(allow) = self.log.allow.take().or(starts) {
             self.conv.allow(allow).map_err(|e| e.to_string())?;
         }
         self.conv.send(text).map_err(|e| e.to_string())?;
@@ -923,7 +931,7 @@ impl Chat {
     }
 
     /// `/clear`: a new conversation in the same workspace, on a clear
-    /// screen, between turns. What runs without asking goes on as it was.
+    /// screen, between turns. What runs without asking is as the settings say.
     /// The last conversation can be resumed, and eft says how.
     fn clear(&mut self) -> Result<(), String> {
         if ctrl_c::in_turn() {
@@ -937,12 +945,7 @@ impl Chat {
             .map_err(said)?;
         let events = conv.subscribe(1).map_err(said)?;
         let old = self.conv.id().0.clone();
-        // What runs without asking goes on, with the next message.
-        let allowed = self.log.allow.unwrap_or(self.log.allowed);
-        self.log = Log {
-            allow: (allowed != Allow::Ask).then_some(allowed),
-            ..Log::new(events)
-        };
+        self.log = Log::new(events);
         self.hand(conv);
         // Only now: until the last one is given up, that is the one to go on
         // with.
@@ -953,6 +956,11 @@ impl Chat {
         self.view.say_line(Kind::Header, &text);
         self.status();
         Ok(())
+    }
+
+    /// What runs without asking now.
+    fn allows(&self) -> Allow {
+        self.log.allowed.unwrap_or(self.harness.allow())
     }
 
     /// `/permissions what`: sets what runs without asking. With no `what`
@@ -968,7 +976,7 @@ impl Chat {
             Allow::All => "every call runs without asking; a policy's deny still refuses",
         };
         if what.is_empty() {
-            let now = self.log.allowed;
+            let now = self.allows();
             let mut text = format!("permissions: {}, {}", now.name(), means(now));
             if let Some(next) = self.log.allow.filter(|&a| a != now) {
                 text.push_str(&format!("; {} from your next message", next.name()));
@@ -1022,7 +1030,7 @@ impl Chat {
             ConversationState::AwaitingAnswer => status.push_str(" · waiting for your answer"),
             _ => status.push_str(" · idle"),
         }
-        let allow = self.log.allow.unwrap_or(self.log.allowed);
+        let allow = self.log.allow.unwrap_or(self.allows());
         if allow != Allow::Ask {
             status.push_str(&format!(" · permissions: {}", allow.name()));
         }

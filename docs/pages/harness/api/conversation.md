@@ -56,6 +56,9 @@ use types::Allow;
 chat.allow(Allow::Edits)?;
 ```
 
+A new conversation starts with `Ask`. For what the settings say, use
+`chat.allow(agent.allow())?`.
+
 ## Go on later
 
 The conversation is its log, so it outlives the handle:

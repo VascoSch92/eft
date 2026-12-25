@@ -12,7 +12,7 @@ goes through one from start to end.
 |---|---|---|
 | `policy` | `vote_on(proposal) -> vote` | the log |
 | `tool` | `spec()`, `declare(args) -> claims`, `invoke(args, grant) -> output` | the log, the gateway and the model |
-| `projection` | `view(at, budget_tokens) -> text` | the log |
+| `projection` | `files() -> paths`, `view(at, budget_tokens) -> text` | the log |
 | `messages` | `build(at, budget_tokens, system) -> messages` | the log |
 | `model-adapter` | `encode(request)`, `decode(response)`, `piece(events)` | nothing |
 
@@ -25,6 +25,12 @@ Name the world of your plugin at the top of its `src/lib.rs`:
 ```rust
 wit_bindgen::generate!({ path: "../../wit", world: "harness:api/policy" });
 ```
+
+## Projection
+
+`files` names the files of the workspace that `view` needs, 16 at most, such as
+`AGENTS.md`. eft reads each once in a conversation and logs it, and `view` finds
+it in the log. It returns an empty list if it needs none.
 
 ## Policy
 

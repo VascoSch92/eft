@@ -691,6 +691,11 @@ impl Control {
                 }
             }
             Key::Mouse(_) => {}
+            key if settings.choosing() => match settings.choose(key, source) {
+                Ok(true) => return Then::Read,
+                Ok(false) => {}
+                Err(e) => self.failed = Some(e),
+            },
             key if settings.typing() => match settings.typed(key, source) {
                 // There is a version more.
                 Ok(true) => return Then::Read,
@@ -1905,6 +1910,9 @@ impl Control {
         let typed = self.rename.is_some() || self.settings.as_ref().is_some_and(Settings::typing);
         let keys: &[(&str, &str)] = match (self.inside, story) {
             _ if typed => &[("enter", "save"), ("esc", "cancel")],
+            _ if self.settings.as_ref().is_some_and(Settings::choosing) => {
+                &[("←→", "choose"), ("enter", "save"), ("esc", "cancel")]
+            }
             _ if self.settings.is_some() => &[
                 ("↑↓", "choose"),
                 ("enter", "change"),
@@ -3374,11 +3382,13 @@ mod tests {
         };
         let down = [Key::Down, Key::Down, Key::Down];
         let typed = [Key::Enter, Key::DeleteToStart, Key::Char('9')];
+        let choose = [Key::End, Key::Up, Key::Enter, Key::Right];
         let all = [
             snapshot(&drawn(&mut open(&["openai"]), &[], 100, 20), true),
             after(&mut open(&[]), &[&down[..], &typed].concat(), 80, 18),
             // With no room for all, the chosen one is in sight.
             after(&mut open(&["openai"]), &[Key::End], 50, 8),
+            after(&mut open(&["openai"]), &choose, 80, 18),
         ];
         insta::assert_snapshot!(all.join("\n"));
     }

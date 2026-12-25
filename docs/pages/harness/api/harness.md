@@ -28,6 +28,7 @@ Two versions side by side are two `Harness` values.
 | `replay(id)` | how the policies of this version would decide its calls; nothing runs |
 | `version()` | the commit that was loaded |
 | `model()` | the model, as `eft.toml` sets it |
+| `allow()` | the [permissions](conversation.md#answer-its-questions) that `eft.toml` sets for a new conversation; it is for you to pass them on |
 | `store()` | the folder with the logs |
 
 ## Start in a folder

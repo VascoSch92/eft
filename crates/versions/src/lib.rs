@@ -26,7 +26,7 @@ use agent_loop::{LoadedPlugin, Plugins};
 use host::{Host, Validator};
 use kernel::is_name;
 use serde::Deserialize;
-use types::{CandId, Commit, Digest, Timestamp};
+use types::{Allow, CandId, Commit, Digest, Timestamp};
 
 mod build;
 mod bump;
@@ -90,6 +90,9 @@ impl std::error::Error for Error {}
 pub struct Manifest {
     /// How long an ask waits for you, in milliseconds.
     pub ask_ms: Option<u64>,
+    /// What a new conversation may do without asking you.
+    #[serde(default)]
+    pub allow: Allow,
     /// The log store. A relative path starts at the source.
     pub store: Option<PathBuf>,
     pub plugins: Slots,

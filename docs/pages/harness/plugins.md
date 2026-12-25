@@ -12,7 +12,7 @@ plugin: a policy that tries to reach a file does not load at all.
 | Kind | Its job | Shipped with eft |
 |---|---|---|
 | `messages` | builds what the model sees from the log | `context-basic` |
-| `projection` | adds text to the system prompt | none |
+| `projection` | adds text to the system prompt | `context-agents-md`, for the `AGENTS.md` of the folder |
 | `policy` | says yes, ask or no to each call | `policy-base` |
 | `tool` | gives the agent something it can do | `tool-fs`, `tool-shell`, `tool-fetch` |
 | `model-adapter` | talks to a model's server | `model-responses` or `model-http` |

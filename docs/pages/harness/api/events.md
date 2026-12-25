@@ -36,6 +36,7 @@ fell behind; nothing is lost, and it goes on from the log.
 | `ConversationState` | `conversation.state` | it runs, waits for your answer or ended |
 | `InputUser` | `input.user` | you sent a message |
 | `InputAllow` | `input.allow` | you changed what runs without asking |
+| `ContextFiles` | `context.files` | eft read files for the context, such as `AGENTS.md` |
 | `ModelResponse` | `model.response` | the model replied; `tokens` says what it cost |
 | `ModelRequest` | `model.request` | a tool asked the model something, such as `fetch` about a page |
 | `ModelAnswer` | `model.answer` | the model answered that tool; it has `tokens` too |

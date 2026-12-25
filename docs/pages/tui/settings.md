@@ -35,6 +35,7 @@ Type `no limit` to take away the limit on tokens or time.
 
 | Setting | In `eft.toml` | What it is |
 |---|---|---|
+| Permissions | `allow` | what a new conversation may do [without asking](../harness/permissions.md#ask-less): `ask`, `edits` or `all` |
 | Wait for you | `ask_ms` | how long a question waits before the call is refused |
 
 ## Only in the file

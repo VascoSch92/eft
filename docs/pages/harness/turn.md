@@ -8,7 +8,8 @@ that the model asks for.
 
 1. **Budget.** The core checks what the turn has spent. If it is over, the turn
    ends here.
-2. **Context.** A plugin builds what the model sees, from the log. When the
+2. **Context.** Plugins build what the model sees, from the log. The `AGENTS.md`
+   of the folder is part of it, as it was when the conversation began. When the
    conversation is too long, the oldest parts are left out, and one line says
    so.
 3. **Model.** The request goes out, and the reply is shown as it is written.

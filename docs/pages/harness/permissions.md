@@ -16,6 +16,8 @@ With the policy that eft ships, the agent may do this without asking:
 - call a tool that touches nothing,
 - read files and folders inside the folder of the conversation.
 
+eft itself reads the `AGENTS.md` of that folder, without a question.
+
 It asks you about everything else: each change to a file, each command, each
 web page, and each read outside that folder. It also asks before it reads a file
 that often holds secrets, such as `.env`, `.ssh` or `*.pem`, wherever it is.
@@ -25,7 +27,8 @@ can change that time in the [settings](../tui/settings.md).
 
 ## Ask less
 
-Each conversation has its own level. Change it with `/permissions` in the
+Each conversation has its own level. A new one starts with that of the
+[settings](../tui/settings.md#questions). Change it with `/permissions` in the
 chat, or start with `eft run --allow`:
 
 | Level | What runs without asking |
