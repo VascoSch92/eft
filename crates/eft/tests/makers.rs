@@ -141,11 +141,11 @@ impl World {
 
     /// The conversation `c` with these messages, as a trajectory.
     fn conversation(&self, c: &str, messages: &[&str]) -> ArtifactRef {
-        self.from_files(c, messages, None)
+        self.started_with(c, messages, None)
     }
 
     /// The same, which started from the files of a commit.
-    fn from_files(&self, c: &str, messages: &[&str], commit: Option<Commit>) -> ArtifactRef {
+    fn started_with(&self, c: &str, messages: &[&str], commit: Option<Commit>) -> ArtifactRef {
         let snapshot = commit.is_some().then(|| Snapshot {
             commit,
             ..Snapshot::default()
@@ -757,7 +757,7 @@ fn the_files_that_a_conversation_started_from_can_be_read() {
     let to = snapshots.to_str().unwrap();
     git(&files, &["clone", "-q", "--bare", ".", to]);
 
-    let c = w.from_files("c", &["fix it"], Some(commit));
+    let c = w.started_with("c", &["fix it"], Some(commit));
     let part = w.add(
         &c,
         Trajectory,

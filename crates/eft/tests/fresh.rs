@@ -1194,7 +1194,7 @@ impl World {
         let log = JsonlStore::new(&self.store);
         let deadline = Instant::now() + Duration::from_secs(60);
         for (turn, text) in ["Fix total.", "No, SUM ALL OF THEM."].iter().enumerate() {
-            c.send(*text).unwrap();
+            c.send(text).unwrap();
             loop {
                 assert!(Instant::now() < deadline, "{:?}", c.state());
                 thread::sleep(Duration::from_millis(5));
