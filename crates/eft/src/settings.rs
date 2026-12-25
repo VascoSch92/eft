@@ -4,7 +4,8 @@
 //! can stop the agent, or let it do more than you want.
 //!
 //! Below them are your secrets, by their names. A value is never shown,
-//! nor is it in a commit: it goes from what you type to `secrets.toml`.
+//! nor is it in a commit: it goes from what you type to `secrets.toml`,
+//! with what you say that it is for.
 
 use std::path::{Path, PathBuf};
 
@@ -105,14 +106,14 @@ impl What {
     }
 
     /// What was typed for it, as `eft.toml` has it.
-    fn read(self, typed: &str, keys: &[String]) -> Result<Setting, String> {
+    fn read(self, typed: &str, keys: &[(String, String)]) -> Result<Setting, String> {
         let typed = typed.trim();
         let text = || Ok(Setting::Text(typed.into()));
         match self {
             What::Model => text(),
             What::Url if gateway::encrypted_or_local(typed) => text(),
             What::Url => Err("The URL starts with https://, or http:// on this machine".into()),
-            What::Key if keys.iter().any(|k| k == typed) => text(),
+            What::Key if keys.iter().any(|(k, _)| k == typed) => text(),
             // Not said again: it may be the key itself.
             What::Key => Err("No secret has that name: New secret, below, adds one".into()),
             What::Permissions => allowed(typed).and_then(|_| text()),
@@ -172,8 +173,8 @@ pub struct Settings {
     choosing: Option<Allow>,
     /// Whether you are asked if the chosen secret goes for good.
     pub deleting: bool,
-    /// The names of your secrets.
-    keys: Vec<String>,
+    /// The names of your secrets, each with what it is for.
+    keys: Vec<(String, String)>,
     /// The file they are in.
     secrets: PathBuf,
     /// The last one was saved just now.
@@ -192,11 +193,12 @@ impl Settings {
         let manifest = read().map_err(|e| e.to_string())?;
         let path = harness::default_secrets().ok_or("HOME is not set")?;
         let secrets = FileSecrets::open(&path).map_err(|e| e.to_string())?;
-        let keys = secrets.names().map(Into::into).collect();
+        let about = |name: &str| (name.into(), secrets.about(name).into());
+        let keys = secrets.names().map(about).collect();
         Ok(Settings::new(&manifest, keys, path))
     }
 
-    fn new(m: &Manifest, keys: Vec<String>, secrets: PathBuf) -> Settings {
+    fn new(m: &Manifest, keys: Vec<(String, String)>, secrets: PathBuf) -> Settings {
         let limit = |n: Option<u64>| n.map_or(NO_LIMIT.into(), commas);
         // Not rounded: what is shown is what is there.
         let minutes = |ms: u64| (ms as f64 / MINUTE as f64).to_string();
@@ -216,7 +218,7 @@ impl Settings {
             (What::Permissions, m.allow.name().into()),
             (What::Wait, minutes(m.ask_ms.unwrap_or(harness::ASK_MS))),
         ]);
-        rows.extend(keys.iter().map(|name| (What::Secret, name.clone())));
+        rows.extend(keys.iter().map(|(name, _)| (What::Secret, name.clone())));
         rows.push((What::NewSecret, String::new()));
         Settings {
             rows,
@@ -244,6 +246,11 @@ impl Settings {
         self.typing.as_ref().is_some_and(|t| !t.hidden) && self.on() == What::NewSecret
     }
 
+    /// Whether what a secret is for is typed.
+    pub fn describing(&self) -> bool {
+        self.typing.as_ref().is_some_and(|t| t.optional)
+    }
+
     pub fn on_a_secret(&self) -> bool {
         self.on() == What::Secret
     }
@@ -261,6 +268,7 @@ impl Settings {
             Key::End => self.chosen = self.rows.len() - 1,
             Key::Enter => self.edit(),
             Key::Char('D') if self.on_a_secret() => self.deleting = true,
+            Key::Char('e') if self.on_a_secret() => self.describe(),
             _ => return false,
         }
         true
@@ -275,6 +283,19 @@ impl Settings {
             What::Secret => self.typing = Some(hidden(value.clone())),
             _ => self.typing = Some(Rename::from(what.name().into(), value)),
         }
+    }
+
+    /// What the chosen secret is for is typed now, from what it is.
+    fn describe(&mut self) {
+        let name = &self.rows[self.chosen].1;
+        let mut typing = Rename::from(name.clone(), self.about(name));
+        typing.optional = true;
+        self.typing = Some(typing);
+    }
+
+    fn about(&self, name: &str) -> &str {
+        let of = self.keys.iter().find(|(key, _)| key == name);
+        of.map_or("", |(_, about)| about)
     }
 
     /// A key while the permissions are chosen. Returns whether they were
@@ -329,14 +350,24 @@ impl Settings {
     }
 
     /// Takes what was typed for a secret: the name of a new one, whose value
-    /// is typed next, or the value, which it saves. If it can't, it stays as
-    /// you typed it.
+    /// is typed next, or the value, or what it is for, which it saves. What
+    /// a new one is for is typed last. If it can't, it stays as you typed it.
     fn secret(&mut self, typed: &str, source: &Path) -> Result<(), String> {
         let id = match self.typing.take() {
+            Some(mut typing) if typing.optional => {
+                if let Err(e) = FileSecrets::describe(&self.secrets, &typing.id, typed) {
+                    typing.set(typed);
+                    self.typing = Some(typing);
+                    return Err(e.to_string());
+                }
+                self.read(source)?;
+                self.saved = true;
+                return Ok(());
+            }
             Some(typing) if typing.hidden => typing.id,
             _ => {
                 let why = match typed {
-                    name if self.keys.iter().any(|k| k == name) => {
+                    name if self.keys.iter().any(|(k, _)| k == name) => {
                         "A secret has that name: choose it to change it"
                     }
                     name if FileSecrets::is_name(name) => {
@@ -356,10 +387,14 @@ impl Settings {
             self.typing = Some(typing);
             return Err(e.to_string());
         }
+        let new = self.on() == What::NewSecret;
         self.read(source)?;
         let on = |(what, name): &(What, String)| *what == What::Secret && *name == id;
         self.chosen = self.rows.iter().position(on).unwrap_or(self.chosen);
         self.saved = true;
+        if new && self.on_a_secret() {
+            self.describe();
+        }
         Ok(())
     }
 
@@ -463,8 +498,12 @@ impl Settings {
                         if self.rows.contains(&(What::Key, value.clone())) {
                             shown.push((Style::Dim, " · the model's key".into()));
                         }
+                        let about = self.about(value);
+                        if !about.is_empty() {
+                            shown.push((Style::Dim, format!(" · {}", clean(about))));
+                        }
                     }
-                    if *what == What::Key && !self.keys.contains(value) {
+                    if *what == What::Key && !self.keys.iter().any(|(k, _)| k == value) {
                         shown.push((Style::Error, " · not set".into()));
                     }
                     Line::from(tui::buffer::spans(&one_row(&shown, width)))
@@ -545,7 +584,9 @@ pub(crate) mod tests {
     /// The settings of an agent, with these secrets.
     pub(crate) fn settings(keys: &[&str]) -> Settings {
         let manifest = toml::from_str(TOML).unwrap();
-        let keys = keys.iter().map(|k| k.to_string()).collect();
+        // A name, or a name and what it is for.
+        let keys = keys.iter().map(|k| k.split_once(' ').unwrap_or((k, "")));
+        let keys = keys.map(|(k, about)| (k.into(), about.into())).collect();
         // No file: a test here writes no secret.
         Settings::new(&manifest, keys, "/nonexistent/secrets.toml".into())
     }
@@ -583,7 +624,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_key_typed_in_place_of_its_name_is_refused_and_not_repeated() {
-        let keys = ["openai".to_string()];
+        let keys = [("openai".to_string(), String::new())];
         assert!(What::Key.read("openai", &keys).is_ok());
         let e = What::Key.read("sk-12345", &keys).unwrap_err();
         assert!(!e.contains("sk-12345"), "{e}");

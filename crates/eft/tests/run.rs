@@ -4697,15 +4697,26 @@ fn a_secret_is_set_and_deleted_in_the_settings() {
     s.send("\x1b[200~sk-first\n\x1b[201~");
     s.shows("••••••••");
     s.send("\r");
-    s.shows("Saved");
-    s.shows("•••••••• · the model's key");
+    // It is saved already, whatever you say that it is for.
+    s.shows("enter save what it is for");
     assert_eq!(kept(), "openai = \"sk-first\"\n");
+    s.send("For work\r");
+    s.shows("•••••••• · the model's key · For work");
+    s.shows("Saved");
+    let of = |value: &str| format!("[openai]\nabout = \"For work\"\nvalue = \"{value}\"\n");
+    assert_eq!(kept(), of("sk-first"));
     let mode = fs::metadata(&file).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     // It is the chosen one now.
     s.send("\r");
     s.shows("enter save");
     s.send("sk-second\r");
+    s.shows("Saved");
+    assert_eq!(kept(), of("sk-second"));
+    // An empty description is none.
+    s.send("e");
+    s.shows("enter save what it is for");
+    s.send("\x15\r");
     s.shows("Saved");
     assert_eq!(kept(), "openai = \"sk-second\"\n");
     // Only a yes deletes it.
