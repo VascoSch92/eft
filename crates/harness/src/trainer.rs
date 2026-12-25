@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use agent_loop::LoadedPlugin;
 use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore};
-use gateway::{Gateway, ModelKey, Secrets, UnconfinedBackend};
+use gateway::{Gateway, SecretHeader, Secrets, UnconfinedBackend};
 use host::{
     Attempt, BuildReport, Host, ModelAdapter, ModelRequest, Outcome, ParamInfo, Policy, Rejection,
     Request, Training,
@@ -469,7 +469,7 @@ impl Asks {
                 None => actions = next,
             }
         };
-        let key = m.key.as_ref().map(|k| ModelKey {
+        let key = m.key.as_ref().map(|k| SecretHeader {
             secret: k.secret.clone(),
             header: k.header.clone(),
             prefix: k.prefix.clone(),

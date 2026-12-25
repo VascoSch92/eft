@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use event_log::{BlobStore, EventDraft, Fence, LogStore};
-use gateway::{Gateway, GatewayError, HttpRequest, Live, ModelKey, Piece};
+use gateway::{Gateway, GatewayError, HttpRequest, Live, Piece, SecretHeader};
 use host::{
     Messages, ModelAdapter, ModelRequest, ModelResponse, Policy, Projection, SideModel, Tool,
 };
@@ -133,7 +133,7 @@ pub struct Model {
     pub stream: bool,
     /// Where the gateway finds the provider's key. `None` for a server
     /// that takes none, as one on this machine.
-    pub key: Option<ModelKey>,
+    pub key: Option<SecretHeader>,
     /// Send the request here instead of to the adapter's URL, as for a
     /// server that speaks the same API elsewhere.
     pub url: Option<String>,

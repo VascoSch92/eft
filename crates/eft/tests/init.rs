@@ -322,7 +322,7 @@ fn a_store_elsewhere_is_written_in_the_manifest() {
 }
 
 /// The default plugins.
-const DEFAULTS: [&str; 12] = [
+const DEFAULTS: [&str; 13] = [
     "attrib-trace",
     "context-agents-md",
     "context-basic",
@@ -334,6 +334,7 @@ const DEFAULTS: [&str; 12] = [
     "search-policy",
     "tool-fetch",
     "tool-fs",
+    "tool-mcp",
     "tool-shell",
 ];
 
@@ -417,17 +418,23 @@ fn a_default_plugin_is_built_only_once_it_is_changed() {
 fn the_source_that_init_writes_builds_into_what_eft_ships() {
     let (_tmp, home) = home();
     init(&home, &[]);
-    // Both model adapters, so that every plugin is loaded but the three that
-    // train the agent.
+    // Both model adapters and the MCP tool, so that every plugin is loaded
+    // but the three that train the agent.
     let source = home.join(".eft/source");
     let manifest = fs::read_to_string(source.join("eft.toml")).unwrap();
-    let both = manifest.replace(
-        "\nmodels = [\"model-responses\"]",
-        "\nmodels = [\"model-responses\", \"model-http\"]",
-    );
-    assert_ne!(both, manifest);
-    fs::write(source.join("eft.toml"), both).unwrap();
-    let commit = ["commit.gpgSign=false", "commit", "-qam", "Both adapters"];
+    let mut all = manifest;
+    for (from, to) in [
+        (
+            "\nmodels = [\"model-responses\"]",
+            "\nmodels = [\"model-responses\", \"model-http\"]",
+        ),
+        ("\"tool-fetch\"]", "\"tool-fetch\", \"tool-mcp\"]"),
+    ] {
+        assert!(all.contains(from), "{all}");
+        all = all.replace(from, to);
+    }
+    fs::write(source.join("eft.toml"), all).unwrap();
+    let commit = ["commit.gpgSign=false", "commit", "-qam", "Every plugin"];
     git(
         &source,
         &[
