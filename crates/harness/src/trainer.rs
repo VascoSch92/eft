@@ -297,12 +297,13 @@ impl Step {
     fn failures(&self) -> Result<Vec<String>, Error> {
         let mut failures = Vec::new();
         for (id, _) in &self.seen {
-            let outcome = match self.outcome((&ConversationId(id.clone()), Seq::MAX), &self.policies) {
-                Ok(outcome) => outcome,
-                // Its arguments were redacted: it says nothing.
-                Err(train::Error::Args(_)) => continue,
-                Err(e) => return Err(e.into()),
-            };
+            let outcome =
+                match self.outcome((&ConversationId(id.clone()), Seq::MAX), &self.policies) {
+                    Ok(outcome) => outcome,
+                    // Its arguments were redacted: it says nothing.
+                    Err(train::Error::Args(_)) => continue,
+                    Err(e) => return Err(e.into()),
+                };
             let checks: Vec<_> = outcome.checks.iter().map(|c| (c.0.as_str(), c.1)).collect();
             if kernel::passes(&checks, &self.recipe.objective.outcomes) == Some(false) {
                 failures.push(id.clone());

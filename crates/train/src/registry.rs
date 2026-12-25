@@ -392,12 +392,7 @@ impl Registry {
 
     /// The log of a conversation, or of a `run`, as it is now. `None` if it is
     /// not there.
-    fn log_of(
-        &self,
-        c: &ConversationId,
-        run: bool,
-        known: &mut Known,
-    ) -> Result<Option<Rc<Log>>> {
+    fn log_of(&self, c: &ConversationId, run: bool, known: &mut Known) -> Result<Option<Rc<Log>>> {
         if let Some(log) = known.logs.get(c) {
             return Ok(log.clone());
         }
@@ -704,9 +699,7 @@ impl Registry {
             Body::ModelRequest(_) => 8 << 10,
             _ => SHOWN,
         };
-        show(body, most, &|blob, _| {
-            self.payload(runs, blob).map(Some)
-        })?;
+        show(body, most, &|blob, _| self.payload(runs, blob).map(Some))?;
         Ok(body.to_string())
     }
 

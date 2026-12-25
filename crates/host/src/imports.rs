@@ -13,7 +13,9 @@ use crate::bindings::tool::harness::api::gateway as wit_gateway;
 use crate::bindings::tool::harness::api::{
     log_read, plugin_types, side_model, types as wit, wire_types,
 };
-use crate::{Clock, Examples, Grant, HttpRequest, HttpResponse, Index, Making, Memory, SideModel, Training};
+use crate::{
+    Clock, Examples, Grant, HttpRequest, HttpResponse, Index, Making, Memory, SideModel, Training,
+};
 
 /// The state of one call: what its `log-read` import may see, for `invoke`
 /// where its `gateway` import goes, and what it has used.

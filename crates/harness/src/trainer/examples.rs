@@ -275,7 +275,9 @@ impl host::Examples for Examples {
             Ok(ready) => ready,
             Err(e) => return Ok(Err(e)),
         };
-        let fresh = ready.iter().any(|example| matches!(example, Ready::Run(..)));
+        let fresh = ready
+            .iter()
+            .any(|example| matches!(example, Ready::Run(..)));
         let runs = match tasks.runs.as_ref().filter(|_| fresh) {
             Some(runs) => match runs.agent(Some(commit), tasks.secrets.clone()) {
                 Ok(agent) => Some((&**runs, agent)),

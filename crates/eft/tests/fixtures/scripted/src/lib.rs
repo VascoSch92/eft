@@ -90,6 +90,8 @@ fn told<T>(r: Result<Vec<T>, RequestError>, show: impl Fn(T) -> Value) -> Value 
 fn call(op: &Value) -> Value {
     let s = |key: &str| op[key].as_str().unwrap_or_default().to_string();
     match &*s("do") {
+        // More than one for a single call of the model.
+        "all" => op["ops"].as_array().unwrap().iter().map(call).collect(),
         "conversations" => json!(train_data::conversations(window(&s("window")))),
         "trace" => train_data::trace(&s("c"))
             .into_iter()

@@ -89,6 +89,7 @@ fn call(step: &Value, drafts: &mut Vec<ArtifactDraft>) -> Value {
             }
             Value::Null
         }
+        "fail" => Value::Null,
         "loop" => loop {
             std::hint::black_box(0);
         },
@@ -115,6 +116,9 @@ impl Guest for Told {
         let steps = told.next().ok_or("nothing tells it what to do")?;
         let mut drafts = Vec::new();
         let said: Vec<Value> = steps.iter().map(|step| call(step, &mut drafts)).collect();
+        if steps.iter().any(|step| step["do"] == "fail") {
+            return Err(json!(said).to_string());
+        }
         drafts.push(ArtifactDraft {
             kind: ArtifactKind::Task,
             schema: 1,
