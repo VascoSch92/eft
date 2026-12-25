@@ -642,7 +642,9 @@ fn fixes(body: &Value) -> Value {
     }
     let body = body.to_string();
     let (_, rest) = body.split_once("The workspace is ").unwrap();
-    let end = rest.find(". ").or(rest.find(".\\n")).unwrap();
+    // The path itself has a `.` in it.
+    let ends = [". ", ".\\n", ".\""].map(|end| rest.find(end));
+    let end = ends.into_iter().flatten().min().unwrap();
     let path = format!("{}/total.py", &rest[..end]);
     let args = json!({"op": "edit_file", "path": path, "old_text": BUG, "new_text": FIXED});
     let call = json!({"name": "fs", "arguments": args.to_string()});
