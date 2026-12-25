@@ -50,6 +50,17 @@ Search src for this text? · in /app
 fn main    (Some(Plain))
 It does not say what it touches: it may be anything.    (Some(Error))
 
+── a fetch ──
+Fetch this from docs.rs? · in /app
+https://docs.rs/serde?q=a\nYes    (Some(Plain))
+
+── a fetch that claims more than its host ──
+Run fetch with these arguments? · in /app
+{    (Some(Plain))
+  "url": "https://docs.rs/"    (Some(Plain))
+}    (Some(Plain))
+reads host:docs.rs; writes *; read-only    (Some(Dim))
+
 ── an unknown tool ──
 Run web with these arguments? · in /app
 {    (Some(Plain))

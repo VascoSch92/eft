@@ -1335,6 +1335,25 @@ fn a_conversation_becomes_a_task_that_starts_where_it_did() {
     let before = fs::read_dir(w.store.join("runs")).unwrap().count();
     let why = runs(&task, &environment).err().unwrap();
     assert!(matches!(&why, Error::Refused(why) if why.contains("one source")));
+    // Nor is a check of one, whatever it names.
+    let check = check(selected(&task, "scripted"));
+    let file = |f: &File| NewFile {
+        path: f.path.clone(),
+        data: f.data.clone(),
+        executable: f.executable,
+    };
+    let draft = Draft {
+        kind: ArtifactKind::Verifier,
+        schema: 1,
+        body: check.body.clone(),
+        files: check.files.iter().map(file).collect(),
+    };
+    let v = registry.add(draft, Origin::Parents(vec![from.0.clone(), t.clone()]));
+    let v = w.stored(access, &v.unwrap()).unwrap();
+    let open = Runs::open(&w.source).unwrap();
+    let plan = open.plan(&environment).unwrap();
+    let why = open.admit(&plan, &task, &environment, &v).err().unwrap();
+    assert!(why.to_string().contains("one source"), "{why}");
     assert_eq!(fs::read_dir(w.store.join("runs")).unwrap().count(), before);
 }
 
@@ -1466,6 +1485,8 @@ fn a_file_that_may_hold_a_secret_or_leads_away_goes_into_no_workspace_unseen() {
     let e = w.makes("env-snapshot", &from, &own).unwrap();
     let environment = w.stored(access, &e).unwrap();
     assert_eq!(holding(&environment)["run.sh"], ("false", false));
+    // It has that path once.
+    assert_eq!(environment.files.len(), holding(&environment).len());
 }
 
 /// Here a program prints more than the plugin that grades has memory for.

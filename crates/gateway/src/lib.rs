@@ -531,6 +531,10 @@ const EXEC_TIMEOUT: Duration = Duration::from_secs(600);
 /// cut short.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// The same for a tool's fetch: a server that doesn't answer must not hold
+/// the turn for as long as a model may.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Runs the connections of every gateway on a thread of its own, so that a
 /// connection is closed as soon as its request is given up. It is never
 /// shut down: that could wait for the lookup of a host's name.
@@ -795,7 +799,8 @@ impl Gateway {
     }
 
     /// Sends `req` to a host the grant claims. The request ends once the
-    /// grant is no longer live, as when its call is stopped.
+    /// grant is no longer live, as when its call is stopped, and after
+    /// [`FETCH_TIMEOUT`].
     pub fn fetch(&self, live: &dyn Live, g: &Grant, req: HttpRequest) -> Result<HttpResponse> {
         alive(live, g)?;
         let key = host_key(&req.url)?;
@@ -807,7 +812,8 @@ impl Gateway {
                 "{key} is none that the run may reach"
             )));
         }
-        self.send(live, g, req, None)
+        let timeout = self.http_timeout.min(FETCH_TIMEOUT);
+        self.send(live, g, req, timeout, None)
     }
 
     /// Sends a model request the adapter encoded, to a host the grant
@@ -827,12 +833,27 @@ impl Gateway {
         live: &dyn Live,
         g: &Grant,
         left: &Budget,
+        req: HttpRequest,
+        key: Option<&ModelKey>,
+        read: Reader,
+    ) -> Result<HttpResponse> {
+        covers(g, &host_key(&req.url)?, false)?;
+        self.side_model(live, g, left, req, key, read)
+    }
+
+    /// The same for a question that the tool of `g` asks the model in its
+    /// call. Its claims don't name the model's host: the loop sends `req`
+    /// where you set the model, and the tool has no say in it.
+    pub fn side_model(
+        &self,
+        live: &dyn Live,
+        g: &Grant,
+        left: &Budget,
         mut req: HttpRequest,
         key: Option<&ModelKey>,
         read: Reader,
     ) -> Result<HttpResponse> {
         alive(live, g)?;
-        covers(g, &host_key(&req.url)?, false)?;
         if !encrypted_or_local(&req.url) {
             return Err(GatewayError::NotGranted(format!(
                 "{} is neither https nor this machine",
@@ -867,7 +888,7 @@ impl Gateway {
             }
             Ok(piece.keep)
         };
-        let mut resp = self.send(live, g, req, Some(&events))?;
+        let mut resp = self.send(live, g, req, self.http_timeout, Some(&events))?;
         if values.is_empty() {
             return Ok(resp);
         }
@@ -885,8 +906,9 @@ impl Gateway {
             .ok_or_else(|| failed(format!("no secret named `{name}`")))
     }
 
-    /// Sends `req`. A `Host` header is refused: the host is the URL's, the
-    /// one the grant was checked against. A body over [`OUTPUT_LIMIT`]
+    /// Sends `req`, and gives it `timeout` for the whole response. A `Host`
+    /// header is refused: the host is the URL's, the one the grant was
+    /// checked against. A body over [`OUTPUT_LIMIT`]
     /// bytes is cut there, and [`CUT_HEADER`] added.
     ///
     /// With `events`, a body that is an event stream is read as it
@@ -899,6 +921,7 @@ impl Gateway {
         live: &dyn Live,
         g: &Grant,
         req: HttpRequest,
+        timeout: Duration,
         events: Option<&dyn Fn(Vec<String>) -> Result<String>>,
     ) -> Result<HttpResponse> {
         if req
@@ -917,7 +940,7 @@ impl Gateway {
         }
         let req = b.build().map_err(failed)?;
         self.net
-            .block_on(self.exchange(live, g, self.http.execute(req), events))
+            .block_on(self.exchange(live, g, self.http.execute(req), timeout, events))
     }
 
     /// Reads the response that `sent` gives, as [`send`](Self::send) says.
@@ -926,13 +949,14 @@ impl Gateway {
         live: &dyn Live,
         g: &Grant,
         sent: impl Future<Output = reqwest::Result<reqwest::Response>>,
+        timeout: Duration,
         events: Option<&dyn Fn(Vec<String>) -> Result<String>>,
     ) -> Result<HttpResponse> {
         // For all of it: a server that keeps the connection open and says
         // nothing does not hold the call.
-        let until = Instant::now() + self.http_timeout;
+        let limit = (Instant::now(), timeout);
         let mut r = self
-            .within(live, g, until, sent)
+            .within(live, g, limit, sent)
             .await?
             .map_err(|e| GatewayError::NoResponse(e.to_string()))?;
         let status = r.status().as_u16();
@@ -953,7 +977,7 @@ impl Gateway {
         let mut stream = EventStream::default();
         let mut body = Vec::new();
         while body.len() <= OUTPUT_LIMIT {
-            let read = match self.within(live, g, until, r.chunk()).await? {
+            let read = match self.within(live, g, limit, r.chunk()).await? {
                 Err(_) if !answered => None,
                 read => read.map_err(failed)?,
             };
@@ -993,12 +1017,12 @@ impl Gateway {
     }
 
     /// Waits for `step` of a request, while the grant is live and at most
-    /// until `until`. Giving up drops it, which ends the request.
+    /// until `timeout` after `began`. Giving up drops it, which ends the request.
     async fn within<T>(
         &self,
         live: &dyn Live,
         g: &Grant,
-        until: Instant,
+        (began, timeout): (Instant, Duration),
         step: impl Future<Output = T>,
     ) -> Result<T> {
         let mut step = pin!(step);
@@ -1006,8 +1030,8 @@ impl Gateway {
             if !live.live(g) {
                 return Err(failed("its call is no longer running"));
             }
-            if Instant::now() >= until {
-                return Err(failed(format!("timed out after {:?}", self.http_timeout)));
+            if began.elapsed() >= timeout {
+                return Err(failed(format!("timed out after {timeout:?}")));
             }
             if let Ok(out) = tokio::time::timeout(POLL, step.as_mut()).await {
                 return Ok(out);
