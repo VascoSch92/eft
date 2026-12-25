@@ -59,21 +59,15 @@ impl Engine {
     /// Asks the engine, and returns what it printed. It needs your
     /// environment to find its daemon and its images.
     fn ask(self, args: &[&str], time: Duration) -> Result<String> {
-        self.asked(args, time).map_err(GatewayError::from)
-    }
-
-    /// The same, and whether it answered at all if it fails.
-    fn asked(self, args: &[&str], time: Duration) -> std::result::Result<String, Stuck> {
         let program = self.program();
         let mut c = process::Command::new(program);
         c.args(args);
         let deadline = Instant::now() + time;
         let late = || (Instant::now() >= deadline).then(|| format!("no answer in {time:?}"));
-        let said = run(c, program, &[], &late, &|_, _| {}).map_err(Stuck::Engine)?;
+        let said = run(c, program, &[], &late, &|_, _| {})?;
         if said.exit_code != 0 {
             let why = String::from_utf8_lossy(&said.stderr);
-            let why = failed(format!("{program} {}: {}", args[0], why.trim()));
-            return Err(Stuck::This(why));
+            return Err(failed(format!("{program} {}: {}", args[0], why.trim())));
         }
         Ok(String::from_utf8_lossy(&said.stdout).trim().into())
     }
@@ -95,24 +89,25 @@ impl Engine {
     /// Kills and removes a container, with the volumes it has. Podman would
     /// first wait 10 seconds for a program that does not end when it is
     /// asked to.
-    fn remove(self, id: &str) -> Reaped {
+    fn remove(self, id: &str) -> Result<()> {
         let args: &[&str] = match self {
             Engine::Docker => &["rm", "--force", "--volumes", id],
             Engine::Podman => &["rm", "--force", "--volumes", "--time=0", id],
         };
-        self.asked(args, ANSWERS).map(drop)
+        self.ask(args, ANSWERS).map(drop)
     }
 
-    /// Kills and removes every container of a workspace.
+    /// Kills and removes every container of a workspace. Only the question
+    /// which there are says whether the engine is there: one container can
+    /// also hang.
     fn reap(self, workspace: &str) -> Reaped {
         let of = format!("label={LABEL}={workspace}");
         let ps = ["ps", "--all", "--quiet", "--no-trunc", "--filter", &of];
         let found = self.ask(&ps, ANSWERS).map_err(Stuck::Engine)?;
         let mut reaped = Ok(());
         for id in found.lines() {
-            match self.remove(id) {
-                Err(e @ Stuck::This(_)) => reaped = Err(e),
-                done => done?,
+            if let Err(e) = self.remove(id) {
+                reaped = Err(Stuck::This(e));
             }
         }
         reaped

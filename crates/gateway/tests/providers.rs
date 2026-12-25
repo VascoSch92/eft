@@ -446,7 +446,8 @@ fn a_workspace_that_can_not_be_removed_is_in_nobodys_way() {
 /// The part of Docker that a workspace needs, with one container that is
 /// there until `rm` is asked for it. Both `ps` and `rm` fail while the file
 /// `down` is there. The workspace that the file `stuck` names has one that
-/// can't be removed. An image that has `volume` in its name declares one.
+/// can't be removed, and `rm` hangs on it while `hangs` is there. An image that
+/// has `volume` in its name declares one.
 const STAND_IN: &str = r#"#!/bin/sh
 cd "${0%/*}" && echo "$*" >> asked || exit 1
 case "$1" in
@@ -457,7 +458,7 @@ start) echo 67108864 ;;
 ps) [ -e down ] && exit 1
     if [ -e stuck ]; then case "$*" in *"$(cat stuck)") echo c2 ;; esac; fi
     cat made 2>/dev/null; exit 0 ;;
-rm) [ ! -e down ] && case "$*" in *c2) false ;; *) rm -f made ;; esac ;;
+rm) [ ! -e down ] && case "$*" in *c2) [ ! -e hangs ] || sleep 600; false ;; *) rm -f made ;; esac ;;
 esac
 "#;
 
@@ -514,10 +515,7 @@ fn a_container_that_was_not_removed_is_not_forgotten() {
                 fs::create_dir(root.join(name)).unwrap();
                 fs::write(root.join(format!("{name}.lock")), "").unwrap();
             }
-            let names = fs::read_dir(&root).unwrap().map(|e| e.unwrap());
-            let names = names.map(|e| e.file_name().into_string().unwrap());
-            let first = names.filter_map(|n| n.strip_suffix(".lock").map(str::to_string));
-            let first = first.collect::<Vec<_>>().remove(0);
+            let first = first_dead(&root);
             fs::write(bin.join("stuck"), &first).unwrap();
             match opens {
                 true => drop(open(&plain).unwrap()),
@@ -564,17 +562,54 @@ fn a_container_that_was_not_removed_is_not_forgotten() {
         all("rm ", "--volumes");
         return;
     }
-    // The same test, in a process that finds the stand-in first.
+    with_stand_in("a_container_that_was_not_removed_is_not_forgotten", &[]);
+}
+
+/// The engine is there, and one `rm` never ends.
+#[test]
+#[ignore = "waits a minute for an answer"]
+fn a_container_that_hangs_keeps_no_other_workspace() {
+    if let Some(bin) = std::env::var_os("STAND_IN") {
+        let (_tmp, root) = root();
+        fs::create_dir(&root).unwrap();
+        for name in ["run-a", "run-b", "run-c"] {
+            fs::create_dir(root.join(name)).unwrap();
+            fs::write(root.join(format!("{name}.lock")), "").unwrap();
+        }
+        let first = first_dead(&root);
+        let bin = Path::new(&bin);
+        fs::write(bin.join("stuck"), &first).unwrap();
+        fs::write(bin.join("hangs"), "").unwrap();
+        Container::new(Engine::Docker, &root).clean().unwrap();
+        // Its lock, and that of all.
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        assert!(root.join(format!("{first}.lock")).exists());
+        return;
+    }
+    with_stand_in(
+        "a_container_that_hangs_keeps_no_other_workspace",
+        &["--ignored"],
+    );
+}
+
+/// The workspace in `root` that is asked for first when all are cleaned up.
+fn first_dead(root: &Path) -> String {
+    let names = fs::read_dir(root).unwrap().map(|e| e.unwrap().file_name());
+    let mut names = names.map(|name| name.into_string().unwrap());
+    let first = names.find_map(|n| n.strip_suffix(".lock").map(str::to_string));
+    first.unwrap()
+}
+
+/// Runs the test `name` in a process that finds the stand-in first.
+fn with_stand_in(name: &str, more: &[&str]) {
     let tmp = tempfile::tempdir().unwrap();
     let docker = tmp.path().join("docker");
     fs::write(&docker, STAND_IN).unwrap();
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
     let path = std::env::var("PATH").unwrap();
     let out = process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "a_container_that_was_not_removed_is_not_forgotten",
-        ])
+        .args(["--exact", name])
+        .args(more)
         .env("PATH", format!("{}:{path}", tmp.path().display()))
         .env("STAND_IN", tmp.path())
         .output()

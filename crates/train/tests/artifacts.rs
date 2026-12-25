@@ -1117,6 +1117,25 @@ fn what_was_left_of_a_redaction_is_gone_for_the_next_deletion_too() {
     assert!(s.kept().is_empty() && !asked(vec![]));
 }
 
+/// It says nothing of what it was made from, as one that is lost.
+#[test]
+fn a_damaged_manifest_of_what_was_left_holds_up_no_deletion() {
+    let s = Store::new();
+    let place = [("a", 100, Train), ("b", 200, Train)];
+    s.conversation("a", 100, '1', &["a secret"]);
+    s.conversation("b", 200, '1', &["b"]);
+    let a = Case::of(&s, &s.host(&place), "a", "its own words");
+    redact(&s, "a", "a secret");
+    let name = a.task.digest.0.strip_prefix("sha256:").unwrap();
+    let task = s.kept().into_iter().find(|p| p.ends_with(name)).unwrap();
+    fs::write(&task, "{}").unwrap();
+    let left = vec![a.verifier.digest.clone()];
+    let before = |_: &mut dyn FnMut(&Digest) -> bool| Ok::<_, ArtifactError>(left);
+    s.registry().revoke_after(&id("b"), before).unwrap();
+    let name = a.verifier.digest.0.strip_prefix("sha256:").unwrap();
+    assert!(s.kept().iter().any(|p| p.ends_with(name)));
+}
+
 /// It is made from both, and is asked for the lost one first.
 #[test]
 fn what_is_made_of_something_lost_and_something_revoked_is_revoked() {

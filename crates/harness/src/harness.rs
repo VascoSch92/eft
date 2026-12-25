@@ -273,11 +273,16 @@ pub fn delete(root: &Path, id: &ConversationId) -> Result<(), Error> {
     // What was made from it to train on goes first. From then on none of
     // that is read, also if this is cut short.
     fresh::idle(root, &registry, id)?;
+    let forget = || snapshot::forget(root, id).map_err(Error::Snapshot);
+    // Without a log only what was made says that something is left.
+    if !there {
+        forget()?;
+    }
     let revoke = || registry.revoke_after(id, |gone| fresh::sweep(root, &registry, id, gone));
     let revoked = revoke()?;
     let cleaned = fresh::clean(root);
-    snapshot::forget(root, id).map_err(Error::Snapshot)?;
     if there {
+        forget()?;
         log.delete(id)?;
     }
     // The first of all artifacts may have been made meanwhile.
