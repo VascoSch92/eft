@@ -18,6 +18,7 @@
 //! was made from it. That is worked out from the conversation at each read:
 //! there is no moment between the two.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
@@ -337,7 +338,9 @@ impl Registry {
 
     /// Whether it may be read as far as redactions and deletions go: its
     /// own, and those of all that it was made from. `known` has what was
-    /// worked out so far.
+    /// worked out so far. That something is missing is an error, and does not
+    /// say that it was revoked: a deletion writes that down first, and a
+    /// redaction leaves a mark.
     fn alive(&self, state: &State, digest: &Digest, known: &mut Known) -> Result<bool> {
         if let Some(alive) = known.alive.get(digest) {
             return Ok(*alive);
@@ -351,18 +354,15 @@ impl Registry {
         if state.find(digest).is_none_or(|m| state.revoked(&m.1)) {
             return Ok(false);
         }
-        let Some(manifest) = self.manifest(digest)? else {
-            return Ok(false);
-        };
+        let manifest = self.manifest(digest)?.ok_or(Unavailable)?;
         for blob in manifest.blobs() {
             if self.redacted(&blob.blob)? {
                 return Ok(false);
             }
         }
         if let Some(span) = &manifest.recorded {
-            let Some(log) = self.log_of(&span.conversation, known)? else {
-                return Ok(false);
-            };
+            let log = self.log_of(&span.conversation, known)?;
+            let log = log.ok_or(Unavailable)?;
             let part = log.part(span.first, span.last);
             if log.gone[part.clone()].contains(&true) {
                 return Ok(false);
@@ -371,12 +371,16 @@ impl Registry {
                 return Err(Changed(digest.clone()));
             }
         }
+        // One that was revoked says more than one that is missing.
+        let mut missing = Ok(true);
         for parent in &manifest.parents {
-            if !self.alive(state, &parent.artifact.digest, known)? {
-                return Ok(false);
+            match self.alive(state, &parent.artifact.digest, known) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(e) => missing = Err(e),
             }
         }
-        Ok(true)
+        missing
     }
 
     /// The log of a conversation, as it is now. `None` if it is not there.
@@ -414,6 +418,32 @@ impl Registry {
         });
         known.logs.insert(c.clone(), log.clone());
         Ok(log)
+    }
+
+    /// The first of `all` that may not be used: it was revoked, or it can't be
+    /// read now. One that was never here may be.
+    pub fn unusable<'a>(&self, all: &[&'a Digest]) -> Result<Option<&'a Digest>> {
+        let state = self.state()?;
+        let mut known = Known::default();
+        for digest in all.iter().filter(|d| state.find(d).is_some()) {
+            match self.alive(&state, digest, &mut known) {
+                Ok(true) => {}
+                Ok(false) | Err(Unavailable) => return Ok(Some(digest)),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Of each artifact that `all` names, whether it was made from the
+    /// conversation `c`.
+    pub fn made_from(&self, all: &[&Digest], c: &ConversationId) -> Result<Vec<bool>> {
+        let state = self.state()?;
+        let of = |digest: &&Digest| {
+            let family = state.find(digest).map(|m| &m.1);
+            matches!(family, Some(Family::Conversation { conversation, .. }) if conversation == c)
+        };
+        Ok(all.iter().map(of).collect())
     }
 
     /// Whether the reader may name `r` now, and its manifest.
@@ -899,7 +929,34 @@ impl Registry {
     /// nothing. Something can be made until the conversation is deleted, so
     /// call it again after that.
     pub fn revoke(&self, c: &ConversationId) -> Result<bool> {
-        if !self.log.exists(&self.stream)? {
+        self.revoke_after(c, |_| Ok(Vec::new()))
+    }
+
+    /// Whether something of the conversation `c` is still here: nothing is
+    /// after [`revoke`](Registry::revoke) went to its end.
+    pub fn holds(&self, c: &ConversationId) -> Result<bool> {
+        for (made, family) in &self.state()?.made {
+            if matches!(family, Family::Conversation { conversation, .. } if conversation == c)
+                && self.blobs.get_prefix(&made.artifact.digest, 0)? != Content::Missing
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The same, but first `before` deletes what is kept elsewhere of the
+    /// artifacts that are deleted here: it can ask of each whether it is one.
+    /// It returns those that it could not do this for. They are not read
+    /// either, but what says that they were revoked stays, for the next call:
+    /// of one that a redaction revoked nothing else does.
+    pub fn revoke_after<E: From<ArtifactError>>(
+        &self,
+        c: &ConversationId,
+        before: impl FnOnce(&mut dyn FnMut(&Digest) -> bool) -> std::result::Result<Vec<Digest>, E>,
+    ) -> std::result::Result<bool, E> {
+        let there = self.log.exists(&self.stream);
+        if !there.map_err(ArtifactError::from)? {
             return Ok(false);
         }
         let lock = self.lock()?;
@@ -910,21 +967,32 @@ impl Registry {
             };
             lock.write(By::Kernel, Body::ArtifactRevoked(revoked))?;
         }
-        self.sweep(&state)?;
+        let mut known = Known::default();
+        let left = before(&mut |digest| {
+            state.find(digest).is_some()
+                && matches!(self.alive(&state, digest, &mut known), Ok(false))
+        })?;
+        self.sweep(&state, &mut known, left)?;
         Ok(true)
     }
 
     /// Deletes every blob that no artifact has which may still be read: also
     /// those of one that a redaction revoked, and of a call that was cut
-    /// short. The caller holds the registry.
-    fn sweep(&self, state: &State) -> Result<()> {
-        let mut known = Known::default();
+    /// short. Of those in `left` the manifests stay, and those of all that
+    /// they were made from. The caller holds the registry.
+    fn sweep(&self, state: &State, known: &mut Known, mut left: Vec<Digest>) -> Result<()> {
         let mut keep = HashSet::new();
+        while let Some(digest) = left.pop() {
+            if let Some(manifest) = self.manifest(&digest)? {
+                left.extend(manifest.parents.into_iter().map(|p| p.artifact.digest));
+            }
+            keep.insert(digest);
+        }
         for (made, _) in &state.made {
             let digest = &made.artifact.digest;
             // One whose conversation can't be read is not revoked: what it
             // names stays, and the others go on.
-            if let Ok(false) = self.alive(state, digest, &mut known) {
+            if let Ok(false) = self.alive(state, digest, known) {
                 continue;
             }
             keep.insert(digest.clone());
@@ -936,6 +1004,7 @@ impl Registry {
                 Err(e) => return Err(e),
             }
         }
+        let mut drop = Vec::new();
         let mut dirs = vec![self.root.join(REGISTRY).join("blobs")];
         while let Some(dir) = dirs.pop() {
             let entries = match fs::read_dir(&dir) {
@@ -946,12 +1015,19 @@ impl Registry {
             for entry in entries {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
+                let blob = Digest(format!("sha256:{name}"));
                 if entry.file_type()?.is_dir() {
                     dirs.push(entry.path());
-                } else if !keep.contains(&Digest(format!("sha256:{name}"))) {
-                    fs::remove_file(entry.path())?;
+                } else if !keep.contains(&blob) {
+                    drop.push((state.at.get(&blob), entry.path()));
                 }
             }
+        }
+        // The manifests go last, and what was made from an artifact before it:
+        // if this is cut short, they still say what is to be deleted.
+        drop.sort_by_key(|(at, _)| (at.is_some(), Reverse(*at)));
+        for (_, path) in drop {
+            fs::remove_file(path)?;
         }
         Ok(())
     }

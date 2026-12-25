@@ -17,7 +17,7 @@ use types::{
 };
 use versions::{Bumped, Ledger, Passed, RecipeFile, Review, Rules, Upstream, Versions};
 
-use crate::{Conversation, Error, shipped, snapshot};
+use crate::{Conversation, Error, fresh, shipped, snapshot};
 
 /// What each plugin call may use (W1).
 const PLUGIN_LIMITS: host::Limits = host::Limits {
@@ -252,11 +252,18 @@ pub fn bump(source: &Path) -> Result<Option<Bumped>, Error> {
 
 /// Deletes the conversation `id` of the store at `root` for good: its log,
 /// the messages, outputs and files that no other conversation has too, and
-/// all that was made from it to train on.
-/// Fails with [`Error::Leased`] while a turn of it runs.
+/// all that was made from it to train on, with the fresh runs of that. A
+/// workspace that is open now goes when its run ends.
+/// Fails with [`Error::Leased`] while a turn of it runs, and with
+/// [`Error::Running`] while a fresh run of it does. With [`Error::Left`] it is
+/// deleted, but a workspace that a run left is not.
 pub fn delete(root: &Path, id: &ConversationId) -> Result<(), Error> {
     let log = JsonlStore::new(root);
-    if !log.exists(id)? {
+    let registry = train::Registry::open(root);
+    // Without a log there may still be what was made from it: a deletion that
+    // was cut short leaves that, and so did one of an older eft.
+    let there = log.exists(id)?;
+    if !there && !registry.holds(id)? {
         return Err(Error::NotFound(id.clone()));
     }
     if log.held(id)? {
@@ -265,19 +272,19 @@ pub fn delete(root: &Path, id: &ConversationId) -> Result<(), Error> {
     // The log goes last: it is what says that there is something to delete.
     // What was made from it to train on goes first. From then on none of
     // that is read, also if this is cut short.
-    let registry = train::Registry::open(root);
-    let revoke = || {
-        let revoked = registry.revoke(id);
-        revoked.map_err(|e| Error::Artifacts(e.to_string()))
-    };
+    fresh::idle(root, &registry, id)?;
+    let revoke = || registry.revoke_after(id, |gone| fresh::sweep(root, &registry, id, gone));
     let revoked = revoke()?;
+    let cleaned = fresh::clean(root);
     snapshot::forget(root, id).map_err(Error::Snapshot)?;
-    log.delete(id)?;
+    if there {
+        log.delete(id)?;
+    }
     // The first of all artifacts may have been made meanwhile.
     if !revoked {
         revoke()?;
     }
-    Ok(())
+    cleaned
 }
 
 /// What a harness shares with its conversations.
