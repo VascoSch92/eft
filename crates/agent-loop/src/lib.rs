@@ -38,14 +38,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use event_log::{BlobStore, EventDraft, Fence, LogStore};
 use gateway::{Gateway, GatewayError, HttpRequest, Live, ModelKey, Piece};
-use host::{Messages, ModelAdapter, ModelRequest, Policy, Projection, Tool};
+use host::{
+    Messages, ModelAdapter, ModelRequest, ModelResponse, Policy, Projection, SideModel, Tool,
+};
 use kernel::{
     Action, Answer, Budget, Failure, Grant, Next, Proposal, RetrySettings, State, ToolOutput, Turn,
     TurnInput, Vetoes,
 };
 use serde_json::{Value, json};
 use types::{
-    Allow, Body, By, CallId, CallState, CallStateChange, Claims, Commit, ConversationId,
+    Allow, BlobRef, Body, By, CallId, CallState, CallStateChange, Claims, Commit, ConversationId,
     ConversationState, Digest, EndReason, Event, Retention, Risk, Seq, Timestamp, Tokens,
     TurnEnded, Vote,
 };
@@ -152,6 +154,7 @@ pub struct Config {
 /// A turn in progress: the seq and time of its first event, its last
 /// step, what it spent apart from time, and how many model calls failed in
 /// a row and were to be tried again.
+#[derive(Clone)]
 struct Open {
     start: Seq,
     started_ms: u64,
@@ -178,6 +181,9 @@ impl Open {
     fn observe(&mut self, e: &Event) {
         match (&e.body, &e.call) {
             (Body::ConversationState(ConversationState::Running { step }), _) => self.step = *step,
+            // A tool's question to the model, spent once it may be sent.
+            (Body::ModelRequest(_), _) => self.used.model_calls += 1,
+            (Body::ModelAnswer(r), _) => self.used.tokens += r.tokens.input + r.tokens.output,
             (Body::ModelResponse(r), _) => {
                 self.used.tokens += r.tokens.input + r.tokens.output;
                 self.retries = 0;
@@ -191,6 +197,13 @@ impl Open {
             }
             _ => {}
         }
+    }
+
+    /// What it leaves of `budget`. Its time counts from its first event.
+    fn left(&self, budget: &Budget) -> Budget {
+        let mut used = self.used;
+        used.wall_ms = now_ms().saturating_sub(self.started_ms);
+        budget.left(&used)
     }
 
     /// The id of call `k` of this step, from 1 in the model's order, or
@@ -723,16 +736,7 @@ impl AgentLoop {
             effort: m.effort.clone(),
             streaming: m.stream,
         };
-        let name = &adapter.name;
-        let mut http: HttpRequest = match adapter.plugin.encode(&req) {
-            Ok(Ok(http)) => http.into(),
-            Ok(Err(e)) => return Ok(Err(format!("the model adapter `{name}` failed: {e}"))),
-            Err(crash) => return Ok(Err(format!("the model adapter `{name}` crashed: {crash}"))),
-        };
-        if let Some(url) = &m.url {
-            http.url.clone_from(url);
-        }
-        Ok(Ok((req, http)))
+        Ok(encode(adapter, m, &req).map(|http| (req, http)))
     }
 
     /// Proposes the model call that sends `http`, claiming to read `host`,
@@ -745,15 +749,7 @@ impl AgentLoop {
         host: String,
     ) -> Result<bool, Error> {
         // The model call is a call like any other: logged, gated, then run.
-        let args = json!({
-            "model": req.model,
-            "messages": req.messages,
-            "tools": req.tools,
-            "max_tokens": req.max_tokens,
-            "effort": req.effort,
-            "stream": req.streaming,
-        })
-        .to_string();
+        let args = record(req);
         let claims = Claims {
             reads: vec![host],
             writes: vec![],
@@ -971,9 +967,32 @@ impl AgentLoop {
         match &call.target {
             Target::Tool(i) => {
                 let tool = &self.plugins.tools[*i];
-                let ran = tool
-                    .plugin
-                    .invoke(run.c, &call.args, &self.gateway, live, grant);
+                let asker = Arc::new(Asker {
+                    c: run.c.clone(),
+                    fence: self.fences[run.c],
+                    tool: tool.by(),
+                    log: self.log.clone(),
+                    blobs: self.blobs.clone(),
+                    gateway: self.gateway.clone(),
+                    adapter: self.adapter().clone(),
+                    model: self.config.model.clone(),
+                    budget: self.config.budget,
+                    live: live.clone(),
+                    asked: Mutex::new((run.open.clone(), None)),
+                });
+                let ran = tool.plugin.invoke(
+                    run.c,
+                    &call.args,
+                    &self.gateway,
+                    live,
+                    asker.clone(),
+                    grant,
+                );
+                let (open, broken) = &mut *lock(&asker.asked);
+                run.open = open.clone();
+                if let Some(e) = broken.take() {
+                    return Err(e);
+                }
                 Ok(match ran {
                     Ok(Ok(out)) => Ok(ToolOutput {
                         output: self.blobs.put(out.content.as_bytes())?,
@@ -990,15 +1009,7 @@ impl AgentLoop {
                 left.model_calls = left.model_calls.saturating_add(1);
                 let key = self.config.model.key.as_ref();
                 let adapter = &self.adapter().plugin;
-                let read = |events: Vec<String>| match adapter.piece(&events) {
-                    Ok(Ok(p)) => Ok(Piece {
-                        text: p.content,
-                        reasoning: p.reasoning,
-                        keep: p.keep,
-                    }),
-                    Ok(Err(e)) => Err(e),
-                    Err(crash) => Err(format!("the model adapter crashed: {crash}")),
-                };
+                let read = |events| piece(adapter, events);
                 let resp = match self.gateway.model(&*live, &grant, &left, req, key, &read) {
                     Ok(resp) => resp,
                     Err(e) => {
@@ -1038,20 +1049,8 @@ impl AgentLoop {
                 }
                 let text = text.to_string();
                 let output = self.blobs.put(text.as_bytes())?;
-                let reasoning = match reply.reasoning.as_str() {
-                    "" => None,
-                    text => Some(self.blobs.put(text.as_bytes())?),
-                };
-                let response = types::ModelResponse {
-                    model: self.config.model.name.clone(),
-                    response: output.clone(),
-                    tokens: Tokens {
-                        input: reply.input_tokens.into(),
-                        output: reply.output_tokens.into(),
-                        reasoning: reply.reasoning_tokens.into(),
-                    },
-                    reasoning,
-                };
+                let model = &self.config.model.name;
+                let response = response(&*self.blobs, model, output.clone(), &reply)?;
                 run.reply = Some((response, parsed));
                 Ok(Ok(ToolOutput {
                     output,
@@ -1070,9 +1069,7 @@ impl AgentLoop {
     /// What is left of the turn's budget. Its time counts from its first
     /// event, so a turn resumed after a crash keeps the time it spent.
     fn left(&self, run: &Run) -> Budget {
-        let mut used = run.open.used;
-        used.wall_ms = now_ms().saturating_sub(run.open.started_ms);
-        self.config.budget.left(&used)
+        run.open.left(&self.config.budget)
     }
 
     fn append(
@@ -1109,6 +1106,183 @@ impl AgentLoop {
     fn state(&self, c: &ConversationId, state: ConversationState) -> Result<Event, Error> {
         self.append(c, None, By::Kernel, Body::ConversationState(state))
     }
+}
+
+/// Answers the questions that one call of a tool asks the model.
+struct Asker {
+    c: ConversationId,
+    fence: Fence,
+    tool: By,
+    log: Arc<dyn LogStore + Send + Sync>,
+    blobs: Arc<dyn BlobStore + Send + Sync>,
+    gateway: Arc<Gateway>,
+    adapter: LoadedPlugin<ModelAdapter>,
+    model: Model,
+    budget: Budget,
+    live: Arc<Running>,
+    /// The turn with what the questions spent, and why one could not be
+    /// logged, which ends the turn.
+    asked: Mutex<(Open, Option<Error>)>,
+}
+
+impl SideModel for Asker {
+    fn ask(&self, g: &Grant, instructions: &str, text: &str) -> Result<String, String> {
+        let (open, broken) = &mut *lock(&self.asked);
+        self.answer(open, g, instructions, text)
+            .unwrap_or_else(|e| {
+                let why = e.to_string();
+                *broken = Some(e);
+                Err(why)
+            })
+    }
+}
+
+impl Asker {
+    /// Logs the question, sends it, and logs the answer.
+    fn answer(
+        &self,
+        open: &mut Open,
+        g: &Grant,
+        instructions: &str,
+        text: &str,
+    ) -> Result<Result<String, String>, Error> {
+        // Before it is logged, which spends a model call (L4).
+        let left = open.left(&self.budget);
+        if left.is_spent() {
+            return Ok(Err("the turn's budget is spent".into()));
+        }
+        let m = &self.model;
+        let messages = json!([
+            {"role": "system", "content": instructions},
+            {"role": "user", "content": text},
+        ]);
+        let req = ModelRequest {
+            model: m.name.clone(),
+            messages: messages.to_string(),
+            tools: "[]".into(),
+            max_tokens: m.max_tokens,
+            effort: m.effort.clone(),
+            streaming: m.stream,
+        };
+        let http = match encode(&self.adapter, m, &req) {
+            Ok(http) => http,
+            Err(e) => return Ok(Err(e)),
+        };
+        let request = types::ModelRequest {
+            model: m.name.clone(),
+            request: self.blobs.put(record(&req).as_bytes())?,
+        };
+        self.append(open, g, self.tool.clone(), Body::ModelRequest(request))?;
+        // Nothing of the answer is shown as it comes: it is not the agent's.
+        let read = |events| {
+            piece(&self.adapter.plugin, events).map(|p| Piece {
+                text: String::new(),
+                reasoning: String::new(),
+                keep: p.keep,
+            })
+        };
+        let key = m.key.as_ref();
+        let resp = match self
+            .gateway
+            .side_model(&*self.live, g, &left, http, key, &read)
+        {
+            Ok(resp) => resp,
+            Err(e) => return Ok(Err(e.to_string())),
+        };
+        let reply = match self.adapter.plugin.decode(&resp.into()) {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(e)) => return Ok(Err(e)),
+            Err(crash) => return Ok(Err(format!("the model adapter crashed: {crash}"))),
+        };
+        let content = json!({"content": reply.content, "tool_calls": []}).to_string();
+        let output = self.blobs.put(content.as_bytes())?;
+        let answer = response(&*self.blobs, &m.name, output, &reply)?;
+        self.append(open, g, self.adapter.by(), Body::ModelAnswer(answer))?;
+        Ok(match reply.content.trim() {
+            "" => Err("the model gave no text".into()),
+            _ => Ok(reply.content),
+        })
+    }
+
+    fn append(&self, open: &mut Open, g: &Grant, by: By, body: Body) -> Result<(), Error> {
+        let draft = EventDraft {
+            ts: Timestamp::from_ms(now_ms()),
+            call: Some(g.call().clone()),
+            cand: None,
+            by,
+            body,
+        };
+        open.observe(&self.log.append(&self.c, draft, self.fence)?);
+        Ok(())
+    }
+}
+
+/// `req` as the log keeps it.
+fn record(req: &ModelRequest) -> String {
+    json!({
+        "model": req.model,
+        "messages": req.messages,
+        "tools": req.tools,
+        "max_tokens": req.max_tokens,
+        "effort": req.effort,
+        "stream": req.streaming,
+    })
+    .to_string()
+}
+
+/// The HTTP request that sends `req` to `m`. `Err` says why the adapter
+/// made none.
+fn encode(
+    adapter: &LoadedPlugin<ModelAdapter>,
+    m: &Model,
+    req: &ModelRequest,
+) -> Result<HttpRequest, String> {
+    let name = &adapter.name;
+    let mut http: HttpRequest = match adapter.plugin.encode(req) {
+        Ok(Ok(http)) => http.into(),
+        Ok(Err(e)) => return Err(format!("the model adapter `{name}` failed: {e}")),
+        Err(crash) => return Err(format!("the model adapter `{name}` crashed: {crash}")),
+    };
+    if let Some(url) = &m.url {
+        http.url.clone_from(url);
+    }
+    Ok(http)
+}
+
+/// What the adapter makes of some events of a streamed reply.
+fn piece(adapter: &ModelAdapter, events: Vec<String>) -> Result<Piece, String> {
+    match adapter.piece(&events) {
+        Ok(Ok(p)) => Ok(Piece {
+            text: p.content,
+            reasoning: p.reasoning,
+            keep: p.keep,
+        }),
+        Ok(Err(e)) => Err(e),
+        Err(crash) => Err(format!("the model adapter crashed: {crash}")),
+    }
+}
+
+/// The event body of `reply`, whose text is in the blob `response`.
+fn response(
+    blobs: &dyn BlobStore,
+    model: &str,
+    response: BlobRef,
+    reply: &ModelResponse,
+) -> Result<types::ModelResponse, Error> {
+    let reasoning = match reply.reasoning.as_str() {
+        "" => None,
+        text => Some(blobs.put(text.as_bytes())?),
+    };
+    Ok(types::ModelResponse {
+        model: model.into(),
+        response,
+        tokens: Tokens {
+            input: reply.input_tokens.into(),
+            output: reply.output_tokens.into(),
+            reasoning: reply.reasoning_tokens.into(),
+        },
+        reasoning,
+    })
 }
 
 fn now_ms() -> u64 {

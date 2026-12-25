@@ -319,7 +319,7 @@ fn a_store_elsewhere_is_written_in_the_manifest() {
 }
 
 /// The default plugins.
-const DEFAULTS: [&str; 10] = [
+const DEFAULTS: [&str; 11] = [
     "attrib-trace",
     "context-basic",
     "grade-tests",
@@ -328,6 +328,7 @@ const DEFAULTS: [&str; 10] = [
     "policy-base",
     "resolve-first",
     "search-policy",
+    "tool-fetch",
     "tool-fs",
     "tool-shell",
 ];
@@ -376,7 +377,7 @@ fn a_default_plugin_is_built_only_once_it_is_changed() {
     // `plugins/build.sh` built it.
     let shipped = files(&repo_components());
     let components = files(&kept);
-    assert_eq!(components.len(), 5);
+    assert_eq!(components.len(), 6);
     for (_, component) in &components {
         assert!(shipped.iter().any(|(_, s)| s == component));
     }

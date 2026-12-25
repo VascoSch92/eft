@@ -756,7 +756,10 @@ fn a_source_from_before_plugin_toml_runs_and_takes_candidates_and_a_bump() {
     let file = source.join("eft.toml");
     let manifest = fs::read_to_string(&file).unwrap();
     let (alone, both) = ("tools = [\"mine\"]", "tools = [\"mine\", \"tool-shell\"]");
-    let yours = manifest.replace("tools = [\"tool-fs\", \"tool-shell\"]", alone);
+    let yours = manifest.replace(
+        "tools = [\"tool-fs\", \"tool-shell\", \"tool-fetch\"]",
+        alone,
+    );
     assert_ne!(yours, manifest);
     fs::write(&file, yours).unwrap();
     git(&source, &["add", "-A"]);

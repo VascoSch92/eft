@@ -579,10 +579,8 @@ impl Runs {
         drop(agent);
 
         let events = shared.log.read(&id, 1, u32::MAX)?;
-        let tokens = events.iter().map(|e| match &e.body {
-            Body::ModelResponse(r) => r.tokens.input + r.tokens.output,
-            _ => 0,
-        });
+        let tokens = events.iter().filter_map(|e| e.body.tokens());
+        let tokens = tokens.map(|t| t.input + t.output);
         let ended = RunEnded {
             end: kernel::run_end(reason, took >= time),
             tokens: tokens.sum(),
