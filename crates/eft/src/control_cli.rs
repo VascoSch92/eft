@@ -685,6 +685,13 @@ impl Control {
             return Then::Stay;
         };
         settings.saved = false;
+        if settings.deleting {
+            // The wheel does nothing; all but a yes keeps it.
+            if !matches!(&key, Key::Mouse(m) if m.what != MouseDid::Press) {
+                self.failed = settings.delete(key, source).err();
+            }
+            return Then::Stay;
+        }
         match key {
             Key::Mouse(m) if m.what == MouseDid::Press => {
                 let at = Position::new(m.col, m.row);
@@ -1914,10 +1921,20 @@ impl Control {
         let story = matches!(self.open, Some((.., Open::Story(_))));
         let typed = self.rename.is_some() || self.settings.as_ref().is_some_and(Settings::typing);
         let keys: &[(&str, &str)] = match (self.inside, story) {
+            _ if self.settings.as_ref().is_some_and(Settings::naming) => {
+                &[("enter", "its value"), ("esc", "cancel")]
+            }
             _ if typed => &[("enter", "save"), ("esc", "cancel")],
             _ if self.settings.as_ref().is_some_and(Settings::choosing) => {
                 &[("←→", "choose"), ("enter", "save"), ("esc", "cancel")]
             }
+            _ if self.settings.as_ref().is_some_and(Settings::on_a_secret) => &[
+                ("↑↓", "choose"),
+                ("enter", "change"),
+                ("D", "delete"),
+                ("esc", "back"),
+                ("q", "leave"),
+            ],
             _ if self.settings.is_some() => &[
                 ("↑↓", "choose"),
                 ("enter", "change"),
@@ -2007,7 +2024,7 @@ impl Control {
             let line = Span::styled(does, look(Style::Ask));
             return in_the_middle(vec![line], area, buffer);
         }
-        if self.deleting.is_some() {
+        if self.deleting.is_some() || self.settings.as_ref().is_some_and(|s| s.deleting) {
             let ask = vec![
                 (Style::Error, "Delete it for good?".into()),
                 (Style::Bold, "   y".into()),
@@ -3387,13 +3404,20 @@ mod tests {
         };
         let down = [Key::Down, Key::Down, Key::Down];
         let typed = [Key::Enter, Key::DeleteToStart, Key::Char('9')];
-        let choose = [Key::End, Key::Up, Key::Enter, Key::Right];
+        let choose = [Key::End, Key::Up, Key::Up, Key::Up, Key::Enter, Key::Right];
+        let delete = [Key::End, Key::Up, Key::Char('D')];
+        let mut name = vec![Key::End, Key::Enter, Key::Paste("github".into())];
+        let naming = name.clone();
+        name.extend([Key::Enter, Key::Paste("sk-1234".into())]);
         let all = [
-            snapshot(&drawn(&mut open(&["openai"]), &[], 100, 20), true),
-            after(&mut open(&[]), &[&down[..], &typed].concat(), 80, 18),
+            snapshot(&drawn(&mut open(&["openai"]), &[], 100, 23), true),
+            after(&mut open(&[]), &[&down[..], &typed].concat(), 80, 22),
             // With no room for all, the chosen one is in sight.
             after(&mut open(&["openai"]), &[Key::End], 50, 8),
-            after(&mut open(&["openai"]), &choose, 80, 18),
+            after(&mut open(&["openai"]), &choose, 80, 22),
+            after(&mut open(&["openai"]), &delete, 80, 10),
+            after(&mut open(&["openai"]), &naming, 80, 10),
+            after(&mut open(&["openai"]), &name, 80, 10),
         ];
         insta::assert_snapshot!(all.join("\n"));
     }
