@@ -216,6 +216,27 @@ fn examples() -> Vec<Event> {
             }),
         ),
         event(
+            14,
+            None,
+            By::Kernel,
+            Body::ContextFiles(ContextFiles {
+                files: vec![
+                    ContextFile {
+                        path: "AGENTS.md".into(),
+                        content: Some(blob('e', 65_536)),
+                        left_out: 12,
+                        error: None,
+                    },
+                    ContextFile {
+                        path: ".env".into(),
+                        content: None,
+                        left_out: 0,
+                        error: Some("it often holds secrets".into()),
+                    },
+                ],
+            }),
+        ),
+        event(
             21,
             None,
             By::Kernel,

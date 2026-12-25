@@ -353,6 +353,29 @@ pub struct ConversationStarted {
     pub snapshot: Option<Snapshot>,
 }
 
+/// Body of `context.files`: the files of the workspace that the context
+/// plugins asked for and that the log did not have yet, as they were then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextFiles {
+    pub files: Vec<ContextFile>,
+}
+
+/// One of them. With neither `content` nor `error`, it was not there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextFile {
+    /// Its path in the workspace, as the plugin gave it.
+    pub path: String,
+    /// Its start, or all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<BlobRef>,
+    /// How many bytes after `content` are left out.
+    #[serde(default)]
+    pub left_out: u64,
+    /// Why eft did not read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// The files a conversation started from: a commit in the store's
 /// `snapshots.git`, or why there is none.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -771,6 +794,7 @@ macro_rules! kinds {
 kinds! {
     "conversation.started" => ConversationStarted(ConversationStarted),
     "conversation.state" => ConversationState(ConversationState),
+    "context.files" => ContextFiles(ContextFiles),
     "input.user" => InputUser(InputBody),
     "input.steer" => InputSteer(InputBody),
     "input.allow" => InputAllow(InputAllow),
