@@ -145,7 +145,9 @@ interface artifact-read {
   /// workspace started from, and `none` if they are not known. A link is
   /// among them, and can't be read.
   files: func(r: artifact-ref) -> option<list<file-entry>>;
-  /// Bytes of one file, from byte `start` on.
+  /// Bytes of one file, from byte `start` on. `none` for one that a workspace
+  /// started from if its path has a name that often holds secrets, such as
+  /// `.env`, and `fresh.secret_files` of the recipe does not name it.
   read-file: func(r: artifact-ref, path: string, start: u64, max-bytes: u32) -> option<list<u8>>;
 }
 

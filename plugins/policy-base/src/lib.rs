@@ -137,8 +137,48 @@ mod tests {
             "tls/server.pem",
             "tls/server.key",
             "id_ed25519",
+            ".env.example",
+            "prod.env",
+            ".kube/config",
+            "kubeconfig-prod",
+            ".docker/config.json",
+            ".dockercfg",
+            ".azure/accessTokens.json",
+            "application_default_credentials.json",
+            ".pypirc",
+            ".pgpass",
+            "_netrc",
+            ".htpasswd",
+            ".vault-token",
+            ".boto",
+            ".s3cfg",
+            "id_dsa",
+            "a.jks",
+            "a.keystore",
+            "a.ppk",
+            "a.kdbx",
+            "AuthKey.p8",
+            "terraform.tfstate",
+            "prod.tfvars",
+            "client_secret_1.json",
+            "service-account-prod.json",
+            "secret",
+            "k8s/secret.yaml",
+            "secret.yml",
+            "secret.json",
+            "Secret.toml",
         ] {
             assert!(!may_read(&format!("file:/w/{path}"), "/w"), "{path}");
+        }
+        for path in [
+            "secret.py",
+            "secretary.md",
+            "client_secret.rs",
+            "service-account.md",
+            "environment.py",
+            "docker/config.json",
+        ] {
+            assert!(may_read(&format!("file:/w/{path}"), "/w"), "{path}");
         }
         // Nor a directory that does, or one below it.
         for path in [".git", ".ssh/", "app/secrets/", ".aws/sso/cache/"] {

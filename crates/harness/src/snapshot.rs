@@ -12,9 +12,9 @@
 //! holds secrets, is left out. So is a repo inside the workspace.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -23,6 +23,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, readlinkat, statat};
+use rustix::io::Errno;
 use types::{Commit, ConversationId, Snapshot};
 
 /// What a snapshot may hold and take. A workspace past this has none.
@@ -120,6 +122,9 @@ pub(crate) struct Kept {
 /// The files of the snapshot `commit` in the store at `root`.
 pub(crate) fn list(root: &Path, commit: &Commit) -> Result<Vec<Kept>, String> {
     let gone = |why: String| {
+        if why == late() {
+            return slow();
+        }
         format!(
             "the files that the conversation started from are not in the store any more ({why}): \
              nothing can be made again from this conversation"
@@ -133,8 +138,14 @@ pub(crate) fn list(root: &Path, commit: &Commit) -> Result<Vec<Kept>, String> {
     ls.args(["ls-tree", "-r", "-z", "--long", &commit.0]);
     let all = output(ls, Instant::now() + GIVES).map_err(gone)?;
     let file = |line: &[u8]| {
-        let line = std::str::from_utf8(line)
-            .map_err(|_| "the name of a file that it started from is not UTF-8".to_string())?;
+        let line = std::str::from_utf8(line).map_err(|_| {
+            let path = line.split(|&b| b == b'\t').next_back().unwrap_or_default();
+            let path = String::from_utf8_lossy(path);
+            format!(
+                "the name of `{path}`, which the conversation started from, is not UTF-8, so \
+                     eft can't give its files to a run: use another conversation"
+            )
+        })?;
         let odd = || format!("git: `{line}` is no file");
         let (about, path) = line.split_once('\t').ok_or_else(odd)?;
         let about: Vec<_> = about.split_whitespace().collect();
@@ -162,7 +173,8 @@ pub(crate) fn read(root: &Path, files: &[&Kept]) -> Result<Vec<Vec<u8>>, String>
     let ask: String = files.iter().map(|f| format!("{}\n", f.object)).collect();
     // It ends when git does, which may not read all of it.
     thread::spawn(move || to.write_all(ask.as_bytes()));
-    let all = output(cat, Instant::now() + GIVES)?;
+    let all = output(cat, Instant::now() + GIVES);
+    let all = all.map_err(|why| if why == late() { slow() } else { why })?;
     let mut rest = &all[..];
     let mut next = |file: &&Kept| {
         let head = format!("{} blob {}\n", file.object, file.size);
@@ -180,6 +192,12 @@ pub(crate) fn read(root: &Path, files: &[&Kept]) -> Result<Vec<Vec<u8>>, String>
     };
     let read = files.iter().map(|f| next(f).ok_or_else(|| gone(&f.path)));
     read.collect()
+}
+
+/// Not that anything is gone.
+fn slow() -> String {
+    let most = GIVES.as_secs();
+    format!("git took more than {most} s to give the files that the conversation started from")
 }
 
 /// A git on the snapshots of the store at `root`.
@@ -248,37 +266,25 @@ fn send(
         "commit refs/snapshots/{}\nmark :1\ncommitter eft <eft@localhost> 0 +0000\ndata 0\n",
         id.0
     )?;
+    let top = open(CWD, workspace.as_os_str().as_bytes(), OFlags::DIRECTORY)?;
     let mut total = 0;
     for path in paths {
         if Instant::now() > deadline {
             return Err(Failed::Limit(late()));
         }
-        let at = workspace.join(OsStr::from_bytes(path));
-        // A tracked file that was deleted is not among the files.
-        let Ok(meta) = fs::symlink_metadata(&at) else {
-            continue;
-        };
-        if total + meta.len() > MAX_BYTES && !meta.is_dir() {
-            let most = MAX_BYTES >> 20;
-            return Err(Failed::Limit(format!(
-                "the workspace has more than {most} MB of files"
-            )));
-        }
-        let (mode, bytes) = if meta.is_symlink() {
-            let to = fs::read_link(&at).map(|to| to.as_os_str().as_bytes().to_vec());
-            ("120000", to)
-        } else if meta.is_file() {
-            let runs = meta.permissions().mode() & 0o111 != 0;
-            let mode = if runs { "100755" } else { "100644" };
-            (mode, fs::read(&at))
-        } else {
-            // A submodule, or something that is no file.
-            *left_out += 1;
-            continue;
-        };
-        let Ok(bytes) = bytes else {
-            *left_out += 1;
-            continue;
+        let (mode, bytes) = match file(&top, path, MAX_BYTES - total) {
+            Ok(Some(file)) => file,
+            Ok(None) => continue,
+            Err(e) if e.kind() == io::ErrorKind::FileTooLarge => {
+                let most = MAX_BYTES >> 20;
+                return Err(Failed::Limit(format!(
+                    "the workspace has more than {most} MB of files"
+                )));
+            }
+            Err(_) => {
+                *left_out += 1;
+                continue;
+            }
         };
         total += bytes.len() as u64;
         write!(to, "M {mode} inline \"")?;
@@ -296,6 +302,62 @@ fn send(
     to.write_all(b"\nget-mark :1\ndone\n")?;
     to.flush()?;
     Ok(())
+}
+
+/// Opens what `name` is in `dir`, and follows no link there. It does not wait,
+/// as the open of a FIFO would for a writer.
+fn open(dir: impl AsFd, name: &[u8], also: OFlags) -> io::Result<fs::File> {
+    let how = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | also;
+    Ok(openat(dir, name, how, Mode::empty())?.into())
+}
+
+/// The mode that git has for the file `path` below the open directory `top`,
+/// and its bytes, `most` of them. `None` if it is not there. That is so too
+/// for one whose directory is a link now: git still lists what it tracked
+/// there, and the link leads elsewhere. It is a file of its own.
+fn file(top: &fs::File, path: &[u8], most: u64) -> io::Result<Option<(&'static str, Vec<u8>)>> {
+    let mut dir = None;
+    let mut names = path.split(|&b| b == b'/').peekable();
+    while let Some(name) = names.next() {
+        let at = dir.as_ref().unwrap_or(top);
+        // Not through a name such as `..`, whatever git says.
+        if matches!(name, b"" | b"." | b"..") {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let kind = match statat(at, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+            Err(Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if names.peek().is_some() {
+            if kind != FileType::Directory {
+                return Ok(None);
+            }
+            dir = Some(open(at, name, OFlags::DIRECTORY)?);
+            continue;
+        }
+        if kind == FileType::Symlink {
+            let to = readlinkat(at, name, Vec::new())?;
+            return Ok(Some(("120000", to.into_bytes())));
+        }
+        // A submodule, or something that is no file.
+        if kind != FileType::RegularFile {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let file = open(at, name, OFlags::empty())?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut bytes = Vec::new();
+        file.take(most + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > most {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let runs = meta.permissions().mode() & 0o111 != 0;
+        return Ok(Some((if runs { "100755" } else { "100644" }, bytes)));
+    }
+    Ok(None)
 }
 
 /// The paths of the files to keep, from the workspace, and how many are
@@ -543,6 +605,52 @@ mod tests {
         }
         assert_eq!(fs::read(work.join(".git/index")).unwrap(), index);
         assert_eq!(run(&work, &["count-objects"]), objects);
+    }
+
+    /// git still lists what it tracked there. The link leads out.
+    #[test]
+    fn a_link_in_place_of_a_directory_brings_nothing_in() {
+        let (_tmp, root, work) = dirs();
+        run(&work, &["init", "-q"]);
+        write(
+            &work,
+            &[("conf/a.toml", "mine"), ("x/y/b", "mine"), ("z", "z")],
+        );
+        run(&work, &["add", "."]);
+        let out = work.with_file_name("outside");
+        write(&out, &[("a.toml", "not mine"), ("b", "not mine")]);
+        fs::remove_dir_all(work.join("conf")).unwrap();
+        fs::remove_dir_all(work.join("x/y")).unwrap();
+        symlink(&out, work.join("conf")).unwrap();
+        symlink(&out, work.join("x/y")).unwrap();
+        let s = snap(&root, "conv_1", &work);
+        assert_eq!(held(&root, &s), ["120000 conf", "120000 x/y", "100644 z"]);
+        assert_eq!((s.left_out, &s.error), (0, &None));
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf_8_is_said() {
+        let (_tmp, root, work) = dirs();
+        write(&work, &[("a", "a")]);
+        snap(&root, "conv_1", &work);
+        // Not every file system has such a name, but git does.
+        let repo = root.join("snapshots.git");
+        let blob = run(&repo, &["rev-parse", "refs/snapshots/conv_1:a"]);
+        let mut tree = format!("100644 blob {}\ta", blob.trim()).into_bytes();
+        tree.extend(b"\xff.txt\0");
+        let at = root.join("tree");
+        fs::write(&at, tree).unwrap();
+        let made = git()
+            .args(["-C", repo.to_str().unwrap(), "mktree", "-z"])
+            .stdin(fs::File::open(&at).unwrap())
+            .output()
+            .unwrap();
+        let tree = String::from_utf8(made.stdout).unwrap().trim().to_string();
+        let e = list(&root, &Commit(tree)).unwrap_err();
+        assert!(
+            e.contains("`a\u{fffd}.txt`") && e.contains("not UTF-8"),
+            "{e}"
+        );
     }
 
     #[test]

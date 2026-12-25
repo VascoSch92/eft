@@ -1331,6 +1331,7 @@ fn a_conversation_becomes_a_task_that_starts_where_it_did() {
         runs.run(&agent, &plan, task, environment)
     };
     let e = w.makes("env-snapshot", &next, SETTINGS).unwrap();
+    let own = environment;
     let environment = w.stored(&next.1, &e).unwrap();
     let before = fs::read_dir(w.store.join("runs")).unwrap().count();
     let why = runs(&task, &environment).err().unwrap();
@@ -1348,11 +1349,22 @@ fn a_conversation_becomes_a_task_that_starts_where_it_did() {
         body: check.body.clone(),
         files: check.files.iter().map(file).collect(),
     };
+    let mut foreign = draft.clone();
     let v = registry.add(draft, Origin::Parents(vec![from.0.clone(), t.clone()]));
     let v = w.stored(access, &v.unwrap()).unwrap();
     let open = Runs::open(&w.source).unwrap();
     let plan = open.plan(&environment).unwrap();
     let why = open.admit(&plan, &task, &environment, &v).err().unwrap();
+    assert!(why.to_string().contains("one source"), "{why}");
+    // Nor one of the other conversation, which the registry lets no draft
+    // give this task: it is changed after it was read.
+    let theirs = w.makes("task-original", &next, SETTINGS).unwrap();
+    foreign.body = json!({"task": theirs.digest, "reference": "fix"}).to_string();
+    let v = registry.add(foreign, Origin::Parents(vec![next.0.clone(), theirs]));
+    let mut v = w.stored(&next.1, &v.unwrap()).unwrap();
+    v.body = check.body;
+    let plan = open.plan(&own).unwrap();
+    let why = open.admit(&plan, &task, &own, &v).err().unwrap();
     assert!(why.to_string().contains("one source"), "{why}");
     assert_eq!(fs::read_dir(w.store.join("runs")).unwrap().count(), before);
 }
@@ -1437,6 +1449,7 @@ fn a_file_that_may_hold_a_secret_or_leads_away_goes_into_no_workspace_unseen() {
     // These are tracked, so the snapshot has them.
     fs::create_dir(work.join("notes")).unwrap();
     fs::write(work.join("notes/.env"), "T0KEN").unwrap();
+    fs::write(work.join("notesbook"), "").unwrap();
     symlink("/etc/hosts", work.join("hosts")).unwrap();
     git(&work, &["add", "."]);
     // And this one is not.
@@ -1478,6 +1491,7 @@ fn a_file_that_may_hold_a_secret_or_leads_away_goes_into_no_workspace_unseen() {
     let e = made(&accept.replace("\"hosts\"", "\"hosts\", \"notes\"")).unwrap();
     let environment = w.stored(access, &e).unwrap();
     assert!(!holding(&environment).contains_key("notes/.env"));
+    assert!(holding(&environment).contains_key("notesbook"));
     let runs = Runs::open(&w.source).unwrap();
     runs.plan(&environment).unwrap();
     let own = format!("{accept}\n[settings.env-snapshot.files]\n\"run.sh\" = \"false\"\n");
@@ -1485,6 +1499,19 @@ fn a_file_that_may_hold_a_secret_or_leads_away_goes_into_no_workspace_unseen() {
     let e = w.makes("env-snapshot", &from, &own).unwrap();
     let environment = w.stored(access, &e).unwrap();
     assert_eq!(holding(&environment)["run.sh"], ("false", false));
+    // Every name above a file counts, in what is given too.
+    let aws = own.replace("\"run.sh\" =", "\".aws/config\" =");
+    let aws = aws.replace("[\"hosts\"]", "[\"hosts\", \"notes\"]");
+    let e = w.makes("env-snapshot", &from, &aws).unwrap();
+    let why = runs.plan(&w.stored(access, &e).unwrap()).unwrap_err();
+    assert!(why.to_string().contains("`.aws/config`"), "{why}");
+    // One that could not be there with the others.
+    for path in ["notes", "run.sh/a", "RUN.sh", "Notes"] {
+        let own = own.replace("\"run.sh\" =", &format!("\"{path}\" ="));
+        let e = w.makes("env-snapshot", &from, &own).unwrap();
+        let why = w.stored(access, &e).unwrap_err();
+        assert!(why.contains(&format!("`{path}` can't be next to")), "{why}");
+    }
     // It has that path once.
     assert_eq!(environment.files.len(), holding(&environment).len());
 }

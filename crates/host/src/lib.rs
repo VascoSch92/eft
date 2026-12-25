@@ -122,7 +122,7 @@ impl std::error::Error for LoadError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Crash {
     pub kind: CrashKind,
-    /// The whole error chain.
+    /// The whole error chain, or its root cause if the host failed.
     pub msg: String,
 }
 
@@ -168,10 +168,12 @@ fn crash(e: wasmtime::Error) -> Crash {
         None if e.downcast_ref::<OverLimit>().is_some() => CrashKind::Memory,
         None => CrashKind::Host,
     };
-    Crash {
-        kind,
-        msg: format!("{e:#}"),
-    }
+    let msg = match kind {
+        // What is above it is where the plugin was, which is not why.
+        CrashKind::Host => e.root_cause().to_string(),
+        _ => format!("{e:#}"),
+    };
+    Crash { kind, msg }
 }
 
 fn mismatch(e: wasmtime::Error) -> LoadError {

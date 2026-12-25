@@ -17,6 +17,10 @@
 //! "config/local.toml" = "debug = true"
 //! ```
 //!
+//! There is one such table, whatever repo a conversation was in: it is for the
+//! conversations of one repo, and `must_have` refuses the others. A path is
+//! written as `a/b`. A file that is put over the others is never executable.
+//!
 //! It looks at no content of a file. eft refuses to open a workspace with a
 //! file whose name often holds secrets.
 
@@ -109,8 +113,20 @@ struct Limits {
 
 impl Settings {
     fn parse(text: &str) -> Result<Settings, String> {
-        serde_json::from_str(text)
-            .map_err(|e| format!("[settings.env-snapshot] in train.toml: {e}"))
+        let wrong = |why: String| format!("[settings.env-snapshot] in train.toml: {why}");
+        let settings: Settings = serde_json::from_str(text).map_err(|e| wrong(e.to_string()))?;
+        // It would match nothing, and what it is to keep out would get in.
+        let plain = |name: &&String| {
+            let part = |part: &str| !matches!(part, "" | "." | "..");
+            name.split('/').all(part) && !name.contains('*')
+        };
+        match settings.leave_out.iter().find(|name| !plain(name)) {
+            None => Ok(settings),
+            Some(name) => Err(wrong(format!(
+                "`leave_out` has `{name}`, which is no plain path: name a file or a directory as \
+                 `a/b`, with no `/` around it, no `.` or `..`, and no `*`"
+            ))),
+        }
     }
 
     /// Whether the files are enough: `start` is the first event of the
@@ -179,6 +195,11 @@ mod tests {
         let e = Settings::parse(r#"{"requires": []}"#).err().unwrap();
         assert!(e.contains("`limits`"), "{e}");
         assert!(settings(json!({"must_hvae": []})).is_err());
+        for name in ["", "/a", "a/", "./a", "a/../b", "a//b", "a/*", "."] {
+            let e = settings(json!({"leave_out": ["b", name]})).err().unwrap();
+            assert!(e.contains("no plain path"), "{name}: {e}");
+        }
+        settings(json!({"leave_out": ["a/.b", "..c"]})).unwrap();
         assert!(settings(json!({"limits": {"seconds": 1, "memory_mb": 1, "cpu": 1}})).is_err());
     }
 

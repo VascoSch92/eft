@@ -198,8 +198,8 @@ pub struct Fresh {
     /// The hosts that an environment may ask for.
     #[serde(default)]
     pub hosts: Vec<String>,
-    /// The files of an environment that may go into a workspace although
-    /// their names often hold secrets, by their paths.
+    /// The files that may go into a workspace, and be read by what makes
+    /// artifacts, although their names often hold secrets: by their paths.
     #[serde(default)]
     pub secret_files: Vec<String>,
     /// Your answer to every ask of a run, given in advance.

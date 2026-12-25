@@ -22,6 +22,7 @@ use train::{Access, ArtifactError, Draft, Files, Maker, NewFile, Registry};
 use types::{ArtifactKind, ArtifactRef, Digest, Event};
 use versions::Versions;
 
+use crate::fresh::may_hold_secret;
 use crate::harness::{loader, store};
 use crate::trainer::Asks;
 use crate::{Error, shipped, snapshot};
@@ -50,6 +51,8 @@ pub struct Makers {
     asks: Arc<Asks>,
     /// The store, where the snapshots are.
     root: PathBuf,
+    /// As [`train::Fresh`] has it.
+    secret_files: Vec<String>,
 }
 
 struct Loaded {
@@ -130,6 +133,7 @@ impl Makers {
             generators,
             asks: Arc::new(Asks::new(secrets, manifest.model, adapter, calls)?),
             root,
+            secret_files: recipe.fresh.map_or(vec![], |fresh| fresh.secret_files),
         })
     }
 
@@ -226,6 +230,7 @@ impl Makers {
             making: making.map_err(refused)?,
             asks: self.asks.clone(),
             root: self.root.clone(),
+            secret_files: self.secret_files.clone(),
             registry: self.registry.clone(),
             settings: Value::from(maker.settings.clone()).to_string(),
             left: Mutex::new(READS),
@@ -285,6 +290,7 @@ struct Call {
     asks: Arc<Asks>,
     registry: Arc<Registry>,
     root: PathBuf,
+    secret_files: Vec<String>,
     settings: String,
     /// The bytes that it may still read.
     left: Mutex<u64>,
@@ -385,7 +391,10 @@ impl host::Making for Call {
         let read = match self.making.files(r) {
             Ok(Files::Snapshot(commit)) => {
                 let files = snapshot::list(&self.root, &commit)?;
-                match files.iter().find(|f| f.path == path && !f.link) {
+                let shown = |f: &&snapshot::Kept| f.path == path && !f.link;
+                let shown = files.iter().find(shown);
+                // As for a run: a plugin may put it in what it makes.
+                match shown.filter(|f| !may_hold_secret(&f.path, &self.secret_files)) {
                     Some(file) => {
                         let data = snapshot::read(&self.root, &[file])?.remove(0);
                         match self.registry.was_redacted(&data) {

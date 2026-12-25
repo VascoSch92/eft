@@ -150,15 +150,36 @@ fn files(
     let parent = parents.find(|p| p.digest == digest);
     let parent = parent.ok_or("its `files_from` is nothing that it was made from")?;
     let under = registry.get(access, parent).map_err(text)?;
+    let below = |path: &str, dir: &str| path.strip_prefix(dir).is_some_and(|p| p.starts_with('/'));
     // A file of its own goes over one of the same path.
     let out = |path: &str| {
-        let below = |dir: &String| path.strip_prefix(dir).is_some_and(|p| p.starts_with('/'));
-        let leaves = |name: &String| path == name || below(name);
+        let leaves = |name: &String| path == name || below(path, name);
         out(path) || from.leave_out.iter().any(leaves) || own.iter().any(|f| f.path == path)
     };
     let mut all = files(registry, access, parent, &under, &out)?;
+    // No workspace could be opened with these.
+    for f in own.iter().map(|f| &f.path) {
+        // Some file systems tell no `a` from `A`.
+        let clash = |k: &&File| {
+            let (k, f) = (k.path.to_lowercase(), f.to_lowercase());
+            k == f || below(&k, &f) || below(&f, &k)
+        };
+        if let Some(k) = all.iter().find(clash) {
+            return Err(format!(
+                "its own file `{f}` can't be next to `{}` of the conversation: one would be in \
+                 the place of the other. Name that in `leave_out`, or call its own as that",
+                k.path
+            ));
+        }
+    }
     all.extend(own);
     Ok(all)
+}
+
+/// Whether the name of the file, or of a directory above it, often holds
+/// secrets, and it is not one of `allowed`, which the owner named.
+pub(crate) fn may_hold_secret(path: &str, allowed: &[String]) -> bool {
+    path.split('/').any(gateway::often_secret) && !allowed.iter().any(|a| a == path)
 }
 
 /// Where an environment has files from, beside its own.
@@ -170,8 +191,21 @@ struct FilesFrom {
 }
 
 impl FilesFrom {
+    /// A name in `leave_out` that would match nothing, whatever there is, is
+    /// an error: what it is to keep out would get in.
     fn of(body: &str) -> Result<FilesFrom, String> {
-        serde_json::from_str(body).map_err(|e| e.to_string())
+        let from: FilesFrom = serde_json::from_str(body).map_err(|e| e.to_string())?;
+        let plain = |name: &&String| {
+            let part = |part: &str| !matches!(part, "" | "." | "..");
+            name.split('/').all(part) && !name.contains('*')
+        };
+        match from.leave_out.iter().find(|name| !plain(name)) {
+            None => Ok(from),
+            Some(name) => Err(format!(
+                "its `leave_out` has `{name}`, which is no plain path: name a file or a directory \
+                 as `a/b`, with no `/` around it, no `.` or `..`, and no `*`"
+            )),
+        }
     }
 }
 
@@ -419,10 +453,7 @@ impl Runs {
         runtime: &str,
     ) -> Result<ExecutionPlan, Error> {
         let body: EnvironmentBody = environment.read("environment")?;
-        let secret = |f: &&File| {
-            f.path.split('/').any(gateway::often_secret)
-                && !self.recipe.secret_files.contains(&f.path)
-        };
+        let secret = |f: &&File| may_hold_secret(&f.path, &self.recipe.secret_files);
         if let Some(f) = environment.files.iter().find(secret) {
             return Err(Error::Refused(format!(
                 "the environment {} has `{}`, whose name often holds secrets: leave it out, or \

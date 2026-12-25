@@ -470,6 +470,7 @@ fn a_call_that_does_what_it_may_not_leaves_nothing() {
         .tells(&makers, &[&input, &large], json!(steps))
         .unwrap_err();
     assert!(why.contains("it read more than"), "{why}");
+    assert!(!why.contains("wasm"), "{why}");
     // No end, which its fuel or its time stops.
     let why = fails(json!({"do": "loop"}));
     assert!(why.contains("out of"), "{why}");
@@ -749,6 +750,8 @@ fn the_files_that_a_conversation_started_from_can_be_read() {
     let files = w.store.join("files");
     fs::write(files.join("a b.txt"), "0123456789").unwrap();
     fs::write(files.join("old"), "a secret").unwrap();
+    fs::create_dir(files.join(".aws")).unwrap();
+    fs::write(files.join(".aws/config"), "T0KEN").unwrap();
     symlink("/etc/hosts", files.join("link")).unwrap();
     git(&files, &["init", "-q"]);
     git(&files, &["add", "."]);
@@ -773,13 +776,29 @@ fn the_files_that_a_conversation_started_from_can_be_read() {
             step("settings", r, json!({}))
         ]);
         let (said, _) = w.tells(&makers, &[r], steps).unwrap();
-        let all = json!([["a b.txt", 10], ["link", 10], ["old", 8]]);
+        let all = json!([
+            [".aws/config", 5],
+            ["a b.txt", 10],
+            ["link", 10],
+            ["old", 8]
+        ]);
         assert_eq!(said, [all, json!("234"), json!("{}")]);
-        for no in ["link", "none"] {
+        for no in ["link", "none", ".aws/config"] {
             let (said, _) = w.tells(&makers, &[r], json!([read(no)])).unwrap();
             assert_eq!(said, [Value::Null], "{no}");
         }
     }
+
+    // Unless the owner allowed the file.
+    let recipe = w.source.join("train.toml");
+    let text = fs::read_to_string(&recipe).unwrap();
+    let text = text.replace("[plugins]", "[plugins]\nresolver = \"plugins/none\"")
+        + "[fresh]\nprovider = \"fixture\"\nruntimes = {}\nsecret_files = [\".aws/config\"]\n";
+    fs::write(&recipe, text).unwrap();
+    git(&w.source, &["commit", "-q", "-a", "-m", "allows"]);
+    let allows = Makers::open(&w.source, Box::new(NoKey)).unwrap();
+    let keys = json!([step("read", &c, json!({"path": ".aws/config"}))]);
+    assert_eq!(w.tells(&allows, &[&c], keys).unwrap().0, ["T0KEN"]);
 
     // What was redacted in any conversation is shown to none.
     w.conversation("held", &["a secret"]);
@@ -795,10 +814,14 @@ fn the_files_that_a_conversation_started_from_can_be_read() {
         let e = w.add(&c, Environment, body, "");
         Input::stored(makers.registry(), &w.host(), &e)
     };
+    for no in ["", "old/", "/old", "./old", "*", "a/../old"] {
+        let why = from(&["link", no]).unwrap_err().to_string();
+        assert!(why.contains(&format!("`{no}`, which is no plain")), "{why}");
+    }
     let why = from(&["link"]).unwrap_err().to_string();
     assert!(why.contains("`old` was redacted"), "{why}");
     let left = from(&["link", "old"]).unwrap().files;
-    assert_eq!(left.len(), 1);
+    assert_eq!(left.len(), 2);
 }
 
 /// Whatever a verifier says of itself, it is a proposal: no window, no
