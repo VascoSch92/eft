@@ -314,6 +314,9 @@ pub(crate) fn sweep(
         }
         match run.log.delete_all(&run.id) {
             Err(event_log::Error::Leased) => running |= run.made_from(registry, c)?,
+            // It starts right now, and has written no text yet. It looks once
+            // more before it does, and then deletes what it has.
+            Err(event_log::Error::Io(e)) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {}
             deleted => deleted?,
         }
     }

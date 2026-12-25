@@ -319,14 +319,15 @@ impl JsonlStore {
     pub fn delete_all(&self, conversation: &ConversationId) -> Result<()> {
         let dir = self.conversation_dir(conversation)?;
         let lease = lease_there(&dir)?;
-        for part in [&self.root.join("blobs"), &dir] {
-            match fs::remove_dir_all(part) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                done => done?,
-            }
-        }
+        // Two may do this at once: the last step is without the lease.
+        let remove = |part: &Path| match fs::remove_dir_all(part) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            done => done,
+        };
+        remove(&self.root.join("blobs"))?;
+        remove(&dir)?;
         drop(lease);
-        fs::remove_dir_all(&self.root)?;
+        remove(&self.root)?;
         match self.root.parent() {
             Some(above) => sync_dir(above).map_err(Error::from),
             None => Ok(()),
