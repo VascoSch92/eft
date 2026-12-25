@@ -1101,7 +1101,7 @@ fn what_was_left_of_a_redaction_is_gone_for_the_next_deletion_too() {
     let a = Case::of(&s, &s.host(&place), "a", "its own words");
     redact(&s, "a", "a secret");
     let r = s.registry();
-    let mut asked = |left: Vec<Digest>| {
+    let asked = |left: Vec<Digest>| {
         let mut said = false;
         let before = |gone: &mut dyn FnMut(&Digest) -> bool| {
             said = gone(&a.verifier.digest);
