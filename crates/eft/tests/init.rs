@@ -146,7 +146,10 @@ fn init_makes_a_source_that_loads_and_the_store() {
         manifest.contains("\nmessages = \"context-basic\" "),
         "{manifest}"
     );
-    assert!(manifest.contains("\ncontext = [] "), "{manifest}");
+    assert!(
+        manifest.contains("\ncontext = [\"context-agents-md\"] "),
+        "{manifest}"
+    );
     assert!(!manifest.contains("url ="), "{manifest}");
     assert!(
         manifest.contains("\nadapter = \"model-responses\" "),
@@ -319,8 +322,9 @@ fn a_store_elsewhere_is_written_in_the_manifest() {
 }
 
 /// The default plugins.
-const DEFAULTS: [&str; 12] = [
+const DEFAULTS: [&str; 13] = [
     "attrib-trace",
+    "context-agents-md",
     "context-basic",
     "grade-tests",
     "model-http",
@@ -378,7 +382,7 @@ fn a_default_plugin_is_built_only_once_it_is_changed() {
     // `plugins/build.sh` built it.
     let shipped = files(&repo_components());
     let components = files(&kept);
-    assert_eq!(components.len(), 6);
+    assert_eq!(components.len(), 7);
     for (_, component) in &components {
         assert!(shipped.iter().any(|(_, s)| s == component));
     }

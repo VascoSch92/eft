@@ -23,6 +23,10 @@ pub mod projection {
     struct Stub;
 
     impl Guest for Stub {
+        fn files() -> Vec<String> {
+            Vec::new()
+        }
+
         fn view(_at: Seqno, _budget_tokens: u32) -> String {
             String::new()
         }

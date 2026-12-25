@@ -126,6 +126,7 @@ fn projection_of(imports: &str, count: &str) -> String {
     format!(
         r#"{imports}
         (data (i32.const 64) "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        (func (export "files") (result i32) (i32.const 0))
         (func (export "view") (param i64 i32) (result i32)
           (i32.store (i32.const 8) (i32.const 64))
           (i32.store (i32.const 12) {count})
@@ -143,7 +144,10 @@ fn projection_reading_head() -> Vec<u8> {
 }
 
 fn looping_projection() -> Vec<u8> {
-    let body = format!(r#"(func (export "view") (param i64 i32) (result i32) {LOOP})"#);
+    let body = format!(
+        r#"(func (export "files") (result i32) (i32.const 0))
+        (func (export "view") (param i64 i32) (result i32) {LOOP})"#
+    );
     component("projection", &body)
 }
 
@@ -367,7 +371,7 @@ fn invoke(t: &Tool, args: &str, claims: Claims) -> Result<Result<ToolOutput, Str
 fn a_projection_does_not_load_as_a_messages_builder() {
     let (_d, _s, host) = host(10_000_000, 1_000);
     match host.messages(&projection_reading_head()) {
-        Err(LoadError::Export(name)) => assert_eq!(name, "view"),
+        Err(LoadError::Export(name)) => assert_eq!(name, "files"),
         other => panic!("{:?}", other.err()),
     }
 }
@@ -386,6 +390,24 @@ fn a_projection_importing_the_gateway_fails_to_load() {
         Err(LoadError::Import(name)) => assert_eq!(name, "harness:api/gateway@0.1.0"),
         other => panic!("loaded or wrong error: {:?}", other.err()),
     }
+}
+
+/// It names `n` files, each the empty path.
+#[test]
+fn a_projection_that_asks_for_too_many_files_fails_to_load() {
+    let (_dir, _, host) = host(10_000_000, 1_000);
+    let asks = |n: usize| {
+        let body = format!(
+            r#"(func (export "files") (result i32)
+              (i32.store (i32.const 8) (i32.const 1024))
+              (i32.store (i32.const 12) (i32.const {n}))
+              (i32.const 8))
+            (func (export "view") (param i64 i32) (result i32) (i32.const 0))"#
+        );
+        host.projection(&component("projection", &body))
+    };
+    assert_eq!(asks(16).unwrap().files(), vec![String::new(); 16]);
+    assert!(matches!(asks(17), Err(LoadError::Files(17))));
 }
 
 #[test]
@@ -654,7 +676,8 @@ fn a_loop_in_any_other_kind_is_a_crash() {
 #[test]
 fn a_plugin_over_its_memory_limit_crashes_and_the_host_goes_on() {
     let (_d, _s, host) = time_bound();
-    let grow = r#"(func (export "view") (param i64 i32) (result i32)
+    let grow = r#"(func (export "files") (result i32) (i32.const 0))
+        (func (export "view") (param i64 i32) (result i32)
           (loop $l (drop (memory.grow (i32.const 16))) (br $l)) unreachable)"#;
     let hog = host.projection(&component("projection", grow)).unwrap();
     let crash = hog.view(&conv(), 0, 100).unwrap_err();
@@ -790,11 +813,9 @@ fn more_memories_or_a_large_table_count_against_one_memory_limit() {
         "projection",
         &projection_of("(memory 63) (memory 63)", "(i32.const 1)"),
     );
-    let crash = host
-        .projection(&memories)
-        .unwrap()
-        .view(&conv(), 0, 100)
-        .unwrap_err();
+    let Err(LoadError::Crash(crash)) = host.projection(&memories) else {
+        panic!("it loaded");
+    };
     assert_eq!(crash.kind, CrashKind::Memory);
     assert!(crash.msg.contains("growing memory"), "{crash:?}");
 

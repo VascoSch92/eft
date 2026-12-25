@@ -23,7 +23,7 @@
 //!
 //! [plugins]                      # each name is the crate plugins/<name>/
 //! messages = "context-basic"     # builds the messages the model sees
-//! context = []                   # each adds text to the system prompt
+//! context = ["context-agents-md"]  # each adds text to the system prompt
 //! policies = ["policy-base"]
 //! tools = ["tool-fs", "tool-shell", "tool-fetch"]
 //! models = ["model-http"]        # or "model-responses", OpenAI's Responses API
@@ -164,7 +164,7 @@ impl fmt::Display for Error {
                         f,
                         "; it builds the messages: name it in plugins.messages, not plugins.context"
                     ),
-                    host::LoadError::Export(x) if x == "view" => write!(
+                    host::LoadError::Export(x) if x == "files" || x == "view" => write!(
                         f,
                         "; it is a context plugin, or a build from before eft built messages: \
                          name it in plugins.context, or {fresh}"
