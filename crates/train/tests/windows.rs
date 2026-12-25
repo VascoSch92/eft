@@ -169,6 +169,18 @@ fn a_recipe_names_what_makes_artifacts_in_its_order() {
     assert!(e.contains("`z` names no plugin"), "{e}");
 }
 
+#[test]
+fn a_recipe_pays_for_no_fresh_run_unless_it_says_so() {
+    let budget = |keys: &str| {
+        let recipe = Recipe::parse(&format!("{RECIPE}\n[budget]\nmodel_calls = 5\n{keys}"));
+        let budget = recipe.unwrap().budget.unwrap();
+        (budget.model_calls, budget.fresh_runs, budget.fresh_tokens)
+    };
+    assert_eq!(budget(""), (5, 0, 0));
+    let keys = "fresh_runs = 20\nfresh_tokens = 1_000_000\n";
+    assert_eq!(budget(keys), (5, 20, 1_000_000));
+}
+
 /// A recipe with these sizes and outcomes.
 fn recipe(dev: u32, gate: u32, test: u32, outcomes: &[&str]) -> Recipe {
     let text = format!(
