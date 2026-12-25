@@ -1422,13 +1422,12 @@ fn a_conversation_is_not_deleted_while_a_run_of_it_goes_on() {
         // The model does not answer before the deletion was refused.
         let mut stream = accept(&listener);
         let deleted = w.delete("c");
-        w.stored(&made);
+        let read = s.spawn(|| w.stored(&made)).join();
         // If it is revoked by a redaction, the deletion of another does not
         // wait for it.
         w.redact("c", "the secret");
         w.made_from("third", "nothing");
-        w.delete("third").unwrap();
-        assert_eq!(w.runs().len(), 1);
+        let (third, left) = (w.delete("third"), w.runs().len());
         let mut some = [0; 1];
         stream.read_exact(&mut some).unwrap();
         stream
@@ -1438,6 +1437,9 @@ fn a_conversation_is_not_deleted_while_a_run_of_it_goes_on() {
             .unwrap();
         drop(stream);
         run.join().unwrap();
+        read.unwrap();
+        third.unwrap();
+        assert_eq!(left, 1);
         let why = deleted.unwrap_err();
         assert!(matches!(why, Error::Running), "{why}");
         assert!(!why.to_string().contains("refused"), "{why}");
