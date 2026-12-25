@@ -196,7 +196,17 @@ pub struct Agent {
     commit: Commit,
     secrets: Arc<dyn Secrets>,
     /// The tokens that whoever pays for a run has left.
-    pub(crate) left: u64,
+    left: u64,
+}
+
+impl Agent {
+    /// The same, whose runs are stopped once they took `left` tokens.
+    pub(crate) fn within(&self, left: u64) -> Agent {
+        Agent {
+            left,
+            ..self.clone()
+        }
+    }
 }
 
 /// What the recipe of an agent says of fresh runs, ready to run them.

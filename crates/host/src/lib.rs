@@ -13,6 +13,7 @@
 //! crash.
 
 mod bindings;
+mod examples;
 mod imports;
 mod making;
 mod sampling;
@@ -50,6 +51,7 @@ pub use bindings::tool::harness::api::plugin_types::ToolSpec;
 pub use bindings::tool::harness::api::wire_types::{
     HttpRequest, HttpResponse, ModelPiece, ModelRequest, ModelResponse,
 };
+pub use examples::{Evaluation, Examples, RequestError, RunEnd, RunReport, Version};
 pub use making::{ArtifactDraft, FileEntry, Generator, Making, NewFile, Reading, Transformer};
 pub use sampling::{Example, Index, RunCase, Sampler};
 pub use training::{
@@ -77,6 +79,7 @@ const CANDIDATES: &str = "harness:api/candidates@0.1.0";
 const TASK_TYPES: &str = "harness:api/task-types@0.1.0";
 const ARTIFACT_READ: &str = "harness:api/artifact-read@0.1.0";
 const ARTIFACT_INDEX: &str = "harness:api/artifact-index@0.1.0";
+const EXAMPLES: &str = "harness:api/examples@0.1.0";
 const PROPOSER_MODEL: &str = "harness:api/proposer-model@0.1.0";
 
 /// What one plugin call may use. A plugin gets its host's limits unless it
@@ -513,6 +516,7 @@ impl Shared {
             training: None,
             making: None,
             index: None,
+            examples: None,
             memory: Memory {
                 used: 0,
                 limit: limits.memory_bytes,

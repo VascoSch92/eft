@@ -7,6 +7,8 @@
 //! and dev windows and no other (T3), and lets a search write in the crate
 //! of one plugin (T2).
 
+mod examples;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicU32;
@@ -23,12 +25,13 @@ use host::{
 use kernel::{Action, Budget, GateSettings, Param, Proposal, Turn, TurnInput};
 use types::{
     BlobRef, Body, CallId, CandId, CandState, Claims, Commit, ConversationId, Event, PluginKind,
-    Risk, Tier,
+    Risk, Seq, Tier,
 };
 use versions::{Ledger, PluginFile, Rejected, Versions};
 
 use crate::harness::{BASE, loader, own, store, submit, windows};
 use crate::{Error, shipped};
+use examples::{Examples, Tasks};
 
 /// The most that a search writes in one candidate, in bytes.
 const WRITES: usize = 1 << 20;
@@ -110,7 +113,12 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
     if let Some(newest) = shown {
         held.shows(newest)?;
     }
+    let access = [
+        train::Access::search(&held, &placed)?,
+        train::Access::host(&held, &placed)?,
+    ];
     drop(held);
+    let secrets: Arc<dyn Secrets> = secrets.into();
 
     let (host, kept) = loader(source, &versions)?;
     let built = shipped::built();
@@ -136,13 +144,20 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
         kernel::Window::Dev => Some((p.id.0, host::Window::Dev)),
         kernel::Window::Gate | kernel::Window::Test => None,
     });
+    let asks = Arc::new(Asks::new(
+        Box::new(secrets.clone()),
+        manifest.model,
+        adapter,
+        budget.model_calls,
+    )?);
     let step = Arc::new(Step {
+        tasks: Tasks::open(source, &root, &recipe, access, asks.clone(), secrets)?,
         source: source.into(),
         ledger: Ledger::open(&root),
         log: JsonlStore::new(&root),
         blobs: LocalBlobStore::new(&root),
         seen: seen.collect(),
-        asks: Asks::new(secrets, manifest.model, adapter, budget.model_calls)?,
+        asks,
         host,
         kept,
         versions,
@@ -153,6 +168,7 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
             drafts: HashMap::new(),
             tried: Vec::new(),
             unanswered: None,
+            failed: None,
         }),
     });
     let failures = step.failures()?;
@@ -165,12 +181,22 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
         .map_err(|e| crashed(&trainers.attributor, e))?;
     let searched = match critiques.is_empty() {
         true => Ok(()),
-        false => search.step(step.clone(), &critiques).map(drop),
+        false => {
+            step.record()?;
+            let examples = Arc::new(Examples(step.clone()));
+            let index = step.tasks.index.clone();
+            let searched = search.step(step.clone(), index, examples, &critiques);
+            searched.map(drop)
+        }
     };
     let crash = searched.err().map(|e| crashed(&trainers.search, e));
-    let unanswered = step.state().unanswered.take().map(Error::Unanswered);
+    let (unanswered, failed) = {
+        let mut state = step.state();
+        (state.unanswered.take(), state.failed.take())
+    };
+    let crash = crash.or(unanswered.map(Error::Unanswered)).or(failed);
     // What landed is told, also if the search crashed after it.
-    match (step.end()?, crash.or(unanswered)) {
+    match (step.end()?, crash) {
         (tried, Some(crash)) if tried.is_empty() => Err(crash),
         (tried, crash) => Ok(Trained::Tried(tried, crash)),
     }
@@ -192,7 +218,10 @@ struct Step {
     policies: Vec<LoadedPlugin<Policy>>,
     /// The conversations that a plugin may see, oldest first (T3).
     seen: Vec<(String, host::Window)>,
-    asks: Asks,
+    /// One count for all that the step asks the model.
+    asks: Arc<Asks>,
+    /// What a search may ask for besides replay.
+    tasks: Tasks,
     state: Mutex<State>,
 }
 
@@ -201,6 +230,9 @@ struct State {
     tried: Vec<Tried>,
     /// Why the model did not answer, if that is how the last call of it ended.
     unanswered: Option<String>,
+    /// Why something that the search asked for failed, for you: the search
+    /// is told that it did, and no more.
+    failed: Option<Error>,
 }
 
 /// A candidate of this step: what the search wrote.
@@ -230,13 +262,13 @@ impl Step {
         Ok((ConversationId(id.clone()), *window))
     }
 
-    /// Conversation `c`, decided again by `policies`.
+    /// Conversation `c` up to its event `head`, decided again by `policies`.
     fn outcome(
         &self,
-        c: &ConversationId,
+        (c, head): (&ConversationId, Seq),
         policies: &[LoadedPlugin<Policy>],
     ) -> Result<train::Outcome, train::Error> {
-        let replay = train::replay(&self.log, &self.blobs, c, u64::MAX, BASE, policies)?;
+        let replay = train::replay(&self.log, &self.blobs, c, head, BASE, policies)?;
         Ok(replay.outcome())
     }
 
@@ -244,7 +276,7 @@ impl Step {
     /// checks: it says nothing, and does not end the step.
     fn scored(
         &self,
-        c: &ConversationId,
+        c: (&ConversationId, Seq),
         policies: &[LoadedPlugin<Policy>],
     ) -> Result<Outcome, String> {
         match self.outcome(c, policies) {
@@ -265,7 +297,7 @@ impl Step {
     fn failures(&self) -> Result<Vec<String>, Error> {
         let mut failures = Vec::new();
         for (id, _) in &self.seen {
-            let outcome = match self.outcome(&ConversationId(id.clone()), &self.policies) {
+            let outcome = match self.outcome((&ConversationId(id.clone()), Seq::MAX), &self.policies) {
                 Ok(outcome) => outcome,
                 // Its arguments were redacted: it says nothing.
                 Err(train::Error::Args(_)) => continue,
@@ -354,6 +386,23 @@ impl Step {
         }
     }
 
+    /// The policies of a candidate's `commit`, once it is built and loads. The
+    /// inner error is the search's to mend.
+    fn policies_of(
+        &self,
+        commit: &Commit,
+    ) -> Result<Result<Vec<LoadedPlugin<Policy>>, String>, String> {
+        let plugins = self
+            .versions
+            .plugins(commit, &self.host, &self.kept, &shipped::built());
+        match plugins {
+            Ok(plugins) => Ok(Ok(plugins.policies)),
+            Err(versions::Error::Build(_, why)) => Ok(Err(why)),
+            Err(e @ versions::Error::Plugin(..)) => Ok(Err(text(e))),
+            Err(e) => Err(text(e)),
+        }
+    }
+
     /// Ends the step: a candidate that was not submitted, or that `main`
     /// moved under, is removed. Those of a step that was stopped stay.
     fn end(&self) -> Result<Vec<Tried>, Error> {
@@ -382,6 +431,21 @@ pub(crate) struct Asks {
 }
 
 impl Asks {
+    /// The model of the agent at `source`, as often as `[budget] model_calls`
+    /// of its recipe says.
+    pub(crate) fn open(source: &Path, secrets: Box<dyn Secrets>) -> Result<Asks, Error> {
+        let versions = Versions::open(source)?;
+        let main = versions.resolve("refs/heads/main")?;
+        let recipe = train::Recipe::parse(&versions.recipe_file(&main)?.text)?;
+        let model = versions.manifest(&main)?.model;
+        let (host, kept) = loader(source, &versions)?;
+        let (_, bytes) = versions.plugin(&main, &model.adapter, &kept, &shipped::built())?;
+        let adapter = host.model_adapter(&bytes);
+        let adapter = adapter.map_err(|e| Error::Plugin(model.adapter.clone(), e))?;
+        let calls = recipe.budget.map_or(0, |budget| budget.model_calls);
+        Asks::new(secrets, model, adapter, calls)
+    }
+
     pub(crate) fn new(
         secrets: Box<dyn Secrets>,
         model: versions::ModelEntry,
@@ -537,7 +601,7 @@ impl Training for Step {
         if at != "main" && at != self.main.0 {
             return Err(format!("`{at}` is not main, which this step started at"));
         }
-        self.scored(&id, &self.policies)
+        self.scored((&id, Seq::MAX), &self.policies)
     }
 
     fn params(&self) -> Result<Vec<ParamInfo>, String> {
@@ -677,16 +741,10 @@ impl Training for Step {
             Err(why) => return Ok(Err(why)),
         };
         // It loads as what its slot needs, too.
-        let shipped = shipped::built();
-        match self
-            .versions
-            .plugins(&commit, &self.host, &self.kept, &shipped)
-        {
-            Ok(_) => {}
-            Err(versions::Error::Build(_, why)) => return Ok(Err(why)),
-            Err(e @ versions::Error::Plugin(..)) => return Ok(Err(text(e))),
-            Err(e) => return Err(text(e)),
+        if let Err(why) = self.policies_of(&commit)? {
+            return Ok(Err(why));
         }
+        let shipped = shipped::built();
         let name = match &self.state().drafts[cand].param {
             Some((_, name)) => name.clone(),
             None => return Ok(Err("nothing is written in it".into())),
@@ -701,16 +759,13 @@ impl Training for Step {
 
     fn eval_dev(&self, cand: &str, on: &[String]) -> Result<Vec<Outcome>, String> {
         let commit = self.commit(cand)??;
-        let plugins = self
-            .versions
-            .plugins(&commit, &self.host, &self.kept, &shipped::built());
-        let policies = plugins.map_err(text)?.policies;
+        let policies = self.policies_of(&commit)??;
         let score = |id: &String| {
             let (c, window) = self.seen(id)?;
             if window != host::Window::Dev {
                 return Err(format!("`{id}` is not of the dev window"));
             }
-            self.scored(&c, &policies)
+            self.scored((&c, Seq::MAX), &policies)
         };
         on.iter().map(score).collect()
     }

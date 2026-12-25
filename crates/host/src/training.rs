@@ -8,12 +8,12 @@ use crate::bindings::attributor::{Attributor as AttributorWorld, AttributorPre};
 use crate::bindings::search::harness::api::{
     candidates, ledger, proposer_model, train_data, train_types,
 };
-use crate::bindings::search::{Search as SearchWorld, SearchPre};
+use crate::bindings::task_search::{TaskSearch, TaskSearchPre};
 use crate::bindings::tool::harness::api::types::Event;
 use crate::imports::Ctx;
 use crate::{
-    CANDIDATES, Crash, Host, LEDGER, LoadError, PROPOSER_MODEL, Plugin, TRAIN_DATA, TRAIN_TYPES,
-    TYPES,
+    ARTIFACT_INDEX, ARTIFACT_READ, CANDIDATES, Crash, EXAMPLES, Examples, Host, Index, LEDGER,
+    LoadError, PROPOSER_MODEL, Plugin, TASK_TYPES, TRAIN_DATA, TRAIN_TYPES, TYPES,
 };
 use wasmtime::component::HasSelf;
 
@@ -62,7 +62,8 @@ impl Host {
         )
     }
 
-    /// Loads a search, which tries to do better.
+    /// Loads a search, which tries to do better. Its world is `task-search`:
+    /// a `search` has the same export and fewer imports.
     pub fn search(&self, wasm: &[u8]) -> Result<Search, LoadError> {
         self.load(
             wasm,
@@ -73,10 +74,14 @@ impl Host {
                 PROPOSER_MODEL,
                 LEDGER,
                 CANDIDATES,
+                TASK_TYPES,
+                ARTIFACT_INDEX,
+                ARTIFACT_READ,
+                EXAMPLES,
             ],
             &["step"],
-            |l| SearchWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c),
-            SearchPre::new,
+            |l| TaskSearch::add_to_linker::<_, HasSelf<_>>(l, |c| c),
+            TaskSearchPre::new,
         )
     }
 }
@@ -100,16 +105,20 @@ impl Attributor {
 }
 
 /// The optimizer: tries a change to one parameter, and submits it.
-pub type Search = Plugin<SearchPre<Ctx>>;
+pub type Search = Plugin<TaskSearchPre<Ctx>>;
 
 impl Search {
     pub fn step(
         &self,
         training: Arc<dyn Training>,
+        index: Arc<dyn Index>,
+        examples: Arc<dyn Examples>,
         critiques: &[Critique],
     ) -> Result<SearchOutcome, Crash> {
         self.shared.run(&self.limits, None, |store| {
             store.data_mut().training = Some(training);
+            store.data_mut().index = Some(index);
+            store.data_mut().examples = Some(examples);
             self.pre
                 .instantiate(&mut *store)?
                 .call_step(store, critiques)
