@@ -364,9 +364,9 @@ fn two_samplers_choose_different_examples_through_one_interface() {
         w.conversation(&format!("t{n}"), Window::Train);
     }
     w.made("dev", Window::Dev);
-    // Nobody answered in one that was made from another.
-    let derived = json!({"source": "derived", "events": []});
-    let derived = w.add(Trajectory, &worse, derived, &[]);
+    // Nobody answered in one that is not recorded, whatever it says.
+    let made = json!({"source": "fresh", "conversation": "worse"});
+    let made = w.add(Trajectory, &worse, made, &[]);
     let fails = ["bad", "worse", "dev"];
     let choose = |name: &str, want: u32, seed: u64| {
         let sampler = w.sampler(Some(name)).unwrap();
@@ -397,7 +397,7 @@ fn two_samplers_choose_different_examples_through_one_interface() {
         let all = choose(name, 99, 1);
         assert_eq!(all.len(), 9 + 2, "{name}");
         assert!(all.contains(&Example::Fresh(run(&fine.case))), "{name}");
-        assert!(!names(&all).contains(&derived.digest.0.as_str()), "{name}");
+        assert!(!names(&all).contains(&made.digest.0.as_str()), "{name}");
     }
     assert!(w.sampler(None).is_none());
 }
