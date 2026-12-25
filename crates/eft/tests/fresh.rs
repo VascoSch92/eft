@@ -1694,10 +1694,11 @@ fn the_tests_that_you_chose_grade_a_run() {
     let makers = |generator: &str| {
         w.commit(1, &fresh);
         let recipe = w.source.join("train.toml");
-        let grades = "task_verifier = \"plugins/grade-tests\"\n";
-        let makes = format!("{grades}generators = [\"plugins/{generator}\"]\n");
         let text = fs::read_to_string(&recipe).unwrap();
-        fs::write(&recipe, text.replace(grades, &makes)).unwrap();
+        let shipped = "[\"plugins/task-original\", \"plugins/env-snapshot\"]";
+        assert!(text.contains(shipped));
+        let own = format!("[\"plugins/{generator}\"]");
+        fs::write(&recipe, text.replace(shipped, &own)).unwrap();
         git(&w.source, &["commit", "-qam", "makers"]);
         Makers::open(&w.source, Box::new(Vault)).unwrap()
     };
