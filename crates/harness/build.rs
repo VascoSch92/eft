@@ -16,6 +16,7 @@ const NAMES: [&str; 14] = [
     "policy-base",
     "tool-fetch",
     "tool-fs",
+    "tool-mcp",
     "tool-shell",
     "model-http",
     "model-responses",

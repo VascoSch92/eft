@@ -517,10 +517,10 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-/// Where a model provider takes its key: the header `header`, set to
-/// `prefix` followed by the secret named `secret`.
+/// A header that carries a secret, such as a model provider's key: the
+/// header `header`, set to `prefix` followed by the secret named `secret`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModelKey {
+pub struct SecretHeader {
     pub secret: String,
     pub header: String,
     pub prefix: String,
@@ -858,6 +858,20 @@ impl Gateway {
     /// grant is no longer live, as when its call is stopped, and after
     /// [`FETCH_TIMEOUT`].
     pub fn fetch(&self, live: &dyn Live, g: &Grant, req: HttpRequest) -> Result<HttpResponse> {
+        self.fetch_with_secrets(live, g, req, &[])
+    }
+
+    /// The same, with `secrets` in the headers. The grant must claim to
+    /// read `secret:<name>` for each. They go only over `https`, or `http`
+    /// to this machine, and their values are masked in the response. A
+    /// fresh run gets none.
+    pub fn fetch_with_secrets(
+        &self,
+        live: &dyn Live,
+        g: &Grant,
+        mut req: HttpRequest,
+        secrets: &[SecretHeader],
+    ) -> Result<HttpResponse> {
         alive(live, g)?;
         let key = host_key(&req.url)?;
         covers(g, &key, false)?;
@@ -868,8 +882,21 @@ impl Gateway {
                 "{key} is none that the run may reach"
             )));
         }
+        for header in secrets {
+            covers(g, &format!("secret:{}", header.secret), false)?;
+        }
+        if !secrets.is_empty() {
+            if self.bounds.is_some() {
+                return Err(GatewayError::NotGranted(
+                    "a secret; a fresh run gets none".into(),
+                ));
+            }
+            encrypted(&req.url)?;
+        }
+        let values = self.add_secrets(&mut req, secrets)?;
         let timeout = self.http_timeout.min(FETCH_TIMEOUT);
-        self.send(live, g, req, timeout, None)
+        let resp = self.send(live, g, req, timeout, None)?;
+        Ok(mask_response(resp, &values))
     }
 
     /// Sends a model request the adapter encoded, to a host the grant
@@ -890,7 +917,7 @@ impl Gateway {
         g: &Grant,
         left: &Budget,
         req: HttpRequest,
-        key: Option<&ModelKey>,
+        key: Option<&SecretHeader>,
         read: Reader,
     ) -> Result<HttpResponse> {
         covers(g, &host_key(&req.url)?, false)?;
@@ -906,27 +933,16 @@ impl Gateway {
         g: &Grant,
         left: &Budget,
         mut req: HttpRequest,
-        key: Option<&ModelKey>,
+        key: Option<&SecretHeader>,
         read: Reader,
     ) -> Result<HttpResponse> {
         alive(live, g)?;
-        if !encrypted_or_local(&req.url) {
-            return Err(GatewayError::NotGranted(format!(
-                "{} is neither https nor this machine",
-                req.url
-            )));
-        }
+        encrypted(&req.url)?;
         if left.is_spent() {
             return Err(failed("the budget is spent"));
         }
-        let secret = key.map(|k| self.secret(&k.secret)).transpose()?;
-        if let (Some(key), Some(secret)) = (key, &secret) {
-            req.headers
-                .retain(|(name, _)| !name.eq_ignore_ascii_case(&key.header));
-            let value = format!("{}{}", key.prefix, secret.expose());
-            req.headers.push((key.header.clone(), value));
-        }
-        let values: Vec<&str> = secret.iter().map(|s| s.expose()).collect();
+        let secrets = self.add_secrets(&mut req, key.map_or(&[], std::slice::from_ref))?;
+        let values: Vec<&str> = secrets.iter().map(|s| s.expose()).collect();
         let events = |events: Vec<String>| {
             let masked = |e: &String| {
                 String::from_utf8_lossy(&mask(e.as_bytes(), &values, false)).into_owned()
@@ -944,16 +960,28 @@ impl Gateway {
             }
             Ok(piece.keep)
         };
-        let mut resp = self.send(live, g, req, self.http_timeout, Some(&events))?;
-        if values.is_empty() {
-            return Ok(resp);
+        let resp = self.send(live, g, req, self.http_timeout, Some(&events))?;
+        Ok(mask_response(resp, &secrets))
+    }
+
+    /// Adds each of `headers` to `req`, in place of any of the same name,
+    /// and returns the values of their secrets.
+    fn add_secrets(&self, req: &mut HttpRequest, headers: &[SecretHeader]) -> Result<Vec<Secret>> {
+        let mut values = Vec::new();
+        for SecretHeader {
+            secret,
+            header,
+            prefix,
+        } in headers
+        {
+            let secret = self.secret(secret)?;
+            req.headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case(header));
+            req.headers
+                .push((header.clone(), format!("{prefix}{}", secret.expose())));
+            values.push(secret);
         }
-        let cut = resp.headers.iter().any(|(n, _)| n == CUT_HEADER);
-        resp.body = mask(&resp.body, &values, cut);
-        for (_, v) in &mut resp.headers {
-            *v = String::from_utf8_lossy(&mask(v.as_bytes(), &values, false)).into_owned();
-        }
-        Ok(resp)
+        Ok(values)
     }
 
     fn secret(&self, name: &str) -> Result<Secret> {
@@ -1249,6 +1277,16 @@ pub fn host_key(url: &str) -> Result<String> {
     }
 }
 
+/// Refuses `url` unless [`encrypted_or_local`].
+fn encrypted(url: &str) -> Result<()> {
+    if encrypted_or_local(url) {
+        return Ok(());
+    }
+    Err(GatewayError::NotGranted(format!(
+        "{url} is neither https nor this machine"
+    )))
+}
+
 /// Whether `url` is `https`, or `http` to a loopback address.
 pub fn encrypted_or_local(url: &str) -> bool {
     let Ok(u) = reqwest::Url::parse(url) else {
@@ -1302,6 +1340,20 @@ fn replace(path: &Path, data: &[u8]) -> Result<()> {
 fn version(data: &[u8]) -> u64 {
     let hash = Sha256::digest(data);
     u64::from_be_bytes(hash[..8].try_into().expect("8 bytes"))
+}
+
+/// `resp` with the value of each of `secrets` masked.
+fn mask_response(mut resp: HttpResponse, secrets: &[Secret]) -> HttpResponse {
+    if secrets.is_empty() {
+        return resp;
+    }
+    let values: Vec<&str> = secrets.iter().map(|s| s.expose()).collect();
+    let cut = resp.headers.iter().any(|(n, _)| n == CUT_HEADER);
+    resp.body = mask(&resp.body, &values, cut);
+    for (_, v) in &mut resp.headers {
+        *v = String::from_utf8_lossy(&mask(v.as_bytes(), &values, false)).into_owned();
+    }
+    resp
 }
 
 /// `bytes` with each secret value replaced by `***`, in one pass. Where

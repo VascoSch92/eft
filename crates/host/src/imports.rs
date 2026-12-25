@@ -337,6 +337,29 @@ impl wit_gateway::Host for Ctx {
             .map(Into::into)
             .map_err(wit_error))
     }
+
+    fn fetch_with_secrets(
+        &mut self,
+        g: Resource<Grant>,
+        req: HttpRequest,
+        secrets: Vec<wit_gateway::SecretHeader>,
+    ) -> wasmtime::Result<Result<HttpResponse, wit_gateway::GatewayError>> {
+        let Some((gateway, live, grant)) = self.effect(&g)? else {
+            return Ok(Err(outside_invoke()));
+        };
+        let secrets: Vec<_> = secrets
+            .into_iter()
+            .map(|h| gateway::SecretHeader {
+                secret: h.secret,
+                header: h.name,
+                prefix: h.prefix,
+            })
+            .collect();
+        Ok(gateway
+            .fetch_with_secrets(live, grant, req.into(), &secrets)
+            .map(Into::into)
+            .map_err(wit_error))
+    }
 }
 
 impl side_model::Host for Ctx {
