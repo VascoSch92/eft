@@ -12,7 +12,9 @@ use gateway::{ModelKey, SandboxBackend, Secrets, UnconfinedBackend};
 use host::Host;
 use kernel::{Budget, Judged};
 use train::{Asked, Held, Record};
-use types::{Body, By, CandId, Commit, ConversationId, ConversationStarted, Decision, Timestamp};
+use types::{
+    Allow, Body, By, CandId, Commit, ConversationId, ConversationStarted, Decision, Timestamp,
+};
 use versions::{Bumped, Ledger, Passed, RecipeFile, Review, Rules, Upstream, Versions};
 
 use crate::{Conversation, Error, fresh, shipped, snapshot};
@@ -293,6 +295,7 @@ pub(crate) struct Shared {
     pub(crate) blobs: Arc<LocalBlobStore>,
     pub(crate) plugins: Plugins,
     pub(crate) config: Config,
+    allow: Allow,
     pub(crate) secrets: Arc<dyn Secrets>,
 }
 
@@ -400,6 +403,7 @@ impl Harness {
                 blobs,
                 plugins,
                 config,
+                allow: m.allow,
                 secrets,
             }),
         })
@@ -437,6 +441,13 @@ impl Harness {
     /// The model its conversations call, as `eft.toml` sets it.
     pub fn model(&self) -> &Model {
         &self.shared.config.model
+    }
+
+    /// What a new conversation may do without asking you, as `eft.toml` sets
+    /// it. It is for the caller to say so to the conversation, with
+    /// [`Conversation::allow`].
+    pub fn allow(&self) -> Allow {
+        self.shared.allow
     }
 
     /// Starts a new conversation. Its first event, `conversation.started`,

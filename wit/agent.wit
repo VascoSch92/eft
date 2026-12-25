@@ -235,10 +235,17 @@ world source {
 }
 
 /// Projection: a pure function of the log (I2). Its view is text added to the
-/// system prompt: memory recall, skills index, stuck signals.
+/// system prompt: what the repo says of itself, memory recall, skills index,
+/// stuck signals.
 world projection {
   import log-read;
   use types.{seqno};
+  /// The files of the workspace that `view` needs, such as `AGENTS.md`, by
+  /// their paths in it: at most 16. eft calls this once, when it loads the
+  /// plugin, and there is no log to read then. It reads each file once in a
+  /// conversation, before the next model call, and logs them in a
+  /// `context.files` event, where `view` finds them.
+  export files: func() -> list<string>;
   export view: func(at: seqno, budget-tokens: u32) -> string;
 }
 

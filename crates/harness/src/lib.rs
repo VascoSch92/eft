@@ -18,12 +18,14 @@
 //!
 //! ```toml
 //! ask_ms = 300000                # how long an ask waits for you; 5 minutes if left out
+//! allow = "edits"                # what a new conversation does without asking you:
+//!                                # ask (nothing, if left out), edits or all
 //! store = "/home/me/.eft/store"  # the log store; ~/.eft/store if left out,
 //!                                # and relative to the source if relative
 //!
 //! [plugins]                      # each name is the crate plugins/<name>/
 //! messages = "context-basic"     # builds the messages the model sees
-//! context = []                   # each adds text to the system prompt
+//! context = ["context-agents-md"]  # each adds text to the system prompt
 //! policies = ["policy-base"]
 //! tools = ["tool-fs", "tool-shell", "tool-fetch"]
 //! models = ["model-http"]        # or "model-responses", OpenAI's Responses API
@@ -169,7 +171,7 @@ impl fmt::Display for Error {
                         f,
                         "; it builds the messages: name it in plugins.messages, not plugins.context"
                     ),
-                    host::LoadError::Export(x) if x == "view" => write!(
+                    host::LoadError::Export(x) if x == "files" || x == "view" => write!(
                         f,
                         "; it is a context plugin, or a build from before eft built messages: \
                          name it in plugins.context, or {fresh}"

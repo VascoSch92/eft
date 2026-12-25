@@ -124,6 +124,66 @@ fn not_granted<T: std::fmt::Debug>(r: Result<T, GatewayError>) -> bool {
     matches!(r, Err(GatewayError::NotGranted(_)))
 }
 
+/// What a context plugin names is read with no grant, so the gateway alone
+/// keeps it to files of the workspace that hold no secrets.
+#[cfg(unix)]
+#[test]
+fn a_workspace_file_is_read_only_inside_it_and_never_a_secret_or_a_pipe() {
+    use std::os::unix::fs::symlink;
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let work = dir.join("work");
+    fs::create_dir_all(work.join("docs")).unwrap();
+    fs::write(dir.join("outside.md"), "o").unwrap();
+    fs::write(work.join("docs/a.md"), "0123456789").unwrap();
+    fs::write(work.join(".env"), "KEY=1").unwrap();
+    symlink("docs/a.md", work.join("AGENTS.md")).unwrap();
+    symlink("../outside.md", work.join("out.md")).unwrap();
+    symlink(".env", work.join("env.md")).unwrap();
+    symlink("nothing", work.join("dangling.md")).unwrap();
+    fs::create_dir(work.join(".eft")).unwrap();
+    fs::write(work.join(".eft/log.jsonl"), "{}").unwrap();
+    symlink(".eft/log.jsonl", work.join("log.md")).unwrap();
+    let pipe = process::Command::new("mkfifo")
+        .arg(work.join("pipe"))
+        .status();
+    assert!(pipe.unwrap().success());
+
+    let read = |path: &str| gw.workspace_file(s(&work), path, 4);
+    // The start of the file, and how much comes after it.
+    for path in ["docs/a.md", "AGENTS.md"] {
+        assert_eq!(read(path).unwrap(), Some((b"0123".to_vec(), 6)), "{path}");
+    }
+    for path in ["none.md", "none/a.md", "docs/a.md/b", "dangling.md"] {
+        assert_eq!(read(path).unwrap(), None, "{path}");
+    }
+    let absolute = work.join("docs/a.md");
+    let refused = [
+        "",
+        "../outside.md",
+        "docs/../../outside.md",
+        s(&absolute),
+        "out.md",
+        ".env",
+        "env.md",
+        "log.md",
+        "docs",
+        "pipe",
+    ];
+    for path in refused {
+        assert!(not_granted(read(path)), "{path}");
+    }
+    // The tests run in the crate's directory, which has a Cargo.toml.
+    for (root, path) in [("", "Cargo.toml"), (".", "Cargo.toml"), ("/", "etc/hosts")] {
+        assert!(not_granted(gw.workspace_file(root, path, 4)), "{root}");
+    }
+    // A fresh run reads only below its own directory.
+    let bound = gateway().with_bounds(s(&work), &[]);
+    let read = |root: &Path, path: &str| bound.workspace_file(s(root), path, 4);
+    assert!(read(&work, "AGENTS.md").unwrap().is_some());
+    assert!(not_granted(read(&dir, "outside.md")));
+}
+
 #[test]
 fn writes_outside_the_claims_are_refused() {
     let gw = gateway();

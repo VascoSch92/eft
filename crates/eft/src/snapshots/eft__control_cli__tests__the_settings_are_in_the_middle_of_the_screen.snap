@@ -3,7 +3,6 @@ source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
                                                                                                     ┊
-                                                                                                    ┊
                eft › Settings                                                                       ┊
                                                                                                     ┊
               ╭──────────────────────────────────────────────────────────────────────╮              ┊
@@ -17,46 +16,51 @@ expression: "all.join(\"\\n\")"
               │  Tokens per turn   4,000,000                                         │              ┊
               │  Time per turn     1.5 min                                           │              ┊
               │                                                                      │              ┊
+              │  Permissions       ask · before each call a policy asks about        │              ┊
               │  Wait for you      5 min                                             │              ┊
               ╰──────────────────────────────────────────────────────────────────────╯              ┊
                                                                                                     ┊
                                                                                                     ┊
                            ↑↓ choose   enter change   esc back   q leave                            ┊
-2 #d65480+1|e
-2 #e288a4+1|f
-2 #fab2c8+1|t
-2 dim| › 
-2 1|Settings
-4 you|╭──────────────────────────────────────────────────────────────────────╮
+1 #d65480+1|e
+1 #e288a4+1|f
+1 #fab2c8+1|t
+1 dim| › 
+1 1|Settings
+3 you|╭──────────────────────────────────────────────────────────────────────╮
+4 you|│
+4 you+1|▌
+4 dim+1|Model
+4 1|             small-model                                       
+4 you|│
 5 you|│
-5 you+1|▌
-5 dim+1|Model
-5 1|             small-model                                       
+5 dim|URL
 5 you|│
 6 you|│
-6 dim|URL
+6 dim|Key
 6 you|│
 7 you|│
-7 dim|Key
+7 dim|Longest reply
 7 you|│
 8 you|│
-8 dim|Longest reply
+8 dim|Context
 8 you|│
 9 you|│
-9 dim|Context
 9 you|│
 10 you|│
+10 dim|Calls per turn
 10 you|│
 11 you|│
-11 dim|Calls per turn
+11 dim|Tokens per turn
 11 you|│
 12 you|│
-12 dim|Tokens per turn
+12 dim|Time per turn
 12 you|│
 13 you|│
-13 dim|Time per turn
 13 you|│
 14 you|│
+14 dim|Permissions
+14 dim| · before each call a policy asks about
 14 you|│
 15 you|│
 15 dim|Wait for you
@@ -71,7 +75,6 @@ expression: "all.join(\"\\n\")"
 19 1|q
 19 dim| leave
 
-                                                                                ┊
      eft › Settings                                                             ┊
                                                                                 ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
@@ -85,6 +88,7 @@ expression: "all.join(\"\\n\")"
     │  Tokens per turn   4,000,000                                         │    ┊
     │  Time per turn     1.5 min                                           │    ┊
     │                                                                      │    ┊
+    │  Permissions       ask · before each call a policy asks about        │    ┊
     │  Wait for you      5 min                                             │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
                                                                                 ┊
@@ -92,9 +96,28 @@ expression: "all.join(\"\\n\")"
 
  eft › Settings                                   ┊
 ╭────────────────────────────────────────────────╮┊
-│  Tokens per turn   4,000,000                   │┊
 │  Time per turn     1.5 min                     │┊
 │                                                │┊
+│  Permissions       ask · before each call a p… │┊
 │▌ Wait for you      5 min                       │┊
 ╰────────────────────────────────────────────────╯┊
   ↑↓ choose   enter change   esc back   q leave   ┊
+
+     eft › Settings                                                             ┊
+                                                                                ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │  Model             small-model                                       │    ┊
+    │  URL               https://example.com/v1                            │    ┊
+    │  Key               openai                                            │    ┊
+    │  Longest reply     16,000 tokens                                     │    ┊
+    │  Context           64,000 tokens                                     │    ┊
+    │                                                                      │    ┊
+    │  Calls per turn    50                                                │    ┊
+    │  Tokens per turn   4,000,000                                         │    ┊
+    │  Time per turn     1.5 min                                           │    ┊
+    │                                                                      │    ┊
+    │▌ Permissions       ‹ edits › · files in the workspace without asking │    ┊
+    │  Wait for you      5 min                                             │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                                                                                ┊
+                      ←→ choose   enter save   esc cancel                       ┊

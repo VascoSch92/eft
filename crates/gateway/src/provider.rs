@@ -185,10 +185,9 @@ impl Dir {
         reclaim(&root, &reap).map_err(|e| at(&root, e))?;
 
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let opened = SystemTime::now();
         let name = format!(
             "run-{:x}-{:x}-{:x}",
-            opened
+            SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos(),
@@ -197,6 +196,9 @@ impl Dir {
         );
         let (path, lock) = (root.join(&name), root.join(format!("{name}.lock")));
         let held = fs::File::create_new(&lock).map_err(|e| at(&lock, e))?;
+        // By the clock of the file system: on Linux it is some ms behind.
+        let opened = held.metadata().and_then(|held| held.modified());
+        let opened = opened.map_err(|e| at(&lock, e))?;
         held.lock().map_err(|e| at(&lock, e))?;
         let text = path.to_str().map(str::to_string);
         // From here on, dropping it removes it.

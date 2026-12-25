@@ -234,7 +234,7 @@ fn manifest(args: &InitArgs, store: Option<&Path>) -> String {
 
 {store}[plugins]                          # each name is the crate plugins/<name>/, or a built plugins/<name>.wasm
 messages = "context-basic"         # what the model sees: the chat, from the log
-context = []                       # plugins that add text to the system prompt
+context = ["context-agents-md"]    # adds the workspace's AGENTS.md to the system prompt
 policies = ["policy-base"]         # allows reads in the workspace, asks you about the rest
 tools = ["tool-fs", "tool-shell", "tool-fetch"]  # read and write files, run commands, read web pages
 {models:<34} # {speaks}
