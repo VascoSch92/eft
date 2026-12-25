@@ -4641,7 +4641,7 @@ fn a_setting_changed_in_control_is_a_commit() {
     s.shows("2,000 tokens");
     s.shows("Saved");
     // The permissions are one of three.
-    s.send("\x1b[F\x1b[A\r");
+    s.send("\x1b[F\x1b[A\x1b[A\r");
     s.shows("‹ ask ›");
     s.send("\x1b[C");
     s.shows("‹ edits ›");
@@ -4662,6 +4662,73 @@ fn a_setting_changed_in_control_is_a_commit() {
     s.send("q");
     assert_eq!(s.end().0, 0);
     assert_eq!(s.mode(), s.before);
+}
+
+/// A secret is set, changed and deleted in the settings, and its value is
+/// never on the screen, nor in the agent's source.
+#[test]
+fn a_secret_is_set_and_deleted_in_the_settings() {
+    let h = home();
+    let source = h.home.join(".eft/source");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(h.home.join(".eft/store")).unwrap();
+    // Only you may enter it, or the secrets in it are not read.
+    fs::set_permissions(h.home.join(".eft"), fs::Permissions::from_mode(0o700)).unwrap();
+    let toml = "[plugins]\nmessages = \"m\"\nmodels = [\"a\"]\n\n[model]\nadapter = \"a\"\n\
+                name = \"small\"\nmax_tokens = 1000\ncontext_tokens = 64000\n\
+                key = { secret = \"openai\", header = \"h\", prefix = \"\" }\n\n\
+                [budget]\nmodel_calls = 50\n";
+    fs::write(source.join("eft.toml"), toml).unwrap();
+    git(&source, &["init", "-q", "-b", "main"]);
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-q", "-m", "The first version"]);
+    let file = h.home.join(".eft/secrets.toml");
+    let kept = || fs::read_to_string(&file).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
+    cmd.env("HOME", &h.home).current_dir(&h.work);
+    let mut s = Session::spawn(cmd, Some((30, 90)), false);
+    s.shows("enter start");
+    s.send("\x1b[As");
+    s.shows("openai · not set");
+    s.send("\x1b[F\ropenai\r");
+    s.shows("enter save");
+    // Pasted with the end of its line.
+    s.send("\x1b[200~sk-first\n\x1b[201~");
+    s.shows("••••••••");
+    s.send("\r");
+    s.shows("Saved");
+    s.shows("•••••••• · the model's key");
+    assert_eq!(kept(), "openai = \"sk-first\"\n");
+    let mode = fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    // It is the chosen one now.
+    s.send("\r");
+    s.shows("enter save");
+    s.send("sk-second\r");
+    s.shows("Saved");
+    assert_eq!(kept(), "openai = \"sk-second\"\n");
+    // Only a yes deletes it.
+    s.send("D");
+    s.shows("Delete it for good?");
+    s.send("n");
+    s.shows("D delete");
+    s.send("D");
+    s.shows("Delete it for good?");
+    assert_eq!(kept(), "openai = \"sk-second\"\n");
+    s.send("y");
+    s.shows("openai · not set");
+    assert_eq!(kept(), "");
+    s.send("q");
+    let (code, _) = s.end();
+    assert_eq!(code, 0);
+    assert!(!s.shown().contains("sk-"), "{}", s.shown());
+    let commits = Command::new("git")
+        .args(["rev-list", "--count", "HEAD"])
+        .current_dir(&source)
+        .output()
+        .unwrap();
+    assert_eq!(commits.stdout, b"1\n");
 }
 
 #[test]

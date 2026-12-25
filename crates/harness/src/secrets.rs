@@ -42,10 +42,19 @@ impl FileSecrets {
         self.0.keys().map(String::as_str)
     }
 
+    /// Whether a secret may have this name: it has the characters of a
+    /// `secret:<name>` claim key.
+    pub fn is_name(name: &str) -> bool {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    }
+
     /// Sets the secret `name` in `path` to `value`. Creates the directory,
     /// with mode `0700`, if it is missing.
     pub fn set(path: &Path, name: &str, value: &str) -> Result<(), Error> {
-        if !is_name(name) {
+        if !FileSecrets::is_name(name) {
             return Err(Error::Secrets(format!(
                 "`{name}` is not a secret name: use letters, digits, `-`, `_` and `.`"
             )));
@@ -78,14 +87,6 @@ impl Secrets for FileSecrets {
     fn resolve(&self, name: &str) -> Option<Secret> {
         self.0.get(name).map(|s| Secret::new(s.expose()))
     }
-}
-
-/// The characters of a `secret:<name>` claim key.
-fn is_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
 }
 
 fn dir(path: &Path) -> &Path {
@@ -165,7 +166,7 @@ fn parse(path: &Path, text: &str) -> Result<BTreeMap<String, String>, Error> {
     table
         .into_iter()
         .map(|(name, value)| match value {
-            toml::Value::String(value) if is_name(&name) => Ok((name, value)),
+            toml::Value::String(value) if FileSecrets::is_name(&name) => Ok((name, value)),
             toml::Value::String(_) => Err(Error::Secrets(format!(
                 "{}: `{name}` is not a secret name: use letters, digits, `-`, `_` and `.`",
                 path.display()
