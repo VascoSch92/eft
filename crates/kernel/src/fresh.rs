@@ -100,6 +100,38 @@ pub fn run_end(reason: EndReason, late: bool) -> RunEnd {
     }
 }
 
+/// What is left for the fresh runs of one step of training.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunBudget {
+    pub runs: u32,
+    pub tokens: u64,
+}
+
+impl RunBudget {
+    /// What is left once one more run starts. `None` if none may: a run is
+    /// paid for before it starts, whatever becomes of it.
+    pub fn start(self) -> Option<RunBudget> {
+        let runs = self.runs.checked_sub(1)?;
+        (self.tokens > 0).then_some(RunBudget { runs, ..self })
+    }
+
+    /// What is left after a run took `tokens`.
+    pub fn after(self, tokens: u64) -> RunBudget {
+        let tokens = self.tokens.saturating_sub(tokens);
+        RunBudget { tokens, ..self }
+    }
+}
+
+/// How a run ended that ended with `end` after `used` tokens. It had `left` of
+/// a budget, and `own` as its own limit: where what is left was less and is
+/// spent, that is what stopped it, and the run says nothing of its version.
+pub fn cut_short(end: RunEnd, used: u64, left: u64, own: u64) -> RunEnd {
+    match end {
+        RunEnd::Limit if left < own && used >= left => RunEnd::CutShort,
+        end => end,
+    }
+}
+
 /// What the check of a task says of one result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grade {

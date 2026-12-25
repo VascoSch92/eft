@@ -241,6 +241,17 @@ pub enum Origin {
     Parents(Vec<ArtifactRef>),
 }
 
+/// Where the fresh runs of the store at `root` have a store of their own each,
+/// by their ids.
+pub fn run_stores(root: &Path) -> PathBuf {
+    root.join("runs/logs")
+}
+
+/// That of the run `id`.
+pub fn run_store(root: &Path, id: &ConversationId) -> PathBuf {
+    run_stores(root).join(&id.0)
+}
+
 /// The registry of one store.
 pub struct Registry {
     root: PathBuf,
@@ -359,8 +370,14 @@ impl Registry {
                 return Ok(false);
             }
         }
+        // Before the log: that of a run is deleted with what it was of.
+        for parent in &manifest.parents {
+            if !self.alive(state, &parent.artifact.digest, known)? {
+                return Ok(false);
+            }
+        }
         if let Some(span) = &manifest.recorded {
-            let log = self.log_of(&span.conversation, known)?;
+            let log = self.log_of(&span.conversation, span.run, known)?;
             let log = log.ok_or(Unavailable)?;
             let part = log.part(span.first, span.last);
             if log.gone[part.clone()].contains(&true) {
@@ -370,20 +387,24 @@ impl Registry {
                 return Err(Changed(digest.clone()));
             }
         }
-        for parent in &manifest.parents {
-            if !self.alive(state, &parent.artifact.digest, known)? {
-                return Ok(false);
-            }
-        }
         Ok(true)
     }
 
-    /// The log of a conversation, as it is now. `None` if it is not there.
-    fn log_of(&self, c: &ConversationId, known: &mut Known) -> Result<Option<Rc<Log>>> {
+    /// The log of a conversation, or of a `run`, as it is now. `None` if it is
+    /// not there.
+    fn log_of(
+        &self,
+        c: &ConversationId,
+        run: bool,
+        known: &mut Known,
+    ) -> Result<Option<Rc<Log>>> {
         if let Some(log) = known.logs.get(c) {
             return Ok(log.clone());
         }
-        let lines = self.conversations.read_raw(c, 1, u32::MAX)?;
+        let lines = match run {
+            true => JsonlStore::new(&run_store(&self.root, c)).read_raw(c, 1, u32::MAX)?,
+            false => self.conversations.read_raw(c, 1, u32::MAX)?,
+        };
         let parse = |line: &Vec<u8>| {
             serde_json::from_slice::<Event>(line).map_err(|_| Changed(line_digest(line)))
         };
@@ -537,9 +558,10 @@ impl Registry {
         limit: u32,
         known: &mut Known,
     ) -> Result<Vec<Event>> {
+        let runs = self.runs_of(&manifest)?;
         let events = self.events_of(manifest, start, limit, known)?;
         for blob in blobs_of(&events) {
-            self.bytes(&self.payloads, &blob)?;
+            self.payload(&runs, &blob)?;
         }
         Ok(events)
     }
@@ -558,7 +580,7 @@ impl Registry {
         }
         let mut events = match &manifest.recorded {
             Some(span) => {
-                let log = self.log_of(&span.conversation, known)?;
+                let log = self.log_of(&span.conversation, span.run, known)?;
                 let log = log.ok_or(Unavailable)?;
                 let part = log.part(span.first.max(start), span.last);
                 log.events[part]
@@ -578,20 +600,49 @@ impl Registry {
         Ok(events)
     }
 
+    /// The blobs of the fresh runs that `manifest` is of, or was made from.
+    fn runs_of(&self, manifest: &Manifest) -> Result<Vec<LocalBlobStore>> {
+        let mut runs = Vec::new();
+        let mut left = vec![manifest.clone()];
+        while let Some(manifest) = left.pop() {
+            if let Some(span) = manifest.recorded.filter(|span| span.run) {
+                let root = run_store(&self.root, &span.conversation);
+                runs.push(LocalBlobStore::new(&root));
+            }
+            for parent in &manifest.parents {
+                left.extend(self.manifest(&parent.artifact.digest)?);
+            }
+        }
+        Ok(runs)
+    }
+
+    /// The bytes that an event names: those of a conversation, or of one of
+    /// these runs.
+    fn payload(&self, runs: &[LocalBlobStore], blob: &Digest) -> Result<Vec<u8>> {
+        for blobs in [&self.payloads].into_iter().chain(runs) {
+            if blobs.get_prefix(blob, 0)? != Content::Missing {
+                return self.bytes(blobs, blob);
+            }
+        }
+        Err(Changed(blob.clone()))
+    }
+
     /// The body of an event of an artifact that may be read, with the text of
     /// what it refers to. The bytes are checked as a whole, and read now: one
     /// that was redacted since is not there.
-    fn shown(&self, event: &Event) -> Result<String> {
+    fn shown(&self, runs: &[LocalBlobStore], event: &Event) -> Result<String> {
         let mut body = event.body.to_json();
         let body = body.as_mut().map_err(|e| Refused(e.to_string()))?;
         let most = match &event.body {
+            // What it refers to is the plan, which is yours alone.
+            Body::RunStarted(_) => return Ok(body.to_string()),
             // A call of the model has the whole conversation in it.
             Body::CallDeclared(call) if call.tool == agent_loop::MODEL_TOOL => 8 << 10,
             Body::ModelRequest(_) => 8 << 10,
             _ => SHOWN,
         };
         show(body, most, &|blob, _| {
-            self.bytes(&self.payloads, blob).map(Some)
+            self.payload(runs, blob).map(Some)
         })?;
         Ok(body.to_string())
     }
@@ -693,7 +744,8 @@ impl Registry {
         if state.revoked(&family) {
             return Err(Unavailable);
         }
-        let log = self.log_of(c, &mut Known::default())?.ok_or(Unavailable)?;
+        let log = self.log_of(c, false, &mut Known::default())?;
+        let log = log.ok_or(Unavailable)?;
         let part = log.part(first, last);
         if first == 0 || part.is_empty() || part.len() as u64 != last - first + 1 {
             return Err(Refused("the conversation has no such events".into()));
@@ -705,6 +757,7 @@ impl Registry {
             conversation: c.clone(),
             first,
             last,
+            run: false,
             lines: line_digest(&log.lines[part].join(&b'\n')),
             snapshot: log.snapshot(),
         };
@@ -724,6 +777,69 @@ impl Registry {
             of: Of::Family(family),
             recorded: Some(span),
             parents: vec![],
+            maker: None,
+        };
+        let made = self.make(&lock, &state, how, vec![(draft, body)])?;
+        Ok(made[0].clone())
+    }
+
+    /// The fresh run `run` of `case`, a task with an environment and a
+    /// verifier, as a trajectory. It is of the family of its case, and is gone
+    /// with it. Which version ran and on what plan is in its log.
+    pub fn ran(
+        &self,
+        run: &ConversationId,
+        case: &[ArtifactRef; 3],
+        seed: u64,
+    ) -> Result<ArtifactRef> {
+        let lock = self.lock()?;
+        let state = self.state()?;
+        let mut known = Known::default();
+        for r in case {
+            self.living(&state, r, &mut known)?;
+        }
+        let family = one_family(&state, case)?;
+        let log = self.log_of(run, true, &mut known)?.ok_or(Unavailable)?;
+        let of = log.events.iter().find_map(|event| match &event.body {
+            Body::RunStarted(began) => Some([&began.task, &began.environment]),
+            _ => None,
+        });
+        if of != Some([&case[0].digest, &case[1].digest]) {
+            return Err(Refused("the run is of another case".into()));
+        }
+        if log.gone.contains(&true) {
+            return Err(Unavailable);
+        }
+        let last = log.lines.len() as Seq;
+        let span = Span {
+            conversation: run.clone(),
+            first: 1,
+            last,
+            run: true,
+            lines: line_digest(&log.lines.join(&b'\n')),
+            snapshot: None,
+        };
+        let body = json!({
+            "source": "fresh",
+            "run": run,
+            "first": 1,
+            "last": last,
+            "seed": seed,
+        });
+        let draft = Draft {
+            kind: ArtifactKind::Trajectory,
+            schema: SCHEMA,
+            body: body.to_string(),
+            files: vec![],
+        };
+        let parent = |r: &ArtifactRef| Parent {
+            artifact: r.clone(),
+            events: None,
+        };
+        let how = How {
+            of: Of::Family(family),
+            recorded: Some(span),
+            parents: case.iter().map(parent).collect(),
             maker: None,
         };
         let made = self.make(&lock, &state, how, vec![(draft, body)])?;
@@ -1101,13 +1217,14 @@ impl Making {
         let mut known = Known::default();
         let input = self.input(r, &mut known)?;
         let shown = || {
+            let runs = self.registry.runs_of(&input)?;
             let events = self.registry.events_of(input, start, limit, &mut known)?;
             let (mut all, mut size) = (Vec::new(), 0);
             for event in events {
                 if size >= bytes {
                     break;
                 }
-                let body = self.registry.shown(&event)?;
+                let body = self.registry.shown(&runs, &event)?;
                 size += body.len();
                 all.push((event, body));
             }

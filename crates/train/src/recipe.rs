@@ -236,6 +236,14 @@ impl ProviderName {
 pub struct TrainBudget {
     /// How often its plugins may call the model, both together.
     pub model_calls: u32,
+    /// How many fresh runs its search may ask for. The gate's are not among
+    /// them.
+    #[serde(default)]
+    pub fresh_runs: u32,
+    /// The tokens of those runs, in and out. A run that is under way when they
+    /// are spent can go over by one model call.
+    #[serde(default)]
+    pub fresh_tokens: u64,
 }
 
 fn plugin<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
