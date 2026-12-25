@@ -444,8 +444,9 @@ fn a_workspace_that_can_not_be_removed_is_in_nobodys_way() {
 }
 
 /// The part of Docker that a workspace needs, with one container that is
-/// there until `rm` is asked for it. `rm` fails while the file `down` is
-/// there, and an image that has `volume` in its name declares one.
+/// there until `rm` is asked for it. Both `ps` and `rm` fail while the file
+/// `down` is there. The workspace that the file `stuck` names has one that
+/// can't be removed. An image that has `volume` in its name declares one.
 const STAND_IN: &str = r#"#!/bin/sh
 cd "${0%/*}" && echo "$*" >> asked || exit 1
 case "$1" in
@@ -453,8 +454,10 @@ version) echo "1.0 linux/test" ;;
 image) case "$*" in *volume*) echo "/data " ;; esac ;;
 create) echo c1 > made; echo c1 ;;
 start) echo 67108864 ;;
-ps) cat made 2>/dev/null; exit 0 ;;
-rm) [ ! -e down ] && rm -f made ;;
+ps) [ -e down ] && exit 1
+    if [ -e stuck ]; then case "$*" in *"$(cat stuck)") echo c2 ;; esac; fi
+    cat made 2>/dev/null; exit 0 ;;
+rm) [ ! -e down ] && case "$*" in *c2) false ;; *) rm -f made ;; esac ;;
 esac
 "#;
 
@@ -485,10 +488,47 @@ fn a_container_that_was_not_removed_is_not_forgotten() {
         assert!(one.close().is_err());
         drop(two);
         assert_eq!(left(), 5);
+        // Its files can go before the container does. An engine that fails is
+        // not asked for the next one too.
+        let asks = || {
+            let asked = fs::read_to_string(bin.join("asked")).unwrap();
+            asked.lines().filter(|line| line.starts_with("ps ")).count()
+        };
+        let before = asks();
+        provider.clean().unwrap();
+        assert_eq!((left(), asks()), (3, before + 1));
         fs::remove_file(bin.join("down")).unwrap();
         drop(open(&plain).unwrap());
         assert!(!bin.join("made").exists());
         assert_eq!(left(), 1);
+
+        let ws = open(&plain).unwrap();
+        provider.clean().unwrap();
+        assert!(Path::new(ws.dir()).exists());
+        drop(ws);
+
+        // One container that stays keeps no other workspace, whether it is
+        // asked for or another opens.
+        for opens in [false, true] {
+            for name in ["run-a", "run-b", "run-c"] {
+                fs::create_dir(root.join(name)).unwrap();
+                fs::write(root.join(format!("{name}.lock")), "").unwrap();
+            }
+            let names = fs::read_dir(&root).unwrap().map(|e| e.unwrap());
+            let names = names.map(|e| e.file_name().into_string().unwrap());
+            let first = names.filter_map(|n| n.strip_suffix(".lock").map(str::to_string));
+            let first = first.collect::<Vec<_>>().remove(0);
+            fs::write(bin.join("stuck"), &first).unwrap();
+            match opens {
+                true => drop(open(&plain).unwrap()),
+                false => provider.clean().unwrap(),
+            }
+            assert_eq!(left(), 2);
+            assert!(root.join(format!("{first}.lock")).exists());
+            fs::remove_file(bin.join("stuck")).unwrap();
+            provider.clean().unwrap();
+            assert_eq!(left(), 1);
+        }
 
         // The engine gets the directory itself, and reads no link or `..`.
         let ws = open(&plain).unwrap();
