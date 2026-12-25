@@ -1409,7 +1409,10 @@ fn a_deletion_reaches_the_runs_of_what_was_made_from_a_conversation() {
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_conversation_is_not_deleted_while_a_run_of_it_goes_on() {
     let w = World::new();
-    let made = w.made_from("c", "the secret");
+    let others = w.stored(&w.made_from("other", "of another"));
+    ran(&w, &[&others; 3]);
+    let ended = w.runs();
+    let made = w.made_from("c", "what c says");
     let [task, environment] = w.stored(&made);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1425,7 +1428,7 @@ fn a_conversation_is_not_deleted_while_a_run_of_it_goes_on() {
         let read = s.spawn(|| w.stored(&made)).join();
         // If it is revoked by a redaction, the deletion of another does not
         // wait for it.
-        w.redact("c", "the secret");
+        w.redact("c", "what c says");
         w.made_from("third", "nothing");
         let (third, left) = (w.delete("third"), w.runs().len());
         let mut some = [0; 1];
@@ -1439,17 +1442,17 @@ fn a_conversation_is_not_deleted_while_a_run_of_it_goes_on() {
         run.join().unwrap();
         read.unwrap();
         third.unwrap();
-        assert_eq!(left, 1);
+        assert_eq!(left, 4);
         let why = deleted.unwrap_err();
         assert!(matches!(why, Error::Running), "{why}");
         assert!(!why.to_string().contains("refused"), "{why}");
     });
     // It ended since, and what it had was revoked before.
-    assert!(w.hold("the secret") > 0);
+    assert!(w.hold("what c says") > 0);
     w.made_from("fourth", "nothing");
     w.delete("fourth").unwrap();
-    assert!(w.runs().is_empty());
-    assert_eq!(w.hold("the secret"), 0);
+    assert_eq!(w.runs(), ended);
+    assert_eq!(w.hold("what c says"), 0);
 }
 
 /// An older eft wrote no line, and a deletion can be cut short at its end.
