@@ -1246,18 +1246,36 @@ fn the_tests_that_you_chose_grade_a_run() {
         Access::search(&held, &[]).unwrap(),
     );
     drop(held);
-    let from = [t.clone(), e.clone()];
+    let mut other = task(&["scripted"]);
+    other.body = other
+        .body
+        .replace("test_total fails. Fix the bug.", "Fix another bug.");
+    let of = Origin::Parents(vec![t.clone()]);
+    let other = add(&registry, ArtifactKind::Task, &other, of);
+    let from = [t.clone(), other.clone(), e.clone()];
     let why = makers("none").make_all(&host, &from, 1).unwrap_err();
     assert!(why.to_string().contains("no test is chosen"), "{why}");
-    // It is asked for the one task, and not for the other that you chose
-    // tests for.
+    // Each task gets the check that you chose for it.
     let made = makers("my-tests").make_all(&host, &from, 1).unwrap();
-    let [v] = &made[..] else { panic!("{made:?}") };
+    let [v, second] = &made[..] else {
+        panic!("{made:?}")
+    };
+    registry.case(&host, [&other, &e, second]).unwrap();
+    let of = |v| {
+        let body = registry.get(&host, v).unwrap().body;
+        let body: Value = serde_json::from_str(&body).unwrap();
+        (
+            body["task"].clone(),
+            body["wrong"].as_array().unwrap().len(),
+        )
+    };
+    assert_eq!(of(v), (json!(t.digest), 2));
+    assert_eq!(of(second), (json!(other.digest), 0));
     registry.case(&host, [&t, &e, v]).unwrap();
     let manifest = registry.get(&host, v).unwrap().manifest;
     assert_eq!(manifest.maker.unwrap().plugin, "my-tests");
-    assert_eq!(manifest.parents.len(), 1);
-    assert_eq!(manifest.parents[0].artifact, t);
+    let parents: Vec<_> = manifest.parents.into_iter().map(|p| p.artifact).collect();
+    assert_eq!(parents, [t.clone(), other]);
 
     let stored = |r| Input::stored(&registry, &host, r).unwrap();
     let (task, environment, verifier) = (stored(&t), stored(&e), stored(v));

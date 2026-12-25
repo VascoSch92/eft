@@ -3,12 +3,16 @@
 //!
 //! The tests, the known fix and the wrong ones are in the crate, in
 //! `src/chosen.rs`: a generator has no settings. As eft ships it there are
-//! none. Copy the crate to a name of your own, such as
-//! `plugins/my-tests`, choose them there, and name that in `generators` of
-//! `train.toml`. `eft bump` would write over a change to this one.
+//! none. Copy its directory to a name of your own, such as
+//! `plugins/my-tests`, choose them there, name that in `generators` of
+//! `train.toml`, and commit both. Leave the `name` in its `Cargo.toml` as it
+//! is, which the lock file has too. `eft bump` would write over a change to
+//! this one.
 //!
 //! What is in the crate is private: no search is shown it. Leave it out of
-//! what an agent works on, if that is its own source.
+//! what an agent works on, if that is its own source. Nor write or open it
+//! in a conversation with the agent that you train: that keeps it, and can
+//! be made into a task.
 //!
 //! What it makes is a proposal. Whether the check can be trusted is found
 //! out when eft admits the case.
@@ -46,7 +50,7 @@ pub struct Case {
     /// Some that fail before the fix, and some that hold what works.
     pub tests: &'static [Test],
     /// The files of the tests, by their path in the workspace. They are put
-    /// over those of a run.
+    /// over those of a run. None is executable: run a script with `sh`.
     pub files: &'static [(&'static str, &'static [u8])],
     /// A patch with a known fix.
     pub reference: &'static [u8],
