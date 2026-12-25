@@ -6,6 +6,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -13,13 +14,13 @@ use std::thread;
 
 use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore, REGISTRY};
 use gateway::{Secret, Secrets};
-use harness::{Error, Makers};
+use harness::{Error, Input, Makers};
 use kernel::Window;
 use serde_json::{Value, json};
 use train::{Access, Draft, NewFile, Origin, Record, Registry};
 use types::{
-    ArtifactKind, ArtifactRef, BlobRef, Body, By, CallDeclared, CallId, Claims, ConversationId,
-    ConversationStarted, Digest, InputBody, Risk, Timestamp,
+    ArtifactKind, ArtifactRef, BlobRef, Body, By, CallDeclared, CallId, Claims, Commit,
+    ConversationId, ConversationStarted, Digest, InputBody, Risk, Snapshot, Timestamp,
 };
 
 use ArtifactKind::{Environment, Task, Trajectory, Verifier};
@@ -42,7 +43,7 @@ const PLUGINS: [&str; 7] = [
     "fixture-told",
 ];
 
-fn git(source: &Path, args: &[&str]) {
+fn git(source: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
         .arg(source)
@@ -52,6 +53,7 @@ fn git(source: &Path, args: &[&str]) {
         .output()
         .unwrap();
     assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
 /// An agent, and the store of its conversations.
@@ -139,9 +141,18 @@ impl World {
 
     /// The conversation `c` with these messages, as a trajectory.
     fn conversation(&self, c: &str, messages: &[&str]) -> ArtifactRef {
+        self.from_files(c, messages, None)
+    }
+
+    /// The same, which started from the files of a commit.
+    fn from_files(&self, c: &str, messages: &[&str], commit: Option<Commit>) -> ArtifactRef {
+        let snapshot = commit.is_some().then(|| Snapshot {
+            commit,
+            ..Snapshot::default()
+        });
         let started = ConversationStarted {
             workspace: "/w".into(),
-            snapshot: None,
+            snapshot,
         };
         self.append(c, None, Body::ConversationStarted(started));
         for text in messages {
@@ -725,6 +736,69 @@ fn what_was_revoked_is_shown_to_no_plugin() {
             assert!(out.stdout.is_empty(), "{out:?}");
         }
     }
+}
+
+/// The files that a conversation started from are read from the store of the
+/// snapshots, also by way of a trajectory that was made from it.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn the_files_that_a_conversation_started_from_can_be_read() {
+    let w = World::new();
+    let snapshots = w.store.join("snapshots.git");
+    fs::create_dir_all(w.store.join("files")).unwrap();
+    let files = w.store.join("files");
+    fs::write(files.join("a b.txt"), "0123456789").unwrap();
+    fs::write(files.join("old"), "a secret").unwrap();
+    symlink("/etc/hosts", files.join("link")).unwrap();
+    git(&files, &["init", "-q"]);
+    git(&files, &["add", "."]);
+    git(&files, &["commit", "-q", "-m", "x"]);
+    let commit = Commit(git(&files, &["rev-parse", "HEAD"]));
+    let to = snapshots.to_str().unwrap();
+    git(&files, &["clone", "-q", "--bare", ".", to]);
+
+    let c = w.from_files("c", &["fix it"], Some(commit));
+    let part = w.add(
+        &c,
+        Trajectory,
+        json!({"source": "derived", "events": []}),
+        "",
+    );
+    let makers = w.told();
+    for r in [&c, &part] {
+        let read = |path: &str| step("read", r, json!({"path": path, "start": 2, "max": 3}));
+        let steps = json!([
+            step("files", r, json!({})),
+            read("a b.txt"),
+            step("settings", r, json!({}))
+        ]);
+        let (said, _) = w.tells(&makers, &[r], steps).unwrap();
+        let all = json!([["a b.txt", 10], ["link", 10], ["old", 8]]);
+        assert_eq!(said, [all, json!("234"), json!("{}")]);
+        for no in ["link", "none"] {
+            let (said, _) = w.tells(&makers, &[r], json!([read(no)])).unwrap();
+            assert_eq!(said, [Value::Null], "{no}");
+        }
+    }
+
+    // What was redacted in any conversation is shown to none.
+    w.conversation("held", &["a secret"]);
+    let old = step("read", &c, json!({"path": "old"}));
+    let (said, _) = w.tells(&makers, &[&c], json!([old])).unwrap();
+    assert_eq!(said, ["a secret"]);
+    w.redact("held", "a secret");
+    let why = w.tells(&makers, &[&c], json!([old])).unwrap_err();
+    assert_eq!(why, "it asked for an artifact that it may not read");
+    let from = |leaves: &[&str]| {
+        let body = json!({"files_from": c.digest, "leave_out": leaves, "requires": [],
+                          "limits": {"seconds": 1, "memory_mb": 1}});
+        let e = w.add(&c, Environment, body, "");
+        Input::stored(makers.registry(), &w.host(), &e)
+    };
+    let why = from(&["link"]).unwrap_err().to_string();
+    assert!(why.contains("`old` was redacted"), "{why}");
+    let left = from(&["link", "old"]).unwrap().files;
+    assert_eq!(left.len(), 1);
 }
 
 /// Whatever a verifier says of itself, it is a proposal: no window, no

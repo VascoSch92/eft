@@ -11,6 +11,7 @@ use std::num::NonZeroU32;
 
 use kernel::{Lists, Param, Rule, WindowBudget};
 use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value};
 use types::Allow;
 
 use crate::Error;
@@ -29,6 +30,10 @@ pub struct Recipe {
     /// the budget.
     pub plugins: Option<Trainers>,
     pub budget: Option<TrainBudget>,
+    /// `[settings.<plugin>]`: what you tell a generator, by its name. It
+    /// checks its keys itself.
+    #[serde(default)]
+    pub settings: BTreeMap<String, Map<String, Value>>,
     /// Where a task is run again. Without it, training is replay alone.
     pub fresh: Option<Fresh>,
 }
@@ -193,6 +198,10 @@ pub struct Fresh {
     /// The hosts that an environment may ask for.
     #[serde(default)]
     pub hosts: Vec<String>,
+    /// The files of an environment that may go into a workspace although
+    /// their names often hold secrets, by their paths.
+    #[serde(default)]
+    pub secret_files: Vec<String>,
     /// Your answer to every ask of a run, given in advance.
     #[serde(default)]
     pub allow: Allow,
@@ -331,6 +340,12 @@ impl Recipe {
         if recipe.fresh.is_some() && resolver.is_none() {
             let why = "[fresh] needs plugins.resolver, which picks the runtime of a run";
             return Err(Error::Recipe(why.into()));
+        }
+        let generators = recipe.plugins.iter().flat_map(|p| &p.generators);
+        let generators: Vec<_> = generators.collect();
+        if let Some(name) = recipe.settings.keys().find(|n| !generators.contains(n)) {
+            let why = format!("[settings.{name}]: plugins.generators has no `{name}`");
+            return Err(Error::Recipe(why));
         }
         Ok(recipe)
     }

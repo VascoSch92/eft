@@ -7,7 +7,7 @@ use std::sync::Arc;
 use types::{ArtifactKind, ArtifactRef, Digest};
 use wasmtime::component::HasSelf;
 
-use crate::bindings::generator::harness::api::artifact_read;
+use crate::bindings::generator::harness::api::{artifact_read, settings};
 use crate::bindings::generator::{Generator as GeneratorWorld, GeneratorPre};
 use crate::bindings::resolver::harness::api::task_types as wit;
 use crate::bindings::tool::harness::api::types::Event;
@@ -15,14 +15,14 @@ use crate::bindings::transformer::{Transformer as TransformerWorld, TransformerP
 use crate::imports::Ctx;
 use crate::training::event;
 use crate::{
-    ARTIFACT_READ, Artifact, Crash, Host, LoadError, PROPOSER_MODEL, Plugin, Request, TASK_TYPES,
-    TYPES,
+    ARTIFACT_READ, Artifact, Crash, Host, LoadError, PROPOSER_MODEL, Plugin, Request, SETTINGS,
+    TASK_TYPES, TYPES,
 };
 
 pub use wit::{ArtifactDraft, FileEntry, NewFile};
 
 /// What such a plugin imports: `artifact-read` of `wit/tasks.wit`, and
-/// `proposer-model`, which a transformer has not. `None` is the answer for
+/// `proposer-model` and `settings`, which a transformer has not. `None` is the answer for
 /// all that the call may not read. An `Err` ends the call as a crash.
 pub trait Making: Send + Sync {
     fn get(&self, r: &ArtifactRef) -> Result<Option<Artifact>, String>;
@@ -43,6 +43,8 @@ pub trait Making: Send + Sync {
         max: u32,
     ) -> Result<Option<Vec<u8>>, String>;
     fn complete(&self, request: &Request) -> Result<String, String>;
+    /// A JSON object.
+    fn settings(&self) -> String;
 }
 
 impl From<wit::ArtifactKind> for ArtifactKind {
@@ -99,7 +101,7 @@ impl Host {
             pre,
         } = self.load(
             wasm,
-            &[TYPES, TASK_TYPES, ARTIFACT_READ, PROPOSER_MODEL],
+            &[TYPES, TASK_TYPES, ARTIFACT_READ, PROPOSER_MODEL, SETTINGS],
             &["kinds", "generate"],
             |l| GeneratorWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c),
             GeneratorPre::new,
@@ -188,6 +190,12 @@ impl Ctx {
             Some(making) => f(&**making).map_err(wasmtime::Error::msg),
             None => wasmtime::bail!("this call makes nothing"),
         }
+    }
+}
+
+impl settings::Host for Ctx {
+    fn get(&mut self) -> wasmtime::Result<String> {
+        self.making(|m| Ok(m.settings()))
     }
 }
 

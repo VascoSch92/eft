@@ -103,6 +103,92 @@ fn keep(root: &Path, id: &ConversationId, workspace: &Path) -> Result<(Commit, u
     Ok((Commit(hash), left_out))
 }
 
+/// How long git may take to give files back.
+const GIVES: Duration = Duration::from_secs(60);
+
+/// A file of a snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Kept {
+    pub path: String,
+    pub size: u64,
+    pub executable: bool,
+    /// A symbolic link: what it holds is where it leads.
+    pub link: bool,
+    object: String,
+}
+
+/// The files of the snapshot `commit` in the store at `root`.
+pub(crate) fn list(root: &Path, commit: &Commit) -> Result<Vec<Kept>, String> {
+    let gone = |why: String| {
+        format!(
+            "the files that the conversation started from are not in the store any more ({why}): \
+             nothing can be made again from this conversation"
+        )
+    };
+    // It is an argument of git.
+    if commit.0.is_empty() || !commit.0.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(gone(format!("`{}` is no commit", commit.0)));
+    }
+    let mut ls = of(root);
+    ls.args(["ls-tree", "-r", "-z", "--long", &commit.0]);
+    let all = output(ls, Instant::now() + GIVES).map_err(gone)?;
+    let file = |line: &[u8]| {
+        let line = std::str::from_utf8(line)
+            .map_err(|_| "the name of a file that it started from is not UTF-8".to_string())?;
+        let odd = || format!("git: `{line}` is no file");
+        let (about, path) = line.split_once('\t').ok_or_else(odd)?;
+        let about: Vec<_> = about.split_whitespace().collect();
+        let [mode, "blob", object, size] = about[..] else {
+            return Err(odd());
+        };
+        Ok(Kept {
+            path: path.into(),
+            // git says `BAD` for one that is gone. `read` tells.
+            size: size.parse().unwrap_or(0),
+            executable: mode == "100755",
+            link: mode == "120000",
+            object: object.into(),
+        })
+    };
+    let lines = all.split(|&b| b == 0).filter(|line| !line.is_empty());
+    lines.map(file).collect()
+}
+
+/// The bytes of each of `files`.
+pub(crate) fn read(root: &Path, files: &[&Kept]) -> Result<Vec<Vec<u8>>, String> {
+    let (stdin, mut to) = io::pipe().map_err(|e| format!("git: {e}"))?;
+    let mut cat = of(root);
+    cat.args(["cat-file", "--batch"]).stdin(stdin);
+    let ask: String = files.iter().map(|f| format!("{}\n", f.object)).collect();
+    // It ends when git does, which may not read all of it.
+    thread::spawn(move || to.write_all(ask.as_bytes()));
+    let all = output(cat, Instant::now() + GIVES)?;
+    let mut rest = &all[..];
+    let mut next = |file: &&Kept| {
+        let head = format!("{} blob {}\n", file.object, file.size);
+        let (data, after) = rest
+            .strip_prefix(head.as_bytes())
+            .and_then(|rest| rest.split_at_checked(usize::try_from(file.size).ok()?))?;
+        rest = after.strip_prefix(b"\n")?;
+        Some(data.to_vec())
+    };
+    let gone = |path: &str| {
+        format!(
+            "`{path}`, which the conversation started from, is not in the store any more: leave \
+             it out, or use another conversation"
+        )
+    };
+    let read = files.iter().map(|f| next(f).ok_or_else(|| gone(&f.path)));
+    read.collect()
+}
+
+/// A git on the snapshots of the store at `root`.
+fn of(root: &Path) -> Command {
+    let mut git = git();
+    git.arg("--git-dir").arg(root.join("snapshots.git"));
+    git
+}
+
 /// Deletes the files kept for the conversation `id` in the store at `root`,
 /// if it has any: those that no other conversation started from.
 pub(crate) fn forget(root: &Path, id: &ConversationId) -> Result<(), String> {

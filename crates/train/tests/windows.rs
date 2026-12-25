@@ -167,6 +167,13 @@ fn a_recipe_names_what_makes_artifacts_in_its_order() {
     let wrong = format!("{RECIPE}{trains}generators = [\"z\"]\n");
     let e = Recipe::parse(&wrong).unwrap_err().to_string();
     assert!(e.contains("`z` names no plugin"), "{e}");
+
+    // What you tell one is passed on as it is, and not lost if misspelt.
+    let tells = |name: &str| format!("{RECIPE}{trains}{makes}[settings.{name}]\nx = [1]\n");
+    let told = Recipe::parse(&tells("b")).unwrap().settings;
+    assert_eq!(told["b"]["x"], serde_json::json!([1]));
+    let e = Recipe::parse(&tells("t")).unwrap_err().to_string();
+    assert!(e.contains("plugins.generators has no `t`"), "{e}");
 }
 
 /// A recipe with these sizes and outcomes.

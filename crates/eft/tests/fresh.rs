@@ -10,18 +10,26 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::slice;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore, line_digest};
 use gateway::{Command, File, Secret, Secrets};
-use harness::{Case, Error, Exclusion, ExecutionPlan, Input, Report, Run, Runs};
+use harness::{
+    Case, ConversationSpec, Error, Exclusion, ExecutionPlan, Harness, Input, Makers, Report, Run,
+    Runs, UserAnswer,
+};
 use serde_json::{Value, json};
 use train::{Access, Draft, NewFile, Origin, Record, Registry};
-use types::{ArtifactKind, Body, CallState, Commit, Event, RunEnd};
+use types::{
+    ArtifactKind, ArtifactRef, Body, CallState, Commit, ConversationId, ConversationState, Event,
+    RunEnd, Timestamp,
+};
 use verify_tests::{Selected, Test, package};
 
 struct Vault;
@@ -171,6 +179,8 @@ impl World {
             "model-http",
             "resolve-first",
             "grade-tests",
+            "task-original",
+            "env-snapshot",
         ] {
             let from = built.join(format!("{}.wasm", name.replace('-', "_")));
             fs::copy(from, source.join(format!("plugins/{name}.wasm")))
@@ -229,6 +239,7 @@ attributor = "plugins/attrib-trace"
 search = "plugins/search-policy"
 resolver = "plugins/resolve-first"
 task_verifier = "plugins/grade-tests"
+generators = ["plugins/task-original", "plugins/env-snapshot"]
 
 [fresh]
 {fresh}
@@ -237,7 +248,10 @@ task_verifier = "plugins/grade-tests"
         fs::write(self.source.join("eft.toml"), manifest).unwrap();
         fs::write(self.source.join("train.toml"), recipe).unwrap();
         git(&self.source, &["add", "."]);
-        git(&self.source, &["commit", "-q", "-m", "version"]);
+        git(
+            &self.source,
+            &["commit", "-q", "--allow-empty", "-m", "version"],
+        );
         Commit(git(&self.source, &["rev-parse", "HEAD"]))
     }
 
@@ -1063,7 +1077,9 @@ fn a_repo_of_the_environment_runs_nothing_on_this_machine() {
             {"argv": SOME, "stdout": "2\n"},
             {"argv": NONE, "stdout": "0\n"},
         ]);
-        w.commit(1, &w.scripted("all", "scripted", &answers));
+        let names = ["HEAD", "config", "objects/x", "refs/x"].map(repo);
+        let fresh = w.scripted("all", "scripted", &answers);
+        w.commit(1, &format!("secret_files = {names:?}\n{fresh}"));
         let (mut environment, task) = (environment(&["scripted"], 60), task(&["scripted"]));
         environment.files.extend([
             file(&repo("HEAD"), head),
@@ -1133,6 +1149,323 @@ fn a_case_is_read_from_the_registry_by_its_digests() {
     fs::write(&blob, WEAK).unwrap();
     let e = Input::stored(&registry, &access, &v).unwrap_err();
     assert!(matches!(e, Error::Refused(_)), "{e}");
+}
+
+/// What you say of the task and of the environment.
+const SETTINGS: &str = r#"
+[settings.task-original]
+needs = ["scripted"]
+
+[settings.env-snapshot]
+requires = ["scripted"]
+limits = { seconds = 60, memory_mb = 64 }
+must_have = ["total.py", "run.sh"]
+"#;
+
+/// The conversations of one repo, which has edits that were not committed.
+impl World {
+    fn work(&self) -> PathBuf {
+        let work = self.source.with_file_name("work");
+        if !work.exists() {
+            fs::create_dir(&work).unwrap();
+            fs::write(work.join("total.py"), "committed\n").unwrap();
+            fs::write(work.join(".gitignore"), "out\n").unwrap();
+            fs::write(work.join("run.sh"), "true\n").unwrap();
+            let runs = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(work.join("run.sh"), runs).unwrap();
+            git(&work, &["init", "-q"]);
+            git(&work, &["add", "."]);
+            git(&work, &["commit", "-q", "-m", "first"]);
+            fs::write(work.join("new.txt"), "not tracked\n").unwrap();
+            fs::write(work.join("out"), "ignored\n").unwrap();
+        }
+        fs::write(work.join("total.py"), BUG).unwrap();
+        work
+    }
+
+    /// A conversation: the agent fixes the bug, and then you correct it.
+    fn conversation(&self) -> ConversationId {
+        let work = self.work();
+        let replies = vec![reply(&[becomes(FIXED)]), reply(&[]), reply(&[])];
+        let (port, model) = serve("200 OK", replies);
+        self.commit(port, &self.scripted("none", "scripted", &json!([])));
+        let agent = Harness::load(&self.source, None, Arc::new(Vault)).unwrap();
+        let c = agent.start(ConversationSpec::new(&work)).unwrap();
+        let log = JsonlStore::new(&self.store);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for (turn, text) in ["Fix total.", "No, SUM ALL OF THEM."].iter().enumerate() {
+            c.send(*text).unwrap();
+            loop {
+                assert!(Instant::now() < deadline, "{:?}", c.state());
+                thread::sleep(Duration::from_millis(5));
+                let events = log.read(c.id(), 1, u32::MAX).unwrap();
+                let ended = |e: &&Event| matches!(e.body, Body::TurnEnded(_));
+                let over = events.iter().filter(ended).count() > turn;
+                match c.state().unwrap() {
+                    ConversationState::Ended { .. } if over => break,
+                    ConversationState::AwaitingAnswer => {
+                        let asks = |e: &&Event| matches!(&e.body, Body::CallState(s) if s.state == CallState::Asking);
+                        let asked = events.iter().rfind(asks).unwrap();
+                        let _ = c.answer(asked.call.as_ref().unwrap(), UserAnswer::Allow);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        model.join().unwrap();
+        assert_eq!(fs::read_to_string(work.join("total.py")).unwrap(), FIXED);
+        c.id().clone()
+    }
+
+    /// The conversation from its event `first` on, and what eft itself may
+    /// read when it is in the train window.
+    fn record(&self, id: &ConversationId, first: u64) -> (ArtifactRef, Access) {
+        let last = JsonlStore::new(&self.store).head(id).unwrap();
+        let registry = Registry::open(&self.store);
+        let whole = registry.record(id, first, last).unwrap();
+        let placed = train::Placed {
+            id: id.clone(),
+            counts: true,
+            window: kernel::Window::Train,
+            began: Timestamp::from_ms(1),
+        };
+        let record = Record::open(&self.store);
+        let access = Access::host(&record.hold().unwrap(), &[placed]).unwrap();
+        (whole, access)
+    }
+
+    /// What the generator `name` makes of `of`, with these settings.
+    fn makes(
+        &self,
+        name: &str,
+        (of, access): &(ArtifactRef, Access),
+        settings: &str,
+    ) -> Result<ArtifactRef, String> {
+        let fresh = self.scripted("all", "scripted", &json!([]));
+        self.commit(1, &format!("{fresh}\n{settings}"));
+        let makers = Makers::open(&self.source, Box::new(Vault)).unwrap();
+        match makers.make(access, name, slice::from_ref(of), 1) {
+            Ok(mut made) => Ok(made.remove(0)),
+            Err(Error::Makes(_, why)) => Err(why),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn stored(&self, access: &Access, r: &ArtifactRef) -> Result<Input, String> {
+        let input = Input::stored(&Registry::open(&self.store), access, r);
+        input.map_err(|e| e.to_string())
+    }
+}
+
+/// The files of an environment: what each holds, and whether it runs.
+fn holding(input: &Input) -> BTreeMap<&str, (&str, bool)> {
+    let mut files = BTreeMap::new();
+    for f in &input.files {
+        let text = str::from_utf8(&f.data).unwrap();
+        files.insert(f.path.as_str(), (text, f.executable));
+    }
+    files
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_conversation_becomes_a_task_that_starts_where_it_did() {
+    let w = World::new();
+    let from = w.record(&w.conversation(), 1);
+    let access = &from.1;
+    let t = w.makes("task-original", &from, SETTINGS).unwrap();
+    let e = w.makes("env-snapshot", &from, SETTINGS).unwrap();
+    let task = w.stored(access, &t).unwrap();
+    let environment = w.stored(access, &e).unwrap();
+    let body: Value = serde_json::from_str(&task.body).unwrap();
+    assert_eq!(body, json!({"prompt": "Fix total.", "needs": ["scripted"]}));
+    let initial = BTreeMap::from([
+        (".gitignore", ("out\n", false)),
+        ("new.txt", ("not tracked\n", false)),
+        ("run.sh", ("true\n", true)),
+        ("total.py", (BUG, false)),
+    ]);
+    assert_eq!(holding(&environment), initial);
+    // They were not copied, and the manifest has what you said.
+    let registry = Registry::open(&w.store);
+    let manifest = registry.get(access, &e).unwrap().manifest;
+    assert!(manifest.files.is_empty());
+    let settings = &manifest.maker.unwrap().config["settings"];
+    assert_eq!(settings["limits"]["memory_mb"], 64);
+
+    // The agent finds the bug, and is told nothing of what came later. The
+    // same environment does for another task of the family.
+    let other = json!({"prompt": "Fix total. Why?", "needs": []}).to_string();
+    let draft = Draft {
+        kind: ArtifactKind::Task,
+        schema: 1,
+        body: other,
+        files: vec![],
+    };
+    let other = registry.add(draft, Origin::Parents(vec![from.0.clone()]));
+    let other = w.stored(access, &other.unwrap()).unwrap();
+    for task in [&task, &other] {
+        let look = format!("{HERE}/total.py");
+        let (port, model) = serve("200 OK", vec![reply(&[read(&look)]), reply(&[])]);
+        w.commit(port, &w.scripted("all", "scripted", &json!([])));
+        let runs = Runs::open(&w.source).unwrap();
+        let agent = runs.agent(None, Arc::new(Vault)).unwrap();
+        let plan = runs.plan(&environment).unwrap();
+        let run = runs.run(&agent, &plan, task, &environment).unwrap();
+        assert_eq!(started(&run).len(), initial.len());
+        let sent = model.join().unwrap();
+        assert!(sent[1].contains("xs[1:]"), "{}", sent[1]);
+        for body in sent {
+            assert!(body.contains("Fix total."), "{body}");
+            assert!(!body.contains("SUM ALL OF THEM"), "{body}");
+            assert!(!body.contains("sum(xs)"), "{body}");
+        }
+    }
+
+    // What was made of another conversation is not a pair with it.
+    let next = w.record(&w.conversation(), 1);
+    let runs = |task: &Input, environment: &Input| {
+        let runs = Runs::open(&w.source).unwrap();
+        let agent = runs.agent(None, Arc::new(Vault)).unwrap();
+        let plan = runs.plan(environment).unwrap();
+        runs.run(&agent, &plan, task, environment)
+    };
+    let e = w.makes("env-snapshot", &next, SETTINGS).unwrap();
+    let environment = w.stored(&next.1, &e).unwrap();
+    let before = fs::read_dir(w.store.join("runs")).unwrap().count();
+    let why = runs(&task, &environment).err().unwrap();
+    assert!(matches!(&why, Error::Refused(why) if why.contains("one source")));
+    assert_eq!(fs::read_dir(w.store.join("runs")).unwrap().count(), before);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn what_can_not_be_made_again_is_said_with_what_to_do() {
+    let w = World::new();
+    let id = w.conversation();
+    let from = w.record(&id, 1);
+
+    // Nothing is guessed that the owner did not say.
+    let why = w.makes("env-snapshot", &from, "").unwrap_err();
+    assert!(why.contains("[settings.env-snapshot]"), "{why}");
+    let why = w.makes("task-original", &from, "").unwrap_err();
+    assert!(why.contains("[settings.task-original]"), "{why}");
+    let lacks = SETTINGS.replace("run.sh", "gone.sh");
+    let why = w.makes("env-snapshot", &from, &lacks).unwrap_err();
+    assert!(why.contains("`gone.sh` is in `must_have`"), "{why}");
+
+    // A later part has other files, and its first message corrects another.
+    let later = w.record(&id, 2);
+    for name in ["env-snapshot", "task-original"] {
+        let why = w.makes(name, &later, SETTINGS).unwrap_err();
+        assert!(why.contains("from its first event"), "{name}: {why}");
+    }
+    let why = w.stored(&later.1, &later.0).unwrap_err();
+    assert!(why.contains("it is not known which files"), "{why}");
+
+    // One file is gone, then all of them are.
+    let e = w.makes("env-snapshot", &from, SETTINGS).unwrap();
+    let less = SETTINGS.replace(
+        "must_have = [\"total.py\", ",
+        "leave_out = [\"new.txt\"]\nmust_have = [",
+    );
+    let less = w.makes("env-snapshot", &from, &less).unwrap();
+    w.stored(&from.1, &e).unwrap();
+    let snapshots = w.store.join("snapshots.git");
+    let repo = |args: &[&str]| git(&snapshots, args);
+    let pack = snapshots.join("objects/pack");
+    for entry in fs::read_dir(&pack).into_iter().flatten().flatten() {
+        // As single files, each of which can be lost.
+        if entry.path().extension().is_some_and(|x| x == "pack") {
+            let held = w.source.with_file_name("held.pack");
+            fs::rename(entry.path(), &held).unwrap();
+            let file = fs::File::open(&held).unwrap();
+            let mut unpack = process::Command::new("git");
+            unpack
+                .arg("-C")
+                .arg(&snapshots)
+                .args(["unpack-objects", "-q"]);
+            assert!(unpack.stdin(file).status().unwrap().success());
+        }
+        let _ = fs::remove_file(entry.path());
+    }
+    w.stored(&from.1, &e).unwrap();
+    let commit = repo(&["for-each-ref", "--format=%(objectname)"]);
+    let lose = |name: &str| {
+        let hash = repo(&["rev-parse", name]);
+        fs::remove_file(snapshots.join(format!("objects/{}/{}", &hash[..2], &hash[2..]))).unwrap();
+    };
+    lose(&format!("{commit}:new.txt"));
+    let why = w.stored(&from.1, &e).unwrap_err();
+    assert!(
+        why.contains("`new.txt`") && why.contains("leave it out"),
+        "{why}"
+    );
+    let left = w.stored(&from.1, &less).unwrap();
+    assert_eq!(left.files.len(), 3);
+    lose(&commit);
+    let why = w.stored(&from.1, &less).unwrap_err();
+    assert!(why.contains("not in the store any more"), "{why}");
+    let why = w.makes("env-snapshot", &from, SETTINGS).unwrap_err();
+    assert!(why.contains("not in the store any more"), "{why}");
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_file_that_may_hold_a_secret_or_leads_away_goes_into_no_workspace_unseen() {
+    let w = World::new();
+    let work = w.work();
+    // These are tracked, so the snapshot has them.
+    fs::create_dir(work.join("notes")).unwrap();
+    fs::write(work.join("notes/.env"), "T0KEN").unwrap();
+    symlink("/etc/hosts", work.join("hosts")).unwrap();
+    git(&work, &["add", "."]);
+    // And this one is not.
+    fs::write(work.join(".env.local"), "T0KEN").unwrap();
+    let from = w.record(&w.conversation(), 1);
+    let access = &from.1;
+
+    let made = |more: &str| {
+        let more = SETTINGS.replace("must_have", &format!("{more}\nmust_have"));
+        w.makes("env-snapshot", &from, &more)
+    };
+    let why = made("").unwrap_err();
+    assert!(
+        why.starts_with("1 files") || why.contains(" 1 files"),
+        "{why}"
+    );
+    let accept = "accept_omissions = true\n";
+    let e = made(accept).unwrap();
+    let why = w.stored(access, &e).unwrap_err();
+    assert!(why.contains("`hosts` is a link"), "{why}");
+
+    let accept = format!("{accept}leave_out = [\"hosts\"]\n");
+    let e = made(&accept).unwrap();
+    let environment = w.stored(access, &e).unwrap();
+    let plan = |allows: &str| {
+        let fresh = w.scripted("all", "scripted", &json!([]));
+        w.commit(1, &format!("{allows}\n{fresh}"));
+        let plan = Runs::open(&w.source).unwrap().plan(&environment);
+        plan.map_err(|e| e.to_string())
+    };
+    let why = plan("").unwrap_err();
+    assert!(
+        why.contains("`notes/.env`") && !why.contains("T0KEN"),
+        "{why}"
+    );
+    plan("secret_files = [\"notes/.env\"]").unwrap();
+
+    // Or without it, or with another in its place.
+    let e = made(&accept.replace("\"hosts\"", "\"hosts\", \"notes\"")).unwrap();
+    let environment = w.stored(access, &e).unwrap();
+    assert!(!holding(&environment).contains_key("notes/.env"));
+    let runs = Runs::open(&w.source).unwrap();
+    runs.plan(&environment).unwrap();
+    let own = format!("{accept}\n[settings.env-snapshot.files]\n\"run.sh\" = \"false\"\n");
+    let own = format!("{}\n{own}", SETTINGS.replace("must_have", "#"));
+    let e = w.makes("env-snapshot", &from, &own).unwrap();
+    let environment = w.stored(access, &e).unwrap();
+    assert_eq!(holding(&environment)["run.sh"], ("false", false));
 }
 
 /// Here a program prints more than the plugin that grades has memory for.
