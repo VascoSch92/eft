@@ -1444,8 +1444,49 @@ fn a_conversation_is_not_deleted_while_a_run_of_it_goes_on() {
         assert!(matches!(why, Error::Running), "{why}");
         assert!(!why.to_string().contains("refused"), "{why}");
     });
+    // It ended since, and what it had was revoked before.
+    assert!(w.hold("the secret") > 0);
+    w.made_from("fourth", "nothing");
+    w.delete("fourth").unwrap();
+    assert!(w.runs().is_empty());
+    assert_eq!(w.hold("the secret"), 0);
+}
+
+/// An older eft wrote no line, and a deletion can be cut short at its end.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn what_is_left_of_a_conversation_can_be_deleted_without_it() {
+    let w = World::new();
+    ran(&w, &[&w.stored(&w.made_from("c", "the secret"))]);
+    let log = JsonlStore::new(&w.store);
+    log.delete(&ConversationId("c".into())).unwrap();
+    assert!(w.hold("the secret") > 0);
     w.delete("c").unwrap();
     assert_eq!(w.hold("the secret"), 0);
+    assert!(w.runs().is_empty());
+    assert!(matches!(w.delete("c"), Err(Error::NotFound(_))));
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn several_that_delete_one_conversation_at_once_are_in_nobodys_way() {
+    let w = World::new();
+    for i in 0..40 {
+        let c = format!("c{i}");
+        w.made_from(&c, "the secret");
+        let all = thread::scope(|s| {
+            let all: Vec<_> = (0..4).map(|_| s.spawn(|| w.delete(&c))).collect();
+            all.into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(all.iter().any(Result::is_ok), "{all:?}");
+        for done in all {
+            let fine = matches!(done, Ok(()) | Err(Error::NotFound(_) | Error::Leased));
+            assert!(fine, "{done:?}");
+        }
+        assert_eq!(w.hold("the secret"), 0);
+    }
 }
 
 /// What can't be read, or is not there now, says not that it was deleted.
@@ -1478,6 +1519,17 @@ fn a_deletion_takes_no_run_of_another_conversation() {
     w.made_from("c", "nothing");
     w.delete("c").unwrap();
     assert_eq!(w.runs(), all);
+
+    // The list of the runs says that they are there, and no more.
+    use std::os::unix::fs::PermissionsExt;
+    let logs = w.store.join("runs/logs");
+    let mode = |mode| fs::set_permissions(&logs, fs::Permissions::from_mode(mode)).unwrap();
+    let locked = w.made_from("locked", "nothing");
+    mode(0o400);
+    let deleted = w.delete("locked");
+    mode(0o755);
+    assert!(deleted.is_err());
+    w.stored(&locked);
 
     // A log of a run that is damaged stands in nobody's way.
     let run = |i: usize| {

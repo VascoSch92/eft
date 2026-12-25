@@ -1027,7 +1027,7 @@ fn a_conversation_that_is_missing_now_loses_nothing_that_was_made_from_it() {
             let unusable = r.unusable(&[&artifact.digest]).unwrap();
             assert_eq!(unusable, Some(&artifact.digest));
         }
-        Ok(())
+        Ok(vec![])
     })
     .unwrap();
     assert_eq!(s.kept(), kept);
@@ -1052,7 +1052,7 @@ fn a_conversation_that_is_missing_now_loses_nothing_that_was_made_from_it() {
         let mut all = Vec::new();
         r.revoke_after::<ArtifactError>(&id(c), |gone| {
             all.extend([&a.trajectory, &a.task, &b.task].map(|x| gone(&x.digest)));
-            Ok(())
+            Ok(vec![])
         })
         .unwrap();
         all
@@ -1088,6 +1088,76 @@ fn a_redaction_that_was_cut_short_is_finished_by_the_next_deletion() {
     assert!(find(&a.task).is_some() && find(&a.trajectory).is_some());
     s.registry().revoke(&id("b")).unwrap();
     assert_eq!(s.kept(), Vec::<PathBuf>::new());
+}
+
+/// What could not be deleted elsewhere is still known as revoked later. Its
+/// texts are not kept for that.
+#[test]
+fn what_was_left_of_a_redaction_is_gone_for_the_next_deletion_too() {
+    let s = Store::new();
+    let place = [("a", 100, Train), ("b", 200, Train)];
+    s.conversation("a", 100, '1', &["a secret"]);
+    s.conversation("b", 200, '1', &["b"]);
+    let a = Case::of(&s, &s.host(&place), "a", "its own words");
+    redact(&s, "a", "a secret");
+    let r = s.registry();
+    let mut asked = |left: Vec<Digest>| {
+        let mut said = false;
+        let before = |gone: &mut dyn FnMut(&Digest) -> bool| {
+            said = gone(&a.verifier.digest);
+            Ok::<_, ArtifactError>(left)
+        };
+        r.revoke_after(&id("b"), before).unwrap();
+        said
+    };
+    assert!(asked(vec![a.verifier.digest.clone()]));
+    // Its manifest, and those of the trajectory and the task that it is of.
+    assert_eq!(s.kept().len(), 3);
+    assert!(asked(vec![]));
+    assert!(s.kept().is_empty() && !asked(vec![]));
+}
+
+/// It is made from both, and is asked for the lost one first.
+#[test]
+fn what_is_made_of_something_lost_and_something_revoked_is_revoked() {
+    let s = Store::new();
+    let place = [("a", 100, Train), ("b", 200, Train)];
+    s.conversation("a", 100, '1', &["a secret"]);
+    s.conversation("b", 200, '1', &["b"]);
+    let a = Case::of(&s, &s.host(&place), "a", "its own words");
+    let name = a.task.digest.0.strip_prefix("sha256:").unwrap();
+    let task = s.kept().into_iter().find(|p| p.ends_with(name)).unwrap();
+    fs::remove_file(task).unwrap();
+    redact(&s, "a", "a secret");
+    s.registry().revoke(&id("b")).unwrap();
+    assert!(s.kept().is_empty());
+}
+
+/// A conversation that an older eft deleted left what was made from it.
+#[test]
+fn what_is_still_there_of_a_conversation_is_known() {
+    let s = Store::new();
+    let place = [("a", 100, Train), ("b", 200, Train)];
+    s.conversation("a", 100, '1', &["a"]);
+    s.conversation("b", 200, '1', &["b"]);
+    let a = Case::of(&s, &s.host(&place), "a", "a");
+    s.log().delete(&id("a")).unwrap();
+    let r = s.registry();
+    assert!(r.holds(&id("a")).unwrap() && !r.holds(&id("b")).unwrap());
+    // It is until the last of it is gone: the texts go before a manifest.
+    let name = a.trajectory.digest.0.strip_prefix("sha256:").unwrap();
+    let last = s.kept().into_iter().find(|p| p.ends_with(name)).unwrap();
+    let mode = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(last.parent().unwrap(), mode).unwrap();
+    };
+    mode(0o555);
+    assert!(r.revoke(&id("a")).is_err());
+    mode(0o755);
+    assert_eq!(s.kept(), [last]);
+    assert!(r.holds(&id("a")).unwrap());
+    r.revoke(&id("a")).unwrap();
+    assert!(!r.holds(&id("a")).unwrap() && s.kept().is_empty());
 }
 
 /// The first artifact of a store can be made while its conversation is

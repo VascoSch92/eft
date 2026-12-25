@@ -73,7 +73,23 @@ pub trait Workspace: SandboxBackend {
     fn close(self: Box<Self>) -> Result<()>;
 }
 
-pub(crate) type Reap = Box<dyn Fn(&str) -> Result<()> + Send + Sync>;
+/// Why what runs in a workspace was not stopped.
+pub(crate) enum Stuck {
+    /// The engine does not answer, so it will not for another either.
+    Engine(GatewayError),
+    /// It answers, and did not do it for this one.
+    This(GatewayError),
+}
+
+impl From<Stuck> for GatewayError {
+    fn from(why: Stuck) -> GatewayError {
+        let (Stuck::Engine(e) | Stuck::This(e)) = why;
+        e
+    }
+}
+
+pub(crate) type Reaped = std::result::Result<(), Stuck>;
+pub(crate) type Reap = Box<dyn Fn(&str) -> Reaped + Send + Sync>;
 
 /// Takes the lock of all workspaces in `root`. While it is held, nobody takes
 /// a lock that is not locked yet for one whose eft is gone.
@@ -103,16 +119,25 @@ fn dead(root: &Path) -> io::Result<Vec<(String, PathBuf)>> {
 /// Removes the workspaces in `root` whose eft was stopped before it could, and
 /// returns why for each whose files are still there. `reap` stops what runs in
 /// one. If it can't, the files go all the same, and the lock stays: the next
-/// one to open tries again. It is not asked again here: an engine that hangs
-/// takes its time for each. The caller holds the lock of all.
-fn reclaim(root: &Path, reap: &dyn Fn(&str) -> Result<()>) -> io::Result<Vec<String>> {
+/// one to open tries again. An engine that does not answer is not asked again
+/// here: one that hangs takes its time for each. The caller holds the lock of
+/// all.
+fn reclaim(root: &Path, reap: &dyn Fn(&str) -> Reaped) -> io::Result<Vec<String>> {
     let (mut left, mut down) = (Vec::new(), false);
     for (name, lock) in dead(root)? {
         let dir = root.join(&name);
-        down = down || reap(&name).is_err();
-        let removed = match down {
-            true => clear(&dir).map_err(|e| failed(format!("{}: {e}", dir.display()))),
-            false => remove(&dir, &lock),
+        let reaped = !down
+            && match reap(&name) {
+                Ok(()) => true,
+                Err(Stuck::This(_)) => false,
+                Err(Stuck::Engine(_)) => {
+                    down = true;
+                    false
+                }
+            };
+        let removed = match reaped {
+            true => remove(&dir, &lock),
+            false => clear(&dir).map_err(|e| failed(format!("{}: {e}", dir.display()))),
         };
         left.extend(removed.err().map(|e| e.to_string()));
     }
@@ -121,7 +146,7 @@ fn reclaim(root: &Path, reap: &dyn Fn(&str) -> Result<()>) -> io::Result<Vec<Str
 
 /// The same for what a provider keeps in `root`, if it opened any there. It
 /// fails if files are left.
-pub(crate) fn clean(root: &Path, reap: &dyn Fn(&str) -> Result<()>) -> Result<()> {
+pub(crate) fn clean(root: &Path, reap: &dyn Fn(&str) -> Reaped) -> Result<()> {
     if !root.exists() {
         return Ok(());
     }

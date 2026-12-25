@@ -257,7 +257,11 @@ pub fn bump(source: &Path) -> Result<Option<Bumped>, Error> {
 /// deleted, but a workspace that a run left is not.
 pub fn delete(root: &Path, id: &ConversationId) -> Result<(), Error> {
     let log = JsonlStore::new(root);
-    if !log.exists(id)? {
+    let registry = train::Registry::open(root);
+    // Without a log there may still be what was made from it: a deletion that
+    // was cut short leaves that, and so did one of an older eft.
+    let there = log.exists(id)?;
+    if !there && !registry.holds(id)? {
         return Err(Error::NotFound(id.clone()));
     }
     if log.held(id)? {
@@ -266,13 +270,14 @@ pub fn delete(root: &Path, id: &ConversationId) -> Result<(), Error> {
     // The log goes last: it is what says that there is something to delete.
     // What was made from it to train on goes first. From then on none of
     // that is read, also if this is cut short.
-    let registry = train::Registry::open(root);
     fresh::idle(root, &registry, id)?;
     let revoke = || registry.revoke_after(id, |gone| fresh::sweep(root, &registry, id, gone));
     let revoked = revoke()?;
     let cleaned = fresh::clean(root);
     snapshot::forget(root, id).map_err(Error::Snapshot)?;
-    log.delete(id)?;
+    if there {
+        log.delete(id)?;
+    }
     // The first of all artifacts may have been made meanwhile.
     if !revoked {
         revoke()?;
