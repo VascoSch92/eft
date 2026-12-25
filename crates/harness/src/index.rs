@@ -1,0 +1,265 @@
+//! What a search and a sampler find among the training artifacts, and the
+//! call of the sampler (docs/17, "Fresh runs").
+//!
+//! An [`Index`] is for one step of training. It lists what is in the train
+//! and dev windows, and the cases whose check can be trusted on the plan
+//! that they have now. What is held back or was revoked is not there: no
+//! list, count or error tells it from what never was.
+//!
+//! What a [`Sampler`] chooses is checked here. It starts nothing.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use host::{Example, FileEntry, RunCase, Training};
+use kernel::Window;
+use serde_json::Value;
+use train::{Access, ArtifactError, Registry};
+use types::{ArtifactKind, ArtifactRef, Digest, Event};
+use versions::Versions;
+
+use crate::fresh::{Case, Input, Runs};
+use crate::harness::loader;
+use crate::makers::{PAGE, listed, seen};
+use crate::{Error, shipped};
+
+/// What a search may find, and the cases that were admitted so far.
+pub struct Index {
+    registry: Arc<Registry>,
+    search: Access,
+    /// Only to admit a case: a search may not read its verifier.
+    host: Access,
+    runs: Option<Arc<Runs>>,
+    admitted: Mutex<Admitted>,
+}
+
+/// The digests of a case, that of its plan, and the case if it was admitted
+/// there.
+type Admitted = HashMap<([Digest; 3], Digest), Option<Arc<Case>>>;
+
+impl Index {
+    /// `search` and `host` are of the same windows. Without `runs` there is
+    /// no case: training is replay only.
+    pub fn open(
+        registry: Arc<Registry>,
+        search: Access,
+        host: Access,
+        runs: Option<Arc<Runs>>,
+    ) -> Index {
+        Index {
+            registry,
+            search,
+            host,
+            runs,
+            admitted: Mutex::default(),
+        }
+    }
+
+    /// The case of this task, environment and verifier, if a search may name
+    /// them and it is admitted on the plan that it has now. `None` is the
+    /// answer for all else alike. An error says that there is no plan since
+    /// the provider can't be reached or the resolver crashed.
+    ///
+    /// A case is tried once on each plan, also if it is left out: that runs
+    /// its check many times.
+    pub fn case(&self, case: &[ArtifactRef; 3]) -> Result<Option<Arc<Case>>, Error> {
+        let [task, environment, verifier] = case;
+        let named = [task, environment, verifier];
+        // First, so that nothing of what is held back is read.
+        if self.registry.case(&self.search, named).is_err() {
+            return Ok(None);
+        }
+        let Some(runs) = &self.runs else {
+            return Ok(None);
+        };
+        // A plan goes by what the environment says, and not by its files.
+        let Ok(says) = self.registry.get(&self.host, environment) else {
+            return Ok(None);
+        };
+        let says = Input {
+            digest: environment.digest.clone(),
+            schema: says.manifest.schema,
+            body: says.body,
+            files: Vec::new(),
+        };
+        let plan = match runs.plan(&says) {
+            Ok(plan) => plan,
+            Err(Error::Refused(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let key = (named.map(|r| r.digest.clone()), plan.digest());
+        let admitted = || self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = admitted().get(&key) {
+            return Ok(known.clone());
+        }
+        let read = |r| Input::stored(&self.registry, &self.host, r);
+        let admit = || {
+            let (task, environment) = (read(task)?, read(environment)?);
+            runs.admit(&plan, &task, &environment, &read(verifier)?)
+        };
+        let case = match admit() {
+            Ok(admission) => admission.case.ok().map(Arc::new),
+            // They don't fit, or the recipe names nothing that grades.
+            Err(Error::Refused(_) | Error::Recipe(_)) => None,
+            Err(e) => return Err(e),
+        };
+        admitted().insert(key, case.clone());
+        Ok(case)
+    }
+
+    /// The task that a verifier says it checks.
+    fn checks(&self, verifier: &ArtifactRef) -> Option<Digest> {
+        let body = self.registry.get(&self.host, verifier).ok()?.body;
+        let body: Value = serde_json::from_str(&body).ok()?;
+        Some(Digest(body["task"].as_str()?.into()))
+    }
+}
+
+fn window(w: host::Window) -> Window {
+    match w {
+        host::Window::Train => Window::Train,
+        host::Window::Dev => Window::Dev,
+    }
+}
+
+fn text(e: impl ToString) -> String {
+    e.to_string()
+}
+
+/// `None` for what may not be read, and for a file that is not there.
+fn answer<T>(read: Result<T, ArtifactError>) -> Result<Option<T>, String> {
+    match read {
+        Ok(read) => Ok(Some(read)),
+        Err(ArtifactError::Unavailable | ArtifactError::Refused(_)) => Ok(None),
+        Err(e) => Err(text(e)),
+    }
+}
+
+impl host::Reading for Index {
+    fn get(&self, r: &ArtifactRef) -> Result<Option<host::Artifact>, String> {
+        Ok(answer(self.registry.get(&self.search, r))?.map(seen))
+    }
+
+    fn events(
+        &self,
+        r: &ArtifactRef,
+        start: u64,
+        limit: u32,
+    ) -> Result<Option<Vec<(Event, String)>>, String> {
+        answer(
+            self.registry
+                .events_shown(&self.search, r, start, limit, PAGE),
+        )
+    }
+
+    fn files(&self, r: &ArtifactRef) -> Result<Option<Vec<FileEntry>>, String> {
+        let artifact = answer(self.registry.get(&self.search, r))?;
+        Ok(artifact.and_then(|a| listed(r, a.manifest.files)))
+    }
+
+    fn read_file(
+        &self,
+        r: &ArtifactRef,
+        path: &str,
+        start: u64,
+        max: u32,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let read = self
+            .registry
+            .read_file(&self.search, r, path, start, max as usize);
+        answer(read)
+    }
+}
+
+impl host::Index for Index {
+    fn find(&self, w: host::Window, kind: ArtifactKind) -> Result<Vec<ArtifactRef>, String> {
+        let found = self.registry.find(&self.search, window(w), kind);
+        found.map_err(text)
+    }
+
+    fn cases(&self, w: host::Window) -> Result<Vec<RunCase>, String> {
+        use ArtifactKind::*;
+        let mut cases = Vec::new();
+        let families = self.registry.families(&self.search, window(w));
+        for family in families.map_err(text)? {
+            let of = |kind| family.iter().filter(move |r| r.kind == kind);
+            for verifier in of(Verifier) {
+                let checks = self.checks(verifier);
+                for task in of(Task).filter(|task| Some(&task.digest) == checks.as_ref()) {
+                    for environment in of(Environment) {
+                        let case = [task, environment, verifier].map(Clone::clone);
+                        if self.case(&case).map_err(text)?.is_some() {
+                            cases.push(RunCase {
+                                task: task.into(),
+                                environment: environment.into(),
+                                verifier: verifier.into(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(cases)
+    }
+}
+
+/// The plugin of the recipe that chooses what a search looks at.
+pub struct Sampler {
+    name: String,
+    plugin: host::Sampler,
+}
+
+impl Sampler {
+    /// The one that `train.toml` of the `main` of the agent at `source`
+    /// names, if it names one.
+    pub fn open(source: &Path) -> Result<Option<Sampler>, Error> {
+        let versions = Versions::open(source)?;
+        let main = versions.resolve("refs/heads/main")?;
+        let recipe = train::Recipe::parse(&versions.recipe_file(&main)?.text)?;
+        let Some(name) = recipe.plugins.and_then(|plugins| plugins.sampler) else {
+            return Ok(None);
+        };
+        let (host, kept) = loader(source, &versions)?;
+        let (_, bytes) = versions.plugin(&main, &name, &kept, &shipped::built())?;
+        match host.sampler(&bytes) {
+            Ok(plugin) => Ok(Some(Sampler { name, plugin })),
+            Err(e) => Err(Error::Plugin(name, e)),
+        }
+    }
+
+    /// What it chooses of the window `w`, `want` examples at most. Each is a
+    /// trajectory or a case that `index` lists there, or all are refused. An
+    /// error is for you alone.
+    pub fn sample(
+        &self,
+        training: Arc<dyn Training>,
+        index: Arc<Index>,
+        w: host::Window,
+        want: u32,
+        seed: u64,
+    ) -> Result<Vec<Example>, Error> {
+        let failed = |why: String| Error::Samples(self.name.clone(), why);
+        let chosen = self.plugin.sample(training, index.clone(), w, want, seed);
+        let chosen = chosen.map_err(|e| Error::Trainer(self.name.clone(), text(e)))?;
+        let chosen = chosen.map_err(failed)?;
+        if chosen.len() > want as usize {
+            let n = chosen.len();
+            return Err(failed(format!("it chose {n} examples, and not {want}")));
+        }
+        let index: &dyn host::Index = &*index;
+        let found = index.find(w, ArtifactKind::Trajectory).map_err(failed)?;
+        let runs = chosen.iter().any(|e| matches!(e, Example::Fresh(_)));
+        let cases = if runs { index.cases(w) } else { Ok(vec![]) };
+        let cases = cases.map_err(failed)?;
+        let there = |example: &Example| match example {
+            Example::Replay(r) => found.contains(&r.clone().into()),
+            Example::Fresh(case) => cases.contains(case),
+        };
+        if !chosen.iter().all(there) {
+            let why = "it chose what is no trajectory and no admitted case of the window";
+            return Err(failed(why.into()));
+        }
+        Ok(chosen)
+    }
+}

@@ -91,6 +91,7 @@ pub mod resolver {
     wasmtime::component::bindgen!({
         path: "../../wit",
         world: "harness:api/resolver",
+        additional_derives: [PartialEq],
         with: { "harness:api/types": super::tool::harness::api::types },
     });
 }
@@ -114,6 +115,20 @@ pub mod transformer {
         world: "harness:api/transformer",
         with: {
             "harness:api/types": super::tool::harness::api::types,
+            "harness:api/task-types": super::resolver::harness::api::task_types,
+            "harness:api/artifact-read": super::generator::harness::api::artifact_read,
+        },
+    });
+}
+
+pub mod sampler {
+    wasmtime::component::bindgen!({
+        path: "../../wit",
+        world: "harness:api/sampler",
+        imports: { default: trappable },
+        with: {
+            "harness:api/types": super::tool::harness::api::types,
+            "harness:api/train-data": super::search::harness::api::train_data,
             "harness:api/task-types": super::resolver::harness::api::task_types,
             "harness:api/artifact-read": super::generator::harness::api::artifact_read,
         },

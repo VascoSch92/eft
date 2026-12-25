@@ -18,7 +18,7 @@ use gateway::Secrets;
 use host::{ArtifactDraft, FileEntry, Generator, Request, Transformer};
 use kernel::MakeLimits;
 use serde_json::json;
-use train::{Access, ArtifactError, Draft, Maker, NewFile, Registry};
+use train::{Access, ArtifactError, Draft, Maker, NewFile, Registry, SourceFile};
 use types::{ArtifactKind, ArtifactRef, Digest, Event};
 use versions::Versions;
 
@@ -39,7 +39,7 @@ const MAKES: MakeLimits = MakeLimits {
 const FAMILY: usize = 64;
 
 /// About what one answer to `events` holds, in bytes.
-const PAGE: usize = 1 << 20;
+pub(crate) const PAGE: usize = 1 << 20;
 
 /// The transformers and generators of a recipe, with one budget of model
 /// calls for all that is asked of them.
@@ -304,19 +304,35 @@ impl Call {
     }
 }
 
-impl host::Making for Call {
+/// An artifact as a plugin sees it.
+pub(crate) fn seen(a: train::Artifact) -> host::Artifact {
+    let parents = a.manifest.parents.iter();
+    host::Artifact {
+        schema: a.manifest.schema,
+        body: a.body,
+        parents: parents.map(|p| (&p.artifact).into()).collect(),
+    }
+}
+
+/// The files of `r` as a plugin sees them.
+pub(crate) fn listed(r: &ArtifactRef, files: Vec<SourceFile>) -> Option<Vec<FileEntry>> {
+    // Those of a trajectory are in the snapshot of its conversation, which
+    // nothing reads yet. To say that there are none would be wrong.
+    if r.kind == ArtifactKind::Trajectory && files.is_empty() {
+        return None;
+    }
+    let entry = |f: SourceFile| FileEntry {
+        path: f.path,
+        size: f.data.size,
+        executable: f.executable,
+    };
+    Some(files.into_iter().map(entry).collect())
+}
+
+impl host::Reading for Call {
     fn get(&self, r: &ArtifactRef) -> Result<Option<host::Artifact>, String> {
         let artifact = self.answer(self.making.get(r), |a| a.body.len())?;
-        Ok(artifact.map(|a| host::Artifact {
-            schema: a.manifest.schema,
-            body: a.body,
-            parents: a
-                .manifest
-                .parents
-                .iter()
-                .map(|p| (&p.artifact).into())
-                .collect(),
-        }))
+        Ok(artifact.map(seen))
     }
 
     fn events(
@@ -333,15 +349,7 @@ impl host::Making for Call {
         let files = self.answer(self.making.files(r), |files| {
             files.iter().map(|f| f.path.len()).sum()
         })?;
-        // Those of a trajectory are in the snapshot of its conversation,
-        // which nothing reads yet. To say that there are none would be wrong.
-        let files = files.filter(|f| r.kind != ArtifactKind::Trajectory || !f.is_empty());
-        let entry = |f: train::SourceFile| FileEntry {
-            path: f.path,
-            size: f.data.size,
-            executable: f.executable,
-        };
-        Ok(files.map(|files| files.into_iter().map(entry).collect()))
+        Ok(files.and_then(|files| listed(r, files)))
     }
 
     fn read_file(
@@ -354,7 +362,9 @@ impl host::Making for Call {
         let read = self.making.read_file(r, path, start, max as usize);
         self.answer(read, Vec::len)
     }
+}
 
+impl host::Making for Call {
     fn complete(&self, request: &Request) -> Result<String, String> {
         self.asked.store(true, Relaxed);
         // A plugin that went on without the model would make something else

@@ -154,7 +154,8 @@ fn a_recipe_names_what_makes_artifacts_in_its_order() {
     let old = Recipe::parse(&format!("{RECIPE}{trains}")).unwrap().plugins;
     let old = old.unwrap();
     assert_eq!((old.transformers.len(), old.generators.len()), (0, 0));
-    let one = "resolver = \"plugins/r\"\ntask_verifier = \"plugins/g\"\n";
+    assert_eq!(old.sampler, None);
+    let one = "resolver = \"plugins/r\"\ntask_verifier = \"plugins/g\"\nsampler = \"plugins/c\"\n";
     let makes = "transformers = [\"plugins/t\"]\ngenerators = [\"plugins/z\", \"plugins/b\"]\n";
     let new = Recipe::parse(&format!("{RECIPE}{trains}{one}{makes}")).unwrap();
     let new = new.plugins.unwrap();
@@ -162,7 +163,7 @@ fn a_recipe_names_what_makes_artifacts_in_its_order() {
     // No candidate changes one of these.
     assert_eq!(
         new.names().collect::<Vec<_>>(),
-        ["a", "s", "r", "g", "t", "z", "b"]
+        ["a", "s", "r", "g", "t", "z", "b", "c"]
     );
     let wrong = format!("{RECIPE}{trains}generators = [\"z\"]\n");
     let e = Recipe::parse(&wrong).unwrap_err().to_string();
