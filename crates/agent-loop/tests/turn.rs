@@ -21,7 +21,7 @@ use agent_loop::{
     AgentLoop, Config, Error, Inbox, InboxItem, LoadedPlugin, Model, Plugins, UserAnswer,
 };
 use event_log::{BlobStore, Content, Fence, Integrity, JsonlStore, LocalBlobStore, LogStore};
-use gateway::{Gateway, ModelKey, Secret, Secrets, UnconfinedBackend};
+use gateway::{Gateway, Secret, SecretHeader, Secrets, UnconfinedBackend};
 use host::{Host, Limits};
 use kernel::{Budget, RetrySettings};
 use serde_json::{Value, json};
@@ -303,7 +303,7 @@ fn try_agent(root: &Path, port: u16, s: Setup) -> Result<Agent, Error> {
             max_tokens: 256,
             effort: None,
             stream: false,
-            key: Some(ModelKey {
+            key: Some(SecretHeader {
                 secret: "model".into(),
                 header: "authorization".into(),
                 prefix: "Bearer ".into(),

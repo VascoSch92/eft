@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_loop::{Config, Model, Plugins};
 use event_log::{EventDraft, JsonlStore, LocalBlobStore, Log, LogStore};
-use gateway::{ModelKey, SandboxBackend, Secrets, UnconfinedBackend};
+use gateway::{SandboxBackend, SecretHeader, Secrets, UnconfinedBackend};
 use host::Host;
 use kernel::{Budget, Judged};
 use train::{Asked, Held, Record};
@@ -387,7 +387,7 @@ impl Harness {
                 max_tokens: m.model.max_tokens,
                 effort: m.model.effort,
                 stream: m.model.stream.unwrap_or(true),
-                key: m.model.key.map(|k| ModelKey {
+                key: m.model.key.map(|k| SecretHeader {
                     secret: k.secret,
                     header: k.header,
                     prefix: k.prefix,

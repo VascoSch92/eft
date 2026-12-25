@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
 use gateway::{
     CUT, CUT_HEADER, Command, DirEntry, EntryKind, Gateway, GatewayError, HttpRequest, LINE_LIMIT,
-    Listing, Live, Match, ModelKey, OUTPUT_LIMIT, Piece, Pipe, Secret, Secrets, UnconfinedBackend,
+    Listing, Live, Match, OUTPUT_LIMIT, Piece, Pipe, Secret, SecretHeader, Secrets,
+    UnconfinedBackend,
 };
 use kernel::{Action, Budget, Grant, Proposal, ToolOutput, Turn, TurnInput};
 use types::{BlobRef, By, CallId, Claims, ConversationId, Decision, Digest, Retention, Risk};
@@ -1027,6 +1028,17 @@ fn a_fresh_run_touches_its_workspace_and_its_hosts_and_gets_no_secret() {
     assert!(not_granted(gw.fetch(&turn, &g, get(port, "/"))));
     let mut allowed = get(port, "/");
     allowed.url = allowed.url.replace("127.0.0.1", "localhost");
+    let secret = SecretHeader {
+        secret: "api".into(),
+        header: "x-key".into(),
+        prefix: String::new(),
+    };
+    assert!(not_granted(gw.fetch_with_secrets(
+        &turn,
+        &g,
+        allowed.clone(),
+        &[secret]
+    )));
     assert_eq!(gw.fetch(&turn, &g, allowed).unwrap().status, 200);
     server.join().unwrap();
 
@@ -1515,6 +1527,47 @@ fn fetch_reaches_only_claimed_hosts() {
 }
 
 #[test]
+fn a_secret_in_a_fetch_is_claimed_and_never_seen_nor_sent_in_the_clear() {
+    let gw = gateway();
+    let secret = |name: &str| SecretHeader {
+        secret: name.into(),
+        header: "authorization".into(),
+        prefix: "Bearer ".into(),
+    };
+    let (port, server) = serve(1, "200 OK");
+    let (turn, g) = grant(claims(&["host:127.0.0.1", "secret:api"], &[]));
+    let mut req = get(port, "/");
+    req.headers.push(("Authorization".into(), "mine".into()));
+    let resp = gw
+        .fetch_with_secrets(&turn, &g, req, &[secret("api")])
+        .unwrap();
+    // The server got it once, and what it says of it is masked.
+    let head = &server.join().unwrap()[0];
+    assert!(
+        head.contains("authorization: Bearer s3cr3t-api-value\r\n") && !head.contains("mine"),
+        "{head}"
+    );
+    let body = String::from_utf8(resp.body).unwrap();
+    assert!(body.contains("authorization: Bearer ***\r\n"), "{body}");
+
+    // None of these gets to a server.
+    let other = gw.fetch_with_secrets(&turn, &g, get(port, "/"), &[secret("model")]);
+    assert!(not_granted(other));
+    let (turn, g) = grant(claims(&["host:127.0.0.1"], &[]));
+    let unclaimed = gw.fetch_with_secrets(&turn, &g, get(port, "/"), &[secret("api")]);
+    assert!(not_granted(unclaimed));
+    let (turn, g) = grant(claims(&["host:mcp.example", "secret:api"], &[]));
+    let mut clear = get(port, "/");
+    clear.url = "http://mcp.example/".into();
+    assert!(not_granted(gw.fetch_with_secrets(
+        &turn,
+        &g,
+        clear,
+        &[secret("api")]
+    )));
+}
+
+#[test]
 fn an_http_body_is_cut_at_the_limit() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1662,8 +1715,8 @@ fn a_connection_that_fails_before_the_response_is_told_from_one_that_fails_in_it
     assert!(matches!(r, Err(GatewayError::Failed(_))), "{r:?}");
 }
 
-fn key() -> ModelKey {
-    ModelKey {
+fn key() -> SecretHeader {
+    SecretHeader {
         secret: "model".into(),
         header: "authorization".into(),
         prefix: "Bearer ".into(),
