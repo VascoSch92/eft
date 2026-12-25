@@ -1,15 +1,15 @@
 //! The names that often hold secrets. The gateway is built from this file
-//! too (`crates/gateway/src/lib.rs`), so the policy and the gateway can't
-//! differ on a name: what the policy asks about as one file, the gateway
-//! leaves out of a directory.
+//! too (`crates/gateway/src/lib.rs`): what the policy asks about as one file,
+//! the gateway leaves out of a directory. The two can differ on a name while
+//! an agent has the policy of an older eft: its source has a copy of its own,
+//! and `eft bump` updates it.
 
 /// Whether a file or directory with this name often holds secrets.
 pub(crate) fn may_hold_secret(name: &str) -> bool {
-    const NAMES: [&str; 25] = [
+    const NAMES: [&str; 27] = [
         ".aws",
         ".azure",
         ".boto",
-        ".docker",
         ".dockercfg",
         ".git",
         ".git-credentials",
@@ -26,8 +26,12 @@ pub(crate) fn may_hold_secret(name: &str) -> bool {
         "_netrc",
         "application_default_credentials.json",
         "id_dsa",
-        // Not all that start so: `secret.py` is a source file.
-        "secret",
+        // Not all that start so: `kubeconfig.go` and `secret.py` are source
+        // files. Nor `secret`, which a package can be called.
+        "kubeconfig",
+        "kubeconfig.conf",
+        "kubeconfig.yaml",
+        "kubeconfig.yml",
         "secret.json",
         "secret.toml",
         "secret.yaml",
@@ -39,7 +43,7 @@ pub(crate) fn may_hold_secret(name: &str) -> bool {
         "id_ecdsa",
         "id_ed25519",
         "id_rsa",
-        "kubeconfig",
+        "kubeconfig-",
         "secrets",
     ];
     const ENDS: [&str; 12] = [

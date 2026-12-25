@@ -267,12 +267,12 @@ fn send(
         id.0
     )?;
     let top = open(CWD, workspace.as_os_str().as_bytes(), OFlags::DIRECTORY)?;
-    let mut total = 0;
+    let (mut total, mut held) = (0, Vec::new());
     for path in paths {
         if Instant::now() > deadline {
             return Err(Failed::Limit(late()));
         }
-        let (mode, bytes) = match file(&top, path, MAX_BYTES - total) {
+        let (mode, bytes) = match file(&top, &mut held, path, MAX_BYTES - total) {
             Ok(Some(file)) => file,
             Ok(None) => continue,
             Err(e) if e.kind() == io::ErrorKind::FileTooLarge => {
@@ -311,53 +311,74 @@ fn open(dir: impl AsFd, name: &[u8], also: OFlags) -> io::Result<fs::File> {
     Ok(openat(dir, name, how, Mode::empty())?.into())
 }
 
+/// How many directories stay open from one file to the next. Each holds a
+/// descriptor, and a tree can be deeper than eft may have of them.
+const HELD: usize = 32;
+
 /// The mode that git has for the file `path` below the open directory `top`,
 /// and its bytes, `most` of them. `None` if it is not there. That is so too
 /// for one whose directory is a link now: git still lists what it tracked
 /// there, and the link leads elsewhere. It is a file of its own.
-fn file(top: &fs::File, path: &[u8], most: u64) -> io::Result<Option<(&'static str, Vec<u8>)>> {
-    let mut dir = None;
-    let mut names = path.split(|&b| b == b'/').peekable();
-    while let Some(name) = names.next() {
-        let at = dir.as_ref().unwrap_or(top);
-        // Not through a name such as `..`, whatever git says.
-        if matches!(name, b"" | b"." | b"..") {
-            return Err(io::ErrorKind::InvalidInput.into());
+///
+/// `held` has the directories of the path before, each with its name. Those
+/// that this one shares are not opened again.
+fn file(
+    top: &fs::File,
+    held: &mut Vec<(Vec<u8>, fs::File)>,
+    path: &[u8],
+    most: u64,
+) -> io::Result<Option<(&'static str, Vec<u8>)>> {
+    let mut above: Vec<_> = path.split(|&b| b == b'/').collect();
+    // Not through a name such as `..`, whatever git says.
+    if above.iter().any(|name| matches!(*name, b"" | b"." | b"..")) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let name = above.pop().unwrap_or_default();
+    let kind = |at: &fs::File, name: &[u8]| match statat(at, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(FileType::from_raw_mode(stat.st_mode))),
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(io::Error::from(e)),
+    };
+    let same = held.iter().zip(&above);
+    let same = same.take_while(|((had, _), name)| had == *name).count();
+    held.truncate(same);
+    let mut deeper = None;
+    for name in &above[same..] {
+        let at = deeper.as_ref().or(held.last().map(|(_, dir)| dir));
+        let at = at.unwrap_or(top);
+        if kind(at, name)? != Some(FileType::Directory) {
+            return Ok(None);
         }
-        let kind = match statat(at, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => FileType::from_raw_mode(stat.st_mode),
-            Err(Errno::NOENT) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        if names.peek().is_some() {
-            if kind != FileType::Directory {
-                return Ok(None);
-            }
-            dir = Some(open(at, name, OFlags::DIRECTORY)?);
-            continue;
+        let dir = open(at, name, OFlags::DIRECTORY)?;
+        match held.len() < HELD {
+            true => held.push((name.to_vec(), dir)),
+            false => deeper = Some(dir),
         }
-        if kind == FileType::Symlink {
+    }
+    let at = deeper.as_ref().or(held.last().map(|(_, dir)| dir));
+    let at = at.unwrap_or(top);
+    match kind(at, name)? {
+        None => return Ok(None),
+        Some(FileType::Symlink) => {
             let to = readlinkat(at, name, Vec::new())?;
             return Ok(Some(("120000", to.into_bytes())));
         }
+        Some(FileType::RegularFile) => {}
         // A submodule, or something that is no file.
-        if kind != FileType::RegularFile {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let file = open(at, name, OFlags::empty())?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let mut bytes = Vec::new();
-        file.take(most + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > most {
-            return Err(io::ErrorKind::FileTooLarge.into());
-        }
-        let runs = meta.permissions().mode() & 0o111 != 0;
-        return Ok(Some((if runs { "100755" } else { "100644" }, bytes)));
+        Some(_) => return Err(io::ErrorKind::InvalidInput.into()),
     }
-    Ok(None)
+    let file = open(at, name, OFlags::empty())?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(most + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > most {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let runs = meta.permissions().mode() & 0o111 != 0;
+    Ok(Some((if runs { "100755" } else { "100644" }, bytes)))
 }
 
 /// The paths of the files to keep, from the workspace, and how many are
@@ -626,6 +647,48 @@ mod tests {
         let s = snap(&root, "conv_1", &work);
         assert_eq!(held(&root, &s), ["120000 conf", "120000 x/y", "100644 z"]);
         assert_eq!((s.left_out, &s.error), (0, &None));
+    }
+
+    /// Each directory is opened once for all its files, and what comes after a
+    /// link is not read by way of it.
+    #[test]
+    fn a_link_between_two_files_brings_nothing_in() {
+        let (_tmp, root, work) = dirs();
+        run(&work, &["init", "-q"]);
+        // Deeper than what stays open.
+        let deep = "d/".repeat(HELD + 3);
+        let mut files = Vec::new();
+        for dir in ["p/q/", "p/r/", &deep] {
+            let names = ["a", "m/b", "m/n/b", "z/b"];
+            files.extend(names.map(|name| format!("{dir}{name}")));
+        }
+        for name in &files {
+            write(&work, &[(name, name)]);
+        }
+        run(&work, &["add", "."]);
+        let out = work.with_file_name("outside");
+        write(&out, &[("b", "not mine"), ("n/b", "not mine")]);
+        for dir in ["p/q/", &deep] {
+            fs::remove_dir_all(work.join(dir).join("m")).unwrap();
+            symlink(&out, work.join(dir).join("m")).unwrap();
+        }
+        let s = snap(&root, "conv_1", &work);
+        let mut all = held(&root, &s);
+        let mut there = vec![format!("120000 {deep}m"), "120000 p/q/m".into()];
+        for name in &files {
+            if !name.contains("m/") || name.starts_with("p/r/") {
+                there.push(format!("100644 {name}"));
+            }
+        }
+        all.sort();
+        there.sort();
+        assert_eq!(all, there);
+        // Each has its own bytes.
+        let commit = s.commit.unwrap();
+        for f in list(&root, &commit).unwrap().iter().filter(|f| !f.link) {
+            let bytes = read(&root, &[f]).unwrap().remove(0);
+            assert_eq!(bytes, f.path.as_bytes());
+        }
     }
 
     #[test]
