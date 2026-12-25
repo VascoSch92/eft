@@ -18,6 +18,9 @@ expression: "all.join(\"\\n\")"
               │                                                                      │              ┊
               │  Permissions       ask · before each call a policy asks about        │              ┊
               │  Wait for you      5 min                                             │              ┊
+              │                                                                      │              ┊
+              │  openai            •••••••• · the model's key                        │              ┊
+              │  New secret                                                          │              ┊
               ╰──────────────────────────────────────────────────────────────────────╯              ┊
                                                                                                     ┊
                                                                                                     ┊
@@ -65,16 +68,26 @@ expression: "all.join(\"\\n\")"
 15 you|│
 15 dim|Wait for you
 15 you|│
-16 you|╰──────────────────────────────────────────────────────────────────────╯
-19 1|↑↓
-19 dim| choose
-19 1|enter
-19 dim| change
-19 1|esc
-19 dim| back
-19 1|q
-19 dim| leave
+16 you|│
+16 you|│
+17 you|│
+17 dim|openai
+17 dim| · the model's key
+17 you|│
+18 you|│
+18 dim|New secret
+18 you|│
+19 you|╰──────────────────────────────────────────────────────────────────────╯
+22 1|↑↓
+22 dim| choose
+22 1|enter
+22 dim| change
+22 1|esc
+22 dim| back
+22 1|q
+22 dim| leave
 
+                                                                                ┊
      eft › Settings                                                             ┊
                                                                                 ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
@@ -90,19 +103,23 @@ expression: "all.join(\"\\n\")"
     │                                                                      │    ┊
     │  Permissions       ask · before each call a policy asks about        │    ┊
     │  Wait for you      5 min                                             │    ┊
+    │                                                                      │    ┊
+    │  New secret                                                          │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                                                                                ┊
                                                                                 ┊
                             enter save   esc cancel                             ┊
 
  eft › Settings                                   ┊
 ╭────────────────────────────────────────────────╮┊
-│  Time per turn     1.5 min                     │┊
+│  Wait for you      5 min                       │┊
 │                                                │┊
-│  Permissions       ask · before each call a p… │┊
-│▌ Wait for you      5 min                       │┊
+│  openai            •••••••• · the model's key  │┊
+│▌ New secret                                    │┊
 ╰────────────────────────────────────────────────╯┊
   ↑↓ choose   enter change   esc back   q leave   ┊
 
+                                                                                ┊
      eft › Settings                                                             ┊
                                                                                 ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
@@ -118,6 +135,42 @@ expression: "all.join(\"\\n\")"
     │                                                                      │    ┊
     │▌ Permissions       ‹ edits › · files in the workspace without asking │    ┊
     │  Wait for you      5 min                                             │    ┊
+    │                                                                      │    ┊
+    │  openai            •••••••• · the model's key                        │    ┊
+    │  New secret                                                          │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
                                                                                 ┊
                       ←→ choose   enter save   esc cancel                       ┊
+
+     eft › Settings                                                             ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │  Time per turn     1.5 min                                           │    ┊
+    │                                                                      │    ┊
+    │  Permissions       ask · before each call a policy asks about        │    ┊
+    │  Wait for you      5 min                                             │    ┊
+    │                                                                      │    ┊
+    │▌ openai            •••••••• · the model's key                        │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                   Delete it for good?   y delete   esc keep                    ┊
+
+     eft › Settings                                                             ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │                                                                      │    ┊
+    │  Permissions       ask · before each call a policy asks about        │    ┊
+    │  Wait for you      5 min                                             │    ┊
+    │                                                                      │    ┊
+    │  openai            •••••••• · the model's key                        │    ┊
+    │▌ New secret        github                                            │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                          enter its value   esc cancel                          ┊
+
+     eft › Settings                                                             ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │                                                                      │    ┊
+    │  Permissions       ask · before each call a policy asks about        │    ┊
+    │  Wait for you      5 min                                             │    ┊
+    │                                                                      │    ┊
+    │  openai            •••••••• · the model's key                        │    ┊
+    │▌ github            •••••••                                           │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                            enter save   esc cancel                             ┊
