@@ -114,6 +114,7 @@ impl Runs {
         fits("task", &task.read::<TaskBody>("task")?.needs, environment)?;
         fits("verifier", &body.needs, environment)?;
         self.one_source(&[task, environment, verifier])?;
+        self.readable(&[task, environment, verifier])?;
         let patch = |name: &String| match verifier.files.iter().find(|f| f.path == *name) {
             Some(file) => Ok((name.clone(), &file.data[..])),
             None => Err(Error::Refused(format!("the verifier has no file `{name}`"))),

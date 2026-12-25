@@ -18,12 +18,14 @@
 //!
 //! ```toml
 //! ask_ms = 300000                # how long an ask waits for you; 5 minutes if left out
+//! allow = "edits"                # what a new conversation does without asking you:
+//!                                # ask (nothing, if left out), edits or all
 //! store = "/home/me/.eft/store"  # the log store; ~/.eft/store if left out,
 //!                                # and relative to the source if relative
 //!
 //! [plugins]                      # each name is the crate plugins/<name>/
 //! messages = "context-basic"     # builds the messages the model sees
-//! context = []                   # each adds text to the system prompt
+//! context = ["context-agents-md"]  # each adds text to the system prompt
 //! policies = ["policy-base"]
 //! tools = ["tool-fs", "tool-shell", "tool-fetch"]
 //! models = ["model-http"]        # or "model-responses", OpenAI's Responses API
@@ -118,6 +120,11 @@ pub enum Error {
     /// A fresh run may not start: which requirement is not met, or what
     /// does not fit. Nothing was opened.
     Refused(String),
+    /// A fresh run goes on of the conversation that is to be deleted.
+    Running,
+    /// The conversation is deleted, but the workspace of a run that was
+    /// stopped is still there: which, and why.
+    Left(String),
     /// The ledger can't be read or written, or it refused a step.
     Ledger(String),
     /// Another eft is at the gate of training.
@@ -164,7 +171,7 @@ impl fmt::Display for Error {
                         f,
                         "; it builds the messages: name it in plugins.messages, not plugins.context"
                     ),
-                    host::LoadError::Export(x) if x == "view" => write!(
+                    host::LoadError::Export(x) if x == "files" || x == "view" => write!(
                         f,
                         "; it is a context plugin, or a build from before eft built messages: \
                          name it in plugins.context, or {fresh}"
@@ -187,6 +194,13 @@ impl fmt::Display for Error {
                  build on this system yet",
             ),
             Error::Refused(why) => write!(f, "the run was refused: {why}"),
+            Error::Running => {
+                f.write_str("a fresh run of it still goes on; try again when it has ended")
+            }
+            Error::Left(why) => write!(
+                f,
+                "a workspace that a run left can't be removed, so remove it yourself: {why}"
+            ),
             Error::Ledger(why) => write!(f, "the ledger: {why}"),
             Error::GateBusy => write!(f, "{}", train::Error::Busy),
             Error::GateUnread => write!(f, "{}", train::Error::Unread),
@@ -221,6 +235,12 @@ impl std::error::Error for Error {
             Error::Workspace(_, e) => Some(e),
             _ => None,
         }
+    }
+}
+
+impl From<train::ArtifactError> for Error {
+    fn from(e: train::ArtifactError) -> Self {
+        Error::Artifacts(e.to_string())
     }
 }
 

@@ -146,7 +146,10 @@ fn init_makes_a_source_that_loads_and_the_store() {
         manifest.contains("\nmessages = \"context-basic\" "),
         "{manifest}"
     );
-    assert!(manifest.contains("\ncontext = [] "), "{manifest}");
+    assert!(
+        manifest.contains("\ncontext = [\"context-agents-md\"] "),
+        "{manifest}"
+    );
     assert!(!manifest.contains("url ="), "{manifest}");
     assert!(
         manifest.contains("\nadapter = \"model-responses\" "),
@@ -319,8 +322,9 @@ fn a_store_elsewhere_is_written_in_the_manifest() {
 }
 
 /// The default plugins.
-const DEFAULTS: [&str; 13] = [
+const DEFAULTS: [&str; 16] = [
     "attrib-trace",
+    "context-agents-md",
     "context-basic",
     "env-snapshot",
     "grade-tests",
@@ -332,7 +336,9 @@ const DEFAULTS: [&str; 13] = [
     "task-original",
     "tool-fetch",
     "tool-fs",
+    "tool-mcp",
     "tool-shell",
+    "verify-tests",
 ];
 
 /// The source holds each default plugin as its crate and what a crate is
@@ -379,7 +385,7 @@ fn a_default_plugin_is_built_only_once_it_is_changed() {
     // `plugins/build.sh` built it.
     let shipped = files(&repo_components());
     let components = files(&kept);
-    assert_eq!(components.len(), 6);
+    assert_eq!(components.len(), 7);
     for (_, component) in &components {
         assert!(shipped.iter().any(|(_, s)| s == component));
     }
@@ -415,17 +421,23 @@ fn a_default_plugin_is_built_only_once_it_is_changed() {
 fn the_source_that_init_writes_builds_into_what_eft_ships() {
     let (_tmp, home) = home();
     init(&home, &[]);
-    // Both model adapters, so that every plugin is loaded but the three that
-    // train the agent.
+    // Both model adapters and the MCP tool, so that every plugin is loaded
+    // but those that train the agent.
     let source = home.join(".eft/source");
     let manifest = fs::read_to_string(source.join("eft.toml")).unwrap();
-    let both = manifest.replace(
-        "\nmodels = [\"model-responses\"]",
-        "\nmodels = [\"model-responses\", \"model-http\"]",
-    );
-    assert_ne!(both, manifest);
-    fs::write(source.join("eft.toml"), both).unwrap();
-    let commit = ["commit.gpgSign=false", "commit", "-qam", "Both adapters"];
+    let mut all = manifest;
+    for (from, to) in [
+        (
+            "\nmodels = [\"model-responses\"]",
+            "\nmodels = [\"model-responses\", \"model-http\"]",
+        ),
+        ("\"tool-fetch\"]", "\"tool-fetch\", \"tool-mcp\"]"),
+    ] {
+        assert!(all.contains(from), "{all}");
+        all = all.replace(from, to);
+    }
+    fs::write(source.join("eft.toml"), all).unwrap();
+    let commit = ["commit.gpgSign=false", "commit", "-qam", "Every plugin"];
     git(
         &source,
         &[
@@ -440,7 +452,7 @@ fn the_source_that_init_writes_builds_into_what_eft_ships() {
     assert!(stderr(&out).contains("is not set"), "{out:?}");
     assert!(!home.join("built").exists());
     let shipped = files(&home.join(".eft/store/artifacts"));
-    assert_eq!(shipped.len(), DEFAULTS.len() - 6);
+    assert_eq!(shipped.len(), DEFAULTS.len() - 7);
 
     // What the source builds into, when nothing is shipped.
     let root = home.join("logs");
@@ -465,6 +477,7 @@ fn the_source_that_init_writes_builds_into_what_eft_ships() {
         "grade-tests",
         "resolve-first",
         "search-policy",
+        "verify-tests",
     ] {
         let (_, bytes) = versions.plugin(&head, name, &built, &[]).unwrap();
         let ships = fs::read(components.join(format!("{}.wasm", name.replace('-', "_"))));

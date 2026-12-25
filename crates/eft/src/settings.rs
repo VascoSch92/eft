@@ -13,10 +13,12 @@ use tui::ratatui::layout::{Position, Rect};
 use tui::ratatui::style::{Modifier, Style as Look};
 use tui::ratatui::text::{Line, Span};
 use tui::{Style, draw::one_row};
+use types::Allow;
 use versions::{Manifest, Setting, Versions};
 
 use crate::log_cli::clean;
 use crate::rename::{Named, Rename};
+use crate::run_cli::allowed;
 
 /// The room for the names, before the values.
 const NAMES: usize = 18;
@@ -34,6 +36,7 @@ enum What {
     Calls,
     Tokens,
     Time,
+    Permissions,
     Wait,
 }
 
@@ -48,6 +51,7 @@ impl What {
             What::Calls => "Calls per turn",
             What::Tokens => "Tokens per turn",
             What::Time => "Time per turn",
+            What::Permissions => "Permissions",
             What::Wait => "Wait for you",
         }
     }
@@ -63,13 +67,15 @@ impl What {
             What::Calls => &["budget", "model_calls"],
             What::Tokens => &["budget", "tokens"],
             What::Time => &["budget", "wall_ms"],
+            What::Permissions => &["allow"],
             What::Wait => &["ask_ms"],
         }
     }
 
     fn unit(self) -> &'static str {
         match self {
-            What::Model | What::Url | What::Key | What::Calls | What::Tokens => "",
+            What::Model | What::Url | What::Key => "",
+            What::Calls | What::Tokens | What::Permissions => "",
             What::Reply | What::Context => " tokens",
             What::Time | What::Wait => " min",
         }
@@ -77,7 +83,7 @@ impl What {
 
     /// Whether an empty row is before it.
     fn starts_a_group(self) -> bool {
-        matches!(self, What::Calls | What::Wait)
+        matches!(self, What::Calls | What::Permissions)
     }
 
     /// What was typed for it, as `eft.toml` has it.
@@ -91,6 +97,7 @@ impl What {
             What::Key if keys.iter().any(|k| k == typed) => text(),
             // Not said again: it may be the key itself.
             What::Key => Err("No secret has that name: `eft secret set NAME` adds one".into()),
+            What::Permissions => allowed(typed).and_then(|_| text()),
             What::Tokens | What::Time if typed.eq_ignore_ascii_case(NO_LIMIT) => Ok(Setting::Gone),
             What::Time | What::Wait => number(typed.trim_end_matches("min"), MINUTE),
             _ => number(typed.trim_end_matches("tokens"), 1),
@@ -143,6 +150,8 @@ pub struct Settings {
     chosen: usize,
     /// The new value of the chosen one, while you type it.
     typing: Option<Rename>,
+    /// The new permissions, while you choose them.
+    choosing: Option<Allow>,
     /// The names of your secrets.
     keys: Vec<String>,
     /// The last one was saved just now.
@@ -182,12 +191,14 @@ impl Settings {
             (What::Calls, commas(m.budget.model_calls)),
             (What::Tokens, limit(m.budget.tokens)),
             (What::Time, time),
+            (What::Permissions, m.allow.name().into()),
             (What::Wait, minutes(m.ask_ms.unwrap_or(harness::ASK_MS))),
         ]);
         Settings {
             rows,
             chosen: 0,
             typing: None,
+            choosing: None,
             keys,
             saved: false,
             drawn: Vec::new(),
@@ -198,7 +209,11 @@ impl Settings {
         self.typing.is_some()
     }
 
-    /// A key while no value is typed. Returns whether it was for the page.
+    pub fn choosing(&self) -> bool {
+        self.choosing.is_some()
+    }
+
+    /// A key while no value is typed or chosen. Returns whether it was for the page.
     pub fn key(&mut self, key: &Key) -> bool {
         match key {
             Key::Up => self.chosen = self.chosen.saturating_sub(1),
@@ -211,10 +226,34 @@ impl Settings {
         true
     }
 
-    /// The chosen value is typed now, from what it is.
+    /// The chosen value is typed now, from what it is. The permissions are
+    /// one of three.
     fn edit(&mut self) {
         let (what, value) = &self.rows[self.chosen];
-        self.typing = Some(Rename::from(what.name().into(), value));
+        match what {
+            What::Permissions => self.choosing = allowed(value).ok(),
+            _ => self.typing = Some(Rename::from(what.name().into(), value)),
+        }
+    }
+
+    /// A key while the permissions are chosen. Returns whether they were
+    /// saved in `source`.
+    pub fn choose(&mut self, key: Key, source: &Path) -> Result<bool, String> {
+        let Some(now) = self.choosing else {
+            return Ok(false);
+        };
+        match key {
+            Key::Left => self.choosing = Some(beside(now).0),
+            Key::Right => self.choosing = Some(beside(now).1),
+            Key::Enter => {
+                self.save(now.name(), source)?;
+                self.choosing = None;
+                return Ok(self.saved);
+            }
+            Key::Escape | Key::CtrlD => self.choosing = None,
+            _ => {}
+        }
+        Ok(false)
     }
 
     /// A key while a value is typed. Returns whether it was saved in
@@ -265,10 +304,10 @@ impl Settings {
     pub fn click(&mut self, at: Position) {
         let on = self.drawn.iter().find(|(row, _)| row.contains(at));
         let on = on.map(|(_, k)| *k);
-        if self.typing.is_some() && on == Some(self.chosen) {
+        if (self.typing() || self.choosing()) && on == Some(self.chosen) {
             return;
         }
-        self.typing = None;
+        (self.typing, self.choosing) = (None, None);
         if let Some(k) = on {
             self.chosen = k;
             self.edit();
@@ -310,6 +349,9 @@ impl Settings {
                 Some(typing) if on => typing.row(width),
                 _ => {
                     let mut shown = vec![(Style::Plain, clean(&with_unit(*what, value)))];
+                    if *what == What::Permissions {
+                        shown = permissions(value, self.choosing.filter(|_| on));
+                    }
                     if *what == What::Key && !self.keys.contains(value) {
                         shown.push((Style::Error, " · not set".into()));
                     }
@@ -323,6 +365,31 @@ impl Settings {
             }
         }
     }
+}
+
+/// What is before `allow` and after it, of the three.
+fn beside(allow: Allow) -> (Allow, Allow) {
+    match allow {
+        Allow::Ask => (Allow::Ask, Allow::Edits),
+        Allow::Edits => (Allow::Ask, Allow::All),
+        Allow::All => (Allow::Edits, Allow::All),
+    }
+}
+
+/// The permissions and what they mean: those of `value`, or between arrows
+/// those that are chosen now.
+fn permissions(value: &str, choosing: Option<Allow>) -> Vec<(Style, String)> {
+    let shown = choosing.or(allowed(value).ok()).unwrap_or_default();
+    let means = match shown {
+        Allow::Ask => "before each call a policy asks about",
+        Allow::Edits => "files in the workspace without asking",
+        Allow::All => "every call without asking",
+    };
+    let name = match choosing {
+        Some(_) => format!("‹ {} ›", shown.name()),
+        None => shown.name().into(),
+    };
+    vec![(Style::Plain, name), (Style::Dim, format!(" · {means}"))]
 }
 
 fn with_unit(what: What, value: &str) -> String {
@@ -399,6 +466,30 @@ pub(crate) mod tests {
         assert!(What::Key.read("openai", &keys).is_ok());
         let e = What::Key.read("sk-12345", &keys).unwrap_err();
         assert!(!e.contains("sk-12345"), "{e}");
+    }
+
+    #[test]
+    fn the_permissions_are_chosen_and_not_typed() {
+        let mut s = settings(&[]);
+        let nowhere = Path::new("/nonexistent");
+        s.chosen = s.rows.len() - 2;
+        s.key(&Key::Enter);
+        assert!(!s.typing());
+        for (key, now) in [
+            (Key::Left, Allow::Ask),
+            (Key::Char('a'), Allow::Ask),
+            (Key::Right, Allow::Edits),
+            (Key::Right, Allow::All),
+            (Key::Right, Allow::All),
+            (Key::Left, Allow::Edits),
+        ] {
+            assert_eq!(s.choose(key, nowhere), Ok(false));
+            assert_eq!(s.choosing, Some(now));
+        }
+        // What can't be saved stays chosen, and Escape leaves it as it was.
+        assert!(s.choose(Key::Enter, nowhere).is_err() && s.choosing());
+        assert_eq!(s.choose(Key::Escape, nowhere), Ok(false));
+        assert!(!s.choosing() && s.rows[s.chosen].1 == "ask");
     }
 
     #[test]

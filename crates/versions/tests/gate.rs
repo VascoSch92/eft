@@ -692,6 +692,10 @@ fn a_candidate_changes_only_what_is_the_loops() {
         ),
         (format!("ask_ms = 1\n{BARE}"), "eft.toml outside [plugins]"),
         (
+            format!("allow = \"all\"\n{BARE}"),
+            "eft.toml outside [plugins]",
+        ),
+        (
             BARE.replace("[\"p\"]", "[\"q\"]"),
             "the policies: it takes `p` out",
         ),

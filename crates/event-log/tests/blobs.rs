@@ -374,3 +374,33 @@ fn a_deleted_conversation_takes_what_no_other_log_names_with_it() {
     assert_eq!(get("both"), Content::Missing);
     assert!(log.conversations().unwrap().is_empty());
 }
+
+#[test]
+fn a_store_of_one_conversation_is_deleted_whole() {
+    let (tmp, one) = (
+        tempfile::tempdir().unwrap(),
+        ConversationId("conv_1".into()),
+    );
+    let root = tmp.path().join("runs/one");
+    let log = JsonlStore::new(&root);
+    let fence = log.acquire(&one).unwrap();
+    // No line names it, as after a crash.
+    LocalBlobStore::new(&root).put(b"mine").unwrap();
+    let elsewhere = JsonlStore::new(&root);
+    assert!(matches!(elsewhere.delete_all(&one), Err(Error::Leased)));
+    let blobs = LocalBlobStore::new(&root);
+    let mine = blobs.get(&event_log::line_digest(b"mine")).unwrap();
+    assert_eq!(mine, Content::Present("mine".into()));
+    log.release(&one, fence).unwrap();
+    // Its first events say what it is of. They are there until the others are
+    // gone: here one can't be removed, since it is no file.
+    let logs = root.join("conversations/conv_1/log");
+    fs::write(logs.join(format!("{:020}.jsonl", 1)), "").unwrap();
+    let later = logs.join(format!("{:020}.jsonl", 9));
+    fs::create_dir(&later).unwrap();
+    assert!(elsewhere.delete_all(&one).is_err());
+    assert!(logs.join(format!("{:020}.jsonl", 1)).exists());
+    fs::remove_dir(&later).unwrap();
+    elsewhere.delete_all(&one).unwrap();
+    assert!(!root.exists() && tmp.path().join("runs").exists());
+}

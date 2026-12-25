@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore};
 use gateway::{
     CUT, CUT_HEADER, Command, DirEntry, EntryKind, Gateway, GatewayError, HttpRequest, LINE_LIMIT,
-    Listing, Live, Match, ModelKey, OUTPUT_LIMIT, Piece, Pipe, Secret, Secrets, UnconfinedBackend,
+    Listing, Live, Match, OUTPUT_LIMIT, Piece, Pipe, Secret, SecretHeader, Secrets,
+    UnconfinedBackend,
 };
 use kernel::{Action, Budget, Grant, Proposal, ToolOutput, Turn, TurnInput};
 use types::{BlobRef, By, CallId, Claims, ConversationId, Decision, Digest, Retention, Risk};
@@ -122,6 +123,66 @@ fn file(p: &Path) -> String {
 
 fn not_granted<T: std::fmt::Debug>(r: Result<T, GatewayError>) -> bool {
     matches!(r, Err(GatewayError::NotGranted(_)))
+}
+
+/// What a context plugin names is read with no grant, so the gateway alone
+/// keeps it to files of the workspace that hold no secrets.
+#[cfg(unix)]
+#[test]
+fn a_workspace_file_is_read_only_inside_it_and_never_a_secret_or_a_pipe() {
+    use std::os::unix::fs::symlink;
+    let gw = gateway();
+    let (_d, dir) = dir();
+    let work = dir.join("work");
+    fs::create_dir_all(work.join("docs")).unwrap();
+    fs::write(dir.join("outside.md"), "o").unwrap();
+    fs::write(work.join("docs/a.md"), "0123456789").unwrap();
+    fs::write(work.join(".env"), "KEY=1").unwrap();
+    symlink("docs/a.md", work.join("AGENTS.md")).unwrap();
+    symlink("../outside.md", work.join("out.md")).unwrap();
+    symlink(".env", work.join("env.md")).unwrap();
+    symlink("nothing", work.join("dangling.md")).unwrap();
+    fs::create_dir(work.join(".eft")).unwrap();
+    fs::write(work.join(".eft/log.jsonl"), "{}").unwrap();
+    symlink(".eft/log.jsonl", work.join("log.md")).unwrap();
+    let pipe = process::Command::new("mkfifo")
+        .arg(work.join("pipe"))
+        .status();
+    assert!(pipe.unwrap().success());
+
+    let read = |path: &str| gw.workspace_file(s(&work), path, 4);
+    // The start of the file, and how much comes after it.
+    for path in ["docs/a.md", "AGENTS.md"] {
+        assert_eq!(read(path).unwrap(), Some((b"0123".to_vec(), 6)), "{path}");
+    }
+    for path in ["none.md", "none/a.md", "docs/a.md/b", "dangling.md"] {
+        assert_eq!(read(path).unwrap(), None, "{path}");
+    }
+    let absolute = work.join("docs/a.md");
+    let refused = [
+        "",
+        "../outside.md",
+        "docs/../../outside.md",
+        s(&absolute),
+        "out.md",
+        ".env",
+        "env.md",
+        "log.md",
+        "docs",
+        "pipe",
+    ];
+    for path in refused {
+        assert!(not_granted(read(path)), "{path}");
+    }
+    // The tests run in the crate's directory, which has a Cargo.toml.
+    for (root, path) in [("", "Cargo.toml"), (".", "Cargo.toml"), ("/", "etc/hosts")] {
+        assert!(not_granted(gw.workspace_file(root, path, 4)), "{root}");
+    }
+    // A fresh run reads only below its own directory.
+    let bound = gateway().with_bounds(s(&work), &[]);
+    let read = |root: &Path, path: &str| bound.workspace_file(s(root), path, 4);
+    assert!(read(&work, "AGENTS.md").unwrap().is_some());
+    assert!(not_granted(read(&dir, "outside.md")));
 }
 
 #[test]
@@ -967,6 +1028,17 @@ fn a_fresh_run_touches_its_workspace_and_its_hosts_and_gets_no_secret() {
     assert!(not_granted(gw.fetch(&turn, &g, get(port, "/"))));
     let mut allowed = get(port, "/");
     allowed.url = allowed.url.replace("127.0.0.1", "localhost");
+    let secret = SecretHeader {
+        secret: "api".into(),
+        header: "x-key".into(),
+        prefix: String::new(),
+    };
+    assert!(not_granted(gw.fetch_with_secrets(
+        &turn,
+        &g,
+        allowed.clone(),
+        &[secret]
+    )));
     assert_eq!(gw.fetch(&turn, &g, allowed).unwrap().status, 200);
     server.join().unwrap();
 
@@ -1455,6 +1527,47 @@ fn fetch_reaches_only_claimed_hosts() {
 }
 
 #[test]
+fn a_secret_in_a_fetch_is_claimed_and_never_seen_nor_sent_in_the_clear() {
+    let gw = gateway();
+    let secret = |name: &str| SecretHeader {
+        secret: name.into(),
+        header: "authorization".into(),
+        prefix: "Bearer ".into(),
+    };
+    let (port, server) = serve(1, "200 OK");
+    let (turn, g) = grant(claims(&["host:127.0.0.1", "secret:api"], &[]));
+    let mut req = get(port, "/");
+    req.headers.push(("Authorization".into(), "mine".into()));
+    let resp = gw
+        .fetch_with_secrets(&turn, &g, req, &[secret("api")])
+        .unwrap();
+    // The server got it once, and what it says of it is masked.
+    let head = &server.join().unwrap()[0];
+    assert!(
+        head.contains("authorization: Bearer s3cr3t-api-value\r\n") && !head.contains("mine"),
+        "{head}"
+    );
+    let body = String::from_utf8(resp.body).unwrap();
+    assert!(body.contains("authorization: Bearer ***\r\n"), "{body}");
+
+    // None of these gets to a server.
+    let other = gw.fetch_with_secrets(&turn, &g, get(port, "/"), &[secret("model")]);
+    assert!(not_granted(other));
+    let (turn, g) = grant(claims(&["host:127.0.0.1"], &[]));
+    let unclaimed = gw.fetch_with_secrets(&turn, &g, get(port, "/"), &[secret("api")]);
+    assert!(not_granted(unclaimed));
+    let (turn, g) = grant(claims(&["host:mcp.example", "secret:api"], &[]));
+    let mut clear = get(port, "/");
+    clear.url = "http://mcp.example/".into();
+    assert!(not_granted(gw.fetch_with_secrets(
+        &turn,
+        &g,
+        clear,
+        &[secret("api")]
+    )));
+}
+
+#[test]
 fn an_http_body_is_cut_at_the_limit() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1602,8 +1715,8 @@ fn a_connection_that_fails_before_the_response_is_told_from_one_that_fails_in_it
     assert!(matches!(r, Err(GatewayError::Failed(_))), "{r:?}");
 }
 
-fn key() -> ModelKey {
-    ModelKey {
+fn key() -> SecretHeader {
+    SecretHeader {
         secret: "model".into(),
         header: "authorization".into(),
         prefix: "Bearer ".into(),

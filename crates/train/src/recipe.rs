@@ -223,6 +223,12 @@ pub enum ProviderName {
 }
 
 impl ProviderName {
+    pub const ALL: [ProviderName; 3] = [
+        ProviderName::Container,
+        ProviderName::Podman,
+        ProviderName::Fixture,
+    ];
+
     /// Its name, as the recipe has it.
     pub fn name(self) -> &'static str {
         match self {

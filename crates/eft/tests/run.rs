@@ -316,6 +316,15 @@ model_calls = 10
     harness::FileSecrets::set(&eft.join("secrets.toml"), "model", "test-key").unwrap();
 }
 
+/// Has the settings of `h` let every new conversation do `what`.
+fn permit(h: &Home, what: &str) {
+    let source = h.home.join(".eft/source");
+    let path = source.join("eft.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    fs::write(path, format!("allow = \"{what}\"\n{manifest}")).unwrap();
+    git(&source, &["commit", "-q", "-a", "-m", "permissions"]);
+}
+
 /// The same, with the adapter for OpenAI's Responses API and an effort.
 fn openai_source(h: &Home, port: u16) {
     source(h, port, 60_000);
@@ -1407,6 +1416,43 @@ fn a_prompt_with_allow_runs_what_it_allows_without_an_answer() {
     assert!(!stderr.contains("ask"), "{stderr}");
     assert_eq!(fs::read_to_string(&b).unwrap(), "x");
     assert_eq!(server.join().unwrap().len(), 2);
+}
+
+/// A new conversation starts with the permissions of the settings, unless
+/// --allow says others. One that was there before keeps its own.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_new_conversation_starts_with_the_permissions_of_the_settings() {
+    let h = home();
+    let file = |name: &str| h.work.join(name);
+    let (port, _, server) = serve(vec![
+        now(reply("Hello.", &[])),
+        now(reply("", &[write(&file("new"), "x")])),
+        now(reply("Done.", &[])),
+        now(reply("", &[write(&file("asked"), "x")])),
+        now(reply("Done.", &[])),
+        now(reply("", &[write(&file("old"), "x")])),
+        now(reply("Done.", &[])),
+    ]);
+    source(&h, port, 300);
+    let run = |args: &[&str]| {
+        let out = piped(eft(&h, args), "");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        stderr
+    };
+    let said = run(&["-p", "Hi."]);
+    let old = said.split_whitespace().find(|w| w.starts_with("conv_"));
+
+    permit(&h, "edits");
+    run(&["-p", "Write new."]);
+    assert!(file("new").exists());
+    let said = run(&["-p", "Write asked.", "--allow", "ask"]);
+    assert!(said.contains("refused: the ask expired"), "{said}");
+    let said = run(&["-p", "Write old.", "--resume", old.unwrap()]);
+    assert!(said.contains("refused: the ask expired"), "{said}");
+    assert!(!file("asked").exists() && !file("old").exists());
+    assert_eq!(server.join().unwrap().len(), 7);
 }
 
 #[test]
@@ -3223,8 +3269,8 @@ fn a_turn_with_a_read_and_an_ask_in_the_box() {
 }
 
 /// /clear starts a new conversation in the workspace on a clear screen,
-/// between turns only; what runs without asking goes on, and the way out
-/// names the new conversation.
+/// between turns only, with the permissions of the settings; and the way
+/// out names the new conversation.
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
 fn clear_starts_a_new_conversation_on_a_clear_screen() {
@@ -3232,6 +3278,7 @@ fn clear_starts_a_new_conversation_on_a_clear_screen() {
     let (slow, release) = held(reply("Hello.", &[]));
     let (port, _, server) = serve(vec![slow, now(reply("Again.", &[]))]);
     source(&h, port, 60_000);
+    permit(&h, "edits");
     let ids = || -> Vec<String> {
         let store = h.home.join(".eft/store/conversations");
         let mut ids: Vec<String> = fs::read_dir(store)
@@ -3249,8 +3296,9 @@ fn clear_starts_a_new_conversation_on_a_clear_screen() {
         panic!("{:?}", ids())
     };
     let first = first.clone();
-    s.send("/permissions edits\r");
     s.shows(" · idle · permissions: edits");
+    s.send("/permissions all\r");
+    s.shows(" · idle · permissions: all");
     s.send("Hi.\r");
     s.shows("❯ Hi.");
     // Not while a turn runs.
@@ -4592,12 +4640,23 @@ fn a_setting_changed_in_control_is_a_commit() {
     s.send("\x152k\r");
     s.shows("2,000 tokens");
     s.shows("Saved");
+    // The permissions are one of three.
+    s.send("\x1b[F\x1b[A\r");
+    s.shows("‹ ask ›");
+    s.send("\x1b[C");
+    s.shows("‹ edits ›");
+    s.send("\r");
+    s.shows("Permissions       edits");
+    s.shows("Saved");
+    let now = fs::read_to_string(&file).unwrap();
+    assert!(now.starts_with("allow = \"edits\"\n"), "{now}");
     // Each is a version.
     s.send("\x1b");
     s.shows("What should eft do?");
     s.send("\x1b[A");
     s.shows("s settings");
     s.send("3");
+    s.shows("Set allow to edits");
     s.shows("Set model.max_tokens to 2,000");
     s.shows("Set model.name to smaller");
     s.send("q");

@@ -22,7 +22,10 @@
 //! is followed, and so is a link put in place of a file before `read_file`
 //! opens it. For a listing or a search, only a directory above theirs is
 //! on that path. A command is not bound by any of this: what it reaches is
-//! up to the sandbox backend. [`confine`] holds a program to a few
+//! up to the sandbox backend. One read has no grant, for no call makes it:
+//! [`Gateway::workspace_file`], with which the kernel reads what a context
+//! plugin names. It has limits of its own, and follows a link that stays in
+//! the workspace. [`confine`] holds a program to a few
 //! directories by the system's sandbox; no backend uses it yet.
 //!
 //! A claim to a directory reads what is below it, but no name
@@ -72,7 +75,7 @@ use std::future::Future;
 use std::io::{self, ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::pin::pin;
 use std::process::{self, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -514,10 +517,10 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-/// Where a model provider takes its key: the header `header`, set to
-/// `prefix` followed by the secret named `secret`.
+/// A header that carries a secret, such as a model provider's key: the
+/// header `header`, set to `prefix` followed by the secret named `secret`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModelKey {
+pub struct SecretHeader {
     pub secret: String,
     pub header: String,
     pub prefix: String,
@@ -545,7 +548,8 @@ static NET: LazyLock<io::Result<Runtime>> = LazyLock::new(|| {
         .build()
 });
 
-/// Makes every effect, each one checked against its grant.
+/// Makes every effect, each one checked against its grant, except
+/// [`Gateway::workspace_file`].
 pub struct Gateway {
     sandbox: Box<dyn SandboxBackend>,
     secrets: Box<dyn Secrets>,
@@ -653,6 +657,58 @@ impl Gateway {
         let data = fs::read(path).map_err(failed)?;
         let v = version(&data);
         Ok((data, v))
+    }
+
+    /// The first `limit` bytes of the file at `path` in `workspace`, an
+    /// absolute, canonical directory, and how many come after them. `None`
+    /// if nothing is there. For the kernel, which reads what a context
+    /// plugin names: with no grant, it reads only a file inside the
+    /// workspace, and none that often holds secrets or is eft's own
+    /// (`.eft`). A symlink is followed if it leads to such a file. Nothing
+    /// is inside a workspace that is `/` or not known.
+    pub fn workspace_file(
+        &self,
+        workspace: &str,
+        path: &str,
+        limit: u64,
+    ) -> Result<Option<(Vec<u8>, u64)>> {
+        let no = |why: &str| Err(GatewayError::NotGranted(format!("{path} {why}")));
+        let secret = |p: &Path| {
+            p.iter().any(|name| {
+                may_hold_secret(&name.to_string_lossy()) || name.eq_ignore_ascii_case(".eft")
+            })
+        };
+        let inside = |c: Component| matches!(c, Component::Normal(_));
+        let named = Path::new(path);
+        let root = Path::new(workspace);
+        let no_root = !root.is_absolute() || root.parent().is_none();
+        if no_root || path.is_empty() || !named.components().all(inside) {
+            return no("is not a path inside the workspace");
+        }
+        let real = match fs::canonicalize(root.join(named)) {
+            Ok(real) => real,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(failed(e)),
+        };
+        let Ok(below) = real.strip_prefix(root) else {
+            return no("leads outside the workspace");
+        };
+        if secret(named) || secret(below) {
+            return no("has a name that often holds secrets, or is eft's own");
+        }
+        self.in_bounds(&real.to_string_lossy())?;
+        // To open a pipe may wait forever.
+        let meta = fs::metadata(&real).map_err(failed)?;
+        if !meta.is_file() {
+            return no("is not a file");
+        }
+        let mut data = Vec::new();
+        let file = fs::File::open(&real).map_err(failed)?;
+        file.take(limit).read_to_end(&mut data).map_err(failed)?;
+        let left = meta.len().saturating_sub(data.len() as u64);
+        Ok(Some((data, left)))
     }
 
     /// The entries of the directory at `path`, not of those below it: the
@@ -802,6 +858,20 @@ impl Gateway {
     /// grant is no longer live, as when its call is stopped, and after
     /// [`FETCH_TIMEOUT`].
     pub fn fetch(&self, live: &dyn Live, g: &Grant, req: HttpRequest) -> Result<HttpResponse> {
+        self.fetch_with_secrets(live, g, req, &[])
+    }
+
+    /// The same, with `secrets` in the headers. The grant must claim to
+    /// read `secret:<name>` for each. They go only over `https`, or `http`
+    /// to this machine, and their values are masked in the response. A
+    /// fresh run gets none.
+    pub fn fetch_with_secrets(
+        &self,
+        live: &dyn Live,
+        g: &Grant,
+        mut req: HttpRequest,
+        secrets: &[SecretHeader],
+    ) -> Result<HttpResponse> {
         alive(live, g)?;
         let key = host_key(&req.url)?;
         covers(g, &key, false)?;
@@ -812,8 +882,21 @@ impl Gateway {
                 "{key} is none that the run may reach"
             )));
         }
+        for header in secrets {
+            covers(g, &format!("secret:{}", header.secret), false)?;
+        }
+        if !secrets.is_empty() {
+            if self.bounds.is_some() {
+                return Err(GatewayError::NotGranted(
+                    "a secret; a fresh run gets none".into(),
+                ));
+            }
+            encrypted(&req.url)?;
+        }
+        let values = self.add_secrets(&mut req, secrets)?;
         let timeout = self.http_timeout.min(FETCH_TIMEOUT);
-        self.send(live, g, req, timeout, None)
+        let resp = self.send(live, g, req, timeout, None)?;
+        Ok(mask_response(resp, &values))
     }
 
     /// Sends a model request the adapter encoded, to a host the grant
@@ -834,7 +917,7 @@ impl Gateway {
         g: &Grant,
         left: &Budget,
         req: HttpRequest,
-        key: Option<&ModelKey>,
+        key: Option<&SecretHeader>,
         read: Reader,
     ) -> Result<HttpResponse> {
         covers(g, &host_key(&req.url)?, false)?;
@@ -850,27 +933,16 @@ impl Gateway {
         g: &Grant,
         left: &Budget,
         mut req: HttpRequest,
-        key: Option<&ModelKey>,
+        key: Option<&SecretHeader>,
         read: Reader,
     ) -> Result<HttpResponse> {
         alive(live, g)?;
-        if !encrypted_or_local(&req.url) {
-            return Err(GatewayError::NotGranted(format!(
-                "{} is neither https nor this machine",
-                req.url
-            )));
-        }
+        encrypted(&req.url)?;
         if left.is_spent() {
             return Err(failed("the budget is spent"));
         }
-        let secret = key.map(|k| self.secret(&k.secret)).transpose()?;
-        if let (Some(key), Some(secret)) = (key, &secret) {
-            req.headers
-                .retain(|(name, _)| !name.eq_ignore_ascii_case(&key.header));
-            let value = format!("{}{}", key.prefix, secret.expose());
-            req.headers.push((key.header.clone(), value));
-        }
-        let values: Vec<&str> = secret.iter().map(|s| s.expose()).collect();
+        let secrets = self.add_secrets(&mut req, key.map_or(&[], std::slice::from_ref))?;
+        let values: Vec<&str> = secrets.iter().map(|s| s.expose()).collect();
         let events = |events: Vec<String>| {
             let masked = |e: &String| {
                 String::from_utf8_lossy(&mask(e.as_bytes(), &values, false)).into_owned()
@@ -888,16 +960,28 @@ impl Gateway {
             }
             Ok(piece.keep)
         };
-        let mut resp = self.send(live, g, req, self.http_timeout, Some(&events))?;
-        if values.is_empty() {
-            return Ok(resp);
+        let resp = self.send(live, g, req, self.http_timeout, Some(&events))?;
+        Ok(mask_response(resp, &secrets))
+    }
+
+    /// Adds each of `headers` to `req`, in place of any of the same name,
+    /// and returns the values of their secrets.
+    fn add_secrets(&self, req: &mut HttpRequest, headers: &[SecretHeader]) -> Result<Vec<Secret>> {
+        let mut values = Vec::new();
+        for SecretHeader {
+            secret,
+            header,
+            prefix,
+        } in headers
+        {
+            let secret = self.secret(secret)?;
+            req.headers
+                .retain(|(name, _)| !name.eq_ignore_ascii_case(header));
+            req.headers
+                .push((header.clone(), format!("{prefix}{}", secret.expose())));
+            values.push(secret);
         }
-        let cut = resp.headers.iter().any(|(n, _)| n == CUT_HEADER);
-        resp.body = mask(&resp.body, &values, cut);
-        for (_, v) in &mut resp.headers {
-            *v = String::from_utf8_lossy(&mask(v.as_bytes(), &values, false)).into_owned();
-        }
-        Ok(resp)
+        Ok(values)
     }
 
     fn secret(&self, name: &str) -> Result<Secret> {
@@ -1193,6 +1277,16 @@ pub fn host_key(url: &str) -> Result<String> {
     }
 }
 
+/// Refuses `url` unless [`encrypted_or_local`].
+fn encrypted(url: &str) -> Result<()> {
+    if encrypted_or_local(url) {
+        return Ok(());
+    }
+    Err(GatewayError::NotGranted(format!(
+        "{url} is neither https nor this machine"
+    )))
+}
+
 /// Whether `url` is `https`, or `http` to a loopback address.
 pub fn encrypted_or_local(url: &str) -> bool {
     let Ok(u) = reqwest::Url::parse(url) else {
@@ -1246,6 +1340,20 @@ fn replace(path: &Path, data: &[u8]) -> Result<()> {
 fn version(data: &[u8]) -> u64 {
     let hash = Sha256::digest(data);
     u64::from_be_bytes(hash[..8].try_into().expect("8 bytes"))
+}
+
+/// `resp` with the value of each of `secrets` masked.
+fn mask_response(mut resp: HttpResponse, secrets: &[Secret]) -> HttpResponse {
+    if secrets.is_empty() {
+        return resp;
+    }
+    let values: Vec<&str> = secrets.iter().map(|s| s.expose()).collect();
+    let cut = resp.headers.iter().any(|(n, _)| n == CUT_HEADER);
+    resp.body = mask(&resp.body, &values, cut);
+    for (_, v) in &mut resp.headers {
+        *v = String::from_utf8_lossy(&mask(v.as_bytes(), &values, false)).into_owned();
+    }
+    resp
 }
 
 /// `bytes` with each secret value replaced by `***`, in one pass. Where

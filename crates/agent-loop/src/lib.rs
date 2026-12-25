@@ -7,6 +7,8 @@
 //!
 //! - **wake**: the queued messages open a turn;
 //! - **budget**: the turn ends once a meter is spent (L4);
+//! - **load files**: the loop reads the files of the workspace that the
+//!   context plugins ask for, and logs those that the log does not have;
 //! - **assemble**: the messages plugin builds the messages from the log,
 //!   with the context plugins' views in the system message, and the loop
 //!   checks that every call in them is answered once, right after it;
@@ -37,7 +39,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use event_log::{BlobStore, EventDraft, Fence, LogStore};
-use gateway::{Gateway, GatewayError, HttpRequest, Live, ModelKey, Piece};
+use gateway::{Gateway, GatewayError, HttpRequest, Live, Piece, SecretHeader};
 use host::{
     Messages, ModelAdapter, ModelRequest, ModelResponse, Policy, Projection, SideModel, Tool,
 };
@@ -131,7 +133,7 @@ pub struct Model {
     pub stream: bool,
     /// Where the gateway finds the provider's key. `None` for a server
     /// that takes none, as one on this machine.
-    pub key: Option<ModelKey>,
+    pub key: Option<SecretHeader>,
     /// Send the request here instead of to the adapter's URL, as for a
     /// server that speaks the same API elsewhere.
     pub url: Option<String>,
@@ -212,6 +214,10 @@ impl Open {
         CallId(format!("{}.{}.{k}", self.start, self.step))
     }
 }
+
+/// The most of one file of the workspace that the log keeps for the context
+/// plugins.
+const CONTEXT_FILE_BYTES: u64 = 64 << 10;
 
 const NOTHING: Budget = Budget {
     tokens: 0,
@@ -296,6 +302,9 @@ pub struct AgentLoop {
     /// workspace it is about: from the log, as recovery found it, then as
     /// the loop logs it.
     allowed: Mutex<HashMap<ConversationId, (Allow, String)>>,
+    /// The files of the workspace that each conversation's log has for the
+    /// context plugins, kept as `allowed` is.
+    files: Mutex<HashMap<ConversationId, HashSet<String>>>,
     /// The tools as the model sees them, and each tool's index by name.
     tool_list: String,
     tool_index: HashMap<String, usize>,
@@ -346,6 +355,7 @@ impl AgentLoop {
             fences: HashMap::new(),
             open: HashMap::new(),
             allowed: Mutex::default(),
+            files: Mutex::default(),
             tool_list: Value::from(tools).to_string(),
             tool_index,
         })
@@ -507,6 +517,7 @@ impl AgentLoop {
         let mut open: Option<Open> = None;
         let mut unfinished: Vec<CallId> = Vec::new();
         let mut allowed = (Allow::Ask, String::new());
+        let mut files = HashSet::new();
         let mut next = 1;
         loop {
             let events = self.log.read(c, next, 1024)?;
@@ -522,6 +533,9 @@ impl AgentLoop {
                 match &e.body {
                     Body::ConversationStarted(s) => allowed.1 = s.workspace.clone(),
                     Body::InputAllow(a) => allowed.0 = a.allow,
+                    Body::ContextFiles(f) => {
+                        files.extend(f.files.iter().map(|f| f.path.clone()));
+                    }
                     _ => {}
                 }
                 match (&e.body, &e.call) {
@@ -535,6 +549,7 @@ impl AgentLoop {
             }
         }
         lock(&self.allowed).insert(c.clone(), allowed);
+        lock(&self.files).insert(c.clone(), files);
         if open.is_none() && unfinished.is_empty() {
             return Ok(false);
         }
@@ -639,9 +654,63 @@ impl AgentLoop {
         self.log(run.c, &mut run.open, None, By::Kernel, body)
     }
 
+    /// Reads the files of the workspace that the context plugins ask for and
+    /// the log does not have, and logs them: a view is a function of the log
+    /// (I2), so what the model saw of a file stays when the file changes.
+    fn load_files(&self, run: &mut Run) -> Result<(), Error> {
+        let mut paths: Vec<String> = Vec::new();
+        {
+            let files = lock(&self.files);
+            let logged = files.get(run.c);
+            for path in self.plugins.context.iter().flat_map(|p| p.plugin.files()) {
+                if !paths.contains(path) && !logged.is_some_and(|l| l.contains(path)) {
+                    paths.push(path.clone());
+                }
+            }
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let workspace = lock(&self.allowed)
+            .get(run.c)
+            .map_or_else(String::new, |(_, workspace)| workspace.clone());
+        let mut files = Vec::new();
+        for path in &paths {
+            let mut file = types::ContextFile {
+                path: path.clone(),
+                content: None,
+                left_out: 0,
+                error: None,
+            };
+            match self
+                .gateway
+                .workspace_file(&workspace, path, CONTEXT_FILE_BYTES)
+            {
+                Ok(Some((data, left_out))) if !is_text(&data, left_out > 0) => {
+                    file.error = Some(format!("{path} is not UTF-8 text"));
+                }
+                Ok(Some((data, left_out))) => {
+                    file.content = Some(self.blobs.put(&data)?);
+                    file.left_out = left_out;
+                }
+                Ok(None) => {}
+                Err(e) => file.error = Some(e.to_string()),
+            }
+            files.push(file);
+        }
+        let body = Body::ContextFiles(types::ContextFiles { files });
+        self.log(run.c, &mut run.open, None, By::Kernel, body)?;
+        lock(&self.files)
+            .entry(run.c.clone())
+            .or_default()
+            .extend(paths);
+        Ok(())
+    }
+
     /// Starts a step: assembles the context, runs the model call through
     /// the gate, and proposes the calls it parsed.
     fn start_step(&self, run: &mut Run) -> Result<StepStart, Error> {
+        self.load_files(run)?;
         let (req, http) = match self.assemble(run.c)? {
             Ok(assembled) => assembled,
             Err(error) => return Ok(StepStart::End(EndReason::Failed, Some(error))),
@@ -1285,6 +1354,16 @@ fn response(
     })
 }
 
+/// Whether `data`, the start of a file or all of it, is text that a prompt
+/// can hold as it is. With `cut`, its last character may be split.
+fn is_text(data: &[u8], cut: bool) -> bool {
+    let utf8 = match std::str::from_utf8(data) {
+        Ok(_) => true,
+        Err(e) => cut && e.error_len().is_none(),
+    };
+    utf8 && !data.contains(&0)
+}
+
 fn now_ms() -> u64 {
     let since = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1326,7 +1405,22 @@ fn parse_calls(tool_calls: &str) -> Result<(Value, Vec<(String, String)>), Strin
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use super::{parse_calls, retry_after_ms};
+    use super::{is_text, parse_calls, retry_after_ms};
+
+    #[test]
+    fn a_text_may_be_cut_in_a_character_but_holds_no_other_bytes() {
+        let e = "é".as_bytes();
+        for (data, cut, text) in [
+            (e, false, true),
+            (&e[..1], true, true),
+            (&e[..1], false, false),
+            // Latin-1, then UTF-16.
+            (b"\xe9t\xe9", true, false),
+            (b"U\0s\0e\0", false, false),
+        ] {
+            assert_eq!(is_text(data, cut), text, "{data:?} {cut}");
+        }
+    }
 
     #[test]
     fn retry_after_is_a_number_of_seconds_or_a_date() {

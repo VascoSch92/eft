@@ -55,6 +55,9 @@ pub use training::{
     SearchOutcome, Training, Window,
 };
 
+/// The most files of the workspace that one projection may ask for.
+pub const CONTEXT_FILES: usize = 16;
+
 /// How often the host checks the time limit.
 const TICK_MS: u64 = 10;
 
@@ -99,8 +102,10 @@ pub enum LoadError {
     Export(String),
     /// An import or export with the wrong type, or a missing export.
     Mismatch(String),
-    /// A tool crashed in `spec`.
+    /// A tool crashed in `spec`, or a projection in `files`.
     Crash(Crash),
+    /// A projection asks for this many files, more than [`CONTEXT_FILES`].
+    Files(usize),
 }
 
 impl fmt::Display for LoadError {
@@ -111,6 +116,9 @@ impl fmt::Display for LoadError {
             LoadError::Export(name) => write!(f, "export `{name}` is not in the world"),
             LoadError::Mismatch(e) => write!(f, "does not match the world: {e}"),
             LoadError::Crash(c) => write!(f, "crashed while loading: {c}"),
+            LoadError::Files(n) => {
+                write!(f, "asks for {n} files, more than {CONTEXT_FILES}")
+            }
         }
     }
 }
@@ -319,14 +327,32 @@ impl Host {
         })
     }
 
+    /// Loads a projection and calls its `files` once.
     pub fn projection(&self, wasm: &[u8]) -> Result<Projection, LoadError> {
-        self.load(
+        let Plugin {
+            shared,
+            limits,
+            pre,
+        } = self.load(
             wasm,
             &[TYPES, LOG_READ],
-            &["view"],
+            &["files", "view"],
             |l| ProjectionWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c),
             ProjectionPre::new,
-        )
+        )?;
+        let files = shared
+            .run(&limits, None, |store| {
+                pre.instantiate(&mut *store)?.call_files(store)
+            })
+            .map_err(LoadError::Crash)?;
+        if files.len() > CONTEXT_FILES {
+            return Err(LoadError::Files(files.len()));
+        }
+        Ok(Plugin {
+            shared,
+            limits,
+            pre: (pre, files),
+        })
     }
 
     pub fn messages(&self, wasm: &[u8]) -> Result<Messages, LoadError> {
@@ -557,16 +583,23 @@ impl<P> Plugin<P> {
     }
 }
 
-/// A Projection: a pure function of the log (I2).
-pub type Projection = Plugin<ProjectionPre<Ctx>>;
+/// A Projection: a pure function of the log (I2). It keeps the files it
+/// asked for when it was loaded.
+pub type Projection = Plugin<(ProjectionPre<Ctx>, Vec<String>)>;
 
 impl Projection {
+    /// The files of the workspace that its view needs from the log.
+    pub fn files(&self) -> &[String] {
+        &self.pre.1
+    }
+
     /// The view of conversation `c` at seq `at`. The plugin reads no event
     /// after `at`.
     pub fn view(&self, c: &ConversationId, at: Seq, budget_tokens: u32) -> Result<String, Crash> {
         self.shared
             .run(&self.limits, Some((c.clone(), at)), |store| {
                 self.pre
+                    .0
                     .instantiate(&mut *store)?
                     .call_view(store, at, budget_tokens)
             })

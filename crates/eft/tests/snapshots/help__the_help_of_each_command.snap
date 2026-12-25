@@ -370,7 +370,8 @@ terminal: without one, an ask expires and the call is refused.
 the conversation: edits covers reading and writing files inside the
 workspace, except those that often hold secrets, as .env; all covers
 every call. A policy's deny stays a deny. A resumed conversation keeps
-what it allowed, unless you say again.
+what it allowed, unless you say again. Without --allow, a new one starts
+with the permissions in the settings of eft.
 
 Exit codes:
   0  ok

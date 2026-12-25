@@ -99,6 +99,16 @@ interface gateway {
 
   enum entry-kind { file, dir, symlink, other }
 
+  /// A header that carries a secret, such as `authorization` with the
+  /// prefix `Bearer `.
+  record secret-header {
+    name: string,
+    /// What comes before the secret's value. Empty for nothing.
+    prefix: string,
+    /// The secret's name.
+    secret: string,
+  }
+
   /// One entry of a directory. A symlink is named, never followed.
   record dir-entry {
     name: string,
@@ -151,6 +161,12 @@ interface gateway {
   /// resolves them inside the sandbox, so a value never reaches the plugin or the log.
   exec: func(g: borrow<grant>, argv: list<string>, cwd: string, stdin: list<u8>, secrets: list<tuple<string, string>>) -> result<exec-report, gateway-error>;
   fetch: func(g: borrow<grant>, req: http-request) -> result<http-response, gateway-error>;
+  /// `fetch` with headers that carry secrets, each in place of one of the
+  /// same name in `req`. Each secret needs a claim to read `secret:<name>`,
+  /// and is sent only over `https`, or to this machine. The gateway adds
+  /// the values, and masks them in the response, so a value never reaches
+  /// the plugin or the log.
+  fetch-with-secrets: func(g: borrow<grant>, req: http-request, secrets: list<secret-header>) -> result<http-response, gateway-error>;
 }
 
 /// A question of a tool's to the model that you set, inside one call: for a
@@ -235,10 +251,17 @@ world source {
 }
 
 /// Projection: a pure function of the log (I2). Its view is text added to the
-/// system prompt: memory recall, skills index, stuck signals.
+/// system prompt: what the repo says of itself, memory recall, skills index,
+/// stuck signals.
 world projection {
   import log-read;
   use types.{seqno};
+  /// The files of the workspace that `view` needs, such as `AGENTS.md`, by
+  /// their paths in it: at most 16. eft calls this once, when it loads the
+  /// plugin, and there is no log to read then. It reads each file once in a
+  /// conversation, before the next model call, and logs them in a
+  /// `context.files` event, where `view` finds them.
+  export files: func() -> list<string>;
   export view: func(at: seqno, budget-tokens: u32) -> string;
 }
 
