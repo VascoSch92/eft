@@ -270,8 +270,11 @@ impl Ran {
         for entry in entries {
             let entry = entry.map_err(|e| failed(&logs, e))?;
             let (dir, id) = (entry.path(), entry.file_name());
-            if !dir.is_dir() {
-                continue;
+            match fs::metadata(&dir) {
+                Ok(what) if what.is_dir() => {}
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(failed(&dir, e)),
             }
             let id = ConversationId(id.to_string_lossy().into_owned());
             let log = JsonlStore::new(&dir);
@@ -292,18 +295,21 @@ impl Ran {
         Ok(all)
     }
 
-    /// Whether it is of something that was made from the conversation `c`.
-    fn made_from(&self, registry: &Registry, c: &ConversationId) -> Result<bool, Error> {
-        let [task, environment] = &self.of;
-        Ok(registry.made_from(&[task, environment], c)?.contains(&true))
+    /// Whether each of `all` is of something that was made from the
+    /// conversation `c`.
+    fn made_from(all: &[Ran], registry: &Registry, c: &ConversationId) -> Result<Vec<bool>, Error> {
+        let of: Vec<_> = all.iter().flat_map(|run| &run.of).collect();
+        let made = registry.made_from(&of, c)?;
+        Ok(made.chunks(2).map(|of| of.contains(&true)).collect())
     }
 }
 
 /// Fails while a run is under way of something that was made from the
 /// conversation `c` of the store at `store`.
 pub(crate) fn idle(store: &Path, registry: &Registry, c: &ConversationId) -> Result<(), Error> {
-    for run in Ran::all(store)? {
-        if run.made_from(registry, c)? && run.log.held(&run.id)? {
+    let all = Ran::all(store)?;
+    for (run, made) in all.iter().zip(Ran::made_from(&all, registry, c)?) {
+        if made && run.log.held(&run.id)? {
             return Err(Error::Running);
         }
     }
@@ -313,29 +319,30 @@ pub(crate) fn idle(store: &Path, registry: &Registry, c: &ConversationId) -> Res
 /// Deletes the runs in the store at `store` of what is `gone`, since its
 /// conversation is deleted or a part of it was redacted. If this is cut short,
 /// the next call goes on. One that is under way stays: it is an error if it is
-/// of `c`, which is deleted now, and else the next deletion takes it.
+/// of `c`, which is deleted now. Else the next deletion takes it, and this
+/// returns what it is of.
 pub(crate) fn sweep(
     store: &Path,
     registry: &Registry,
     c: &ConversationId,
     gone: &mut dyn FnMut(&Digest) -> bool,
-) -> Result<(), Error> {
-    let mut running = false;
+) -> Result<Vec<Digest>, Error> {
+    let mut left = Vec::new();
     for run in Ran::all(store)? {
         if !run.of.iter().any(&mut *gone) {
             continue;
         }
         match run.log.delete_all(&run.id) {
-            Err(event_log::Error::Leased) => running |= run.made_from(registry, c)?,
+            Err(event_log::Error::Leased) => left.push(run),
             // It starts right now, and has written no text yet. It looks once
             // more before it does, and then deletes what it has.
             Err(event_log::Error::Io(e)) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {}
             deleted => deleted?,
         }
     }
-    match running {
+    match Ran::made_from(&left, registry, c)?.contains(&true) {
         true => Err(Error::Running),
-        false => Ok(()),
+        false => Ok(left.into_iter().flat_map(|run| run.of).collect()),
     }
 }
 

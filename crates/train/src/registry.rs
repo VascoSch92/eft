@@ -18,6 +18,7 @@
 //! was made from it. That is worked out from the conversation at each read:
 //! there is no moment between the two.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
@@ -370,10 +371,14 @@ impl Registry {
                 return Ok(false);
             }
         }
-        // Before the log: that of a run is deleted with what it was of.
+        // One that was revoked says more than one that is missing, and more
+        // than the log: that of a run is deleted with what it was of.
+        let mut missing = Ok(true);
         for parent in &manifest.parents {
-            if !self.alive(state, &parent.artifact.digest, known)? {
-                return Ok(false);
+            match self.alive(state, &parent.artifact.digest, known) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(e) => missing = Err(e),
             }
         }
         if let Some(span) = &manifest.recorded {
@@ -387,7 +392,7 @@ impl Registry {
                 return Err(Changed(digest.clone()));
             }
         }
-        Ok(true)
+        missing
     }
 
     /// The log of a conversation, or of a `run`, as it is now. `None` if it is
@@ -1096,16 +1101,31 @@ impl Registry {
     /// nothing. Something can be made until the conversation is deleted, so
     /// call it again after that.
     pub fn revoke(&self, c: &ConversationId) -> Result<bool> {
-        self.revoke_after(c, |_| Ok(()))
+        self.revoke_after(c, |_| Ok(Vec::new()))
+    }
+
+    /// Whether something of the conversation `c` is still here: nothing is
+    /// after [`revoke`](Registry::revoke) went to its end.
+    pub fn holds(&self, c: &ConversationId) -> Result<bool> {
+        for (made, family) in &self.state()?.made {
+            if matches!(family, Family::Conversation { conversation, .. } if conversation == c)
+                && self.blobs.get_prefix(&made.artifact.digest, 0)? != Content::Missing
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The same, but first `before` deletes what is kept elsewhere of the
     /// artifacts that are deleted here: it can ask of each whether it is one.
-    /// Later nothing says so of one that a redaction revoked.
+    /// It returns those that it could not do this for. They are not read
+    /// either, but what says that they were revoked stays, for the next call:
+    /// of one that a redaction revoked nothing else does.
     pub fn revoke_after<E: From<ArtifactError>>(
         &self,
         c: &ConversationId,
-        before: impl FnOnce(&mut dyn FnMut(&Digest) -> bool) -> std::result::Result<(), E>,
+        before: impl FnOnce(&mut dyn FnMut(&Digest) -> bool) -> std::result::Result<Vec<Digest>, E>,
     ) -> std::result::Result<bool, E> {
         let there = self.log.exists(&self.stream);
         if !there.map_err(ArtifactError::from)? {
@@ -1120,19 +1140,26 @@ impl Registry {
             lock.write(By::Kernel, Body::ArtifactRevoked(revoked))?;
         }
         let mut known = Known::default();
-        before(&mut |digest| {
+        let left = before(&mut |digest| {
             state.find(digest).is_some()
                 && matches!(self.alive(&state, digest, &mut known), Ok(false))
         })?;
-        self.sweep(&state, &mut known)?;
+        self.sweep(&state, &mut known, left)?;
         Ok(true)
     }
 
     /// Deletes every blob that no artifact has which may still be read: also
     /// those of one that a redaction revoked, and of a call that was cut
-    /// short. The caller holds the registry.
-    fn sweep(&self, state: &State, known: &mut Known) -> Result<()> {
+    /// short. Of those in `left` the manifests stay, and those of all that
+    /// they were made from. The caller holds the registry.
+    fn sweep(&self, state: &State, known: &mut Known, mut left: Vec<Digest>) -> Result<()> {
         let mut keep = HashSet::new();
+        while let Some(digest) = left.pop() {
+            if let Some(manifest) = self.manifest(&digest)? {
+                left.extend(manifest.parents.into_iter().map(|p| p.artifact.digest));
+            }
+            keep.insert(digest);
+        }
         for (made, _) in &state.made {
             let digest = &made.artifact.digest;
             // One whose conversation can't be read is not revoked: what it
@@ -1168,9 +1195,9 @@ impl Registry {
                 }
             }
         }
-        // What was made from an artifact goes before it: if this is cut short,
-        // that still says that all of it was revoked.
-        drop.sort_by(|a, b| b.cmp(a));
+        // The manifests go last, and what was made from an artifact before it:
+        // if this is cut short, they still say what is to be deleted.
+        drop.sort_by_key(|(at, _)| (at.is_some(), Reverse(*at)));
         for (_, path) in drop {
             fs::remove_file(path)?;
         }

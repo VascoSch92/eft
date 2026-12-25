@@ -308,26 +308,25 @@ impl JsonlStore {
         for digest in only {
             remove(&blobs.path(&Digest(digest))?)?;
         }
-        fs::remove_dir_all(&dir)?;
+        remove_all(&dir)?;
         drop(lease);
         sync_dir(&self.root.join("conversations")).map_err(Error::from)
     }
 
     /// Deletes this whole store, which has `conversation` and no other. All
     /// its blobs go, whatever names them. As with [`delete`](Self::delete),
-    /// the log goes last.
+    /// the log goes last, and its first events after all others: they say what
+    /// it is of.
     pub fn delete_all(&self, conversation: &ConversationId) -> Result<()> {
         let dir = self.conversation_dir(conversation)?;
         let lease = lease_there(&dir)?;
-        // Two may do this at once: the last step is without the lease.
-        let remove = |part: &Path| match fs::remove_dir_all(part) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            done => done,
-        };
-        remove(&self.root.join("blobs"))?;
-        remove(&dir)?;
+        remove_all(&self.root.join("blobs"))?;
+        for (_, later) in segments(&dir.join("log"))?.iter().skip(1) {
+            remove(later)?;
+        }
+        remove_all(&dir)?;
         drop(lease);
-        remove(&self.root)?;
+        remove_all(&self.root)?;
         match self.root.parent() {
             Some(above) => sync_dir(above).map_err(Error::from),
             None => Ok(()),
@@ -1001,6 +1000,14 @@ fn segment_path(log_dir: &Path, first: Seq) -> PathBuf {
 
 fn index_path(log_dir: &Path, first: Seq) -> PathBuf {
     log_dir.join(format!("{first:020}.idx"))
+}
+
+/// Removes a directory with all in it. That another did is as good.
+fn remove_all(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    }
 }
 
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {

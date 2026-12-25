@@ -1579,7 +1579,10 @@ fn a_deletion_reaches_the_runs_of_what_was_made_from_a_conversation() {
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_conversation_is_not_deleted_while_a_run_of_it_goes_on() {
     let w = World::new();
-    let made = w.made_from("c", "the secret");
+    let others = w.stored(&w.made_from("other", "of another"));
+    ran(&w, &[&others; 3]);
+    let ended = w.runs();
+    let made = w.made_from("c", "what c says");
     let [task, environment] = w.stored(&made);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1595,7 +1598,7 @@ fn a_conversation_is_not_deleted_while_a_run_of_it_goes_on() {
         let read = s.spawn(|| w.stored(&made)).join();
         // If it is revoked by a redaction, the deletion of another does not
         // wait for it.
-        w.redact("c", "the secret");
+        w.redact("c", "what c says");
         w.made_from("third", "nothing");
         let (third, left) = (w.delete("third"), w.runs().len());
         let mut some = [0; 1];
@@ -1609,13 +1612,54 @@ fn a_conversation_is_not_deleted_while_a_run_of_it_goes_on() {
         run.join().unwrap();
         read.unwrap();
         third.unwrap();
-        assert_eq!(left, 1);
+        assert_eq!(left, 4);
         let why = deleted.unwrap_err();
         assert!(matches!(why, Error::Running), "{why}");
         assert!(!why.to_string().contains("refused"), "{why}");
     });
+    // It ended since, and what it had was revoked before.
+    assert!(w.hold("what c says") > 0);
+    w.made_from("fourth", "nothing");
+    w.delete("fourth").unwrap();
+    assert_eq!(w.runs(), ended);
+    assert_eq!(w.hold("what c says"), 0);
+}
+
+/// An older eft wrote no line, and a deletion can be cut short at its end.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn what_is_left_of_a_conversation_can_be_deleted_without_it() {
+    let w = World::new();
+    ran(&w, &[&w.stored(&w.made_from("c", "the secret"))]);
+    let log = JsonlStore::new(&w.store);
+    log.delete(&ConversationId("c".into())).unwrap();
+    assert!(w.hold("the secret") > 0);
     w.delete("c").unwrap();
     assert_eq!(w.hold("the secret"), 0);
+    assert!(w.runs().is_empty());
+    assert!(matches!(w.delete("c"), Err(Error::NotFound(_))));
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn several_that_delete_one_conversation_at_once_are_in_nobodys_way() {
+    let w = World::new();
+    for i in 0..40 {
+        let c = format!("c{i}");
+        w.made_from(&c, "the secret");
+        let all = thread::scope(|s| {
+            let all: Vec<_> = (0..4).map(|_| s.spawn(|| w.delete(&c))).collect();
+            all.into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(all.iter().any(Result::is_ok), "{all:?}");
+        for done in all {
+            let fine = matches!(done, Ok(()) | Err(Error::NotFound(_) | Error::Leased));
+            assert!(fine, "{done:?}");
+        }
+        assert_eq!(w.hold("the secret"), 0);
+    }
 }
 
 /// What can't be read, or is not there now, says not that it was deleted.
@@ -1648,6 +1692,17 @@ fn a_deletion_takes_no_run_of_another_conversation() {
     w.made_from("c", "nothing");
     w.delete("c").unwrap();
     assert_eq!(w.runs(), all);
+
+    // The list of the runs says that they are there, and no more.
+    use std::os::unix::fs::PermissionsExt;
+    let logs = w.store.join("runs/logs");
+    let mode = |mode| fs::set_permissions(&logs, fs::Permissions::from_mode(mode)).unwrap();
+    let locked = w.made_from("locked", "nothing");
+    mode(0o400);
+    let deleted = w.delete("locked");
+    mode(0o755);
+    assert!(deleted.is_err());
+    w.stored(&locked);
 
     // A log of a run that is damaged stands in nobody's way.
     let run = |i: usize| {
