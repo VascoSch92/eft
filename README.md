@@ -37,10 +37,14 @@ conversation has too.
 
 `[⚙]` above the card of Data, or `s`, opens the settings: the model, its URL
 and the name of its key, how long a reply and the context may be, what a turn
-may spend, and how long a question waits for you. Each is changed in its place,
-and saved in `eft.toml` as a commit, so Versions has it and `eft rollback`
-takes it back. An open chat has it from its next turn. The plugins are changed
-in the file.
+may spend, the permissions, and how long a question waits for you. Each is
+changed in its place, and saved in `eft.toml` as a commit, so Versions has it
+and `eft rollback` takes it back. An open chat has it from its next turn. The
+plugins are changed in the file.
+
+Every new conversation starts with the permissions of the settings: `ask`,
+`edits` or `all`. `/permissions` in a chat, or `eft run --allow`, changes them
+for that conversation alone, and one that has begun keeps its own.
 
 Under the box are three lists of conversations: those you pinned with `p`,
 those that need you, as one that waits for an answer in another terminal,

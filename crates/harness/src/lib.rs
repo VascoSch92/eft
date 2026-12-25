@@ -18,6 +18,8 @@
 //!
 //! ```toml
 //! ask_ms = 300000                # how long an ask waits for you; 5 minutes if left out
+//! allow = "edits"                # what a new conversation does without asking you:
+//!                                # ask (nothing, if left out), edits or all
 //! store = "/home/me/.eft/store"  # the log store; ~/.eft/store if left out,
 //!                                # and relative to the source if relative
 //!
