@@ -21,10 +21,9 @@ use crate::{
 
 pub use wit::{ArtifactDraft, FileEntry, NewFile};
 
-/// What such a plugin imports: `artifact-read` of `wit/tasks.wit`, and
-/// `proposer-model`, which a transformer has not. `None` is the answer for
-/// all that the call may not read. An `Err` ends the call as a crash.
-pub trait Making: Send + Sync {
+/// `artifact-read` of `wit/tasks.wit`. `None` is the answer for all that the
+/// call may not read. An `Err` ends the call as a crash.
+pub trait Reading: Send + Sync {
     fn get(&self, r: &ArtifactRef) -> Result<Option<Artifact>, String>;
     /// The events, each with its body as JSON. They may be fewer than
     /// `limit`, but none only if there is no more.
@@ -42,6 +41,11 @@ pub trait Making: Send + Sync {
         start: u64,
         max: u32,
     ) -> Result<Option<Vec<u8>>, String>;
+}
+
+/// What such a plugin imports: also `proposer-model`, which a transformer
+/// has not.
+pub trait Making: Reading {
     fn complete(&self, request: &Request) -> Result<String, String>;
 }
 
@@ -183,17 +187,19 @@ impl Generator {
 }
 
 impl Ctx {
-    fn making<T>(&self, f: impl FnOnce(&dyn Making) -> Result<T, String>) -> wasmtime::Result<T> {
-        match &self.making {
-            Some(making) => f(&**making).map_err(wasmtime::Error::msg),
-            None => wasmtime::bail!("this call makes nothing"),
-        }
+    fn reading<T>(&self, f: impl FnOnce(&dyn Reading) -> Result<T, String>) -> wasmtime::Result<T> {
+        let read = match (&self.making, &self.index) {
+            (Some(making), _) => f(&**making),
+            (None, Some(index)) => f(&**index),
+            (None, None) => wasmtime::bail!("this call reads no artifact"),
+        };
+        read.map_err(wasmtime::Error::msg)
     }
 }
 
 impl artifact_read::Host for Ctx {
     fn get(&mut self, r: wit::ArtifactRef) -> wasmtime::Result<Option<Artifact>> {
-        self.making(|m| m.get(&r.into()))
+        self.reading(|m| m.get(&r.into()))
     }
 
     fn events(
@@ -202,12 +208,12 @@ impl artifact_read::Host for Ctx {
         start: u64,
         limit: u32,
     ) -> wasmtime::Result<Option<Vec<Event>>> {
-        let events = self.making(|m| m.events(&r.into(), start, limit))?;
+        let events = self.reading(|m| m.events(&r.into(), start, limit))?;
         Ok(events.map(|all| all.into_iter().map(event).collect()))
     }
 
     fn files(&mut self, r: wit::ArtifactRef) -> wasmtime::Result<Option<Vec<FileEntry>>> {
-        self.making(|m| m.files(&r.into()))
+        self.reading(|m| m.files(&r.into()))
     }
 
     fn read_file(
@@ -217,6 +223,6 @@ impl artifact_read::Host for Ctx {
         start: u64,
         max_bytes: u32,
     ) -> wasmtime::Result<Option<Vec<u8>>> {
-        self.making(|m| m.read_file(&r.into(), &path, start, max_bytes))
+        self.reading(|m| m.read_file(&r.into(), &path, start, max_bytes))
     }
 }

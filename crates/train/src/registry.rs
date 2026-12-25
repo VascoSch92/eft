@@ -461,19 +461,43 @@ impl Registry {
         window: Window,
         kind: ArtifactKind,
     ) -> Result<Vec<ArtifactRef>> {
+        let found = self.found(access, window, |k| k == kind)?;
+        Ok(found.into_iter().map(|(r, _)| r).collect())
+    }
+
+    /// The tasks, environments and verifiers that are in `window` now, as
+    /// [`find`](Registry::find) has them, but those of each family together.
+    pub fn families(&self, access: &Access, window: Window) -> Result<Vec<Vec<ArtifactRef>>> {
+        let found = self.found(access, window, |k| k != ArtifactKind::Trajectory)?;
+        let mut families: Vec<(Family, Vec<ArtifactRef>)> = Vec::new();
+        for (r, family) in found {
+            match families.iter_mut().find(|(f, _)| *f == family) {
+                Some((_, all)) => all.push(r),
+                None => families.push((family, vec![r])),
+            }
+        }
+        Ok(families.into_iter().map(|(_, all)| all).collect())
+    }
+
+    fn found(
+        &self,
+        access: &Access,
+        window: Window,
+        of: impl Fn(ArtifactKind) -> bool,
+    ) -> Result<Vec<(ArtifactRef, Family)>> {
         let state = self.state()?;
         let mut known = Known::default();
         let mut found = Vec::new();
         for (made, family) in &state.made {
             let now = access.window(family);
-            if made.artifact.kind != kind
+            if !of(made.artifact.kind)
                 || now != Some(window)
                 || !kernel::may_name(access.reader, now)
             {
                 continue;
             }
             if let Ok(true) = self.alive(&state, &made.artifact.digest, &mut known) {
-                found.push(made.artifact.clone());
+                found.push((made.artifact.clone(), family.clone()));
             }
         }
         Ok(found)
@@ -551,6 +575,44 @@ impl Registry {
         events.retain(|e| e.seq >= start);
         events.truncate(limit as usize);
         Ok(events)
+    }
+
+    /// The same for a plugin: each event with its body as JSON, and next to
+    /// the hash of each blob its text. They end after `bytes` of these, but
+    /// with one event at least if there is one.
+    pub fn events_shown(
+        &self,
+        access: &Access,
+        r: &ArtifactRef,
+        start: Seq,
+        limit: u32,
+        bytes: usize,
+    ) -> Result<Vec<(Event, String)>> {
+        let mut known = Known::default();
+        let manifest = self.readable(access, r, &mut known)?;
+        self.shown_of(manifest, start, limit, bytes, &mut known)
+            .map_err(|e| access.hide(e))
+    }
+
+    fn shown_of(
+        &self,
+        manifest: Manifest,
+        start: Seq,
+        limit: u32,
+        bytes: usize,
+        known: &mut Known,
+    ) -> Result<Vec<(Event, String)>> {
+        let events = self.events_of(manifest, start, limit, known)?;
+        let (mut all, mut size) = (Vec::new(), 0);
+        for event in events {
+            if size >= bytes {
+                break;
+            }
+            let body = self.shown(&event)?;
+            size += body.len();
+            all.push((event, body));
+        }
+        Ok(all)
     }
 
     /// The body of an event of an artifact that may be read, with the text of
@@ -1039,9 +1101,7 @@ impl Making {
         Ok(events)
     }
 
-    /// The same for a plugin: each event with its body as JSON, and next to
-    /// the hash of each blob its text. They end after `bytes` of these, but
-    /// with one event at least if there is one.
+    /// As [`Registry::events_shown`].
     pub fn shown(
         &self,
         r: &ArtifactRef,
@@ -1051,20 +1111,10 @@ impl Making {
     ) -> Result<Vec<(Event, String)>> {
         let mut known = Known::default();
         let input = self.input(r, &mut known)?;
-        let shown = || {
-            let events = self.registry.events_of(input, start, limit, &mut known)?;
-            let (mut all, mut size) = (Vec::new(), 0);
-            for event in events {
-                if size >= bytes {
-                    break;
-                }
-                let body = self.registry.shown(&event)?;
-                size += body.len();
-                all.push((event, body));
-            }
-            Ok(all)
-        };
-        let shown = shown().map_err(|e| self.access.hide(e))?;
+        let shown = self
+            .registry
+            .shown_of(input, start, limit, bytes, &mut known);
+        let shown = shown.map_err(|e| self.access.hide(e))?;
         let events: Vec<Event> = shown.iter().map(|(event, _)| event.clone()).collect();
         self.reads(r, &events);
         Ok(shown)

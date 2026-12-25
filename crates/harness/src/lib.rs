@@ -61,6 +61,8 @@ mod conversation;
 #[cfg(unix)]
 mod fresh;
 mod harness;
+#[cfg(unix)]
+mod index;
 mod makers;
 #[cfg(unix)]
 mod secrets;
@@ -85,6 +87,8 @@ pub use harness::{
     ASK_MS, ConversationSpec, Harness, agent_store, answer, bump, default_source, delete, ledger,
     review, submit, unmatched_params, windows,
 };
+#[cfg(unix)]
+pub use index::{Index, Sampler};
 pub use kernel::{Exclusion, Grade};
 pub use makers::Makers;
 #[cfg(unix)]
@@ -113,6 +117,9 @@ pub enum Error {
     /// The plugin with this name, which makes training artifacts, made
     /// nothing: why.
     Makes(String, String),
+    /// The plugin with this name, which chooses what a search looks at, chose
+    /// nothing that eft takes: why.
+    Samples(String, String),
     /// The model did not answer what trains the agent: why.
     Unanswered(String),
     /// This system has no sandbox for the build of what a search writes.
@@ -183,6 +190,7 @@ impl fmt::Display for Error {
             Error::Rejected(id, why) => write!(f, "candidate `{}`: {why}", id.0),
             Error::Trainer(name, why) => write!(f, "the plugin `{name}` crashed: {why}"),
             Error::Makes(name, why) => write!(f, "the plugin `{name}` made nothing: {why}"),
+            Error::Samples(name, why) => write!(f, "the plugin `{name}` chose nothing: {why}"),
             Error::Unanswered(why) => write!(f, "the model did not answer: {why}"),
             Error::Unconfined => f.write_str(
                 "training builds code that no one looked at, and eft has no sandbox for a \

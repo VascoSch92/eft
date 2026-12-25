@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 /// The default plugins, by name. Each is built as `<name>.wasm`, with `_`
 /// for `-`.
-const NAMES: [&str; 13] = [
+const NAMES: [&str; 14] = [
     "context-agents-md",
     "context-basic",
     "policy-base",
@@ -24,6 +24,7 @@ const NAMES: [&str; 13] = [
     "resolve-first",
     "grade-tests",
     "verify-tests",
+    "sample-failures",
 ];
 
 fn main() {
