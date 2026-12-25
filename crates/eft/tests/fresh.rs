@@ -18,11 +18,10 @@ use std::time::{Duration, Instant};
 
 use event_log::{BlobStore, Content, JsonlStore, LocalBlobStore, LogStore, line_digest};
 use gateway::{Command, File, Secret, Secrets};
-use harness::{Case, Error, Exclusion, ExecutionPlan, Input, Report, Run, Runs};
+use harness::{Case, Error, Exclusion, ExecutionPlan, Input, Makers, Report, Run, Runs};
 use serde_json::{Value, json};
 use train::{Access, Draft, NewFile, Origin, Record, Registry};
-use types::{ArtifactKind, Body, CallState, Commit, Event, RunEnd};
-use verify_tests::{Selected, Test, package};
+use types::{ArtifactKind, ArtifactRef, Body, CallState, Commit, Event, RunEnd};
 
 struct Vault;
 
@@ -742,6 +741,23 @@ fn patch(text: &str) -> Vec<u8> {
     (head + &lines("-", BUG) + &lines("+", text)).into_bytes()
 }
 
+/// What a check is made from, as `verify-tests` makes one.
+struct Selected {
+    task: String,
+    needs: Vec<String>,
+    tests: Vec<Test>,
+    files: Vec<File>,
+    reference: Vec<u8>,
+    wrong: Vec<Vec<u8>>,
+}
+
+#[derive(Clone)]
+struct Test {
+    name: String,
+    argv: Vec<String>,
+    prints: String,
+}
+
 fn selected(task: &Input, needs: &str) -> Selected {
     let test = |argv: [&str; 3], prints: &str| Test {
         name: argv[2].into(),
@@ -752,25 +768,31 @@ fn selected(task: &Input, needs: &str) -> Selected {
         task: task.digest.0.clone(),
         needs: vec![needs.into()],
         tests: vec![test(SOME, "3\n"), test(NONE, "0\n")],
-        files: vec![verify_tests::File {
-            path: "tests/check.py".into(),
-            data: CHECK.into(),
-            executable: false,
-        }],
+        files: vec![file("tests/check.py", CHECK)],
         reference: patch(FIXED),
         wrong: vec![patch(FIRST), patch(BREAKS)],
     }
 }
 
 fn check(from: Selected) -> Input {
-    let (body, files) = package(from).unwrap();
-    let files = files.into_iter().map(|f| File {
-        path: f.path,
-        data: f.data,
-        executable: f.executable,
-        modified: None,
+    let mut files = from.files;
+    let mut fix = |path: &str, data: Vec<u8>| {
+        let data = String::from_utf8(data).unwrap();
+        files.push(file(path, &data));
+        path.to_string()
+    };
+    let reference = fix("reference.patch", from.reference);
+    let wrong = from.wrong.into_iter().enumerate();
+    let wrong: Vec<_> = wrong
+        .map(|(n, patch)| fix(&format!("wrong-{}.patch", n + 1), patch))
+        .collect();
+    let each = |of: fn(&Test) -> Value| from.tests.iter().map(of).collect::<Value>();
+    let body = json!({
+        "task": from.task, "needs": from.needs, "commands": each(|t| json!(t.argv)),
+        "prints": each(|t| json!(t.prints)), "names": each(|t| json!(t.name)),
+        "reference": reference, "wrong": wrong,
     });
-    input(serde_json::from_str(&body).unwrap(), files.collect())
+    input(body, files)
 }
 
 /// What Python would print, for the fixture. A workspace in which the check
@@ -826,10 +848,16 @@ fn measured(w: &World, fresh: &str, case: &Case, does: &[(&str, Value)]) -> Run 
     let agent = runs.agent(None, Arc::new(Vault)).unwrap();
     let run = runs.measure(&agent, case).unwrap();
     let sent = model.join().unwrap().concat();
+    for private in PRIVATE {
+        assert!(!sent.contains(private), "{private}");
+    }
     let done = calls(&w.events(&run.report));
     assert_eq!(done, vec![CallState::Done; does.len()], "{sent}");
     run
 }
+
+/// In the check and in the fixes, and in no result.
+const PRIVATE: [&str; 2] = ["print(total(", "+++ b/total.py"];
 
 /// Whether a text is in any file below `dir`.
 fn holds(dir: &Path, text: &str) -> bool {
@@ -895,7 +923,7 @@ fn a_check_tells_a_good_result_from_a_bad_one(
         assert_eq!(run.report.why.is_some(), fills(&does), "{does:?}");
         // What is private was never where the agent could see it, and is not
         // in the log of the run.
-        for private in ["print(total(", "+++ b/total.py"] {
+        for private in PRIVATE {
             assert!(!holds(&w.store, private), "{private}");
         }
         drop(run);
@@ -1082,6 +1110,22 @@ fn a_repo_of_the_environment_runs_nothing_on_this_machine() {
     }
 }
 
+/// Adds an artifact with the body and the files of `input`.
+fn add(registry: &Registry, kind: ArtifactKind, input: &Input, origin: Origin) -> ArtifactRef {
+    let file = |f: &File| NewFile {
+        path: f.path.clone(),
+        data: f.data.clone(),
+        executable: f.executable,
+    };
+    let draft = Draft {
+        kind,
+        schema: 1,
+        body: input.body.clone(),
+        files: input.files.iter().map(file).collect(),
+    };
+    registry.add(draft, origin).unwrap()
+}
+
 /// What was approved is named by its digest: other bytes are not graded
 /// with.
 #[test]
@@ -1090,20 +1134,7 @@ fn a_case_is_read_from_the_registry_by_its_digests() {
     let w = World::new();
     w.commit(1, &w.scripted("all", "scripted", &answers()));
     let registry = Registry::open(&w.store);
-    let add = |kind, input: &Input, origin| {
-        let file = |f: &File| NewFile {
-            path: f.path.clone(),
-            data: f.data.clone(),
-            executable: f.executable,
-        };
-        let draft = Draft {
-            kind,
-            schema: 1,
-            body: input.body.clone(),
-            files: input.files.iter().map(file).collect(),
-        };
-        registry.add(draft, origin).unwrap()
-    };
+    let add = |kind, input: &Input, origin| add(&registry, kind, input, origin);
     let window = Origin::Window(kernel::Window::Dev);
     let t = add(ArtifactKind::Task, &task(&["scripted"]), window);
     let of = || Origin::Parents(vec![t.clone()]);
@@ -1133,6 +1164,145 @@ fn a_case_is_read_from_the_registry_by_its_digests() {
     fs::write(&blob, WEAK).unwrap();
     let e = Input::stored(&registry, &access, &v).unwrap_err();
     assert!(matches!(e, Error::Refused(_)), "{e}");
+}
+
+/// What you write in a copy of `verify-tests`, for the task of these tests
+/// and for another one.
+const CHOSEN: &str = r#"use crate::{Case, Test};
+const TOTAL: Case = Case {
+    prompt: "test_total fails. Fix the bug.",
+    needs: &["scripted"],
+    tests: &[
+        Test { name: "some", argv: &["python3", "tests/check.py", "some"], prints: "3\n" },
+        Test { name: "none", argv: &["python3", "tests/check.py", "none"], prints: "0\n" },
+    ],
+    files: &[("tests/check.py", include_bytes!("total/check.py"))],
+    reference: include_bytes!("total/fixed.patch"),
+    wrong: &[include_bytes!("total/first.patch"), include_bytes!("total/breaks.patch")],
+};
+pub const CASES: &[Case] = &[Case { prompt: "Fix another bug.", wrong: &[], ..TOTAL }, TOTAL];
+"#;
+
+/// The whole way of a check: you choose the tests, a generator of the recipe
+/// packages them, the registry keeps what it proposes, eft admits the case,
+/// and a run is graded with it.
+#[test]
+#[ignore = "needs the components from plugins/build.sh, and builds a plugin"]
+fn the_tests_that_you_chose_grade_a_run() {
+    let w = World::new();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let (krate, own) = (
+        repo.join("plugins/verify-tests"),
+        w.source.join("plugins/my-tests"),
+    );
+    let copy = |from: PathBuf, to: PathBuf| fs::copy(from, to).unwrap();
+    fs::create_dir_all(own.join("src/total")).unwrap();
+    fs::create_dir(w.source.join("wit")).unwrap();
+    for file in ["Cargo.toml", "Cargo.lock", "src/lib.rs"] {
+        copy(krate.join(file), own.join(file));
+    }
+    for file in fs::read_dir(repo.join("wit")).unwrap() {
+        let file = file.unwrap();
+        copy(file.path(), w.source.join("wit").join(file.file_name()));
+    }
+    let pin = "rust-toolchain.toml";
+    copy(repo.join(pin), w.source.join(pin));
+    for (path, text) in [
+        ("chosen.rs", CHOSEN.as_bytes()),
+        ("total/check.py", CHECK.as_bytes()),
+        ("total/fixed.patch", &patch(FIXED)),
+        ("total/first.patch", &patch(FIRST)),
+        ("total/breaks.patch", &patch(BREAKS)),
+    ] {
+        fs::write(own.join("src").join(path), text).unwrap();
+    }
+    // As eft ships it.
+    copy(
+        repo.join("plugins/target/components/verify_tests.wasm"),
+        w.source.join("plugins/none.wasm"),
+    );
+    let fresh = w.scripted("all", "scripted", &answers());
+    let makers = |generator: &str| {
+        w.commit(1, &fresh);
+        let recipe = w.source.join("train.toml");
+        let grades = "task_verifier = \"plugins/grade-tests\"\n";
+        let makes = format!("{grades}generators = [\"plugins/{generator}\"]\n");
+        let text = fs::read_to_string(&recipe).unwrap();
+        fs::write(&recipe, text.replace(grades, &makes)).unwrap();
+        git(&w.source, &["commit", "-qam", "makers"]);
+        Makers::open(&w.source, Box::new(Vault)).unwrap()
+    };
+
+    let registry = Registry::open(&w.store);
+    let window = Origin::Window(kernel::Window::Dev);
+    let t = add(&registry, ArtifactKind::Task, &task(&["scripted"]), window);
+    let e = environment(&["scripted"], 60);
+    let of = Origin::Parents(vec![t.clone()]);
+    let e = add(&registry, ArtifactKind::Environment, &e, of);
+    let record = Record::open(&w.store);
+    let held = record.hold().unwrap();
+    let (host, search) = (
+        Access::host(&held, &[]).unwrap(),
+        Access::search(&held, &[]).unwrap(),
+    );
+    drop(held);
+    let mut other = task(&["scripted"]);
+    other.body = other
+        .body
+        .replace("test_total fails. Fix the bug.", "Fix another bug.");
+    let of = Origin::Parents(vec![t.clone()]);
+    let other = add(&registry, ArtifactKind::Task, &other, of);
+    let from = [t.clone(), other.clone(), e.clone()];
+    let why = makers("none").make_all(&host, &from, 1).unwrap_err();
+    assert!(why.to_string().contains("no test is chosen"), "{why}");
+    // Each task gets the check that you chose for it.
+    let made = makers("my-tests").make_all(&host, &from, 1).unwrap();
+    let [v, second] = &made[..] else {
+        panic!("{made:?}")
+    };
+    registry.case(&host, [&other, &e, second]).unwrap();
+    let of = |v| {
+        let body = registry.get(&host, v).unwrap().body;
+        let body: Value = serde_json::from_str(&body).unwrap();
+        (
+            body["task"].clone(),
+            body["wrong"].as_array().unwrap().len(),
+        )
+    };
+    assert_eq!(of(v), (json!(t.digest), 2));
+    assert_eq!(of(second), (json!(other.digest), 0));
+    registry.case(&host, [&t, &e, v]).unwrap();
+    let manifest = registry.get(&host, v).unwrap().manifest;
+    assert_eq!(manifest.maker.unwrap().plugin, "my-tests");
+    let parents: Vec<_> = manifest.parents.into_iter().map(|p| p.artifact).collect();
+    assert_eq!(parents, [t.clone(), other]);
+
+    let stored = |r| Input::stored(&registry, &host, r).unwrap();
+    let (task, environment, verifier) = (stored(&t), stored(&e), stored(v));
+    let runs = Runs::open(&w.source).unwrap();
+    let plan = runs.plan(&environment).unwrap();
+    let admission = runs.admit(&plan, &task, &environment, &verifier).unwrap();
+    assert_eq!(admission.wrong.len(), 2);
+    let case = admission.case.unwrap();
+    for (does, passes) in [(FIXED, true), (LOOP, true), (FIRST, false), (BREAKS, false)] {
+        let run = measured(&w, &fresh, &case, &[becomes(does)]);
+        assert_eq!(run.report.grade.unwrap().passed, passes, "{does}");
+    }
+
+    // A search sees the task and the environment, and there is nothing of
+    // the check in them, nor in what the runs left.
+    let shown = |r| registry.get(&search, r).unwrap().body;
+    let runs = w.store.join("runs");
+    for private in PRIVATE {
+        assert!(!shown(&t).contains(private) && !shown(&e).contains(private));
+        assert!(!holds(&runs, private), "{private}");
+    }
+    assert!(registry.get(&search, v).is_err());
+    assert!(
+        registry
+            .read_file(&search, v, "tests/check.py", 0, 9)
+            .is_err()
+    );
 }
 
 /// Here a program prints more than the plugin that grades has memory for.
