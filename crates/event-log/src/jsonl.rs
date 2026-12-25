@@ -287,16 +287,7 @@ impl JsonlStore {
     /// delete again.
     pub fn delete(&self, conversation: &ConversationId) -> Result<()> {
         let dir = self.conversation_dir(conversation)?;
-        // Not with `acquire`, which would make one that is not there.
-        let lease = match File::open(dir.join("lease")) {
-            Ok(lease) => match lease.try_lock() {
-                Ok(()) => Some(Lease(lease)),
-                Err(TryLockError::WouldBlock) => return Err(Error::Leased),
-                Err(TryLockError::Error(e)) => return Err(e.into()),
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
+        let lease = lease_there(&dir)?;
         let mut only = HashSet::new();
         digests(&dir.join("log"), |digest| {
             only.insert(digest.to_owned());
@@ -320,6 +311,26 @@ impl JsonlStore {
         fs::remove_dir_all(&dir)?;
         drop(lease);
         sync_dir(&self.root.join("conversations")).map_err(Error::from)
+    }
+
+    /// Deletes this whole store, which has `conversation` and no other. All
+    /// its blobs go, whatever names them. As with [`delete`](Self::delete),
+    /// the log goes last.
+    pub fn delete_all(&self, conversation: &ConversationId) -> Result<()> {
+        let dir = self.conversation_dir(conversation)?;
+        let lease = lease_there(&dir)?;
+        for part in [&self.root.join("blobs"), &dir] {
+            match fs::remove_dir_all(part) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                done => done?,
+            }
+        }
+        drop(lease);
+        fs::remove_dir_all(&self.root)?;
+        match self.root.parent() {
+            Some(above) => sync_dir(above).map_err(Error::from),
+            None => Ok(()),
+        }
     }
 
     /// The seq the head file names, or 0 if it can't be read. An append
@@ -606,6 +617,21 @@ impl LogStore for JsonlStore {
     fn head(&self, conversation: &ConversationId) -> Result<Seq> {
         let log_dir = self.conversation_dir(conversation)?.join("log");
         Ok(last_seq(&segments(&log_dir)?)?.unwrap_or(0))
+    }
+}
+
+/// The lease of the conversation in `dir`, to delete it: not with `acquire`,
+/// which would make one that is not there. `None` if it never had one.
+fn lease_there(dir: &Path) -> Result<Option<Lease>> {
+    let lease = match File::open(dir.join("lease")) {
+        Ok(lease) => lease,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    match lease.try_lock() {
+        Ok(()) => Ok(Some(Lease(lease))),
+        Err(TryLockError::WouldBlock) => Err(Error::Leased),
+        Err(TryLockError::Error(e)) => Err(e.into()),
     }
 }
 

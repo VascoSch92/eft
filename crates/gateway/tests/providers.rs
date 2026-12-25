@@ -485,9 +485,15 @@ fn a_container_that_was_not_removed_is_not_forgotten() {
         assert!(one.close().is_err());
         drop(two);
         assert_eq!(left(), 5);
-        // Its files can go before the container does.
+        // Its files can go before the container does. An engine that fails is
+        // not asked for the next one too.
+        let asks = || {
+            let asked = fs::read_to_string(bin.join("asked")).unwrap();
+            asked.lines().filter(|line| line.starts_with("ps ")).count()
+        };
+        let before = asks();
         provider.clean().unwrap();
-        assert_eq!(left(), 3);
+        assert_eq!((left(), asks()), (3, before + 1));
         fs::remove_file(bin.join("down")).unwrap();
         drop(open(&plain).unwrap());
         assert!(!bin.join("made").exists());

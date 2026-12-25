@@ -6,9 +6,9 @@
 
 #![cfg(unix)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -273,8 +273,20 @@ task_verifier = "plugins/grade-tests"
 
     fn events(&self, report: &Report) -> Vec<Event> {
         let id = report.trajectory.as_ref().unwrap();
-        let log = JsonlStore::new(self.store.join("runs"));
+        let log = JsonlStore::new(self.store_of(id));
         log.read(id, 1, u32::MAX).unwrap()
+    }
+
+    /// The store of the run `id`.
+    fn store_of(&self, id: &ConversationId) -> PathBuf {
+        self.store.join("runs/logs").join(&id.0)
+    }
+
+    /// The runs that there are.
+    fn runs(&self) -> BTreeSet<String> {
+        let entries = fs::read_dir(self.store.join("runs/logs"));
+        let name = |e: io::Result<fs::DirEntry>| e.unwrap().file_name().into_string().unwrap();
+        entries.into_iter().flatten().map(name).collect()
     }
 }
 
@@ -407,7 +419,7 @@ fn two_versions_go_their_own_way(w: &World, fresh: &str, requires: &str) {
         assert_eq!(began.task, task.digest);
         assert_eq!(began.environment, environment.digest);
         assert_eq!((&began.commit, &began.plan.blob), (&version, &report.plan));
-        let blobs = LocalBlobStore::new(w.store.join("runs"));
+        let blobs = LocalBlobStore::new(w.store_of(report.trajectory.as_ref().unwrap()));
         let Content::Present(kept) = blobs.get(&began.plan.blob).unwrap() else {
             panic!("the plan is not kept");
         };
@@ -1284,12 +1296,15 @@ impl World {
     }
 
     fn stored(&self, all: &[ArtifactRef; 2]) -> [Input; 2] {
-        let placed = ["c", "other"].map(|c| train::Placed {
-            id: ConversationId(c.into()),
-            counts: true,
-            window: kernel::Window::Train,
-            began: Timestamp::from_ms(1),
-        });
+        let placed = fs::read_dir(self.store.join("conversations"))
+            .unwrap()
+            .map(|c| train::Placed {
+                id: ConversationId(c.unwrap().file_name().into_string().unwrap()),
+                counts: true,
+                window: kernel::Window::Train,
+                began: Timestamp::from_ms(1),
+            });
+        let placed: Vec<_> = placed.collect();
         let access = Access::host(&Record::open(&self.store).hold().unwrap(), &placed).unwrap();
         let registry = Registry::open(&self.store);
         [&all[0], &all[1]].map(|r| Input::stored(&registry, &access, r).unwrap())
@@ -1303,6 +1318,16 @@ impl World {
             .output()
             .unwrap();
         String::from_utf8(out.stdout).unwrap().lines().count()
+    }
+
+    fn redact(&self, c: &str, text: &str) {
+        let (id, store) = (ConversationId(c.into()), JsonlStore::new(&self.store));
+        let fence = store.acquire(&id).unwrap();
+        let blob = line_digest(text.as_bytes());
+        LocalBlobStore::new(&self.store)
+            .redact(&store, &id, fence, Timestamp::from_ms(2), &blob, "test")
+            .unwrap();
+        store.release(&id, fence).unwrap();
     }
 
     fn delete(&self, c: &str) -> Result<(), Error> {
@@ -1346,8 +1371,7 @@ fn a_deletion_reaches_the_runs_of_what_was_made_from_a_conversation() {
         fs::create_dir_all(&left).unwrap();
         fs::write(left.join("notes.txt"), c).unwrap();
         fs::write(left.with_file_name("run-dead.lock"), "").unwrap();
-        let log = JsonlStore::new(w.store.join("runs"));
-        assert_eq!(log.conversations().unwrap().len(), 4);
+        assert_eq!(w.runs().len(), 4);
 
         if cut_short {
             let registry = Registry::open(&w.store);
@@ -1358,21 +1382,22 @@ fn a_deletion_reaches_the_runs_of_what_was_made_from_a_conversation() {
         assert_eq!(w.hold(c), 0);
         assert_eq!(w.left(), Vec::<PathBuf>::new());
         let stay = |all: &[ConversationId]| {
-            let mut all = all.to_vec();
-            all.sort_by(|a, b| a.0.cmp(&b.0));
-            assert_eq!(log.conversations().unwrap(), all);
+            assert_eq!(w.runs(), all.iter().map(|id| id.0.clone()).collect());
+            // With all that it had: each had the same plan.
+            for id in all {
+                let events = JsonlStore::new(w.store_of(id)).read(id, 1, 2).unwrap();
+                let Body::RunStarted(began) = &events[1].body else {
+                    panic!("{events:?}");
+                };
+                let plan = LocalBlobStore::new(w.store_of(id)).get(&began.plan.blob);
+                assert!(matches!(plan.unwrap(), Content::Present(_)));
+            }
         };
         stay(&ids[2..]);
 
         // What a redaction revoked goes with the next deletion.
         assert!(w.hold(other) > 0);
-        let (id, store) = (ConversationId("other".into()), JsonlStore::new(&w.store));
-        let fence = store.acquire(&id).unwrap();
-        let blob = line_digest(other.as_bytes());
-        LocalBlobStore::new(&w.store)
-            .redact(&store, &id, fence, Timestamp::from_ms(2), &blob, "test")
-            .unwrap();
-        store.release(&id, fence).unwrap();
+        w.redact("other", other);
         w.made_from("third", "nothing");
         w.delete("third").unwrap();
         assert_eq!(w.hold(other), 0);
@@ -1397,6 +1422,13 @@ fn a_conversation_is_not_deleted_while_a_run_of_it_goes_on() {
         // The model does not answer before the deletion was refused.
         let mut stream = accept(&listener);
         let deleted = w.delete("c");
+        w.stored(&made);
+        // If it is revoked by a redaction, the deletion of another does not
+        // wait for it.
+        w.redact("c", "the secret");
+        w.made_from("third", "nothing");
+        w.delete("third").unwrap();
+        assert_eq!(w.runs().len(), 1);
         let mut some = [0; 1];
         stream.read_exact(&mut some).unwrap();
         stream
@@ -1407,12 +1439,132 @@ fn a_conversation_is_not_deleted_while_a_run_of_it_goes_on() {
         drop(stream);
         run.join().unwrap();
         let why = deleted.unwrap_err();
-        assert!(why.to_string().contains("under way"), "{why}");
+        assert!(matches!(why, Error::Running), "{why}");
+        assert!(!why.to_string().contains("refused"), "{why}");
     });
-    // And nothing was deleted, nor revoked.
-    w.stored(&made);
     w.delete("c").unwrap();
     assert_eq!(w.hold("the secret"), 0);
+}
+
+/// What can't be read, or is not there now, says not that it was deleted.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_deletion_takes_no_run_of_another_conversation() {
+    let w = World::new();
+    let names = ["away", "empty", "damaged", "lost"];
+    let made = names.map(|c| w.made_from(c, &format!("the secret of {c}")));
+    let inputs = made.each_ref().map(|made| w.stored(made));
+    let ids = ran(&w, &inputs.each_ref());
+    let all = w.runs();
+    assert_eq!(all.len(), 4);
+
+    let of = |c: &str| w.store.join("conversations").join(c);
+    let log = |c: &str| {
+        let log = fs::read_dir(of(c).join("log")).unwrap();
+        let mut log = log.map(|e| e.unwrap().path());
+        log.find(|p| p.extension().is_some_and(|x| x == "jsonl"))
+            .unwrap()
+    };
+    fs::rename(of("away"), w.source.with_file_name("away")).unwrap();
+    fs::write(log("empty"), "").unwrap();
+    let text = fs::read_to_string(log("damaged")).unwrap();
+    fs::write(log("damaged"), text.replacen('{', "", 1)).unwrap();
+    let hash = made[3][0].digest.0.strip_prefix("sha256:").unwrap();
+    let (a, b) = (&hash[..2], &hash[2..4]);
+    let blobs = w.store.join("registry/blobs/sha256");
+    fs::remove_file(blobs.join(a).join(b).join(hash)).unwrap();
+    w.made_from("c", "nothing");
+    w.delete("c").unwrap();
+    assert_eq!(w.runs(), all);
+
+    // A log of a run that is damaged stands in nobody's way.
+    let run = |i: usize| {
+        let id = &ids[i];
+        let log = w.store_of(id).join("conversations").join(&id.0).join("log");
+        let log = fs::read_dir(log).unwrap().map(|e| e.unwrap().path());
+        let mut log = log.filter(|p| p.extension().is_some_and(|x| x == "jsonl"));
+        log.next().unwrap()
+    };
+    fs::write(
+        run(0),
+        "no log
+",
+    )
+    .unwrap();
+    w.made_from("d", "nothing");
+    w.delete("d").unwrap();
+    // One that can't be read now may be of what is deleted. A directory in its
+    // place is that for every user.
+    fs::remove_file(run(1)).unwrap();
+    fs::create_dir(w.store_of(&ids[1]).join("x")).unwrap();
+    let at = w.store_of(&ids[1]).join("conversations").join(&ids[1].0);
+    fs::create_dir(at.join("log").join(format!("{:020}.jsonl", 1))).unwrap();
+    let e = w.made_from("e", "nothing");
+    let why = w.delete("e").unwrap_err().to_string();
+    assert!(why.contains(&ids[1].0), "{why}");
+    w.stored(&e);
+    assert_eq!(w.runs(), all);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_workspace_that_can_not_be_removed_holds_up_no_deletion() {
+    let w = World::new();
+    w.made_from("c", "the secret");
+    let root = w.store.join("runs/workspaces/fixture");
+    fs::create_dir_all(&root).unwrap();
+    for name in ["run-a", "run-b", "run-c"] {
+        // A file in place of the directory of one: it can't be read as such.
+        match name {
+            "run-b" => fs::write(root.join(name), "").unwrap(),
+            _ => fs::create_dir(root.join(name)).unwrap(),
+        }
+        fs::write(root.join(format!("{name}.lock")), "").unwrap();
+    }
+    let why = w.delete("c").unwrap_err();
+    assert!(
+        matches!(&why, Error::Left(why) if why.contains("run-b")),
+        "{why}"
+    );
+    assert_eq!(w.hold("the secret"), 0);
+    assert!(matches!(w.delete("c"), Err(Error::NotFound(_))));
+    assert!(w.left().is_empty());
+}
+
+/// The run and the deletion start together. Whichever is first, no text is
+/// left.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_deletion_while_a_run_starts_leaves_no_text() {
+    struct None;
+    impl Secrets for None {
+        fn resolve(&self, _: &str) -> Option<Secret> {
+            Option::None
+        }
+    }
+    let w = World::new();
+    let version = w.commit(9, &w.scripted("all", "scripted", &json!([])));
+    let runs = Runs::open(&w.source).unwrap();
+    let agent = runs.agent(Some(&version), Arc::new(None)).unwrap();
+    for i in 0..12 {
+        let c = format!("c{i}");
+        let [task, environment] = w.stored(&w.made_from(&c, "the secret"));
+        let plan = runs.plan(&environment).unwrap();
+        thread::scope(|s| {
+            let run = s.spawn(|| runs.run(&agent, &plan, &task, &environment).map(drop));
+            while w.runs().is_empty() && !run.is_finished() {}
+            thread::sleep(Duration::from_millis(i));
+            let deleted = w.delete(&c);
+            let ran = run.join().unwrap();
+            match deleted {
+                Ok(()) => {}
+                Err(Error::Running) => w.delete(&c).unwrap(),
+                Err(e) => panic!("{e}, and the run: {ran:?}"),
+            }
+        });
+        assert_eq!(w.hold("the secret"), 0, "{i}");
+        let _ = fs::remove_dir_all(w.store.join("runs/logs"));
+    }
 }
 
 /// The inputs of a run were read before their conversation was deleted. It
@@ -1459,8 +1611,7 @@ fn a_run_of_what_was_deleted_meanwhile_writes_nothing() {
         };
         assert!(why.contains("there is no such artifact"), "{why}");
         assert_eq!(w.hold("the secret"), 0);
-        let log = JsonlStore::new(w.store.join("runs"));
-        assert!(log.conversations().unwrap().is_empty());
+        assert!(w.runs().is_empty());
         assert!(w.left().is_empty());
     }
 }

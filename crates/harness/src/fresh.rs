@@ -7,8 +7,9 @@
 //! says whether the check of a task can be trusted, and [`Runs::measure`]
 //! runs a version on a case whose check can, and grades what it left.
 //!
-//! The logs of the runs are in a store of their own, `runs` in the agent's
-//! store. So no window of training holds one, and no list of yours.
+//! Each run has a store of its own, `runs/logs/<id>` in the agent's store. So
+//! no window of training holds one, and no list of yours, and to delete a run
+//! touches no other.
 
 mod check;
 
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::{fs, io};
 
 use agent_loop::{AgentLoop, Inbox, InboxItem};
 use event_log::{BlobStore, EventDraft, JsonlStore, LogStore, line_digest};
@@ -187,13 +189,17 @@ pub struct Run {
     pub workspace: Option<Arc<dyn Workspace>>,
 }
 
-/// A version of the agent whose logs are those of runs.
-pub struct Agent(Harness);
+/// A version of the agent, to run tasks with. Each run loads it anew, since
+/// its plugins read the store of that run and no other.
+pub struct Agent {
+    commit: Commit,
+    secrets: Arc<dyn Secrets>,
+}
 
 /// What the recipe of an agent says of fresh runs, ready to run them.
 pub struct Runs {
     source: PathBuf,
-    /// The store of their logs.
+    /// The agent's store.
     root: PathBuf,
     /// Says whether what a run is of may still be read.
     registry: Registry,
@@ -207,9 +213,14 @@ pub struct Runs {
     grader: Option<(String, Digest, TaskVerifier)>,
 }
 
-/// The store of the runs of the agent whose store is `store`.
+/// What the runs have of the agent whose store is `store`.
 fn runs(store: PathBuf) -> PathBuf {
     store.join("runs")
+}
+
+/// Where each of them has a store of its own, by its id.
+fn logs(store: PathBuf) -> PathBuf {
+    runs(store).join("logs")
 }
 
 /// The provider `name`, with its workspaces in the store of the runs at
@@ -223,66 +234,105 @@ fn provider(name: ProviderName, root: &Path, source: &Path) -> Box<dyn Provider>
     }
 }
 
-/// The runs in `log` of an artifact that may not be read any more, or would
-/// not be without the conversation `deleted`.
-fn gone(
-    log: &JsonlStore,
-    registry: &Registry,
-    deleted: Option<&ConversationId>,
-) -> Result<Vec<ConversationId>, Error> {
-    let (mut runs, mut of) = (Vec::new(), Vec::new());
-    for id in log.conversations()? {
-        // A log that can't be read says not what it is of. It stands in the
-        // way of no other.
-        for event in log.read(&id, 1, 2).into_iter().flatten() {
-            // One that has not written this yet looks itself, after that.
-            if let Body::RunStarted(run) = event.body {
-                runs.push(id.clone());
-                of.extend([run.task, run.environment]);
+/// A run that there is: its log, and the task and the environment that it is
+/// of.
+struct Ran {
+    id: ConversationId,
+    log: JsonlStore,
+    of: [Digest; 2],
+}
+
+impl Ran {
+    /// All in the store at `store`. One that is damaged says not what it is
+    /// of, and stands in the way of no other. One that can't be read now is an
+    /// error: it may have what is to be deleted.
+    fn all(store: &Path) -> Result<Vec<Ran>, Error> {
+        let logs = logs(store.into());
+        let failed = |at: &Path, e: io::Error| Error::Artifacts(format!("{}: {e}", at.display()));
+        let entries = match fs::read_dir(&logs) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries.map_err(|e| failed(&logs, e))?,
+        };
+        let mut all = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| failed(&logs, e))?;
+            let (dir, id) = (entry.path(), entry.file_name());
+            if !dir.is_dir() {
+                continue;
             }
+            let id = ConversationId(id.to_string_lossy().into_owned());
+            let log = JsonlStore::new(&dir);
+            let began = match log.read(&id, 1, 2) {
+                Ok(events) => events,
+                // Another eft deletes it.
+                Err(event_log::Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(event_log::Error::Io(e)) => return Err(failed(&dir, e)),
+                Err(_) => continue,
+            };
+            // One that has not written this yet looks itself, after that.
+            let of = began.into_iter().find_map(|event| match event.body {
+                Body::RunStarted(run) => Some([run.task, run.environment]),
+                _ => None,
+            });
+            all.extend(of.map(|of| Ran { id, log, of }));
         }
+        Ok(all)
     }
-    let gone = registry.gone(&of, deleted);
-    let gone = gone.map_err(|e| Error::Artifacts(e.to_string()))?;
-    let runs = runs.into_iter().zip(gone.chunks(2));
-    let runs = runs.filter(|(_, gone)| gone.contains(&true));
-    Ok(runs.map(|(id, _)| id).collect())
+
+    /// Whether it is of something that was made from the conversation `c`.
+    fn made_from(&self, registry: &Registry, c: &ConversationId) -> Result<bool, Error> {
+        let [task, environment] = &self.of;
+        Ok(registry.made_from(&[task, environment], c)?.contains(&true))
+    }
 }
 
 /// Fails while a run is under way of something that was made from the
-/// conversation `id` of the store at `store`.
-pub(crate) fn idle(store: &Path, registry: &Registry, id: &ConversationId) -> Result<(), Error> {
-    let log = JsonlStore::new(runs(store.into()));
-    for run in gone(&log, registry, Some(id))? {
-        if log.held(&run)? {
-            return Err(under_way());
+/// conversation `c` of the store at `store`.
+pub(crate) fn idle(store: &Path, registry: &Registry, c: &ConversationId) -> Result<(), Error> {
+    for run in Ran::all(store)? {
+        if run.made_from(registry, c)? && run.log.held(&run.id)? {
+            return Err(Error::Running);
         }
     }
     Ok(())
 }
 
-fn under_way() -> Error {
-    let why = "a fresh run of a task that was made from it is under way: try it again after that";
-    Error::Refused(why.into())
+/// Deletes the runs in the store at `store` of what is `gone`, since its
+/// conversation is deleted or a part of it was redacted. If this is cut short,
+/// the next call goes on. One that is under way stays: it is an error if it is
+/// of `c`, which is deleted now, and else the next deletion takes it.
+pub(crate) fn sweep(
+    store: &Path,
+    registry: &Registry,
+    c: &ConversationId,
+    gone: &mut dyn FnMut(&Digest) -> bool,
+) -> Result<(), Error> {
+    let mut running = false;
+    for run in Ran::all(store)? {
+        if !run.of.iter().any(&mut *gone) {
+            continue;
+        }
+        match run.log.delete_all(&run.id) {
+            Err(event_log::Error::Leased) => running |= run.made_from(registry, c)?,
+            deleted => deleted?,
+        }
+    }
+    match running {
+        true => Err(Error::Running),
+        false => Ok(()),
+    }
 }
 
-/// Deletes the runs in the store at `store` of what may not be read any more,
-/// since its conversation is deleted or a part of it was redacted, and the
-/// workspaces that a run left when its eft was stopped. If this is cut short,
-/// the next call goes on.
-pub(crate) fn sweep(store: &Path, registry: &Registry) -> Result<(), Error> {
-    let root = runs(store.into());
-    let log = JsonlStore::new(&root);
-    for run in gone(&log, registry, None)? {
-        log.delete(&run).map_err(|e| match e {
-            event_log::Error::Leased => under_way(),
-            e => e.into(),
-        })?;
+/// Removes the workspaces that a run left when its eft was stopped, whatever
+/// it was of. [`Error::Left`] names those that can't be.
+pub(crate) fn clean(store: &Path) -> Result<(), Error> {
+    let of = |name| provider(name, &runs(store.into()), store).clean().err();
+    let left: Vec<_> = ProviderName::ALL.into_iter().filter_map(of).collect();
+    let left: Vec<_> = left.iter().map(ToString::to_string).collect();
+    match left.is_empty() {
+        true => Ok(()),
+        false => Err(Error::Left(left.join("; "))),
     }
-    for name in ProviderName::ALL {
-        provider(name, &root, store).clean()?;
-    }
-    Ok(())
 }
 
 fn other_plan() -> Error {
@@ -329,12 +379,11 @@ impl Runs {
         };
         let store = store(source, versions.manifest(&main)?.store)?;
         let registry = Registry::open(&store);
-        let root = runs(store);
-        let provider = provider(fresh.provider, &root, source);
+        let provider = provider(fresh.provider, &runs(store.clone()), source);
         Ok(Runs {
             source: source.into(),
             registry,
-            root,
+            root: store,
             recipe: fresh,
             reproduce: recipe.gate.reproduce.get(),
             provider,
@@ -343,9 +392,9 @@ impl Runs {
         })
     }
 
-    /// The store of their logs.
-    pub fn store(&self) -> &Path {
-        &self.root
+    /// The store of the run `id`.
+    pub fn store(&self, id: &ConversationId) -> PathBuf {
+        logs(self.root.clone()).join(&id.0)
     }
 
     /// The version of the agent at `version`, as [`Harness::load`] has it,
@@ -355,19 +404,21 @@ impl Runs {
         version: Option<&Commit>,
         secrets: Arc<dyn Secrets>,
     ) -> Result<Agent, Error> {
-        Harness::load_in(&self.source, version, secrets, runs).map(Agent)
+        let agent = Harness::load(&self.source, version, secrets.clone())?;
+        Ok(Agent {
+            commit: agent.version().clone(),
+            secrets,
+        })
     }
 
     /// Refuses an artifact that was revoked since it was read.
     fn readable(&self, all: &[&Input]) -> Result<(), Error> {
-        let digests: Vec<_> = all.iter().map(|input| input.digest.clone()).collect();
-        let gone = self.registry.gone(&digests, None);
-        let gone = gone.map_err(|e| Error::Artifacts(e.to_string()))?;
-        match gone.iter().position(|gone| *gone) {
+        let digests: Vec<_> = all.iter().map(|input| &input.digest).collect();
+        match self.registry.unusable(&digests)? {
             None => Ok(()),
-            Some(i) => Err(Error::Refused(format!(
+            Some(digest) => Err(Error::Refused(format!(
                 "the artifact {}: {}",
-                digests[i].0,
+                digest.0,
                 ArtifactError::Unavailable
             ))),
         }
@@ -476,6 +527,13 @@ impl Runs {
         if self.planned(environment, version, &plan.runtime)? != *plan {
             return Err(other_plan());
         }
+        let id = new_id();
+        let agent = Harness::load_in(
+            &self.source,
+            Some(&agent.commit),
+            agent.secrets.clone(),
+            |_| self.store(&id),
+        )?;
         let spec = WorkspaceSpec {
             files: &environment.files,
             under: &[],
@@ -486,25 +544,25 @@ impl Runs {
             Ok(workspace) => workspace.into(),
             Err(why) => return Ok(not_set_up(why)),
         };
-        let report = self.turn(agent, plan, task, &body.prompt, environment, &workspace)?;
+        let run = (&id, &agent, &workspace);
+        let report = self.turn(run, plan, task, &body.prompt, environment)?;
         Ok(Run {
             report,
             workspace: Some(workspace),
         })
     }
 
-    /// One turn of `agent` in `workspace`, in a log of its own.
+    /// One turn of an agent in a workspace, in the log `id` of a store of its
+    /// own.
     fn turn(
         &self,
-        agent: &Agent,
+        (id, agent, workspace): (&ConversationId, &Harness, &Arc<dyn Workspace>),
         plan: &ExecutionPlan,
         task: &Input,
         prompt: &str,
         environment: &Input,
-        workspace: &Arc<dyn Workspace>,
     ) -> Result<Report, Error> {
-        let shared = &agent.0.shared;
-        let id = new_id();
+        let shared = &agent.shared;
         let append = |body| -> Result<(), Error> {
             let draft = EventDraft {
                 ts: Timestamp::from_ms(now_ms()),
@@ -513,9 +571,9 @@ impl Runs {
                 by: By::Kernel,
                 body,
             };
-            let fence = shared.log.acquire(&id)?;
-            let appended = shared.log.append(&id, draft, fence);
-            shared.log.release(&id, fence)?;
+            let fence = shared.log.acquire(id)?;
+            let appended = shared.log.append(id, draft, fence);
+            shared.log.release(id, fence)?;
             appended?;
             Ok(())
         };
@@ -551,12 +609,13 @@ impl Runs {
         // It takes the lease. From here on a deletion sees that the run goes
         // on. One that came before is seen here, and then no text of the task
         // was written yet.
-        agent.recover(&id)?;
+        let recovered = agent.recover(id);
         if let Err(gone) = self.readable(&[task, environment]) {
             drop(agent);
-            JsonlStore::new(&self.root).delete(&id)?;
+            JsonlStore::new(self.store(id)).delete_all(id)?;
             return Err(gone);
         }
+        recovered?;
         let inbox = Inbox::default();
         inbox.send(InboxItem::Allow(self.recipe.allow));
         inbox.send(InboxItem::Message(prompt.into()));
@@ -569,7 +628,7 @@ impl Runs {
                     stops.send(InboxItem::Stop);
                 }
             });
-            let ended = agent.turn(&id, &inbox);
+            let ended = agent.turn(id, &inbox);
             drop(done);
             ended
         });
@@ -578,7 +637,7 @@ impl Runs {
         // It gives up the lease.
         drop(agent);
 
-        let events = shared.log.read(&id, 1, u32::MAX)?;
+        let events = shared.log.read(id, 1, u32::MAX)?;
         let tokens = events.iter().filter_map(|e| e.body.tokens());
         let tokens = tokens.map(|t| t.input + t.output);
         let ended = RunEnded {
@@ -591,7 +650,7 @@ impl Runs {
             end: ended.end,
             why: None,
             grade: None,
-            trajectory: Some(id),
+            trajectory: Some(id.clone()),
             plan: plan.digest(),
             tokens: ended.tokens,
             wall_ms: ended.wall_ms,

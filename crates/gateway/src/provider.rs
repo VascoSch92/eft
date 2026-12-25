@@ -57,7 +57,8 @@ pub trait Provider: Send + Sync {
     fn open(&self, spec: &WorkspaceSpec) -> Result<Box<dyn Workspace>>;
 
     /// Removes the workspaces whose eft was stopped before it could. One that
-    /// is open stays.
+    /// is open stays. An error names each that can't be removed, after all the
+    /// others are.
     fn clean(&self) -> Result<()>;
 }
 
@@ -99,23 +100,38 @@ fn dead(root: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     Ok(dead)
 }
 
-/// Removes the workspaces in `root` whose eft was stopped before it could.
-/// `reap` stops what runs in one. If it can't, the files go all the same, and
-/// the lock stays: the next one to open tries again.
+/// Removes the workspaces in `root` whose eft was stopped before it could, and
+/// returns why for each whose files are still there. `reap` stops what runs in
+/// one. If it can't, the files go all the same, and the lock stays: the next
+/// one to open tries again. It is not asked again here: an engine that hangs
+/// takes its time for each. The caller holds the lock of all.
+fn reclaim(root: &Path, reap: &dyn Fn(&str) -> Result<()>) -> io::Result<Vec<String>> {
+    let (mut left, mut down) = (Vec::new(), false);
+    for (name, lock) in dead(root)? {
+        let dir = root.join(&name);
+        down = down || reap(&name).is_err();
+        let removed = match down {
+            true => clear(&dir).map_err(|e| failed(format!("{}: {e}", dir.display()))),
+            false => remove(&dir, &lock),
+        };
+        left.extend(removed.err().map(|e| e.to_string()));
+    }
+    Ok(left)
+}
+
+/// The same for what a provider keeps in `root`, if it opened any there. It
+/// fails if files are left.
 pub(crate) fn clean(root: &Path, reap: &dyn Fn(&str) -> Result<()>) -> Result<()> {
     if !root.exists() {
         return Ok(());
     }
     let at = |e: io::Error| failed(format!("{}: {e}", root.display()));
     let _turn = all(root)?;
-    for (name, lock) in dead(root).map_err(at)? {
-        let dir = root.join(&name);
-        match reap(&name) {
-            Ok(()) => remove(&dir, &lock)?,
-            Err(_) => clear(&dir).map_err(at)?,
-        }
+    let left = reclaim(root, reap).map_err(at)?;
+    match left.is_empty() {
+        true => Ok(()),
+        false => Err(failed(left.join("; "))),
     }
-    Ok(())
 }
 
 /// The directory of an open workspace, `<root>/<name>/`. A lock on
@@ -139,11 +155,9 @@ impl Dir {
         fs::create_dir_all(root).map_err(|e| at(root, e))?;
         let root = fs::canonicalize(root).map_err(|e| at(root, e))?;
         let _turn = all(&root)?;
-        for (name, lock) in dead(&root).map_err(|e| at(&root, e))? {
-            // One that can't be removed keeps its lock, for the next to
-            // open. It is in nobody's way.
-            let _ = reap(&name).and_then(|()| remove(&root.join(&name), &lock));
-        }
+        // One that can't be removed keeps its lock, for the next to open. It
+        // is in nobody's way.
+        reclaim(&root, &reap).map_err(|e| at(&root, e))?;
 
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let opened = SystemTime::now();

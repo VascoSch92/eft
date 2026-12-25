@@ -163,10 +163,14 @@ fn control(store: Option<PathBuf>) -> Result<(), String> {
 
 /// Deletes the conversation `id` for good, with its name and its pin.
 fn delete(store: &Path, id: &str) -> Result<(), String> {
-    harness::delete(store, &ConversationId(id.into())).map_err(|e| match e {
-        harness::Error::Leased => "It runs in another terminal, so it was not deleted".into(),
-        e => format!("it can't be deleted: {e}"),
-    })?;
+    let left = match harness::delete(store, &ConversationId(id.into())) {
+        Ok(()) => Ok(()),
+        Err(e @ harness::Error::Left(_)) => Err(format!("it is deleted, but {e}")),
+        Err(harness::Error::Leased) => {
+            return Err("It runs in another terminal, so it was not deleted".into());
+        }
+        Err(e) => return Err(format!("it can't be deleted: {e}")),
+    };
     let mut pins = Pins::read(store);
     let unpinned = if pins.has(id) {
         pins.toggle(id)
@@ -176,6 +180,7 @@ fn delete(store: &Path, id: &str) -> Result<(), String> {
     unpinned
         .and_then(|()| names::forget(store, id))
         .map_err(|e| format!("it is deleted, but not its pin or its name: {e}"))
+        .and(left)
 }
 
 /// A chat to open.

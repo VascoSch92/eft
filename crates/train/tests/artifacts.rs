@@ -2,6 +2,7 @@
 //! them, who may read them, and what a redaction or a deletion takes away.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -931,7 +932,7 @@ fn a_deletion_revokes_also_if_it_is_cut_short() {
     s.log().delete(&id("a")).unwrap();
     assert_eq!(s.lines(), lines);
 
-    // One that was deleted with no word to the registry is revoked too.
+    // One that was deleted with no word to the registry is not read either.
     s.log().delete(&id("b")).unwrap();
     for artifact in b.all() {
         assert_eq!(
@@ -1000,6 +1001,93 @@ fn a_deletion_waits_for_an_artifact_that_can_not_be_read_now() {
     fs::rename(&aside, path).unwrap();
     assert!(r.revoke(&id("b")).unwrap());
     a.all().iter().for_each(|a| r.verify(a).unwrap());
+}
+
+/// What is only missing is not read, but was not revoked: it may come back.
+#[test]
+fn a_conversation_that_is_missing_now_loses_nothing_that_was_made_from_it() {
+    let s = Store::new();
+    let place = [("a", 100, Train), ("b", 200, Train), ("c", 300, Train)];
+    for (c, ms, _) in place {
+        s.conversation(c, ms, '1', &[c]);
+    }
+    let host = s.host(&place);
+    let (a, b) = (Case::of(&s, &host, "a", "a"), Case::of(&s, &host, "b", "b"));
+    let r = s.registry();
+    let all = |c: &str| s.root().join("conversations").join(c);
+    let aside = s.root().join("aside");
+    fs::rename(all("a"), &aside).unwrap();
+    let log = files(&all("b").join("log"));
+    let texts: Vec<_> = log.iter().map(|f| fs::read(f).unwrap()).collect();
+    log.iter().for_each(|f| fs::write(f, "").unwrap());
+    let kept = s.kept();
+    r.revoke_after::<ArtifactError>(&id("c"), |gone| {
+        for artifact in a.all().into_iter().chain(b.all()) {
+            assert!(!gone(&artifact.digest));
+            let unusable = r.unusable(&[&artifact.digest]).unwrap();
+            assert_eq!(unusable, Some(&artifact.digest));
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.kept(), kept);
+    fs::rename(&aside, all("a")).unwrap();
+    log.iter()
+        .zip(texts)
+        .for_each(|(f, text)| fs::write(f, text).unwrap());
+    for artifact in a.all().into_iter().chain(b.all()) {
+        r.verify(artifact).unwrap();
+    }
+
+    // Nothing says of a manifest that is lost that it was revoked. That it was
+    // is still said by the line of its conversation.
+    let lost = |of: &ArtifactRef| {
+        let name = of.digest.0.strip_prefix("sha256:").unwrap();
+        let path = s.kept().into_iter().find(|p| p.ends_with(name)).unwrap();
+        fs::remove_file(path).unwrap();
+    };
+    lost(&a.trajectory);
+    lost(&b.task);
+    let gone_with = |c: &str| {
+        let mut all = Vec::new();
+        r.revoke_after::<ArtifactError>(&id(c), |gone| {
+            all.extend([&a.trajectory, &a.task, &b.task].map(|x| gone(&x.digest)));
+            Ok(())
+        })
+        .unwrap();
+        all
+    };
+    assert_eq!(gone_with("c"), [false; 3]);
+    assert_eq!(gone_with("a"), [true, true, false]);
+}
+
+/// A manifest says that what was made from it is revoked. So it goes last.
+#[test]
+fn a_redaction_that_was_cut_short_is_finished_by_the_next_deletion() {
+    let s = Store::new();
+    let place = [("a", 100, Train), ("b", 200, Train)];
+    s.conversation("a", 100, '1', &["a secret"]);
+    s.conversation("b", 200, '1', &["b"]);
+    let host = s.host(&place);
+    let a = Case::of(&s, &host, "a", "its own words");
+    redact(&s, "a", "a secret");
+    let find = |of: &ArtifactRef| {
+        let name = of.digest.0.strip_prefix("sha256:").unwrap();
+        s.kept().into_iter().find(|p| p.ends_with(name))
+    };
+    // The task can't be removed now.
+    let task = find(&a.task).unwrap();
+    let mode = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(task.parent().unwrap(), mode).unwrap();
+    };
+    mode(0o555);
+    assert!(s.registry().revoke(&id("b")).is_err());
+    mode(0o755);
+    assert!(find(&a.verifier).is_none());
+    assert!(find(&a.task).is_some() && find(&a.trajectory).is_some());
+    s.registry().revoke(&id("b")).unwrap();
+    assert_eq!(s.kept(), Vec::<PathBuf>::new());
 }
 
 /// The first artifact of a store can be made while its conversation is

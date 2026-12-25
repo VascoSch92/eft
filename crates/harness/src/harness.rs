@@ -253,7 +253,8 @@ pub fn bump(source: &Path) -> Result<Option<Bumped>, Error> {
 /// all that was made from it to train on, with the fresh runs of that. A
 /// workspace that is open now goes when its run ends.
 /// Fails with [`Error::Leased`] while a turn of it runs, and with
-/// [`Error::Refused`] while a fresh run of it does.
+/// [`Error::Running`] while a fresh run of it does. With [`Error::Left`] it is
+/// deleted, but a workspace that a run left is not.
 pub fn delete(root: &Path, id: &ConversationId) -> Result<(), Error> {
     let log = JsonlStore::new(root);
     if !log.exists(id)? {
@@ -267,20 +268,16 @@ pub fn delete(root: &Path, id: &ConversationId) -> Result<(), Error> {
     // that is read, also if this is cut short.
     let registry = train::Registry::open(root);
     fresh::idle(root, &registry, id)?;
-    let revoke = || {
-        let revoked = registry.revoke(id);
-        let revoked = revoked.map_err(|e| Error::Artifacts(e.to_string()))?;
-        fresh::sweep(root, &registry)?;
-        Ok::<_, Error>(revoked)
-    };
+    let revoke = || registry.revoke_after(id, |gone| fresh::sweep(root, &registry, id, gone));
     let revoked = revoke()?;
+    let cleaned = fresh::clean(root);
     snapshot::forget(root, id).map_err(Error::Snapshot)?;
     log.delete(id)?;
     // The first of all artifacts may have been made meanwhile.
     if !revoked {
         revoke()?;
     }
-    Ok(())
+    cleaned
 }
 
 /// What a harness shares with its conversations.
