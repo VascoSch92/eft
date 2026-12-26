@@ -15,6 +15,7 @@ const NAMES: &[&str] = &[
     "context-basic",
     "context-skills",
     "policy-base",
+    "tool-agent",
     "tool-fetch",
     "tool-fs",
     "tool-mcp",

@@ -19,7 +19,10 @@ use serde::{Deserialize, Serialize};
 use types::{ConversationId, Digest, ENVELOPE_VERSION, Event, Seq};
 
 use crate::blobs::{LocalBlobStore, remove};
-use crate::{Error, EventDraft, Fence, GATE, LEDGER, LogStore, REGISTRY, Result, line_digest};
+use crate::{
+    AGENT, Error, EventDraft, Fence, GATE, LEDGER, LogStore, REGISTRY, Result, is_agent,
+    line_digest,
+};
 
 /// Rotate a segment once it would grow past this size (~64 MiB, docs/19).
 const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
@@ -232,8 +235,24 @@ impl JsonlStore {
         })
     }
 
-    /// The conversations the store has a directory for, sorted by id.
+    /// The conversations the store has a directory for, sorted by id, but for
+    /// those of sub-agents: each belongs to the one that started it.
     pub fn conversations(&self) -> Result<Vec<ConversationId>> {
+        let mut ids = self.all()?;
+        ids.retain(|id| !is_agent(id));
+        Ok(ids)
+    }
+
+    /// The conversations of the sub-agents that `conversation` started.
+    pub fn agents(&self, conversation: &ConversationId) -> Result<Vec<ConversationId>> {
+        let mut ids = self.all()?;
+        let of = format!("{}{AGENT}", conversation.0);
+        ids.retain(|id| id.0.starts_with(&of));
+        Ok(ids)
+    }
+
+    /// Both.
+    fn all(&self) -> Result<Vec<ConversationId>> {
         let entries = match fs::read_dir(self.root.join("conversations")) {
             Ok(entries) => entries,
             // No conversation was started here yet.
@@ -294,7 +313,7 @@ impl JsonlStore {
         })?;
         // The ledger and the record of the gate are logs of the store too.
         let mut others = vec![self.root.join(LEDGER), self.root.join(GATE)];
-        for other in self.conversations()? {
+        for other in self.all()? {
             if other != *conversation {
                 others.push(self.conversation_dir(&other)?);
             }

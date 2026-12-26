@@ -182,6 +182,22 @@ interface side-model {
   ask: func(g: borrow<grant>, instructions: string, text: string) -> result<string, string>;
 }
 
+/// Another agent, for a task that takes many steps and has a short answer:
+/// the conversation gets only that. It works in the same workspace, with the
+/// same model, context plugins and policies, and with a log of its own.
+interface sub-agent {
+  use types.{grant};
+
+  /// Runs a sub-agent on `task` until it is done, and returns its last
+  /// reply. `task` is all that it is told: it sees nothing of the
+  /// conversation. It has the tools named in `tools`, as their specs name
+  /// them, and may do only what this call claims (W3). Nobody answers its
+  /// asks, and it can't start a sub-agent. What it spends counts in the
+  /// turn's budget, of which it gets half of what is left. An error says why
+  /// there is no answer.
+  run: func(g: borrow<grant>, task: string, tools: list<string>) -> result<string, string>;
+}
+
 /// What you set for the tools in `eft.toml`. It is the same for all calls of
 /// one version of the agent.
 interface settings {
@@ -313,6 +329,7 @@ world tool {
   import log-read;
   import gateway;
   import side-model;
+  import sub-agent;
   import settings;
   use types.{claims, grant};
   use plugin-types.{tool-spec, tool-output};
