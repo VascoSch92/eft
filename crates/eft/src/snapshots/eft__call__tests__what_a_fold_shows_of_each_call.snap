@@ -20,6 +20,11 @@ fs write │ /etc/hosts
 fs read  │ a.txt
          │ failed: no such file
 
+── a sub-agent and its answer ──
+agent    │ Find where the budget is checked.
+         │ done
+         │ In budget.rs, line 48.
+
 ── a shell call and its exit code ──
 shell    │ make test (in /app)
          │ done · exit code 2

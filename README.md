@@ -92,6 +92,23 @@ permissions still decide what it may do. By default eft asks you before the
 agent reads a skill in your home folder. To load skills from elsewhere, such as
 `.claude/skills`, change `DIRS` in the plugin.
 
+## Sub-agents
+
+With the plugin `tool-agent`, the agent can give a task to a sub-agent, which
+reads as many files as it takes and gives back only its answer. So the
+conversation stays short. It is off until you name it in `eft.toml`, and commit
+that:
+
+```toml
+tools = ["tool-fs", "tool-shell", "tool-fetch", "tool-agent"]
+```
+
+A sub-agent only reads the workspace: it can't write, run commands or use the
+network. It gets half of what the turn may still spend, what it spends counts in
+the turn, Ctrl-C stops it too, and it starts no other. Its log is next to that
+of its conversation, as `<conversation>.agent-<call>-1`: `eft log show` shows it,
+the lists leave it out, and it is deleted with the conversation.
+
 ## Build
 
 The toolchain is pinned in `rust-toolchain.toml`; rustup installs it on first use.

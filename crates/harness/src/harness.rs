@@ -250,7 +250,8 @@ pub fn bump(source: &Path) -> Result<Option<Bumped>, Error> {
     Ok(versions.bump(&upstream, &host, &kept, &shipped::built())?)
 }
 
-/// Deletes the conversation `id` of the store at `root` for good: its log,
+/// Deletes the conversation `id` of the store at `root` for good: its log and
+/// those of its sub-agents,
 /// the messages, outputs and files that no other conversation has too, and
 /// all that was made from it to train on, with the fresh runs of that. A
 /// workspace that is open now goes when its run ends.
@@ -288,6 +289,10 @@ pub fn delete(root: &Path, id: &ConversationId) -> Result<(), Error> {
     let cleaned = fresh::clean(root);
     if there {
         forget()?;
+        // Its sub-agents before it: their ids say that they are its.
+        for agent in log.agents(id)? {
+            log.delete(&agent)?;
+        }
         log.delete(id)?;
     }
     // The first of all artifacts may have been made meanwhile.
@@ -579,6 +584,23 @@ mod tests {
         };
         let fence = log.acquire(&id).unwrap();
         log.append(&id, draft, fence).unwrap();
+        // With a sub-agent that it started.
+        let agent = event_log::agent_id(&id, &types::CallId("1.1.1".into()), 1);
+        let draft = EventDraft {
+            ts: Timestamp::from_ms(2),
+            call: None,
+            cand: None,
+            by: By::Kernel,
+            body: Body::ConversationStarted(ConversationStarted {
+                workspace: "/w".into(),
+                snapshot: None,
+            }),
+        };
+        let its = log.acquire(&agent).unwrap();
+        log.append(&agent, draft, its).unwrap();
+        log.release(&agent, its).unwrap();
+        assert_eq!(log.conversations().unwrap(), std::slice::from_ref(&id));
+        assert_eq!(log.agents(&id).unwrap(), std::slice::from_ref(&agent));
         let registry = train::Registry::open(root);
         let made = registry.record(&id, 1, 1).unwrap();
         let kept = LocalBlobStore::new(root.join(event_log::REGISTRY));
@@ -593,6 +615,7 @@ mod tests {
         delete(root, &id).unwrap();
         assert!(registry.verify(&made).is_err());
         assert!(!manifest.exists());
+        assert!(!log.exists(&agent).unwrap());
     }
 
     /// eft may make the first artifact of a store while its conversation is

@@ -353,6 +353,9 @@ fn talk(id: &ConversationId, events: &[Event], blobs: &LocalBlobStore) -> Option
                 _ => {}
             }
         }
+        if let Some(tokens) = e.body.tokens() {
+            t.tokens += tokens.input + tokens.output;
+        }
         match &e.body {
             Body::ConversationStarted(s) => {
                 (t.workspace, t.snapshot) = (Some(s.workspace.clone()), s.snapshot.clone());
@@ -366,9 +369,6 @@ fn talk(id: &ConversationId, events: &[Event], blobs: &LocalBlobStore) -> Option
                         Ok(Content::Missing) => "[missing]".into(),
                         Err(e) => format!("[can't be read: {e}]"),
                     })
-            }
-            Body::ModelResponse(r) | Body::ModelAnswer(r) => {
-                t.tokens += r.tokens.input + r.tokens.output
             }
             Body::TurnEnded(end) if !t.versions.contains(&end.commit) => {
                 t.versions.push(end.commit.clone());

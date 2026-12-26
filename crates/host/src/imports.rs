@@ -11,7 +11,7 @@ use wasmtime::component::{Resource, ResourceTable};
 
 use crate::bindings::tool::harness::api::gateway as wit_gateway;
 use crate::bindings::tool::harness::api::{
-    log_read, plugin_types, settings, side_model, types as wit, wire_types,
+    log_read, plugin_types, settings, side_model, sub_agent, types as wit, wire_types,
 };
 use crate::{
     Clock, Grant, HttpRequest, HttpResponse, Index, Making, Memory, SideModel, ToolSettings,
@@ -28,7 +28,8 @@ pub struct Ctx {
     pub(crate) reads: Option<(ConversationId, Seq)>,
     /// The gateway, and the turn that says whether the grant is live.
     pub(crate) effects: Option<(Arc<Gateway>, Arc<dyn Live>)>,
-    /// What answers a tool's questions to the model, for `invoke`.
+    /// What answers a tool's questions to the model and runs its sub-agents,
+    /// for `invoke`.
     pub(crate) side_model: Option<Arc<dyn SideModel>>,
     /// What a tool may read of `eft.toml`.
     pub(crate) settings: ToolSettings,
@@ -384,6 +385,20 @@ impl side_model::Host for Ctx {
             return Ok(Err("no grant outside invoke".into()));
         };
         Ok(model.ask(self.table.get(&g)?, &instructions, &text))
+    }
+}
+
+impl sub_agent::Host for Ctx {
+    fn run(
+        &mut self,
+        g: Resource<Grant>,
+        task: String,
+        tools: Vec<String>,
+    ) -> wasmtime::Result<Result<String, String>> {
+        let Some(model) = &self.side_model else {
+            return Ok(Err("no grant outside invoke".into()));
+        };
+        Ok(model.run_agent(self.table.get(&g)?, &task, &tools))
     }
 }
 

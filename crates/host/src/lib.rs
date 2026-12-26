@@ -70,6 +70,7 @@ const WIRE_TYPES: &str = "harness:api/wire-types@0.1.0";
 const PLUGIN_TYPES: &str = "harness:api/plugin-types@0.1.0";
 const GATEWAY: &str = "harness:api/gateway@0.1.0";
 const SIDE_MODEL: &str = "harness:api/side-model@0.1.0";
+const SUB_AGENT: &str = "harness:api/sub-agent@0.1.0";
 const SETTINGS: &str = "harness:api/settings@0.1.0";
 const CHECK: &str = "harness:api/check@0.1.0";
 const TRAIN_DATA: &str = "harness:api/train-data@0.1.0";
@@ -400,6 +401,7 @@ impl Host {
                 PLUGIN_TYPES,
                 GATEWAY,
                 SIDE_MODEL,
+                SUB_AGENT,
                 SETTINGS,
             ],
             &["spec", "declare", "invoke"],
@@ -781,10 +783,16 @@ pub type Tool = Plugin<(ToolPre<Ctx>, ToolSpec, ToolSettings)>;
 /// What tools may read of `eft.toml`: tables as JSON, by name.
 pub type ToolSettings = Arc<BTreeMap<String, String>>;
 
-/// What answers a tool's questions to the model, the `side-model` import.
-/// `g` is the grant of the call that asks.
+/// What answers a tool's questions to the model, the `side-model` import, and
+/// runs its sub-agents, the `sub-agent` import. `g` is the grant of the call
+/// that asks.
 pub trait SideModel: Send + Sync {
     fn ask(&self, g: &Grant, instructions: &str, text: &str) -> Result<String, String>;
+
+    /// The last reply of a sub-agent that did `task` with these tools.
+    fn run_agent(&self, _g: &Grant, _task: &str, _tools: &[String]) -> Result<String, String> {
+        Err("no sub-agent can run here".into())
+    }
 }
 
 impl Tool {

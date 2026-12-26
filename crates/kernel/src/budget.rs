@@ -41,6 +41,22 @@ impl Budget {
         }
     }
 
+    /// What a sub-agent may spend of this, which is what its turn has left:
+    /// half of it, so that the turn can go on with the answer. A meter with
+    /// no limit keeps none.
+    pub fn half(&self) -> Budget {
+        let half = |left: u64| match left > Budget::UNLIMITED / 2 {
+            true => Budget::UNLIMITED,
+            false => left / 2,
+        };
+        Budget {
+            tokens: half(self.tokens),
+            cost_micro_usd: half(self.cost_micro_usd),
+            model_calls: half(self.model_calls),
+            wall_ms: half(self.wall_ms),
+        }
+    }
+
     /// Whether some meter is at zero. Checked on what is left before every
     /// model call, the first of a turn included (L4): if it is spent, the
     /// turn ends at once with `BudgetExhausted`, so a zero budget never

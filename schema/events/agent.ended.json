@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "agent.ended",
+  "description": "The sub-agent that this call started has ended, or eft crashed while it ran. What it spent counts in the turn.",
+  "$ref": "envelope.json",
+  "required": [
+    "kind",
+    "body"
+  ],
+  "properties": {
+    "kind": {
+      "const": "agent.ended"
+    },
+    "body": {
+      "type": "object",
+      "required": [
+        "conversation",
+        "reason",
+        "model_calls",
+        "tokens"
+      ],
+      "properties": {
+        "conversation": {
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "Completed",
+            "BudgetExhausted",
+            "StoppedByYou",
+            "Failed"
+          ]
+        },
+        "model_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tokens": {
+          "type": "object",
+          "required": [
+            "in",
+            "out"
+          ],
+          "properties": {
+            "in": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "out": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "reasoning": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    }
+  }
+}
