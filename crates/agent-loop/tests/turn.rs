@@ -2004,36 +2004,28 @@ fn a_sub_agent_reads_the_workspace_and_only_its_answer_reaches_the_agent() {
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_sub_agent_gets_half_of_what_is_left_and_what_it_spends_counts_in_the_turn() {
-    let d = dirs();
-    let look = || {
-        (
-            "fs",
-            json!({"op": "list_dir", "path": d.work.to_str().unwrap()}),
-        )
-    };
-    let (end, log, bodies) = agent_turn(
-        &d,
-        Setup {
-            // One goes to the call, and two of the other four to the
-            // sub-agent: two are left.
-            model_calls: 5,
+    // Each reply is one call and 15 tokens. One goes to the call of the
+    // agent, and two of the other four to the sub-agent: two are left.
+    for (model_calls, tokens) in [(5, Budget::UNLIMITED), (100, 5 * 15)] {
+        let d = dirs();
+        let work = d.work.to_str().unwrap();
+        let look = || reply("", &[("fs", json!({"op": "list_dir", "path": work}))]);
+        let mut replies = vec![reply("", &[("agent", json!({"task": "Look."}))])];
+        replies.extend((0..4).map(|_| look()));
+        let setup = Setup {
+            model_calls,
+            tokens,
             tools: vec!["tool-fs", "tool-agent"],
             ..Setup::default()
-        },
-        vec![
-            reply("", &[("agent", json!({"task": "Look."}))]),
-            reply("", &[look()]),
-            reply("", &[look()]),
-            reply("", &[look()]),
-            reply("", &[look()]),
-        ],
-    );
-    assert_eq!(end, EndReason::BudgetExhausted);
-    assert_eq!(bodies.len(), 5);
-    let ended = agent_ended(&log);
-    assert_eq!(ended.reason, EndReason::BudgetExhausted);
-    assert_eq!(ended.model_calls, 2);
-    assert!(bodies[3].contains("spent its budget"), "{}", bodies[3]);
+        };
+        let (end, log, bodies) = agent_turn(&d, setup, replies);
+        assert_eq!(end, EndReason::BudgetExhausted);
+        assert_eq!(bodies.len(), 5);
+        let ended = agent_ended(&log);
+        assert_eq!(ended.reason, EndReason::BudgetExhausted);
+        assert_eq!(ended.model_calls, 2);
+        assert!(bodies[3].contains("spent its budget"), "{}", bodies[3]);
+    }
 }
 
 #[test]
@@ -2065,9 +2057,13 @@ fn a_sub_agent_starts_no_other_and_has_only_tools_there_are() {
 fn a_stop_ends_a_sub_agent_that_waits_for_the_model() {
     let d = dirs();
     let inbox = Inbox::default();
-    let stops = inbox.clone();
+    let (stops, root) = (inbox.clone(), d.root.clone());
     let hook = move |k, _: &str| {
         if k == 1 {
+            // While it runs so does the turn: neither log can be deleted.
+            let store = JsonlStore::new(&root);
+            let its = store.agents(&conv()).unwrap().remove(0);
+            assert!(store.held(&conv()).unwrap() && store.held(&its).unwrap());
             stops.send(InboxItem::Stop);
             thread::sleep(Duration::from_secs(3));
         }

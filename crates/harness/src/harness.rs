@@ -566,6 +566,8 @@ pub(crate) fn now_ms() -> u64 {
 mod tests {
     use super::*;
 
+    use event_log::{BlobStore, Content};
+
     #[test]
     fn a_deleted_conversation_takes_what_was_made_from_it_with_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -598,6 +600,25 @@ mod tests {
         };
         let its = log.acquire(&agent).unwrap();
         log.append(&agent, draft, its).unwrap();
+        let blobs = LocalBlobStore::new(root);
+        let reply = blobs.put(b"what it read").unwrap();
+        let draft = EventDraft {
+            ts: Timestamp::from_ms(3),
+            call: None,
+            cand: None,
+            by: By::Kernel,
+            body: Body::ModelResponse(types::ModelResponse {
+                model: "m".into(),
+                response: reply.clone(),
+                tokens: types::Tokens {
+                    input: 1,
+                    output: 1,
+                    reasoning: 0,
+                },
+                reasoning: None,
+            }),
+        };
+        log.append(&agent, draft, its).unwrap();
         log.release(&agent, its).unwrap();
         assert_eq!(log.conversations().unwrap(), std::slice::from_ref(&id));
         assert_eq!(log.agents(&id).unwrap(), std::slice::from_ref(&agent));
@@ -616,6 +637,7 @@ mod tests {
         assert!(registry.verify(&made).is_err());
         assert!(!manifest.exists());
         assert!(!log.exists(&agent).unwrap());
+        assert_eq!(blobs.get(&reply.blob).unwrap(), Content::Missing);
     }
 
     /// eft may make the first artifact of a store while its conversation is
