@@ -275,7 +275,7 @@ impl host::Examples for Examples {
             Unmade::Unavailable => RequestError::Unavailable,
             Unmade::Refused => RequestError::Refused(why),
             Unmade::Spent => RequestError::BudgetSpent,
-            Unmade::Failed => step.failed(Error::Makes(generator.into(), why)),
+            Unmade::Unanswered | Unmade::Failed => step.failed(Error::Makes(generator.into(), why)),
         }))
     }
 

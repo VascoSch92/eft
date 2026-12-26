@@ -581,6 +581,29 @@ pub struct GateHead {
     /// Its last event when the gate first read the window. What it grows
     /// by after that is not read.
     pub head: Seq,
+    /// Its cases, if the recipe asks for fresh runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<GateCase>,
+}
+
+/// A case that the gate may run: the digests of a task, an environment and a
+/// verifier, and the execution plan that they were admitted on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateCase {
+    pub task: Digest,
+    pub environment: Digest,
+    pub verifier: Digest,
+    pub plan: Value,
+}
+
+/// What a gate window is measured with, besides its cases and the recipe: with
+/// another, the window is closed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateInputs {
+    /// The hash of `eft.toml` on `main` without `[plugins]`.
+    pub settings: Digest,
+    /// The build of the plugin that grades.
+    pub grader: Digest,
 }
 
 /// Body of `gate.opened`: the gate of training reads a gate window for
@@ -592,6 +615,63 @@ pub struct GateOpened {
     /// is closed.
     pub recipe: Commit,
     pub conversations: Vec<GateHead>,
+    /// `None` if nothing is run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<GateInputs>,
+}
+
+/// Body of `gate.cases`: eft tried to make cases from a conversation that is
+/// held back, for the gate window. The last one of a conversation holds. It is
+/// for you.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateCases {
+    pub conversation: ConversationId,
+    /// Up to which event it was read. With more of them it is tried again.
+    pub head: Seq,
+    /// The hash of all else that decides what is made and admitted. With
+    /// another, it is tried again.
+    pub with: Digest,
+    pub cases: Vec<GateCase>,
+    /// What no workspace could be set up for, so that nothing was found out of
+    /// it. Only that is tried again the next time, and nothing is made anew.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_set_up: Vec<GateNotSetUp>,
+    /// Why there is no other case.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<GateLeftOut>,
+}
+
+/// The digests of what may be a case.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateNotSetUp {
+    pub task: Digest,
+    pub environment: Digest,
+    pub verifier: Digest,
+}
+
+/// Why there is no case. It has no words of a plugin: they can have some of
+/// the conversation, and would stay here after that was deleted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateLeftOut {
+    pub why: NoCase,
+    /// The plugin that made nothing, by its name in the recipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoCase {
+    /// The conversation can't be read, as after a redaction.
+    Gone,
+    /// The plugin failed.
+    Failed,
+    /// The plugin needs more calls of the model than `[budget]` has.
+    Budget,
+    /// Nothing that was made is a task with its check and an environment.
+    Nothing,
+    /// One was made, and was not admitted.
+    NotAdmitted,
 }
 
 /// Body of `gate.query`: what the gate measured of one candidate on the
@@ -620,6 +700,8 @@ pub enum GateClosing {
     Queries,
     /// You changed the recipe.
     Recipe,
+    /// Something else that it froze changed, or a case of it is gone.
+    Changed,
 }
 
 /// Body of `gate.closed`: the gate window that the gate read closed, and
@@ -849,6 +931,7 @@ kinds! {
     "call.result" => CallResult(CallResult),
     "turn.ended" => TurnEnded(TurnEnded),
     "candidate.state" => CandidateState(CandStateChange),
+    "gate.cases" => GateCases(GateCases),
     "gate.opened" => GateOpened(GateOpened),
     "gate.query" => GateQuery(GateQuery),
     "gate.closed" => GateClosed(GateClosed),

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "gate.opened",
-  "description": "The gate of training reads a gate window for the first time, in the gate's record. The window is these conversations, each up to head, until it closes. recipe is the last commit that changed train.toml.",
+  "description": "The gate of training reads a gate window for the first time, in the gate's record. The window is these conversations, each up to head, until it closes. recipe is the last commit that changed train.toml. With fresh runs, cases are those of a conversation, as gate.cases has them, and inputs is what else the window is measured with: the hash of eft.toml without [plugins], and the build of the plugin that grades.",
   "$ref": "envelope.json",
   "required": ["kind", "body"],
   "properties": {
@@ -18,8 +18,29 @@
             "required": ["conversation", "head"],
             "properties": {
               "conversation": { "type": "string", "minLength": 1 },
-              "head": { "type": "integer", "minimum": 0 }
+              "head": { "type": "integer", "minimum": 0 },
+              "cases": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["task", "environment", "verifier", "plan"],
+                  "properties": {
+                    "task": { "$ref": "envelope.json#/$defs/digest" },
+                    "environment": { "$ref": "envelope.json#/$defs/digest" },
+                    "verifier": { "$ref": "envelope.json#/$defs/digest" },
+                    "plan": { "type": "object" }
+                  }
+                }
+              }
             }
+          }
+        },
+        "inputs": {
+          "type": "object",
+          "required": ["settings", "grader"],
+          "properties": {
+            "settings": { "$ref": "envelope.json#/$defs/digest" },
+            "grader": { "$ref": "envelope.json#/$defs/digest" }
           }
         }
       }

@@ -17,7 +17,8 @@ use gateway::{CUT, Command, File, WorkspaceSpec, left_in};
 use host::{Artifact, CommandReport, TaskVerifier};
 use kernel::{Exclusion, Grade};
 use serde::Deserialize;
-use types::{Digest, RunEnd};
+use train::Access;
+use types::{ArtifactKind, ArtifactRef, Digest, GateCase, RunEnd};
 
 use super::{Agent, ExecutionPlan, Input, Run, Runs, TaskBody, fits, no_secrets_in};
 use crate::Error;
@@ -86,7 +87,92 @@ pub struct Admission {
     pub case: Result<Case, Exclusion>,
 }
 
+impl Case {
+    /// What says which case it is, and on what plan.
+    pub(crate) fn named(&self) -> GateCase {
+        GateCase {
+            task: self.task.digest.clone(),
+            environment: self.environment.digest.clone(),
+            verifier: self.verifier.digest.clone(),
+            plan: serde_json::to_value(&self.plan).expect("a plan is JSON"),
+        }
+    }
+}
+
 impl Runs {
+    /// The builds of the resolver and of what grades.
+    pub(crate) fn builds(&self) -> Result<[Digest; 2], Error> {
+        Ok([self.resolver.1.clone(), self.grader()?.1.clone()])
+    }
+
+    /// The case that `named` names, which was admitted already with what
+    /// grades now. `None` if something of it is gone, or if its plan is no
+    /// longer what this recipe and this provider carry out. Nothing is run, and
+    /// no resolver is asked.
+    pub(crate) fn again(&self, access: &Access, named: &GateCase) -> Result<Option<Case>, Error> {
+        let digests = [&named.task, &named.environment, &named.verifier];
+        let kinds = [
+            ArtifactKind::Task,
+            ArtifactKind::Environment,
+            ArtifactKind::Verifier,
+        ];
+        let read = |(kind, digest): (_, &Digest)| {
+            let digest = digest.clone();
+            Input::stored(&self.registry, access, &ArtifactRef { kind, digest })
+        };
+        let read = kinds.into_iter().zip(digests).map(read);
+        // It was revoked, or a file of it was redacted.
+        let read: Vec<_> = match read.collect() {
+            Ok(read) => read,
+            Err(Error::Refused(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let [task, environment, verifier] = &read[..] else {
+            unreachable!("there are three")
+        };
+        // Another eft may have written another plan.
+        let Ok(plan) = serde_json::from_value::<ExecutionPlan>(named.plan.clone()) else {
+            return Ok(None);
+        };
+        let version = self.provider.version()?;
+        match self.planned(environment, version, &plan.runtime) {
+            Ok(now) if now == plan => {}
+            Ok(_) | Err(Error::Refused(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        match self.case(&plan, [task, environment, verifier]) {
+            Ok((case, _)) => Ok(Some(case)),
+            Err(Error::Refused(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The case of the three on `plan`, and what the check says, if they are of
+    /// one source and fit.
+    fn case(&self, plan: &ExecutionPlan, all: [&Input; 3]) -> Result<(Case, VerifierBody), Error> {
+        let [task, environment, verifier] = all;
+        let body: VerifierBody = verifier.read("verifier")?;
+        if body.task != task.digest {
+            let why = format!("the verifier checks the task {}, not this one", body.task.0);
+            return Err(Error::Refused(why));
+        }
+        fits("task", &task.read::<TaskBody>("task")?.needs, environment)?;
+        fits("verifier", &body.needs, environment)?;
+        self.one_source(&all)?;
+        self.readable(&all)?;
+        let fix = |file: &&File| file.path == body.reference || body.wrong.contains(&file.path);
+        let tests = verifier.files.iter().filter(|file| !fix(file));
+        let case = Case {
+            plan: plan.clone(),
+            task: task.clone(),
+            environment: environment.clone(),
+            verifier: verifier.clone(),
+            tests: tests.cloned().collect(),
+            grader: self.grader()?.1.clone(),
+        };
+        Ok((case, body))
+    }
+
     fn grader(&self) -> Result<&(String, Digest, TaskVerifier), Error> {
         let lacks = || Error::Recipe("it lacks plugins.task_verifier, which grades a run".into());
         self.grader.as_ref().ok_or_else(lacks)
@@ -112,15 +198,7 @@ impl Runs {
             ("verifier", verifier),
         ];
         no_secrets_in(&self.formats(), &all)?;
-        let body: VerifierBody = verifier.read("verifier")?;
-        if body.task != task.digest {
-            let why = format!("the verifier checks the task {}, not this one", body.task.0);
-            return Err(Error::Refused(why));
-        }
-        fits("task", &task.read::<TaskBody>("task")?.needs, environment)?;
-        fits("verifier", &body.needs, environment)?;
-        self.one_source(&[task, environment, verifier])?;
-        self.readable(&[task, environment, verifier])?;
+        let (case, body) = self.case(plan, [task, environment, verifier])?;
         let patch = |name: &String| match verifier.files.iter().find(|f| f.path == *name) {
             Some(file) => Ok((name.clone(), &file.data[..])),
             None => Err(Error::Refused(format!("the verifier has no file `{name}`"))),
@@ -128,21 +206,11 @@ impl Runs {
         let known = patch(&body.reference)?;
         let wrong = body.wrong.iter().map(patch);
         let wrong = wrong.collect::<Result<Vec<_>, _>>()?;
-        let fix = |file: &&File| file.path == body.reference || body.wrong.contains(&file.path);
-        let tests = verifier.files.iter().filter(|file| !fix(file));
-        let case = Case {
-            plan: plan.clone(),
-            task: task.clone(),
-            environment: environment.clone(),
-            verifier: verifier.clone(),
-            tests: tests.cloned().collect(),
-            grader: grader.clone(),
-        };
 
         // At least twice, or nothing would show that it is flaky.
         let repeats = self.reproduce.max(2);
         let tried = match self.provider.version() {
-            Err(why) => Err(Exclusion::NoGrade(why.to_string())),
+            Err(why) => Err(Exclusion::NotSetUp(why.to_string())),
             Ok(version) => {
                 if self.planned(environment, version, &plan.runtime)? != *plan {
                     return Err(super::other_plan());
@@ -178,7 +246,14 @@ impl Runs {
         let mut run = self.run(agent, &case.plan, &case.task, &case.environment)?;
         if let (Some(workspace), true) = (&run.workspace, run.report.end != RunEnd::CutShort) {
             let left = left_in(Path::new(workspace.dir())).map_err(|e| e.to_string());
-            match left.and_then(|left| Ok((left.is_some(), self.grade(case, left.as_deref())?))) {
+            match left.and_then(|left| {
+                let grade = self.grade(case, left.as_deref());
+                let grade = grade.map_err(|e| match e {
+                    Exclusion::NotSetUp(why) | Exclusion::NoGrade(why) => why,
+                    e => e.to_string(),
+                });
+                Ok((left.is_some(), grade?))
+            }) {
                 Ok((all, grade)) => {
                     run.report.grade = Some(grade);
                     run.report.why = (!all).then(|| TOO_MUCH.into());
@@ -200,17 +275,21 @@ impl Runs {
 
     /// The grade of a result, which is `files`, in a new workspace. Without
     /// them it is that of a program that never ends. An error is no grade.
-    fn grade(&self, case: &Case, files: Option<&[File]>) -> Result<Grade, String> {
-        let (_, _, grader) = self.grader().map_err(|e| e.to_string())?;
+    fn grade(&self, case: &Case, files: Option<&[File]>) -> Result<Grade, Exclusion> {
+        let none = Exclusion::NoGrade;
+        let (_, _, grader) = self.grader().map_err(|e| none(e.to_string()))?;
         let check = Artifact {
             schema: case.verifier.schema,
             body: case.verifier.body.clone(),
             parents: Vec::new(),
         };
-        let commands = grader.plan(&check).map_err(|crash| crash.to_string())??;
+        let commands = grader
+            .plan(&check)
+            .map_err(|crash| none(crash.to_string()))?;
+        let commands = commands.map_err(none)?;
         if commands.is_empty() || commands.len() > COMMANDS {
             let n = commands.len();
-            return Err(format!("it has {n} commands, not 1 to {COMMANDS}"));
+            return Err(none(format!("it has {n} commands, not 1 to {COMMANDS}")));
         }
         let spec = WorkspaceSpec {
             files: &case.tests,
@@ -218,7 +297,8 @@ impl Runs {
             runtime: &case.plan.runtime,
             memory_mb: case.plan.limits.memory_mb.get(),
         };
-        let workspace = self.provider.open(&spec).map_err(|e| e.to_string())?;
+        let workspace = self.provider.open(&spec);
+        let workspace = workspace.map_err(|e| Exclusion::NotSetUp(e.to_string()))?;
         // One time for all of them, as a run has it. It goes on only while
         // a program runs: an engine that is slow is nobody's failed task.
         let mut left = Duration::from_secs(case.plan.limits.seconds.get().into());
@@ -258,12 +338,13 @@ impl Runs {
                     stderr: cut(report.stderr, most),
                 },
                 Err(_) if took.get() >= time => stopped(),
-                Err(why) => return Err(why.to_string()),
+                Err(why) => return Err(none(why.to_string())),
             });
             left = left.saturating_sub(took.get());
         }
         let grade = grader.grade(&check, &reports);
-        let grade = grade.map_err(|crash| crash.to_string())??;
+        let grade = grade.map_err(|crash| none(crash.to_string()))?;
+        let grade = grade.map_err(none)?;
         Ok(Grade {
             passed: grade.passed,
             checks: grade.checks,
@@ -278,9 +359,11 @@ impl Runs {
             runtime: &case.plan.runtime,
             memory_mb: case.plan.limits.memory_mb.get(),
         };
-        let workspace = self.provider.open(&spec).map_err(|e| e.to_string())?;
+        let none = Exclusion::NoGrade;
+        let workspace = self.provider.open(&spec);
+        let workspace = workspace.map_err(|e| Exclusion::NotSetUp(e.to_string()))?;
         let dir = Path::new(workspace.dir());
-        let (stdin, mut to) = io::pipe().map_err(|e| format!("git: {e}"))?;
+        let (stdin, mut to) = io::pipe().map_err(|e| none(format!("git: {e}")))?;
         let mut git = git();
         // The files are not yours, and git runs programs that the settings
         // of a repo name. So it looks for none, and reads no settings of
@@ -297,11 +380,11 @@ impl Runs {
         thread::spawn(move || to.write_all(&patch));
         let deadline = Instant::now() + APPLIES;
         output(git, deadline).map_err(|why| match Instant::now() >= deadline {
-            true => format!("git took more than {} s", APPLIES.as_secs()),
-            false => why,
+            true => none(format!("git took more than {} s", APPLIES.as_secs())),
+            false => none(why),
         })?;
-        let left = left_in(dir).map_err(|e| e.to_string())?;
-        left.ok_or_else(|| TOO_MUCH.into())
+        let left = left_in(dir).map_err(|e| none(e.to_string()))?;
+        left.ok_or_else(|| none(TOO_MUCH.into()))
     }
 }
 
@@ -321,7 +404,7 @@ fn cut(mut bytes: Vec<u8>, most: usize) -> Vec<u8> {
 type Named<'a> = (String, &'a [u8]);
 
 /// The files that a patch makes, or why it makes none.
-type Patched = Result<Vec<File>, String>;
+type Patched = Result<Vec<File>, Exclusion>;
 
 /// Whether a check can be trusted: `grade` says what it gives for a result,
 /// and `fixed` makes one from a patch.
@@ -331,18 +414,20 @@ fn try_check(
     wrong: &[Named],
     repeats: u32,
     fixed: &dyn Fn(&[u8]) -> Patched,
-    grade: &dyn Fn(&[File]) -> Result<Grade, String>,
+    grade: &dyn Fn(&[File]) -> Result<Grade, Exclusion>,
 ) -> Result<(), Exclusion> {
     let each = |files: &[File]| -> Result<Vec<Grade>, Exclusion> {
         let grades = (0..repeats).map(|_| grade(files));
-        grades.collect::<Result<_, _>>().map_err(Exclusion::NoGrade)
+        grades.collect()
     };
     let of = |(name, patch): &Named| {
-        let files = fixed(patch);
-        each(
-            &files
-                .map_err(|why| Exclusion::NoGrade(format!("`{name}` is no patch of it: {why}")))?,
-        )
+        let files = fixed(patch).map_err(|e| match e {
+            Exclusion::NoGrade(why) => {
+                Exclusion::NoGrade(format!("`{name}` is no patch of it: {why}"))
+            }
+            e => e,
+        });
+        each(&files?)
     };
     let (start, known) = (each(start)?, of(&known)?);
     let wrong = wrong.iter().map(|w| Ok((w.0.clone(), of(w)?)));
@@ -380,7 +465,7 @@ mod tests {
             let grade = |files: &[File]| {
                 n.set(n.get() + 1);
                 if n.get() == odd && no_grade {
-                    return Err("no engine".into());
+                    return Err(Exclusion::NoGrade("no engine".into()));
                 }
                 let passed = (files[0].data == b"right") != (n.get() == odd);
                 let checks = vec![("new".into(), passed), ("old".into(), true)];

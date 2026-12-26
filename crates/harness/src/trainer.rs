@@ -490,9 +490,14 @@ impl Asks {
         })
     }
 
+    /// Whether it was not asked yet.
+    pub(crate) fn unasked(&self) -> bool {
+        self.calls.load(Relaxed) == 0
+    }
+
     /// The model's reply, or why there is none. `None` once the budget is
     /// spent.
-    pub(crate) fn complete(&self, request: &Request) -> Option<Result<String, String>> {
+    pub(crate) fn complete(&self, request: &Request) -> Option<Result<String, NoReply>> {
         let one_more = |calls| (calls < self.most).then_some(calls + 1);
         let call = self.calls.try_update(Relaxed, Relaxed, one_more).ok()?;
         Some(self.ask(request, u64::from(call) + 1))
@@ -500,7 +505,7 @@ impl Asks {
 
     /// Asks the model of `main`, through the gateway. The kernel makes the
     /// grant, for the model's host alone, as it does for the loop.
-    fn ask(&self, request: &Request, call: u64) -> Result<String, String> {
+    fn ask(&self, request: &Request, call: u64) -> Result<String, NoReply> {
         let m = &self.model;
         let request = ModelRequest {
             model: m.name.clone(),
@@ -549,10 +554,33 @@ impl Asks {
         let read = |_| Err("the reply is a stream, which was not asked for".into());
         let reply = self
             .gateway
-            .model(&turn, &grant, &left, http, key.as_ref(), &read)
-            .map_err(text)?;
-        let reply = self.adapter.decode(&reply.into()).map_err(text)??;
+            .model(&turn, &grant, &left, http, key.as_ref(), &read);
+        let reply = reply.map_err(|e| NoReply {
+            why: text(e),
+            outage: true,
+        })?;
+        let failure = kernel::Failure {
+            status: Some(reply.status),
+            retry_after_ms: None,
+        };
+        let outage = !(200..300).contains(&reply.status) && kernel::outage(&failure);
+        let reply = self.adapter.decode(&reply.into()).map_err(text);
+        let reply = reply.and_then(|reply| reply);
+        let reply = reply.map_err(|why| NoReply { why, outage })?;
         Ok(reply.content)
+    }
+}
+
+/// Why the model gave no reply that can be used.
+pub(crate) struct NoReply {
+    pub(crate) why: String,
+    /// Whether that is its provider's fault: the same may work later.
+    pub(crate) outage: bool,
+}
+
+impl From<String> for NoReply {
+    fn from(why: String) -> NoReply {
+        NoReply { why, outage: false }
     }
 }
 
@@ -858,6 +886,7 @@ impl Training for Step {
         let Some(reply) = self.asks.complete(request) else {
             return Ok(Err("the budget of model calls is spent".into()));
         };
+        let reply = reply.map_err(|none| none.why);
         self.state().unanswered = reply.as_ref().err().cloned();
         Ok(reply)
     }
