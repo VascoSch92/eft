@@ -1234,7 +1234,11 @@ impl Gateway {
                         )));
                     }
                     if !done.is_empty() {
-                        let keep = events(done)?;
+                        let keep = events(done).map_err(|e| match e {
+                            // Cut in the middle of an event.
+                            GatewayError::Failed(why) if ended => GatewayError::BrokeOff(why),
+                            e => e,
+                        })?;
                         if !keep.is_empty() {
                             body.extend_from_slice(keep.as_bytes());
                             body.push(b'\n');

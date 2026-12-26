@@ -491,7 +491,7 @@ pub struct ModelRetry {
     pub wait_ms: u64,
     /// If a part of the reply came: about what it took, since the provider
     /// counts only a whole one. One token for every four bytes of the request
-    /// and of the text that came.
+    /// and of the text and the reasoning that came. Its calls are not counted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<Tokens>,
 }

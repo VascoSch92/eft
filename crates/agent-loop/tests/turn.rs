@@ -1727,6 +1727,35 @@ fn a_reply_that_broke_off_is_asked_for_again_and_nothing_of_it_runs() {
             4,
         ),
         ("model-http", (page.into(), "ff\r\n{".into()), None, 0),
+        // Its reasoning counts as its text does.
+        (
+            "model-http",
+            cut(&chunk(
+                json!({"reasoning_content": "Hmm, ", "content": "Half"}),
+            )),
+            None,
+            9,
+        ),
+        // The stream ends in good order in the middle of an event.
+        (
+            "model-http",
+            (
+                STREAM.into(),
+                format!("{half}data: {{\"choices\": [{{\"del"),
+            ),
+            None,
+            4,
+        ),
+        (
+            "model-responses",
+            (
+                STREAM.into(),
+                "data: {\"type\": \"response.completed\", \"response\": {\"status\": \"compl"
+                    .into(),
+            ),
+            None,
+            0,
+        ),
         // It ends in good order, but with no event that says how.
         (
             "model-responses",

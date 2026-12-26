@@ -1,7 +1,7 @@
 //! `eft run` as lines, as the terminal shows them: the model's text is on
 //! stdout, the rest on stderr, and what you type is echoed by the terminal.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use crate::markdown::{Markdown, Piece};
@@ -41,6 +41,12 @@ impl Show for Lines {
 
     fn fresh(&self) -> bool {
         fresh()
+    }
+
+    /// What went to a file or a pipe can't be taken back, or be marked as no
+    /// part of the answer.
+    fn live(&self) -> bool {
+        io::stdout().is_terminal()
     }
 
     /// As the model wrote it.

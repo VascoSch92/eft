@@ -345,7 +345,9 @@ world model-adapter {
   /// starts with `the reply broke off halfway`, or with `the reply broke off
   /// with status 502` if the provider named that status in the stream. The
   /// loop then calls the model again, as for a connection that failed or for
-  /// that status. A reply that came whole must not say so.
+  /// that status. A reply that came whole must not say so. In the budget, the
+  /// part counts by the size of the request and of what `piece` showed, so its
+  /// calls are not counted.
   export decode: func(resp: http-response) -> result<model-response, string>;
   /// Some events of a reply that comes as an event stream: the `data` of
   /// each, in order. It is called as they arrive, and remembers nothing
