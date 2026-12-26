@@ -88,8 +88,9 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
     let lacks = |what: &str| Error::Recipe(format!("it lacks {what}, which training needs"));
     let trainers = recipe.plugins.clone();
     let trainers = trainers.ok_or_else(|| lacks("[plugins], with attributor and search"))?;
-    let budget = recipe.budget;
-    let budget = budget.ok_or_else(|| lacks("[budget], with model_calls"))?;
+    if recipe.budget.is_none() {
+        return Err(lacks("[budget], with model_calls"));
+    }
 
     let manifest = versions.manifest(&main)?;
     let root = store(source, manifest.store.clone())?;
@@ -133,10 +134,6 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
     let search = host
         .search(&load(&trainers.search)?)
         .map_err(|e| bad(&trainers.search, e))?;
-    let adapter = &manifest.model.adapter;
-    let adapter = host
-        .model_adapter(&load(adapter)?)
-        .map_err(|e| bad(adapter, e))?;
     let policies = versions.plugins(&main, &host, &kept, &built)?.policies;
 
     let seen = placed.into_iter().filter_map(|p| match p.window {
@@ -144,12 +141,7 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
         kernel::Window::Dev => Some((p.id.0, host::Window::Dev)),
         kernel::Window::Gate | kernel::Window::Test => None,
     });
-    let asks = Arc::new(Asks::new(
-        Box::new(secrets.clone()),
-        manifest.model,
-        adapter,
-        budget.model_calls,
-    )?);
+    let asks = Arc::new(Asks::open(source, Box::new(secrets.clone()))?);
     let step = Arc::new(Step {
         tasks: Tasks::open(source, &root, &recipe, access, asks.clone(), secrets)?,
         source: source.into(),
@@ -443,21 +435,11 @@ impl Asks {
         let (_, bytes) = versions.plugin(&main, &model.adapter, &kept, &shipped::built())?;
         let adapter = host.model_adapter(&bytes);
         let adapter = adapter.map_err(|e| Error::Plugin(model.adapter.clone(), e))?;
-        let calls = recipe.budget.map_or(0, |budget| budget.model_calls);
-        Asks::new(secrets, model, adapter, calls)
-    }
-
-    pub(crate) fn new(
-        secrets: Box<dyn Secrets>,
-        model: versions::ModelEntry,
-        adapter: ModelAdapter,
-        most: u32,
-    ) -> Result<Asks, Error> {
         Ok(Asks {
             gateway: Gateway::new(Box::new(UnconfinedBackend), secrets)?,
             model,
             adapter,
-            most,
+            most: recipe.budget.map_or(0, |budget| budget.model_calls),
             calls: AtomicU32::new(0),
         })
     }

@@ -27,6 +27,9 @@ use crate::makers::{Makers, Unmade};
 /// not call the model, and all that it makes is kept.
 const GENERATES: u32 = 64;
 
+/// How many examples one call may evaluate.
+const EVALUATES: usize = 64;
+
 /// The tasks of one step, and what is left to spend on them.
 pub(super) struct Tasks {
     pub(super) index: Arc<Index>,
@@ -140,15 +143,23 @@ impl Step {
         }
     }
 
-    /// Whether each of `on` may be evaluated. A case that is not there, that
-    /// is held back and that was not admitted are not told apart.
-    fn ready(&self, on: &[Example]) -> Result<Vec<Ready>, RequestError> {
+    /// That each of `on` may be evaluated, and whether one of them is a run. A
+    /// case that is not there, that is held back and that was not admitted are
+    /// not told apart.
+    fn ready(&self, on: &[Example]) -> Result<bool, RequestError> {
+        if on.len() > EVALUATES {
+            let why = format!("one call evaluates {EVALUATES} examples at most");
+            return Err(RequestError::Refused(why));
+        }
         let fresh = on.iter().any(|e| matches!(e, Example::Fresh(_)));
         // To admit a case takes many runs of its check.
         if fresh && self.tasks.left().start().is_none() {
             return Err(RequestError::BudgetSpent);
         }
-        on.iter().map(|example| self.example(example)).collect()
+        for example in on {
+            self.example(example)?;
+        }
+        Ok(fresh)
     }
 
     /// The same of one, as it is now.
@@ -172,6 +183,7 @@ impl Step {
     fn run(
         &self,
         (runs, agent): (&Runs, &Agent),
+        example: &Example,
         (of, case): (&[ArtifactRef; 3], &Case),
         seed: u64,
     ) -> Result<RunReport, RequestError> {
@@ -184,9 +196,17 @@ impl Step {
                 tokens: 0,
             });
         };
-        *self.tasks.left() = left;
-        let run = runs.measure(&agent.within(left.tokens), case);
-        let report = run.map_err(|e| self.failed(e))?.report;
+        // Of one that ends with an error nothing says how many it took.
+        *self.tasks.left() = RunBudget { tokens: 0, ..left };
+        let report = match runs.measure(&agent.within(left.tokens), case) {
+            Ok(run) => run.report,
+            // It may be revoked since the last look.
+            Err(e @ Error::Refused(_)) => {
+                self.example(example)?;
+                return Err(self.failed(e));
+            }
+            Err(e) => return Err(self.failed(e)),
+        };
         *self.tasks.left() = left.after(report.tokens);
         let trajectory = report.trajectory.map(|id| {
             let ran = self.tasks.registry.ran(&id, of, seed);
@@ -273,13 +293,10 @@ impl host::Examples for Examples {
                 (&learned.0, &learned.1)
             }
         };
-        let ready = match step.ready(on) {
-            Ok(ready) => ready,
+        let fresh = match step.ready(on) {
+            Ok(fresh) => fresh,
             Err(e) => return Ok(Err(e)),
         };
-        let fresh = ready
-            .iter()
-            .any(|example| matches!(example, Ready::Run(..)));
         let runs = match tasks.runs.as_ref().filter(|_| fresh) {
             Some(runs) => match runs.agent(Some(commit), tasks.secrets.clone()) {
                 Ok(agent) => Some((&**runs, agent)),
@@ -300,7 +317,7 @@ impl host::Examples for Examples {
                     Ok(Evaluation::Replayed(outcome))
                 }
                 (Ready::Run(of, case), Some((runs, agent))) => {
-                    let report = step.run((runs, agent), (of, case), seed);
+                    let report = step.run((runs, agent), example, (of, case), seed);
                     report.map(Evaluation::Ran)
                 }
                 // Without them no case was admitted.
