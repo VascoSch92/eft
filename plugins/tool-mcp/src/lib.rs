@@ -1,5 +1,6 @@
-//! MCP tool: lists and calls the tools of remote MCP servers, those in
-//! [`SERVERS`]. To use another server, add it there and commit.
+//! MCP tool: lists and calls the tools of remote MCP servers, those that
+//! `eft.toml` names under `[mcp]`. `eft mcp add` and the settings of `eft`
+//! add one.
 //!
 //! Arguments: `{"server": "…", "action": "list"}`, with a `tool` to see only
 //! that one, or `{"server": "…", "action": "call", "tool": "…",
@@ -19,51 +20,45 @@
 
 wit_bindgen::generate!({ path: "../../wit", world: "harness:api/tool" });
 
+use std::collections::BTreeMap;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use harness::api::gateway::{self, GatewayError, SecretHeader};
+use harness::api::settings;
 use harness::api::types::{Retention, Risk};
 use harness::api::wire_types::{HttpRequest, HttpResponse};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
 
-/// An MCP server.
+/// An MCP server, as `eft.toml` has it.
+#[derive(Deserialize)]
 struct Server {
-    /// What the agent calls it.
-    name: &'static str,
-    /// What it is for, so the agent knows when to use it.
-    about: &'static str,
     /// Its MCP endpoint.
-    url: &'static str,
+    url: String,
+    /// What it is for, so the agent knows when to use it.
+    about: Option<String>,
     /// The header with its key, if it needs one.
     key: Option<Key>,
 }
 
-/// A header, set to `prefix` followed by the secret named `secret`, which
-/// `eft secret set <name>` stores.
+/// A header, set to `prefix` followed by the secret named `secret`.
+#[derive(Deserialize)]
 struct Key {
-    secret: &'static str,
-    header: &'static str,
-    prefix: &'static str,
+    secret: String,
+    header: String,
+    prefix: String,
 }
 
-/// The servers that the agent can use. One with a key is such as:
-///
-/// ```ignore
-/// Server {
-///     name: "github",
-///     about: "issues, pull requests and code on GitHub",
-///     url: "https://api.githubcopilot.com/mcp/",
-///     key: Some(Key { secret: "github", header: "authorization", prefix: "Bearer " }),
-/// }
-/// ```
-const SERVERS: &[Server] = &[Server {
-    name: "deepwiki",
-    about: "questions about the code of public GitHub repositories",
-    url: "https://mcp.deepwiki.com/mcp",
-    key: None,
-}];
+/// By name: what the agent calls each.
+type Servers = BTreeMap<String, Server>;
+
+/// The servers of `eft.toml`.
+fn servers() -> Servers {
+    let set = settings::get("mcp").unwrap_or_default();
+    serde_json::from_str(&set).unwrap_or_default()
+}
 
 const DESCRIPTION: &str = "Use the tools of an MCP server. \
 First list the tools of the server, with their arguments, then call one. \
@@ -108,7 +103,7 @@ struct Args {
 }
 
 /// The arguments and the server they name, or what is wrong with them.
-fn parse<'s>(args: &str, servers: &'s [Server]) -> Result<(Args, &'s Server), String> {
+fn parse<'s>(args: &str, servers: &'s Servers) -> Result<(Args, &'s Server), String> {
     let args: Args =
         serde_json::from_str(args).map_err(|e| format!("arguments don't match the schema: {e}"))?;
     if args.action == Action::Call && args.tool.is_none() {
@@ -117,8 +112,8 @@ fn parse<'s>(args: &str, servers: &'s [Server]) -> Result<(Args, &'s Server), St
     if args.action == Action::List && args.arguments.is_some() {
         return Err("arguments are for the action `call`".into());
     }
-    let Some(server) = servers.iter().find(|s| s.name == args.server) else {
-        let names: Vec<_> = servers.iter().map(|s| s.name).collect();
+    let Some(server) = servers.get(&args.server) else {
+        let names: Vec<_> = servers.keys().map(String::as_str).collect();
         return Err(format!(
             "no server is named `{}`; there is: {}",
             args.server,
@@ -129,9 +124,9 @@ fn parse<'s>(args: &str, servers: &'s [Server]) -> Result<(Args, &'s Server), St
 }
 
 /// What the call `args` touches.
-fn claims(args: &str, servers: &[Server]) -> Claims {
+fn claims(args: &str, servers: &Servers) -> Claims {
     let parsed = parse(args, servers).ok().and_then(|(args, server)| {
-        let url = Url::parse(server.url).ok()?;
+        let url = Url::parse(&server.url).ok()?;
         Some((args.action, server, format!("host:{}", url.host_str()?)))
     });
     // Arguments it can't read: claim everything, so the call runs alone and
@@ -236,11 +231,11 @@ fn result(r: &HttpResponse) -> Result<Value, Failure> {
     let text = match r.status {
         401 | 403 => format!(
             "the server answered with status {}: it needs a key, or the key it got may not do this. \
-             The user sets a server's key in the plugin tool-mcp",
+             The user sets the keys of servers in the settings of eft",
             r.status
         ),
         300..=399 => format!(
-            "the server moved to {}. The user sets a server's URL in the plugin tool-mcp",
+            "the server moved to {}. The user sets the URLs of servers in the settings of eft",
             header(r, "location").unwrap_or("another place")
         ),
         _ if !ok => format!("the server answered with status {}", r.status),
@@ -300,13 +295,13 @@ struct Session {
 }
 
 /// Asks one server, through `send`.
-struct Client<F> {
-    url: &'static str,
+struct Client<'s, F> {
+    url: &'s str,
     send: F,
     session: Option<Session>,
 }
 
-impl<F: FnMut(HttpRequest) -> Result<HttpResponse, String>> Client<F> {
+impl<F: FnMut(HttpRequest) -> Result<HttpResponse, String>> Client<'_, F> {
     fn send(
         &mut self,
         method: &str,
@@ -472,9 +467,13 @@ fn show_tools(tools: &[Value], more: bool, only: Option<&str>) -> Result<String,
     if tools.is_empty() {
         return Ok("The server has no tools.".into());
     }
-    let mut out = tools.iter().map(full).collect::<Vec<_>>().join("\n");
+    let count = match tools.len() {
+        1 => "1 tool.\n\n".to_string(),
+        n => format!("{n} tools.\n\n"),
+    };
+    let mut out = count.clone() + &tools.iter().map(full).collect::<Vec<_>>().join("\n");
     if out.len() > LIST_BYTES {
-        out = "Too many to show whole. To see the arguments of one, list it with `tool`.\n".into();
+        out = count + "Too many to show whole. To see the arguments of one, list it with `tool`.\n";
         for t in tools {
             let about = about(t);
             let line = about.lines().next().unwrap_or("");
@@ -522,7 +521,7 @@ fn run(
     send: impl FnMut(HttpRequest) -> Result<HttpResponse, String>,
 ) -> Result<String, String> {
     let mut client = Client {
-        url: server.url,
+        url: &server.url,
         send,
         session: None,
     };
@@ -551,15 +550,23 @@ struct ToolMcp;
 
 impl Guest for ToolMcp {
     fn spec() -> ToolSpec {
+        let servers = servers();
         let mut description = DESCRIPTION.to_string();
-        for s in SERVERS {
-            description.push_str(&format!("\n- {}: {}", s.name, s.about));
+        for (name, s) in &servers {
+            let about = s.about.as_deref().map(|a| format!(": {a}"));
+            description.push_str(&format!("\n- {name}{}", about.unwrap_or_default()));
         }
-        let names: Vec<_> = SERVERS.iter().map(|s| s.name).collect();
+        let mut server = json!({"type": "string"});
+        // An empty list would let nothing match, and some providers refuse it.
+        if servers.is_empty() {
+            description.push_str(" none. The user adds one in the settings of eft.");
+        } else {
+            server["enum"] = servers.keys().cloned().collect();
+        }
         let parameters = json!({
             "type": "object",
             "properties": {
-                "server": {"type": "string", "enum": names},
+                "server": server,
                 "action": {"type": "string", "enum": ["list", "call"]},
                 "tool": {
                     "type": "string",
@@ -580,18 +587,19 @@ impl Guest for ToolMcp {
     }
 
     fn declare(args: String) -> Claims {
-        claims(&args, SERVERS)
+        claims(&args, &servers())
     }
 
     fn invoke(args: String, g: &Grant) -> Result<ToolOutput, String> {
-        let (args, server) = parse(&args, SERVERS)?;
+        let servers = servers();
+        let (args, server) = parse(&args, &servers)?;
         let secrets: Vec<SecretHeader> = server
             .key
             .iter()
             .map(|k| SecretHeader {
-                name: k.header.into(),
-                prefix: k.prefix.into(),
-                secret: k.secret.into(),
+                name: k.header.clone(),
+                prefix: k.prefix.clone(),
+                secret: k.secret.clone(),
             })
             .collect();
         let content = run(args, server, |request| {
@@ -610,16 +618,13 @@ export!(ToolMcp);
 mod tests {
     use super::*;
 
-    const KEYED: &[Server] = &[Server {
-        name: "s",
-        about: "",
-        url: "https://mcp.example/mcp",
-        key: Some(Key {
-            secret: "k",
-            header: "authorization",
-            prefix: "Bearer ",
-        }),
-    }];
+    fn keyed() -> Servers {
+        serde_json::from_str(
+            r#"{"s": {"url": "https://mcp.example/mcp", "about": null,
+                "key": {"secret": "k", "header": "authorization", "prefix": "Bearer "}}}"#,
+        )
+        .unwrap()
+    }
 
     fn response(status: u16, headers: &[(&str, &str)], body: &str) -> HttpResponse {
         HttpResponse {
@@ -649,7 +654,8 @@ mod tests {
     /// Runs `args` on a server that gives `answers`, one per request.
     /// Returns what the agent gets, and the requests.
     fn talk(args: Value, answers: Vec<HttpResponse>) -> (Result<String, String>, Vec<HttpRequest>) {
-        let (args, server) = parse(&args.to_string(), KEYED).unwrap();
+        let servers = keyed();
+        let (args, server) = parse(&args.to_string(), &servers).unwrap();
         let mut asked = Vec::new();
         let mut answers = answers.into_iter();
         let out = run(args, server, |request| {
@@ -678,19 +684,11 @@ mod tests {
     }
 
     #[test]
-    fn each_server_has_its_own_name_and_a_safe_url() {
-        for (i, s) in SERVERS.iter().enumerate() {
-            assert!(SERVERS[..i].iter().all(|other| other.name != s.name));
-            assert_eq!(Url::parse(s.url).unwrap().scheme(), "https", "{}", s.name);
-        }
-    }
-
-    #[test]
     fn a_call_claims_the_host_and_the_key_and_only_a_list_is_read_only() {
-        let c = claims(&list().to_string(), KEYED);
+        let c = claims(&list().to_string(), &keyed());
         assert_eq!(c.reads, ["host:mcp.example", "secret:k"]);
         assert!(c.writes.is_empty() && matches!(c.risk, Risk::ReadOnly));
-        let c = claims(&call(json!({})).to_string(), KEYED);
+        let c = claims(&call(json!({})).to_string(), &keyed());
         assert_eq!(c.reads, ["host:mcp.example", "secret:k"]);
         assert_eq!(c.writes, ["host:mcp.example"]);
         assert!(matches!(c.risk, Risk::Destructive));
@@ -701,7 +699,7 @@ mod tests {
             r#"{"server":"s","action":"list","arguments":{}}"#,
             r#"{"server":"s","action":"list","url":"https://evil.example"}"#,
         ] {
-            let c = claims(args, KEYED);
+            let c = claims(args, &keyed());
             assert_eq!(
                 (c.reads.len(), &c.writes[..]),
                 (0, &["*".into()][..]),
@@ -866,7 +864,7 @@ mod tests {
             .map(|i| json!({"name": format!("t{i}"), "description": format!("Does {i}. {}\nMore.", "é".repeat(200)), "inputSchema": {"i": i}}))
             .collect();
         let all = show_tools(&tools, true, None).unwrap();
-        assert!(all.starts_with("Too many") && all.contains("- t199: Does 199. é"));
+        assert!(all.starts_with("200 tools.\n\nToo many") && all.contains("- t199: Does 199. é"));
         assert!(!all.contains("More.") && all.ends_with("not shown.\n"));
         let one = show_tools(&tools, false, Some("t7")).unwrap();
         assert!(one.contains("More.\nArguments: {\"i\":7}"), "{one}");

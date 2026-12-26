@@ -10,21 +10,22 @@
 //! writes all that one call made or nothing of it. Nothing here admits a
 //! case or decides on a candidate, whatever a verifier says of itself.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use gateway::Secrets;
 use host::{ArtifactDraft, FileEntry, Generator, Request, Transformer};
 use kernel::MakeLimits;
-use serde_json::json;
-use train::{Access, ArtifactError, Draft, Maker, NewFile, Registry, SourceFile};
-use types::{ArtifactKind, ArtifactRef, Digest, Event};
+use serde_json::{Map, Value, json};
+use train::{Access, ArtifactError, Draft, Files, Maker, NewFile, Registry};
+use types::{ArtifactKind, ArtifactRef, Commit, Digest, Event};
 use versions::Versions;
 
+use crate::fresh::may_hold_secret;
 use crate::harness::{loader, store};
 use crate::trainer::Asks;
-use crate::{Error, shipped};
+use crate::{Error, shipped, snapshot};
 
 /// What one call may read of its inputs, in bytes. Its memory holds no more.
 const READS: u64 = 64 << 20;
@@ -48,11 +49,17 @@ pub struct Makers {
     transformers: Vec<Loaded>,
     generators: Vec<Loaded>,
     asks: Arc<Asks>,
+    /// The store, where the snapshots are.
+    root: PathBuf,
+    /// As [`train::Fresh`] has it.
+    secret_files: Vec<String>,
 }
 
 struct Loaded {
     name: String,
     build: Digest,
+    /// What the recipe tells it.
+    settings: Map<String, Value>,
     plugin: Kind,
 }
 
@@ -102,6 +109,7 @@ impl Makers {
                 Ok::<_, Error>(Loaded {
                     name: name.clone(),
                     build,
+                    settings: recipe.settings.get(name).cloned().unwrap_or_default(),
                     plugin: plugin.map_err(|e| bad(name, e))?,
                 })
             };
@@ -124,6 +132,8 @@ impl Makers {
             transformers,
             generators,
             asks: Arc::new(Asks::new(secrets, manifest.model, adapter, calls)?),
+            root,
+            secret_files: recipe.fresh.map_or(vec![], |fresh| fresh.secret_files),
         })
     }
 
@@ -205,16 +215,24 @@ impl Makers {
         if let (Kind::Transformer(_), false) = (&maker.plugin, inputs.len() == 1) {
             return Err(failed("it takes one trajectory for each call".into()));
         }
+        let mut config = json!({});
+        if !maker.settings.is_empty() {
+            config["settings"] = maker.settings.clone().into();
+        }
         let by = Maker {
             plugin: maker.name.clone(),
             artifact: maker.build.clone(),
-            config: json!({}),
+            config,
             seed,
         };
         let making = self.registry.making(access.clone(), by, inputs);
         let call = Arc::new(Call {
             making: making.map_err(refused)?,
             asks: self.asks.clone(),
+            root: self.root.clone(),
+            secret_files: self.secret_files.clone(),
+            registry: self.registry.clone(),
+            settings: Value::from(maker.settings.clone()).to_string(),
             left: Mutex::new(READS),
             forbidden: AtomicBool::new(false),
             asked: AtomicBool::new(false),
@@ -238,7 +256,7 @@ impl Makers {
         }
         let mut making = call.making;
         if call.asked.into_inner() {
-            making.maker.config = json!({ "model": self.asks.model.name });
+            making.maker.config["model"] = self.asks.model.name.clone().into();
         }
         let drafts = proposed.into_iter().map(draft).collect();
         making.finish(drafts).map_err(refused)
@@ -270,6 +288,10 @@ fn draft(draft: ArtifactDraft) -> Draft {
 struct Call {
     making: train::Making,
     asks: Arc<Asks>,
+    registry: Arc<Registry>,
+    root: PathBuf,
+    secret_files: Vec<String>,
+    settings: String,
     /// The bytes that it may still read.
     left: Mutex<u64>,
     /// Whether it asked for what is not among its inputs, or was revoked.
@@ -314,19 +336,57 @@ pub(crate) fn seen(a: train::Artifact) -> host::Artifact {
     }
 }
 
-/// The files of `r` as a plugin sees them.
-pub(crate) fn listed(r: &ArtifactRef, files: Vec<SourceFile>) -> Option<Vec<FileEntry>> {
-    // Those of a trajectory are in the snapshot of its conversation, which
-    // nothing reads yet. To say that there are none would be wrong.
-    if r.kind == ArtifactKind::Trajectory && files.is_empty() {
-        return None;
-    }
-    let entry = |f: SourceFile| FileEntry {
-        path: f.path,
-        size: f.data.size,
-        executable: f.executable,
+/// The files as a plugin sees them, or `None` if they are not known.
+pub(crate) fn listed(root: &Path, files: Files) -> Result<Option<Vec<FileEntry>>, String> {
+    Ok(match files {
+        Files::Kept(files) => {
+            let entry = |f: train::SourceFile| FileEntry {
+                path: f.path,
+                size: f.data.size,
+                executable: f.executable,
+            };
+            Some(files.into_iter().map(entry).collect())
+        }
+        Files::Snapshot(commit) => {
+            let entry = |f: snapshot::Kept| FileEntry {
+                path: f.path,
+                size: f.size,
+                executable: f.executable,
+            };
+            let files = snapshot::list(root, &commit)?;
+            Some(files.into_iter().map(entry).collect())
+        }
+        Files::Unknown => None,
+    })
+}
+
+/// Bytes of a file that a workspace started from, for a plugin: nothing of
+/// one that was redacted, or whose name often holds secrets and is not among
+/// `secret_files`. The outer error is that the snapshot can't be read.
+pub(crate) fn started_from(
+    registry: &Registry,
+    commit: &Commit,
+    secret_files: &[String],
+    path: &str,
+    start: u64,
+    max: usize,
+) -> Result<Result<Vec<u8>, ArtifactError>, String> {
+    let files = snapshot::list(registry.root(), commit)?;
+    let shown = |f: &&snapshot::Kept| f.path == path && !f.link;
+    let shown = files.iter().find(shown);
+    // As for a run: a plugin may put it in what it makes.
+    let Some(file) = shown.filter(|f| !may_hold_secret(&f.path, secret_files)) else {
+        return Ok(Err(ArtifactError::Refused("it has no such file".into())));
     };
-    Some(files.into_iter().map(entry).collect())
+    let data = snapshot::read(registry.root(), &[file])?.remove(0);
+    Ok(match registry.was_redacted(&data) {
+        Ok(true) => Err(ArtifactError::Unavailable),
+        Ok(false) => {
+            let start = usize::try_from(start).unwrap_or(usize::MAX);
+            Ok(data.into_iter().skip(start).take(max).collect())
+        }
+        Err(e) => Err(e),
+    })
 }
 
 impl host::Reading for Call {
@@ -346,10 +406,15 @@ impl host::Reading for Call {
     }
 
     fn files(&self, r: &ArtifactRef) -> Result<Option<Vec<FileEntry>>, String> {
-        let files = self.answer(self.making.files(r), |files| {
-            files.iter().map(|f| f.path.len()).sum()
-        })?;
-        Ok(files.and_then(|files| listed(r, files)))
+        let files = match self.making.files(r) {
+            Ok(files) => Ok(listed(&self.root, files)?),
+            Err(e) => Err(e),
+        };
+        let size = |files: &Option<Vec<FileEntry>>| {
+            let files = files.iter().flatten();
+            files.map(|f| f.path.len()).sum()
+        };
+        Ok(self.answer(files, size)?.flatten())
     }
 
     fn read_file(
@@ -359,12 +424,24 @@ impl host::Reading for Call {
         start: u64,
         max: u32,
     ) -> Result<Option<Vec<u8>>, String> {
-        let read = self.making.read_file(r, path, start, max as usize);
+        let max = max as usize;
+        let read = match self.making.files(r) {
+            Ok(Files::Snapshot(commit)) => {
+                let secret = &self.secret_files;
+                started_from(&self.registry, &commit, secret, path, start, max)?
+            }
+            Ok(_) => self.making.read_file(r, path, start, max),
+            Err(e) => Err(e),
+        };
         self.answer(read, Vec::len)
     }
 }
 
 impl host::Making for Call {
+    fn settings(&self) -> String {
+        self.settings.clone()
+    }
+
     fn complete(&self, request: &Request) -> Result<String, String> {
         self.asked.store(true, Relaxed);
         // A plugin that went on without the model would make something else

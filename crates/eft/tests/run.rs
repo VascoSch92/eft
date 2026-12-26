@@ -4641,7 +4641,7 @@ fn a_setting_changed_in_control_is_a_commit() {
     s.shows("2,000 tokens");
     s.shows("Saved");
     // The permissions are one of three.
-    s.send("\x1b[F\x1b[A\x1b[A\r");
+    s.send("\x1b[F\x1b[A\x1b[A\x1b[A\r");
     s.shows("‹ ask ›");
     s.send("\x1b[C");
     s.shows("‹ edits ›");

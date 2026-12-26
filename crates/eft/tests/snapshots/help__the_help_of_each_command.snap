@@ -14,6 +14,7 @@ Commands:
   init      Make the agent's source, ~/.eft/source, and the store
   list      List the conversations
   log       Show, verify and tail conversation logs
+  mcp       Add, list and remove MCP servers, whose tools the agent uses
   rollback  Run an earlier version of the agent, or the latest again
   run       Chat with the agent in the terminal
   secret    Set, list and delete secrets
@@ -303,6 +304,69 @@ Options:
 
 Example:
   eft log tail conv_01JE7Q
+
+── eft mcp --help ──
+Add, list and remove MCP servers, whose tools the agent uses
+
+Usage: eft mcp <COMMAND>
+
+Commands:
+  add   Add a server, and ask it for its tools
+  list  Print the servers, one per line: name, URL and the name of the key
+  rm    Remove a server. Its secret stays
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+Examples:
+  eft mcp add deepwiki https://mcp.deepwiki.com/mcp
+  eft mcp add github https://api.githubcopilot.com/mcp/readonly --key github
+  eft mcp list
+  eft mcp rm github
+
+The servers are in eft.toml, and each change is a commit, so `eft rollback`
+takes it back. The agent has the tool `mcp` while there is a server.
+
+Exit codes:
+  0  ok
+  1  error
+  2  usage error
+  3  stopped by you: Ctrl-C left eft run
+  4  eft log verify found the log broken
+
+── eft mcp add --help ──
+Add a server, and ask it for its tools
+
+Usage: eft mcp add [OPTIONS] <NAME> <URL>
+
+Arguments:
+  <NAME>  What the agent calls it: letters, digits, `-` and `_`
+  <URL>   Its MCP endpoint: `https`, or `http` to this machine
+
+Options:
+      --key <SECRET>  The secret with its key, sent as `authorization: Bearer <key>`. Without a secret of that name, you are asked for its value
+      --about <TEXT>  What it is for, so that the agent knows when to use it
+  -h, --help          Print help
+
+── eft mcp list --help ──
+Print the servers, one per line: name, URL and the name of the key
+
+Usage: eft mcp list
+
+Options:
+  -h, --help  Print help
+
+── eft mcp rm --help ──
+Remove a server. Its secret stays
+
+Usage: eft mcp rm <NAME>
+
+Arguments:
+  <NAME>  The server's name
+
+Options:
+  -h, --help  Print help
 
 ── eft rollback --help ──
 Run an earlier version of the agent, or the latest again

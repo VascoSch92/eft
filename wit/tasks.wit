@@ -142,10 +142,21 @@ interface artifact-read {
   /// the whole.
   events: func(r: artifact-ref, start: seqno, limit: u32) -> option<list<event>>;
   /// The files of an artifact. Those of a trajectory are the files that its
-  /// workspace started from.
+  /// workspace started from, and `none` if they are not known. A link is
+  /// among them, and can't be read.
   files: func(r: artifact-ref) -> option<list<file-entry>>;
-  /// Bytes of one file, from byte `start` on.
+  /// Bytes of one file, from byte `start` on. `none` for one that a workspace
+  /// started from if its path has a name that often holds secrets, such as
+  /// `.env`, and `fresh.secret_files` of the recipe does not name it.
   read-file: func(r: artifact-ref, path: string, start: u64, max-bytes: u32) -> option<list<u8>>;
+}
+
+/// What you tell a generator in `train.toml`, in `[settings.<plugin>]`.
+interface generator-settings {
+  /// JSON: an object with what is in that table, and `{}` if there is none.
+  /// The manifest of all that the call makes has it too, so it is no place
+  /// for a secret.
+  get: func() -> string;
 }
 
 /// Lists what there is in the train and dev windows. `window` has no other
@@ -193,6 +204,7 @@ world transformer {
 world generator {
   import artifact-read;
   import proposer-model;
+  import generator-settings;
   use task-types.{artifact-kind, artifact-ref, artifact-draft};
 
   record generator-kinds {

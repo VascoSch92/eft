@@ -11,9 +11,12 @@ use wasmtime::component::{Resource, ResourceTable};
 
 use crate::bindings::tool::harness::api::gateway as wit_gateway;
 use crate::bindings::tool::harness::api::{
-    log_read, plugin_types, side_model, types as wit, wire_types,
+    log_read, plugin_types, settings, side_model, types as wit, wire_types,
 };
-use crate::{Clock, Grant, HttpRequest, HttpResponse, Index, Making, Memory, SideModel, Training};
+use crate::{
+    Clock, Grant, HttpRequest, HttpResponse, Index, Making, Memory, SideModel, ToolSettings,
+    Training,
+};
 
 /// The state of one call: what its `log-read` import may see, for `invoke`
 /// where its `gateway` import goes, and what it has used.
@@ -27,6 +30,8 @@ pub struct Ctx {
     pub(crate) effects: Option<(Arc<Gateway>, Arc<dyn Live>)>,
     /// What answers a tool's questions to the model, for `invoke`.
     pub(crate) side_model: Option<Arc<dyn SideModel>>,
+    /// What a tool may read of `eft.toml`.
+    pub(crate) settings: ToolSettings,
     /// What answers the imports of a training plugin.
     pub(crate) training: Option<Arc<dyn Training>>,
     /// The same for a plugin that makes artifacts.
@@ -359,6 +364,12 @@ impl wit_gateway::Host for Ctx {
             .fetch_with_secrets(live, grant, req.into(), &secrets)
             .map(Into::into)
             .map_err(wit_error))
+    }
+}
+
+impl settings::Host for Ctx {
+    fn get(&mut self, name: String) -> wasmtime::Result<Option<String>> {
+        Ok(self.settings.get(&name).cloned())
     }
 }
 

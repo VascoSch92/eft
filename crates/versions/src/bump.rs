@@ -80,7 +80,7 @@ fn unbind(text: &str, failed: &[(&str, &String)], messages: &str) -> Result<Stri
 /// Takes the names that are `gone` out of a list, each with the comment
 /// on its line. To `toml_edit` the comment after a name is in front of
 /// the next name, or at the end of the list.
-fn take_out(names: &mut Array, gone: impl Fn(&str) -> bool) {
+pub(crate) fn take_out(names: &mut Array, gone: impl Fn(&str) -> bool) {
     let text = |raw: Option<&RawString>| {
         raw.and_then(RawString::as_str)
             .unwrap_or_default()
