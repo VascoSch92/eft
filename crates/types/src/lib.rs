@@ -619,15 +619,52 @@ pub struct GateOpened {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateCases {
     pub conversation: ConversationId,
-    /// The hash of all that decides what is made and admitted. With another,
-    /// it is tried again. Without one it is too: a workspace could not be set
-    /// up, so nothing was found out of a case.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub with: Option<Digest>,
+    /// Up to which event it was read. With more of them it is tried again.
+    pub head: Seq,
+    /// The hash of all else that decides what is made and admitted. With
+    /// another, it is tried again.
+    pub with: Digest,
     pub cases: Vec<GateCase>,
+    /// What no workspace could be set up for, so that nothing was found out of
+    /// it. Only that is tried again the next time, and nothing is made anew.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_set_up: Vec<GateNotSetUp>,
     /// Why there is no other case.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub left_out: Vec<String>,
+    pub left_out: Vec<GateLeftOut>,
+}
+
+/// The digests of what may be a case.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateNotSetUp {
+    pub task: Digest,
+    pub environment: Digest,
+    pub verifier: Digest,
+}
+
+/// Why there is no case. It has no words of a plugin: they can have some of
+/// the conversation, and would stay here after that was deleted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateLeftOut {
+    pub why: NoCase,
+    /// The plugin that made nothing, by its name in the recipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoCase {
+    /// The conversation can't be read, as after a redaction.
+    Gone,
+    /// The plugin failed.
+    Failed,
+    /// The plugin needs more calls of the model than `[budget]` has.
+    Budget,
+    /// Nothing that was made is a task with its check and an environment.
+    Nothing,
+    /// One was made, and was not admitted.
+    NotAdmitted,
 }
 
 /// Body of `gate.query`: what the gate measured of one candidate on the

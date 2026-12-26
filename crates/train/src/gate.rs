@@ -59,13 +59,11 @@ impl Recorded {
         self.cases.get(id).map_or(&[], |tried| &tried.cases)
     }
 
-    /// The same, if they were made with this. `None` if it is to be tried.
-    pub fn tried(&self, id: &ConversationId, with: &Digest) -> Option<&[GateCase]> {
-        let tried = self
-            .cases
-            .get(id)
-            .filter(|tried| tried.with.as_ref() == Some(with))?;
-        Some(&tried.cases)
+    /// What was tried of the conversation up to `head`, and with this. `None`
+    /// if it is to be tried.
+    pub fn tried(&self, id: &ConversationId, head: Seq, with: &Digest) -> Option<&GateCases> {
+        let tried = self.cases.get(id)?;
+        (tried.head == head && tried.with == *with).then_some(tried)
     }
 }
 
@@ -407,7 +405,8 @@ impl Gate<'_> {
     }
 
     /// Opens the gate window of `placed`, if it is full: where the gate is
-    /// `now`, with none open. Each conversation is read up to where it is now.
+    /// `now`, with none open. Each conversation is read up to where it is now,
+    /// or up to where its cases were made from.
     pub fn open(
         &self,
         placed: &[Placed],
@@ -421,14 +420,14 @@ impl Gate<'_> {
         }
         let fresh = self.recipe.gate.evidence.fresh;
         let head = |p: &Placed| {
+            let tried = now.cases.get(&p.id).filter(|_| fresh);
             Ok(GateHead {
-                head: self.log.head(&p.id).map_err(|_| Error::Unread)?,
-                conversation: p.id.clone(),
-                cases: if fresh {
-                    now.cases(&p.id).to_vec()
-                } else {
-                    vec![]
+                head: match tried {
+                    Some(tried) => tried.head,
+                    None => self.log.head(&p.id).map_err(|_| Error::Unread)?,
                 },
+                conversation: p.id.clone(),
+                cases: tried.map_or_else(Vec::new, |tried| tried.cases.clone()),
             })
         };
         let window = GateOpened {

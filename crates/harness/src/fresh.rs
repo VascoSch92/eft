@@ -64,12 +64,14 @@ impl Input {
     /// The artifact `r` of the registry, if `access` may read it: its bytes
     /// are those that its digest names. An environment gets the files of what
     /// its `files_from` names too, but those in its `leave_out`: a file, or a
-    /// directory with all that is in it. Its own go over them.
+    /// directory with all that is in it. Its own go over them. Only a store
+    /// that can't be read is another error than [`Error::Refused`].
     pub fn stored(registry: &Registry, access: &Access, r: &ArtifactRef) -> Result<Input, Error> {
-        let refused = |why: String| Error::Refused(format!("the artifact {}: {why}", r.digest.0));
-        let artifact = registry
-            .get(access, r)
-            .map_err(|e| refused(e.to_string()))?;
+        let refused = |e: ArtifactError| match e {
+            ArtifactError::Store(_) => e.into(),
+            e => Error::Refused(format!("the artifact {}: {e}", r.digest.0)),
+        };
+        let artifact = registry.get(access, r).map_err(refused)?;
         let files = files(registry, access, r, &artifact, &|_| false).map_err(refused)?;
         Ok(Input {
             digest: r.digest.clone(),
@@ -100,37 +102,37 @@ fn files(
     r: &ArtifactRef,
     artifact: &train::Artifact,
     out: &dyn Fn(&str) -> bool,
-) -> Result<Vec<File>, String> {
-    let text = |e: ArtifactError| e.to_string();
+) -> Result<Vec<File>, ArtifactError> {
+    let no = ArtifactError::Refused;
     let file = |path: &str, data, executable| File {
         path: path.into(),
         data,
         executable,
         modified: None,
     };
-    let own = match registry.files(access, r).map_err(text)? {
+    let own = match registry.files(access, r)? {
         Files::Kept(files) => {
             let kept = files.iter().filter(|f| !out(&f.path)).map(|f| {
                 let data = registry.read_file(access, r, &f.path, 0, usize::MAX)?;
                 Ok(file(&f.path, data, f.executable))
             });
-            kept.collect::<Result<Vec<_>, _>>().map_err(text)?
+            kept.collect::<Result<Vec<_>, ArtifactError>>()?
         }
         Files::Snapshot(commit) => {
-            let kept = snapshot::list(registry.root(), &commit)?;
+            let kept = snapshot::list(registry.root(), &commit).map_err(no)?;
             let kept: Vec<_> = kept.iter().filter(|f| !out(&f.path)).collect();
             if let Some(link) = kept.iter().find(|f| f.link) {
                 let path = &link.path;
-                return Err(format!(
+                return Err(no(format!(
                     "`{path}` is a link, which a fresh run can't have: name it in `leave_out`"
-                ));
+                )));
             }
-            let read = snapshot::read(registry.root(), &kept)?;
+            let read = snapshot::read(registry.root(), &kept).map_err(no)?;
             let mut files = Vec::new();
             for (f, data) in kept.into_iter().zip(read) {
-                if registry.was_redacted(&data).map_err(text)? {
+                if registry.was_redacted(&data)? {
                     let path = &f.path;
-                    return Err(format!("`{path}` was redacted: name it in `leave_out`"));
+                    return Err(no(format!("`{path}` was redacted: name it in `leave_out`")));
                 }
                 files.push(file(&f.path, data, f.executable));
             }
@@ -139,11 +141,11 @@ fn files(
         Files::Unknown => {
             let why = "it is not known which files this trajectory started from: eft keeps those \
                        of the start of a conversation alone";
-            return Err(why.into());
+            return Err(no(why.into()));
         }
     };
     let from = match r.kind {
-        ArtifactKind::Environment => FilesFrom::of(&artifact.body)?,
+        ArtifactKind::Environment => FilesFrom::of(&artifact.body).map_err(no)?,
         _ => return Ok(own),
     };
     let Some(digest) = from.files_from else {
@@ -151,8 +153,9 @@ fn files(
     };
     let mut parents = artifact.manifest.parents.iter().map(|p| &p.artifact);
     let parent = parents.find(|p| p.digest == digest);
-    let parent = parent.ok_or("its `files_from` is nothing that it was made from")?;
-    let under = registry.get(access, parent).map_err(text)?;
+    let parent =
+        parent.ok_or_else(|| no("its `files_from` is nothing that it was made from".into()))?;
+    let under = registry.get(access, parent)?;
     let below = |path: &str, dir: &str| path.strip_prefix(dir).is_some_and(|p| p.starts_with('/'));
     // A file of its own goes over one of the same path.
     let out = |path: &str| {
@@ -168,11 +171,11 @@ fn files(
             k == f || below(&k, &f) || below(&f, &k)
         };
         if let Some(k) = all.iter().find(clash) {
-            return Err(format!(
+            return Err(no(format!(
                 "its own file `{f}` can't be next to `{}` of the conversation: one would be in \
                  the place of the other. Name that in `leave_out`, or call its own as that",
                 k.path
-            ));
+            )));
         }
     }
     all.extend(own);
@@ -617,8 +620,10 @@ impl Runs {
     /// Refuses artifacts that were not made from one conversation.
     fn one_source(&self, all: &[&Input]) -> Result<(), Error> {
         let digests: Vec<_> = all.iter().map(|input| &input.digest).collect();
-        let one = self.registry.one_source(&digests);
-        one.map_err(|e| Error::Refused(e.to_string()))
+        match self.registry.one_source(&digests) {
+            Err(ArtifactError::Refused(why)) => Err(Error::Refused(why)),
+            one => Ok(one?),
+        }
     }
 
     /// The runtimes that the recipe allows and the provider can open.

@@ -15,8 +15,11 @@ use event_log::{JsonlStore, LogStore, line_digest};
 use gateway::Secrets;
 use kernel::Window;
 use serde_json::json;
-use train::{Access, ArtifactError, Conversations, Gate, Held, Placed, Recipe, Recorded};
-use types::{ConversationId, GateCases, GateHead, GateInputs};
+use train::{Access, ArtifactError, Conversations, Gate, Held, Recipe, Recorded};
+use types::{
+    ArtifactKind, ArtifactRef, Commit, ConversationId, Digest, GateCases, GateHead, GateInputs,
+    GateLeftOut, GateNotSetUp, NoCase, Seq,
+};
 use versions::Versions;
 
 use crate::Error;
@@ -37,12 +40,17 @@ pub type Cases = Vec<(ConversationId, Vec<Case>)>;
 /// `None` if it is not full yet, or if `[budget] model_calls` was spent before
 /// it was: the next call goes on. An error leaves all as it is, also one that
 /// says that the provider of the workspaces or that of the model can't be
-/// reached. It can name what is held back, so it is for the owner alone.
+/// reached.
+///
+/// `tell` gets in words why a conversation has no case, or one less. The words
+/// and those of an error can have some of what is held back: they are for the
+/// owner alone, and not to be stored.
 pub fn gate_cases(
     source: &Path,
     recipe: &Recipe,
     held: &Held,
     secrets: Arc<dyn Secrets>,
+    tell: &mut dyn FnMut(String),
 ) -> Result<Option<Cases>, Error> {
     let versions = Versions::open(source)?;
     let main = versions.resolve("refs/heads/main")?;
@@ -88,17 +96,15 @@ pub fn gate_cases(
         makers: Makers::asking(source, asks.clone(), contents.clone())?,
         asks,
         contents,
-        runs,
-        log: &log,
+        runs: runs.clone(),
     };
-    let with = json!([
-        file.commit,
-        inputs,
-        resolver,
-        maker.makers.builds(),
-        maker.runs.version()?,
-    ]);
-    let with = line_digest(with.to_string().as_bytes());
+    let with = with(
+        &file.commit,
+        &inputs,
+        &resolver,
+        &maker.makers.builds(),
+        &maker.runs.version()?,
+    );
     let mut ready: HashMap<ConversationId, Vec<Case>> = HashMap::new();
     loop {
         let now = gate.now()?;
@@ -115,65 +121,117 @@ pub fn gate_cases(
             return Ok(opened.map(|o| o.conversations.into_iter().map(family).collect()));
         };
         let access = Access::host(held, &placed)?;
-        if let Some(tried) = now.tried(&next.id, &with) {
-            let again = tried.iter().map(|case| maker.runs.again(&access, case));
-            if let Some(cases) = again.collect::<Result<Option<Vec<_>>, _>>()? {
-                ready.insert(next.id.clone(), cases);
-                continue;
+        let head = log.head(&next.id)?;
+        let tried = now.tried(&next.id, head, &with);
+        let before = match tried {
+            Some(tried) => {
+                let again = tried.cases.iter().map(|case| runs.again(&access, case));
+                let cases = again.collect::<Result<Option<Vec<_>>, _>>()?;
+                cases.map(|cases| (tried, cases))
             }
-        }
-        let Some(made) = maker.make(&access, next)? else {
-            return Ok(None);
+            None => None,
         };
-        held.tried(GateCases {
+        let mut tell = |why| tell(format!("the conversation `{}`: {why}", next.id.0));
+        let made = match before {
+            Some((tried, cases)) => {
+                let made = Made {
+                    cases,
+                    left_out: tried.left_out.clone(),
+                    not_set_up: Vec::new(),
+                };
+                let pairs: Vec<_> = tried.not_set_up.iter().map(refs).collect();
+                maker.admit(&access, &pairs, made, &mut tell)?
+            }
+            None => match maker.make(&access, &next.id, head, &mut tell)? {
+                Some(made) => made,
+                None => return Ok(None),
+            },
+        };
+        let line = GateCases {
             conversation: next.id.clone(),
-            with: made.whole.then(|| with.clone()),
+            head,
+            with: with.clone(),
             cases: made.cases.iter().map(Case::named).collect(),
+            not_set_up: made.not_set_up,
             left_out: made.left_out,
-        })?;
+        };
+        if tried != Some(&line) {
+            held.tried(line)?;
+        }
         ready.insert(next.id.clone(), made.cases);
     }
 }
 
+/// The hash of all that decides what is made of a conversation and admitted,
+/// besides the conversation.
+fn with(
+    recipe: &Commit,
+    inputs: &GateInputs,
+    resolver: &Digest,
+    makers: &[(&str, &Digest)],
+    provider: &str,
+) -> Digest {
+    let all = json!([recipe, inputs, resolver, makers, provider]);
+    line_digest(all.to_string().as_bytes())
+}
+
+fn refs(pair: &GateNotSetUp) -> [ArtifactRef; 3] {
+    let of = |kind, digest: &Digest| ArtifactRef {
+        kind,
+        digest: digest.clone(),
+    };
+    [
+        of(ArtifactKind::Task, &pair.task),
+        of(ArtifactKind::Environment, &pair.environment),
+        of(ArtifactKind::Verifier, &pair.verifier),
+    ]
+}
+
 /// What came of one conversation.
+#[derive(Default)]
 struct Made {
     cases: Vec<Case>,
+    not_set_up: Vec<GateNotSetUp>,
     /// Why there is no other.
-    left_out: Vec<String>,
-    /// Whether that was found out of each: a workspace could be set up.
-    whole: bool,
+    left_out: Vec<GateLeftOut>,
 }
 
 impl Made {
-    fn none(why: String) -> Made {
+    fn none(why: NoCase, plugin: Option<String>) -> Made {
         Made {
-            cases: Vec::new(),
-            left_out: vec![why],
-            whole: true,
+            left_out: vec![GateLeftOut { why, plugin }],
+            ..Made::default()
         }
     }
 }
 
 /// What makes the cases of a conversation, and admits them.
-struct Maker<'a> {
+struct Maker {
     makers: Makers,
     asks: Arc<Asks>,
     contents: Arc<Contents>,
     runs: Arc<Runs>,
-    log: &'a JsonlStore,
 }
 
-impl Maker<'_> {
-    /// The cases of one conversation, and why there is no other. `None` if the
-    /// calls of the model were spent on others before it.
-    fn make(&self, access: &Access, of: &Placed) -> Result<Option<Made>, Error> {
-        let none = |why: String| Ok(Some(Made::none(why)));
+impl Maker {
+    /// The cases of the conversation `of` up to `head`, and why there is no
+    /// other. `None` if the calls of the model were spent on others before it.
+    fn make(
+        &self,
+        access: &Access,
+        of: &ConversationId,
+        head: Seq,
+        tell: &mut dyn FnMut(String),
+    ) -> Result<Option<Made>, Error> {
         let registry = self.makers.registry();
-        let from = match registry.record(&of.id, 1, self.log.head(&of.id)?) {
+        let from = match registry.record(of, 1, head) {
             Ok(from) => from,
             Err(ArtifactError::Store(e)) => return Err(e.into()),
             // A part of it was redacted, or it is gone.
-            Err(e) => return none(e.to_string()),
+            Err(e) => {
+                tell(e.to_string());
+                return Ok(Some(Made::none(NoCase::Gone, None)));
+            }
         };
         let whole = self.asks.unasked();
         let made = match self.makers.family(access, &[from], 0) {
@@ -181,40 +239,107 @@ impl Maker<'_> {
             // With all of them it was not enough: it never is.
             Err((Unmade::Spent, ..)) if !whole => return Ok(None),
             Err((Unmade::Unanswered, _, why)) => return Err(Error::Unanswered(why)),
-            Err((_, name, why)) => return none(format!("plugin `{name}`: {why}")),
+            Err((kind, name, why)) => {
+                tell(format!("plugin `{name}`: {why}"));
+                let why = match kind {
+                    Unmade::Spent => NoCase::Budget,
+                    _ => NoCase::Failed,
+                };
+                return Ok(Some(Made::none(why, Some(name))));
+            }
         };
-        let index = Index::open(
-            registry.clone(),
+        // Only what the plugins of the recipe made now: with other ones they
+        // may have made another case before.
+        let pairs = self.index(access).pairs(&registry.now()?, &made);
+        if pairs.is_empty() {
+            tell("nothing that was made is a task with its check and an environment".into());
+            return Ok(Some(Made::none(NoCase::Nothing, None)));
+        }
+        let made = self.admit(access, &pairs, Made::default(), tell)?;
+        Ok(Some(made))
+    }
+
+    /// Adds to `made` what comes of `pairs`. No model is asked.
+    fn admit(
+        &self,
+        access: &Access,
+        pairs: &[[ArtifactRef; 3]],
+        mut made: Made,
+        tell: &mut dyn FnMut(String),
+    ) -> Result<Made, Error> {
+        let (index, now) = (self.index(access), self.makers.registry().now()?);
+        for pair in pairs {
+            let left_out = match index.case_in(&now, pair)? {
+                Ok((_, case)) => {
+                    made.cases.push(Arc::unwrap_or_clone(case));
+                    continue;
+                }
+                Err(left_out) => left_out,
+            };
+            let [task, environment, verifier] = pair.each_ref().map(|r| r.digest.clone());
+            tell(format!(
+                "the case of the verifier {}: {}",
+                verifier.0, left_out.why
+            ));
+            if left_out.not_set_up {
+                made.not_set_up.push(GateNotSetUp {
+                    task,
+                    environment,
+                    verifier,
+                });
+            } else {
+                made.left_out.push(GateLeftOut {
+                    why: NoCase::NotAdmitted,
+                    plugin: None,
+                });
+            }
+        }
+        Ok(made)
+    }
+
+    fn index(&self, access: &Access) -> Index {
+        Index::open(
+            self.makers.registry().clone(),
             access.clone(),
             access.clone(),
             Some(self.runs.clone()),
             self.contents.clone(),
-        );
-        let now = registry.now()?;
-        // Only what the plugins of the recipe made now: with other ones they
-        // may have made another case before.
-        let pairs = index.pairs(&now, &made);
-        if pairs.is_empty() {
-            return none(
-                "nothing that was made is a task with its check and an environment".into(),
-            );
-        }
-        let mut made = Made {
-            cases: Vec::new(),
-            left_out: Vec::new(),
-            whole: true,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With another of these, another case may come of a conversation.
+    #[test]
+    fn each_part_that_decides_of_a_case_changes_the_hash() {
+        let d = |c: &str| Digest(c.into());
+        let of = |parts: [&str; 7]| {
+            let [recipe, settings, grader, resolver, maker, build, provider] = parts;
+            let inputs = GateInputs {
+                settings: d(settings),
+                grader: d(grader),
+            };
+            let makers = [(maker, &d(build))];
+            with(
+                &Commit(recipe.into()),
+                &inputs,
+                &d(resolver),
+                &makers,
+                provider,
+            )
         };
-        for pair in &pairs {
-            match index.case_in(&now, pair)? {
-                Ok((_, case)) => made.cases.push(Arc::unwrap_or_clone(case)),
-                Err(left_out) => {
-                    let (verifier, why) = (&pair[2].digest.0, left_out.why);
-                    made.left_out
-                        .push(format!("the case of the verifier {verifier}: {why}"));
-                    made.whole &= !left_out.not_set_up;
-                }
-            }
+        let same = ["a"; 7];
+        assert_eq!(of(same), of(same));
+        let mut all = vec![of(same)];
+        for i in 0..same.len() {
+            let mut other = same;
+            other[i] = "b";
+            let other = of(other);
+            assert!(!all.contains(&other), "part {i}");
+            all.push(other);
         }
-        Ok(Some(made))
     }
 }

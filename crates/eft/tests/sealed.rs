@@ -5,12 +5,14 @@
 
 #![cfg(unix)]
 
+use std::cell::RefCell;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::thread;
 
 use event_log::{
@@ -22,9 +24,9 @@ use kernel::{DENIED_BY_YOU, Window};
 use serde_json::{Value, json};
 use train::{Evidence, Recipe, Record};
 use types::{
-    Body, By, CallDeclared, CallId, CallState, CallStateChange, Claims, ConversationId,
-    ConversationStarted, Decision, GateCases, GateClosed, GateClosing, GateOpened, InputBody, Risk,
-    Timestamp,
+    Body, By, CallDeclared, CallId, CallState, CallStateChange, Claims, Commit, ConversationId,
+    ConversationStarted, Decision, GateCases, GateClosed, GateClosing, GateLeftOut, GateOpened,
+    InputBody, NoCase, Risk, Snapshot, Timestamp,
 };
 
 const FRESH: Evidence = Evidence {
@@ -44,7 +46,7 @@ impl Secrets for NoKey {
     }
 }
 
-fn git(source: &Path, args: &[&str]) {
+fn git(source: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
         .arg(source)
@@ -56,10 +58,13 @@ fn git(source: &Path, args: &[&str]) {
         .output()
         .unwrap();
     assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().into()
 }
 
-/// A model that says `ok`, and its port.
-fn model() -> u16 {
+/// A model that says `ok`: its port, and how often it was asked.
+fn model() -> (u16, Arc<AtomicU32>) {
+    let asked = Arc::new(AtomicU32::new(0));
+    let count = asked.clone();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     thread::spawn(move || {
@@ -75,6 +80,7 @@ fn model() -> u16 {
             let len = lines.find_map(|l| l.strip_prefix("content-length: "));
             let mut body = vec![0; len.unwrap().trim().parse().unwrap()];
             stream.read_exact(&mut body).unwrap();
+            count.fetch_add(1, SeqCst);
             let reply = json!({
                 "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1},
@@ -84,7 +90,7 @@ fn model() -> u16 {
             write!(stream, "{head}\r\ncontent-length: {len}\r\n\r\n{reply}").unwrap();
         }
     });
-    port
+    (port, asked)
 }
 
 /// An agent whose recipe has a gate window of two and a test window of one,
@@ -93,6 +99,8 @@ struct World {
     _tmp: tempfile::TempDir,
     source: PathBuf,
     store: PathBuf,
+    /// What the owner was told.
+    told: RefCell<Vec<String>>,
 }
 
 impl World {
@@ -145,6 +153,7 @@ impl World {
             _tmp: tmp,
             source,
             store,
+            told: RefCell::default(),
         }
     }
 
@@ -157,8 +166,36 @@ impl World {
         git(&self.source, &["commit", "-qam", "changed"]);
     }
 
+    /// The commit of the files that a conversation started from: `n.txt`, and
+    /// `notes.txt` with the word `sealed`.
+    fn snapshot(&self) -> Commit {
+        let files = self.store.join("files");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("n.txt"), "0\n").unwrap();
+        fs::write(files.join("notes.txt"), "sealed").unwrap();
+        git(&files, &["init", "-q"]);
+        git(&files, &["add", "."]);
+        git(&files, &["commit", "-q", "-m", "x"]);
+        let to = self.store.join("snapshots.git");
+        let to = to.to_str().unwrap();
+        git(&files, &["clone", "-q", "--bare", ".", to]);
+        Commit(git(&files, &["rev-parse", "HEAD"]))
+    }
+
+    /// Redacts `text` in a conversation.
+    fn redact(&self, c: &str, text: &str) {
+        let (id, log) = (ConversationId(c.into()), JsonlStore::new(&self.store));
+        let blob = line_digest(text.as_bytes());
+        let fence = log.acquire(&id).unwrap();
+        LocalBlobStore::new(&self.store)
+            .redact(&log, &id, fence, Timestamp::from_ms(200), &blob, "test")
+            .unwrap();
+        log.release(&id, fence).unwrap();
+    }
+
     /// The conversation `c<n>`, the `n`th, that begins with `text`. If you
-    /// `denied` a call in it, it has an outcome.
+    /// `denied` a call in it, it has an outcome. With `snapshot` as its text
+    /// its files are known.
     fn conversation(&self, n: u64, text: &str, denied: bool) {
         let (id, log) = (
             ConversationId(format!("c{n}")),
@@ -168,7 +205,10 @@ impl World {
         let blob = |text: &str| blobs.put(text.as_bytes()).unwrap();
         let started = ConversationStarted {
             workspace: "/w".into(),
-            snapshot: None,
+            snapshot: (text == "snapshot").then(|| Snapshot {
+                commit: Some(self.snapshot()),
+                ..Snapshot::default()
+            }),
         };
         let mut all = vec![
             (None, Body::ConversationStarted(started)),
@@ -228,7 +268,9 @@ impl World {
         recipe.gate.evidence = evidence;
         let record = Record::open(&self.store);
         let held = record.hold().unwrap();
-        let cases = gate_cases(&self.source, &recipe, &held, Arc::new(NoKey))?;
+        let cases = gate_cases(&self.source, &recipe, &held, Arc::new(NoKey), &mut |why| {
+            self.told.borrow_mut().push(why)
+        })?;
         let brief = |(c, cases): (ConversationId, Vec<_>)| (c.0, cases.len());
         Ok(cases.map(|all| all.into_iter().map(brief).collect()))
     }
@@ -325,6 +367,10 @@ fn window(all: &[(&str, usize)]) -> Vec<(String, usize)> {
     all.iter().map(|(c, n)| ((*c).into(), *n)).collect()
 }
 
+fn lines(all: &[&str]) -> Vec<String> {
+    all.iter().map(|line| (*line).into()).collect()
+}
+
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
 fn cases_are_made_for_the_gate_window_alone_and_once() {
@@ -340,16 +386,28 @@ fn cases_are_made_for_the_gate_window_alone_and_once() {
     // From the newest on, and only until there are enough with a case.
     let lines = ["c5 0", "c4 2", "c3 0", "c2 1", "opened c2,c3,c4,c5"];
     assert_eq!(w.record(), lines);
+    // The owner gets the words, and the record none of them: they have some of
+    // the conversation.
+    let told = w.told.borrow().clone();
+    assert!(told[0].starts_with("the conversation `c5`: "), "{told:?}");
+    assert!(
+        told[0].ends_with("passes before anything was done"),
+        "{told:?}"
+    );
+    let failed =
+        "the conversation `c3`: plugin `fixture-case`: there is nothing to check in \"fails\"";
+    assert_eq!(told[1..], [failed]);
     let why = w.events().into_iter().filter_map(|body| match body {
         Body::GateCases(c) => c.left_out.into_iter().next(),
         _ => None,
     });
-    let why: Vec<_> = why.collect();
-    assert!(
-        why[0].ends_with("passes before anything was done"),
-        "{why:?}"
-    );
-    assert!(why[1].contains("there is nothing to check"), "{why:?}");
+    let left_out = |why, plugin: Option<&str>| GateLeftOut {
+        why,
+        plugin: plugin.map(Into::into),
+    };
+    let not_admitted = left_out(NoCase::NotAdmitted, None);
+    let failed = left_out(NoCase::Failed, Some("fixture-case"));
+    assert_eq!(why.collect::<Vec<_>>(), [not_admitted, failed]);
     let made = w.registry();
     for (c, there) in [
         ("c1", false),
@@ -417,7 +475,7 @@ fn with_the_replay_a_conversation_counts_without_a_case() {
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
 fn the_calls_of_the_model_are_counted_for_each_call_and_the_next_goes_on() {
-    let w = World::new((model(), 1));
+    let w = World::new((model().0, 1));
     w.conversation(1, "asks", false);
     w.conversation(2, "asks again", false);
     w.conversation(3, "sealed", true);
@@ -435,6 +493,12 @@ fn the_calls_of_the_model_are_counted_for_each_call_and_the_next_goes_on() {
     w.conversation(3, "sealed", true);
     assert_eq!(w.window(FRESH).unwrap(), None);
     assert_eq!(w.record(), ["c2 0", "c1 1"]);
+    let budget = GateLeftOut {
+        why: NoCase::Budget,
+        plugin: Some("fixture-case".into()),
+    };
+    let first = w.events().remove(0);
+    assert!(matches!(first, Body::GateCases(c) if c.left_out == [budget]));
 }
 
 #[test]
@@ -448,26 +512,99 @@ fn what_can_t_be_reached_is_not_taken_for_a_conversation_without_a_case() {
     let e = w.window(FRESH).unwrap_err();
     assert!(matches!(e, Error::Unanswered(_)), "{e}");
     assert!(w.events().is_empty());
+}
 
-    // Without what a workspace needs it is tried again the next time.
-    let w = World::new((9, 0));
-    w.conversation(1, "good", false);
-    w.conversation(2, "good too", false);
+/// It is made once, whatever its model asks for, and is only admitted again. The
+/// calls are there for the others.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn what_can_t_be_set_up_is_not_paid_again_and_holds_up_no_other() {
+    let (port, asked) = model();
+    let w = World::new((port, 1));
+    w.conversation(1, "asks", false);
+    w.conversation(2, "asks for two", false);
     w.conversation(3, "sealed", true);
     let answers = w.source.join("answers.json");
     let kept = fs::read(&answers).unwrap();
     fs::remove_file(&answers).unwrap();
     assert_eq!(w.window(FRESH).unwrap(), None);
-    assert_eq!(w.record(), ["c2 0", "c1 0"]);
     let tried = w.tried();
-    assert_eq!(tried.with, None);
-    assert!(
-        tried.left_out[0].contains("could not be set up"),
-        "{tried:?}"
-    );
+    assert_eq!((tried.cases.len(), tried.not_set_up.len()), (0, 2));
+    assert!(tried.left_out.is_empty());
+    let told = w.told.borrow().clone();
+    assert!(told[0].contains("could not be set up"), "{told:?}");
+    for _ in 0..3 {
+        assert_eq!(w.window(FRESH).unwrap(), None);
+        assert_eq!(
+            (w.record(), asked.load(SeqCst)),
+            (lines(&["c2 0", "c1 0"]), 2)
+        );
+    }
     fs::write(&answers, kept).unwrap();
+    let full = Some(window(&[("c1", 1), ("c2", 2)]));
+    assert_eq!(w.window(FRESH).unwrap(), full);
+    let all = lines(&["c2 0", "c1 0", "c2 2", "c1 1", "opened c1,c2"]);
+    assert_eq!((w.record(), asked.load(SeqCst)), (all, 2));
+    assert!(w.tried().not_set_up.is_empty());
+}
+
+/// One that you take up again has other events, and maybe another case.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_conversation_that_goes_on_is_tried_again() {
+    let w = World::new((9, 0));
+    w.conversation(1, "good", false);
+    w.conversation(2, "sealed", true);
+    assert_eq!(w.window(FRESH).unwrap(), None);
+    let before = w.tried();
+    assert_eq!(before.head, 2);
+    w.conversation(1, "more", false);
+    assert_eq!(w.window(FRESH).unwrap(), None);
+    assert_eq!((w.record(), w.tried().head), (lines(&["c1 1", "c1 1"]), 4));
+    assert_ne!(w.tried().cases, before.cases);
+    w.conversation(3, "sealed", true);
     let full = Some(window(&[("c1", 1), ("c2", 1)]));
     assert_eq!(w.window(FRESH).unwrap(), full);
+    let opened = w.opened().conversations;
+    let log = JsonlStore::new(&w.store);
+    for c in opened {
+        assert_eq!(c.head, log.head(&c.conversation).unwrap());
+    }
+}
+
+/// The text of a file that a conversation started from can be redacted in
+/// another one. Nothing of the case is revoked then.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_case_with_a_file_that_was_redacted_is_gone_and_holds_up_nothing() {
+    // In a window that is open.
+    let w = World::new((9, 0));
+    w.conversation(1, "snapshot", false);
+    w.conversation(2, "good", false);
+    w.conversation(3, "sealed", true);
+    let full = Some(window(&[("c1", 1), ("c2", 1)]));
+    assert_eq!(w.window(FRESH).unwrap(), full);
+    assert_eq!(w.window(FRESH).unwrap(), full);
+    w.redact("c3", "sealed");
+    assert_eq!(w.window(FRESH).unwrap(), None);
+    assert_eq!(w.record()[3..], ["closed Changed c1,c2"]);
+    // The next one is made of what came since.
+    w.conversation(4, "other", false);
+    w.conversation(5, "another", false);
+    w.conversation(6, "last", true);
+    let next = Some(window(&[("c4", 1), ("c5", 1)]));
+    assert_eq!(w.window(FRESH).unwrap(), next);
+
+    // In one that is not full yet.
+    let w = World::new((9, 0));
+    w.conversation(1, "snapshot", false);
+    w.conversation(2, "sealed", true);
+    assert_eq!(w.window(FRESH).unwrap(), None);
+    w.redact("c2", "sealed");
+    for _ in 0..2 {
+        assert_eq!(w.window(FRESH).unwrap(), None);
+        assert_eq!(w.record(), ["c1 1", "c1 0"]);
+    }
 }
 
 /// Other makers may make a case where the ones before made none.
@@ -513,19 +650,7 @@ fn a_window_closes_if_something_that_it_froze_changed() {
     closes(&w, GateClosing::Changed);
     // A case is gone, with its conversation or with a part of that.
     let w = World::full();
-    let (id, log) = (ConversationId("c1".into()), JsonlStore::new(&w.store));
-    let fence = log.acquire(&id).unwrap();
-    LocalBlobStore::new(&w.store)
-        .redact(
-            &log,
-            &id,
-            fence,
-            Timestamp::from_ms(200),
-            &line_digest(b"one"),
-            "test",
-        )
-        .unwrap();
-    log.release(&id, fence).unwrap();
+    w.redact("c1", "one");
     closes(&w, GateClosing::Changed);
     let w = World::full();
     harness::delete(&w.store, &ConversationId("c1".into())).unwrap();

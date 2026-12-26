@@ -38,13 +38,16 @@ fn check(task: &ArtifactRef, name: &str, right: &str) -> ArtifactDraft {
 impl Guest for Case {
     fn kinds() -> GeneratorKinds {
         GeneratorKinds {
-            takes: vec![ArtifactKind::Task],
+            takes: vec![ArtifactKind::Trajectory, ArtifactKind::Task],
             makes: vec![ArtifactKind::Environment, ArtifactKind::Verifier],
         }
     }
 
     fn generate(inputs: Vec<ArtifactRef>, _seed: u64) -> Result<Vec<ArtifactDraft>, String> {
-        let task = &inputs[0];
+        let of = |kind| inputs.iter().find(|r| r.kind == kind);
+        let Some(task) = of(ArtifactKind::Task) else {
+            return Ok(vec![]);
+        };
         let body = get(task).ok_or("the task can't be read")?.body;
         let body: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
         let has = |word| body["prompt"].as_str().is_some_and(|p| p.contains(word));
@@ -56,16 +59,24 @@ impl Guest for Case {
             })?;
         }
         if has("fails") {
-            return Err("there is nothing to check".into());
+            return Err(format!("there is nothing to check in {}", body["prompt"]));
+        }
+        let mut says = json!({
+            "requires": ["scripted"], "limits": {"seconds": 60, "memory_mb": 64},
+        });
+        let mut files = vec![file("n.txt", "0\n".into())];
+        // The files that the conversation started from, and none of its own.
+        if has("snapshot") {
+            says["files_from"] = of(ArtifactKind::Trajectory)
+                .map(|r| r.digest.as_str())
+                .into();
+            files.clear();
         }
         let environment = ArtifactDraft {
             kind: ArtifactKind::Environment,
             schema: 1,
-            body: json!({
-                "requires": ["scripted"], "limits": {"seconds": 60, "memory_mb": 64},
-            })
-            .to_string(),
-            files: vec![file("n.txt", "0\n".into())],
+            body: says.to_string(),
+            files,
         };
         let mut drafts = vec![environment];
         // It passes before anything was done.

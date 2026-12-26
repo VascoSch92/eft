@@ -111,10 +111,6 @@ impl Runs {
     /// no resolver is asked.
     pub(crate) fn again(&self, access: &Access, named: &GateCase) -> Result<Option<Case>, Error> {
         let digests = [&named.task, &named.environment, &named.verifier];
-        // Asked first: a store that can't be read is another error.
-        if self.registry.unusable(&digests)?.is_some() {
-            return Ok(None);
-        }
         let kinds = [
             ArtifactKind::Task,
             ArtifactKind::Environment,
@@ -125,7 +121,12 @@ impl Runs {
             Input::stored(&self.registry, access, &ArtifactRef { kind, digest })
         };
         let read = kinds.into_iter().zip(digests).map(read);
-        let read: Vec<_> = read.collect::<Result<_, _>>()?;
+        // It was revoked, or a file of it was redacted.
+        let read: Vec<_> = match read.collect() {
+            Ok(read) => read,
+            Err(Error::Refused(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let [task, environment, verifier] = &read[..] else {
             unreachable!("there are three")
         };
@@ -139,8 +140,11 @@ impl Runs {
             Ok(_) | Err(Error::Refused(_)) => return Ok(None),
             Err(e) => return Err(e),
         }
-        let (case, _) = self.case(&plan, [task, environment, verifier])?;
-        Ok(self.still(&case)?.then_some(case))
+        match self.case(&plan, [task, environment, verifier]) {
+            Ok((case, _)) => Ok(Some(case)),
+            Err(Error::Refused(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// The case of the three on `plan`, and what the check says, if they are of

@@ -292,9 +292,18 @@ fn examples() -> Vec<Event> {
             By::Kernel,
             Body::GateCases(GateCases {
                 conversation: ConversationId("conv_01JE7Q".into()),
-                with: Some(digest('c')),
+                head: 41,
+                with: digest('c'),
                 cases: vec![gate_case()],
-                left_out: vec!["the check passes before anything was done".into()],
+                not_set_up: vec![GateNotSetUp {
+                    task: digest('d'),
+                    environment: digest('e'),
+                    verifier: digest('f'),
+                }],
+                left_out: vec![GateLeftOut {
+                    why: NoCase::Failed,
+                    plugin: Some("task-original".into()),
+                }],
             }),
         ),
         Event {

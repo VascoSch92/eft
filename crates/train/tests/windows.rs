@@ -3,11 +3,13 @@
 
 use event_log::{EventDraft, GATE, JsonlStore, LogStore};
 use kernel::{DENIED_BY_YOU, Measured, Said, Verdict, Window};
-use train::{Asked, Error, NetGain, Placed, ProviderName, Recipe, Record, Recorded, windows};
+use train::{
+    Asked, Error, Evidence, NetGain, Placed, ProviderName, Recipe, Record, Recorded, windows,
+};
 use types::{
     Allow, BlobRef, Body, By, CallDeclared, CallId, CallState, CallStateChange, CandId, Claims,
-    Commit, ConversationId, ConversationStarted, Decision, Digest, GateClosing, Risk, Seq,
-    Timestamp,
+    Commit, ConversationId, ConversationStarted, Decision, Digest, GateCases, GateClosing, Risk,
+    Seq, Timestamp,
 };
 
 use std::cell::{Cell, RefCell};
@@ -667,6 +669,46 @@ fn a_window_stays_as_it_was_first_read_and_so_does_each_conversation_in_it() {
     assert!(first.contains(&("c1".into(), head)), "{first:?}");
     // What left the test window waits behind it, unread.
     assert_eq!(s.windows(&r, 1), [Gate, Gate, Gate, Gate, Test]);
+}
+
+/// Its cases are of what was read then, whatever you said since.
+#[test]
+fn a_conversation_with_cases_is_read_up_to_where_they_were_made_from() {
+    let mut r = recipe(1, 2, 1, &["denied_refused"]);
+    let s = store_of(3);
+    let all = ["c1", "c2", "c3"].map(|c| s.store.head(&ConversationId(c.into())).unwrap());
+    assert!(all.iter().all(|head| *head > 1));
+    let record = Record::open(s.dir.path());
+    let held = record.hold().unwrap();
+    let tried = |c: &str| GateCases {
+        conversation: ConversationId(c.into()),
+        head: 1,
+        with: Digest("made".into()),
+        cases: vec![],
+        not_set_up: vec![],
+        left_out: vec![],
+    };
+    held.tried(tried("c1")).unwrap();
+    for (fresh, heads) in [(true, [1, all[1]]), (false, [all[0], all[1]])] {
+        r.gate.evidence = Evidence {
+            replay: true,
+            fresh,
+        };
+        let ids = s.store.conversations().unwrap();
+        let gate = train::Gate {
+            record: &held,
+            log: &s.store,
+            ids: &ids,
+            recipe: &r,
+            at: &commit(1),
+            closed: &[],
+        };
+        let now = Recorded::default();
+        let placed = windows(&s.store, &ids, &r, &[], &now).unwrap();
+        let opened = gate.open(&placed, &gate.now().unwrap(), None).unwrap();
+        let opened = opened.unwrap().conversations;
+        assert_eq!(opened.iter().map(|c| c.head).collect::<Vec<_>>(), heads);
+    }
 }
 
 #[test]
