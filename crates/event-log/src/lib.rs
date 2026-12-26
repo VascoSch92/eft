@@ -15,6 +15,7 @@ use types::{Body, By, CallId, CandId, ConversationId, Digest, Event, Seq, Timest
 
 mod blobs;
 mod jsonl;
+mod stops;
 mod subscribe;
 
 pub use blobs::{BlobStore, Content, LocalBlobStore, redactions};
