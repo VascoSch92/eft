@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "model.retry",
-  "description": "The model call just before it failed, as its final state says, and the model is called again after wait_ms milliseconds, as a new call. status is the HTTP status it failed with, left out if the connection failed before a response came.",
+  "description": "The model call just before it failed, as its final state says, and the model is called again after wait_ms milliseconds, as a new call. status is the HTTP status it failed with, or the one that a stream gave with its error, left out if the connection failed or the reply ended halfway. tokens is there if a part of the reply came: about what it took, one token for every four bytes of the request and of the text that came.",
   "$ref": "envelope.json",
   "required": ["kind", "body"],
   "properties": {
@@ -11,7 +11,16 @@
       "required": ["wait_ms"],
       "properties": {
         "status": { "type": "integer", "minimum": 0 },
-        "wait_ms": { "type": "integer", "minimum": 0 }
+        "wait_ms": { "type": "integer", "minimum": 0 },
+        "tokens": {
+          "type": "object",
+          "required": ["in", "out"],
+          "properties": {
+            "in": { "type": "integer", "minimum": 0 },
+            "out": { "type": "integer", "minimum": 0 },
+            "reasoning": { "type": "integer", "minimum": 0 }
+          }
+        }
       }
     }
   }
