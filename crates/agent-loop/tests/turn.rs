@@ -20,14 +20,16 @@ use std::time::{Duration, Instant};
 use agent_loop::{
     AgentLoop, Config, Error, Inbox, InboxItem, LoadedPlugin, Model, Plugins, UserAnswer,
 };
-use event_log::{BlobStore, Content, Fence, Integrity, JsonlStore, LocalBlobStore, LogStore};
+use event_log::{
+    BlobStore, Content, EventDraft, Fence, Integrity, JsonlStore, LocalBlobStore, LogStore,
+};
 use gateway::{Gateway, Secret, SecretHeader, Secrets, UnconfinedBackend};
 use host::{Host, Limits};
 use kernel::{Budget, RetrySettings};
 use serde_json::{Value, json};
 use types::{
-    BlobRef, Body, CallId, CallState, Commit, ConversationId, ConversationState, Decision, Digest,
-    EndReason, Event, Seq, Timestamp, Vote,
+    BlobRef, Body, By, CallId, CallState, Commit, ConversationId, ConversationStarted,
+    ConversationState, Decision, Digest, EndReason, Event, Seq, Timestamp, Vote,
 };
 
 fn wasm(name: &str) -> Vec<u8> {
@@ -1880,4 +1882,247 @@ fn a_resumed_turn_keeps_what_a_tools_question_spent() {
     assert!(server.bodies.join().unwrap().is_empty());
     let states = final_states(&events(&*store));
     assert_eq!(states[&id("1.1.1")], CallState::Cancelled);
+}
+
+/// The log of the only sub-agent that the conversation started.
+fn sub_agent(root: &Path) -> Vec<Event> {
+    let store = JsonlStore::new(root);
+    // A list of the conversations does not have it.
+    assert_eq!(store.conversations().unwrap(), [conv()]);
+    let agents = store.agents(&conv()).unwrap();
+    assert_eq!(agents.len(), 1, "{agents:?}");
+    store.read(&agents[0], 1, u32::MAX).unwrap()
+}
+
+/// The `agent.ended` of a log.
+fn agent_ended(log: &[Event]) -> &types::AgentEnded {
+    log.iter()
+        .find_map(|e| match &e.body {
+            Body::AgentEnded(a) => Some(a),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// Runs a turn whose model gives `replies`, with the tools `tools` too, and
+/// allows everything in advance.
+fn agent_turn(
+    d: &Dirs,
+    setup: Setup,
+    replies: Vec<String>,
+) -> (EndReason, Vec<Event>, Vec<String>) {
+    let server = serve(replies, Box::new(|_, _| {}));
+    let store = JsonlStore::new(&d.root);
+    let fence = store.acquire(&conv()).unwrap();
+    let draft = EventDraft {
+        ts: Timestamp::from_ms(1),
+        call: None,
+        cand: None,
+        by: By::Kernel,
+        body: Body::ConversationStarted(ConversationStarted {
+            workspace: d.work.to_str().unwrap().into(),
+            snapshot: None,
+        }),
+    };
+    store.append(&conv(), draft, fence).unwrap();
+    store.release(&conv(), fence).unwrap();
+    let (mut agent, store, _) = agent(&d.root, server.port, setup);
+    let inbox = Inbox::default();
+    inbox.send(InboxItem::Allow(types::Allow::All));
+    inbox.send(InboxItem::Message("Look into it, secretly.".into()));
+    let end = agent.turn(&conv(), &inbox).unwrap().unwrap();
+    (end, events(&*store), server.bodies.join().unwrap())
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_sub_agent_reads_the_workspace_and_only_its_answer_reaches_the_agent() {
+    let d = dirs();
+    let file = d.work.join("a.txt");
+    fs::write(&file, "The number is 42.").unwrap();
+    let path = file.to_str().unwrap();
+    let new = d.work.join("new.txt");
+    let write = json!({"op": "write_file", "path": new.to_str().unwrap(), "content": "x"});
+    let outside = d.root.join("outside.txt");
+    fs::write(&outside, "not for it").unwrap();
+    let outside = json!({"op": "read_file", "path": outside.to_str().unwrap()});
+    let (end, log, bodies) = agent_turn(
+        &d,
+        Setup {
+            tools: vec!["tool-fs", "tool-shell", "tool-agent"],
+            ..Setup::default()
+        },
+        vec![
+            reply("", &[("agent", json!({"task": "Which number?"}))]),
+            reply(
+                "",
+                &[
+                    ("fs", json!({"op": "read_file", "path": path})),
+                    ("fs", write),
+                    ("fs", outside),
+                    ("shell", json!({"command": "ls", "cwd": "/"})),
+                ],
+            ),
+            reply("It is 42, in a.txt.", &[]),
+            reply("done", &[]),
+        ],
+    );
+    assert_eq!(end, EndReason::Completed);
+    // It is told the task, and nothing of the conversation.
+    assert!(bodies[1].contains("Task: Which number?") && !bodies[1].contains("secretly"));
+    let asked: Value = serde_json::from_str(&bodies[1]).unwrap();
+    let tools = asked["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["function"]["name"], "fs");
+    // The agent gets the answer, and nothing of what was read.
+    assert!(bodies[3].contains("It is 42, in a.txt.") && !bodies[3].contains("The number is"));
+
+    // It read the file. What this call did not claim is refused, though you
+    // allow everything.
+    let its = sub_agent(&d.root);
+    let states = final_states(&its);
+    let of = |k: u32| {
+        let ends = |id: &&CallId| id.0.ends_with(&format!(".1.{k}"));
+        states[states.keys().find(ends).unwrap()]
+    };
+    assert_eq!(of(1), CallState::Done);
+    for k in [2, 3, 4] {
+        assert_eq!(of(k), CallState::Refused, "{k}");
+    }
+    assert!(!new.exists());
+    assert!(bodies[2].contains("only what the call that started it may"));
+
+    // Each reply is 15 tokens.
+    let ended = agent_ended(&log);
+    assert_eq!((ended.reason, ended.model_calls), (EndReason::Completed, 2));
+    assert_eq!(ended.tokens.input + ended.tokens.output, 30);
+    let started = position(&log, |e| e.kind() == "agent.started");
+    assert!(started < position(&log, |e| e.kind() == "agent.ended"));
+    final_states(&log);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_sub_agent_gets_half_of_what_is_left_and_what_it_spends_counts_in_the_turn() {
+    // Each reply is one call and 15 tokens. One goes to the call of the
+    // agent, and two of the other four to the sub-agent: two are left.
+    for (model_calls, tokens) in [(5, Budget::UNLIMITED), (100, 5 * 15)] {
+        let d = dirs();
+        let work = d.work.to_str().unwrap();
+        let look = || reply("", &[("fs", json!({"op": "list_dir", "path": work}))]);
+        let mut replies = vec![reply("", &[("agent", json!({"task": "Look."}))])];
+        replies.extend((0..4).map(|_| look()));
+        let setup = Setup {
+            model_calls,
+            tokens,
+            tools: vec!["tool-fs", "tool-agent"],
+            ..Setup::default()
+        };
+        let (end, log, bodies) = agent_turn(&d, setup, replies);
+        assert_eq!(end, EndReason::BudgetExhausted);
+        assert_eq!(bodies.len(), 5);
+        let ended = agent_ended(&log);
+        assert_eq!(ended.reason, EndReason::BudgetExhausted);
+        assert_eq!(ended.model_calls, 2);
+        assert!(bodies[3].contains("spent its budget"), "{}", bodies[3]);
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_sub_agent_starts_no_other_and_has_only_tools_there_are() {
+    let d = dirs();
+    let delegate = |tools: &[&str]| ("delegate", json!({"task": "Go.", "tools": tools}));
+    let (end, _, bodies) = agent_turn(
+        &d,
+        Setup {
+            tools: vec!["tool-fs", "fixture-delegates"],
+            ..Setup::default()
+        },
+        vec![
+            reply("", &[delegate(&["delegate"]), delegate(&["nothing"])]),
+            reply("", &[delegate(&["fs"])]),
+            reply("I could not.", &[]),
+            reply("done", &[]),
+        ],
+    );
+    assert_eq!(end, EndReason::Completed);
+    assert!(bodies[2].contains("a sub-agent can't start another one"));
+    assert!(bodies[3].contains("I could not.") && bodies[3].contains("no tool is named `nothing`"));
+    sub_agent(&d.root);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_stop_ends_a_sub_agent_that_waits_for_the_model() {
+    let d = dirs();
+    let inbox = Inbox::default();
+    let (stops, root) = (inbox.clone(), d.root.clone());
+    let hook = move |k, _: &str| {
+        if k == 1 {
+            // While it runs so does the turn: neither log can be deleted.
+            let store = JsonlStore::new(&root);
+            let its = store.agents(&conv()).unwrap().remove(0);
+            assert!(store.held(&conv()).unwrap() && store.held(&its).unwrap());
+            stops.send(InboxItem::Stop);
+            thread::sleep(Duration::from_secs(3));
+        }
+    };
+    let task = ("agent", json!({"task": "Look."}));
+    let server = serve(vec![reply("", &[task]), reply("late", &[])], Box::new(hook));
+    let setup = Setup {
+        tools: vec!["tool-fs", "tool-agent"],
+        ..Setup::default()
+    };
+    let (mut agent, store, _) = agent(&d.root, server.port, setup);
+    inbox.send(InboxItem::Message("Go.".into()));
+    let start = Instant::now();
+    let end = agent.turn(&conv(), &inbox).unwrap();
+    assert_eq!(end, Some(EndReason::StoppedByYou));
+    assert!(start.elapsed() < Duration::from_secs(3));
+    let log = events(&*store);
+    assert_eq!(agent_ended(&log).reason, EndReason::StoppedByYou);
+    assert_eq!(final_states(&log)[&id("1.1.1")], CallState::Cancelled);
+    final_states(&sub_agent(&d.root));
+    server.bodies.join().unwrap();
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_resumed_turn_keeps_what_a_sub_agent_spent() {
+    let d = dirs();
+    // As a crash leaves it while the model answers the sub-agent.
+    let crashed = d.root.with_file_name("crashed");
+    let (root, to) = (d.root.clone(), crashed.clone());
+    let copy = move |k, _: &str| {
+        if k == 1 {
+            copy_dir(&root, &to);
+        }
+    };
+    let setup = |model_calls| Setup {
+        model_calls,
+        tools: vec!["tool-fs", "tool-agent"],
+        ..Setup::default()
+    };
+    let task = ("agent", json!({"task": "Look."}));
+    let replies = vec![reply("", &[task]), reply("a", &[]), reply("b", &[])];
+    let server = serve(replies, Box::new(copy));
+    let (mut first, _, _) = agent(&d.root, server.port, setup(10));
+    let inbox = Inbox::default();
+    inbox.send(InboxItem::Message("Go.".into()));
+    first.turn(&conv(), &inbox).unwrap();
+    server.bodies.join().unwrap();
+
+    // The agent's call and the sub-agent's spent both.
+    let server = serve(vec![], Box::new(|_, _| {}));
+    let (mut resumed, store, _) = agent(&crashed, server.port, setup(2));
+    assert_eq!(
+        resumed.turn(&conv(), &Inbox::default()).unwrap(),
+        Some(EndReason::BudgetExhausted)
+    );
+    assert!(server.bodies.join().unwrap().is_empty());
+    let log = events(&*store);
+    assert_eq!(agent_ended(&log).reason, EndReason::Failed);
+    assert_eq!(agent_ended(&log).model_calls, 1);
+    assert_eq!(final_states(&log)[&id("1.1.1")], CallState::Cancelled);
 }

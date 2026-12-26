@@ -80,7 +80,7 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::pin;
 use std::process::{self, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -601,8 +601,8 @@ fn names_in(root: &Path, whose: &str, parts: &[&str]) -> Result<Vec<String>> {
 /// Makes every effect, each one checked against its grant, except
 /// [`Gateway::workspace_file`] and [`Gateway::matching_files`].
 pub struct Gateway {
-    sandbox: Box<dyn SandboxBackend>,
-    secrets: Box<dyn Secrets>,
+    sandbox: Arc<dyn SandboxBackend>,
+    secrets: Arc<dyn Secrets>,
     tap: Option<Tap>,
     /// Follows no redirect and uses no proxy, so a request reaches only
     /// the host its URL names.
@@ -646,6 +646,7 @@ pub struct FileStart {
 /// What the effects of a fresh run may touch, whatever their grant says:
 /// what the recipe allows without asking may be everything, and the files
 /// and the secrets are yours.
+#[derive(Clone)]
 struct Bounds {
     /// The workspace, an absolute, canonical path.
     dir: String,
@@ -661,8 +662,8 @@ impl Gateway {
             .map_err(failed)?;
         let net = NET.as_ref().map_err(failed)?;
         Ok(Gateway {
-            sandbox,
-            secrets,
+            sandbox: sandbox.into(),
+            secrets: secrets.into(),
             tap: None,
             http,
             net,
@@ -728,6 +729,22 @@ impl Gateway {
     pub fn with_tap(mut self, tap: Tap) -> Gateway {
         self.tap = Some(tap);
         self
+    }
+
+    /// The same gateway for a sub-agent: with no tap, which knows the calls
+    /// of one conversation only.
+    pub fn quiet(&self) -> Gateway {
+        Gateway {
+            sandbox: self.sandbox.clone(),
+            secrets: self.secrets.clone(),
+            tap: None,
+            http: self.http.clone(),
+            net: self.net,
+            exec_timeout: self.exec_timeout,
+            http_timeout: self.http_timeout,
+            bounds: self.bounds.clone(),
+            home: self.home.clone(),
+        }
     }
 
     /// The same gateway, failing an HTTP request that waits longer than

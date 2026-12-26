@@ -31,6 +31,7 @@
 mod check;
 mod error;
 mod inbox;
+mod sub_agent;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -191,6 +192,11 @@ impl Open {
                 self.retries = 0;
             }
             (Body::ModelRetry(_), _) => self.retries += 1,
+            // All that a sub-agent spent, once it ended.
+            (Body::AgentEnded(a), _) => {
+                self.used.model_calls += a.model_calls;
+                self.used.tokens += a.tokens.input + a.tokens.output;
+            }
             // A model call is spent once it may run.
             (Body::CallState(s), Some(call))
                 if s.state == CallState::Enforcing && *call == self.call_id("model") =>
@@ -315,6 +321,9 @@ pub struct AgentLoop {
     /// The tools as the model sees them, and each tool's index by name.
     tool_list: String,
     tool_index: HashMap<String, usize>,
+    /// For a sub-agent, the claims of the call that started it, which all
+    /// its calls lie inside of (W3).
+    within: Option<Claims>,
 }
 
 impl Drop for AgentLoop {
@@ -365,6 +374,7 @@ impl AgentLoop {
             files: Mutex::default(),
             tool_list: Value::from(tools).to_string(),
             tool_index,
+            within: None,
         })
     }
 
@@ -525,6 +535,8 @@ impl AgentLoop {
         let mut unfinished: Vec<CallId> = Vec::new();
         let mut allowed = (Allow::Ask, String::new());
         let mut files = HashSet::new();
+        // The sub-agent that ran, and the call that waited for it.
+        let mut agent: Option<(Option<CallId>, ConversationId)> = None;
         let mut next = 1;
         loop {
             let events = self.log.read(c, next, 1024)?;
@@ -544,6 +556,8 @@ impl AgentLoop {
                         files.extend(f.files.iter().map(|f| f.path.clone()));
                         files.extend(f.patterns.iter().cloned());
                     }
+                    Body::AgentStarted(a) => agent = Some((e.call.clone(), a.conversation.clone())),
+                    Body::AgentEnded(_) => agent = None,
                     _ => {}
                 }
                 match (&e.body, &e.call) {
@@ -562,6 +576,15 @@ impl AgentLoop {
             return Ok(false);
         }
         self.state(c, ConversationState::Recovering)?;
+        // What it spent counts in the turn, as if it had ended before the
+        // crash.
+        if let Some((call, id)) = agent {
+            let ended = sub_agent::ended(&*self.log, id, EndReason::Failed)?;
+            let e = self.append(c, call, By::Kernel, Body::AgentEnded(ended))?;
+            if let Some(o) = &mut open {
+                o.observe(&e);
+            }
+        }
         for call in unfinished {
             let body = Body::CallState(CallStateChange {
                 state: CallState::Cancelled,
@@ -1001,21 +1024,28 @@ impl AgentLoop {
     /// log as it was when the call began to be decided, so none reads the
     /// vote of another (I4). The model call goes to the host you
     /// configured, so only the kernel's base decides it. A tool that is not
-    /// loaded is denied by the kernel, so you are never asked about it.
+    /// loaded is denied by the kernel, so you are never asked about it. So
+    /// is one of a sub-agent that leaves the claims of the call that started
+    /// it (W3).
     fn votes(&self, run: &mut Run, id: &CallId) -> Result<Vec<Vote>, Error> {
         let call = &run.calls[id];
-        match call.target {
+        let outside = |w: &Claims| !kernel::within(&call.claims, w);
+        let denied = match call.target {
             Target::Model(_) => return Ok(Vec::new()),
-            Target::Unknown => {
-                let vote = types::CallVote {
-                    vote: Vote::Deny,
-                    reason: Some(format!("no tool is named `{}`", call.tool)),
-                };
-                let body = Body::CallVote(vote);
-                self.log(run.c, &mut run.open, Some(id.clone()), By::Kernel, body)?;
-                return Ok(vec![Vote::Deny]);
+            Target::Unknown => Some(format!("no tool is named `{}`", call.tool)),
+            Target::Tool(_) if self.within.as_ref().is_some_and(outside) => {
+                Some("a sub-agent may do only what the call that started it may".into())
             }
-            Target::Tool(_) => {}
+            Target::Tool(_) => None,
+        };
+        if denied.is_some() {
+            let vote = types::CallVote {
+                vote: Vote::Deny,
+                reason: denied,
+            };
+            let body = Body::CallVote(vote);
+            self.log(run.c, &mut run.open, Some(id.clone()), By::Kernel, body)?;
+            return Ok(vec![Vote::Deny]);
         }
         let at = self.log.head(run.c)?;
         let mut votes = Vec::new();
@@ -1106,9 +1136,10 @@ impl AgentLoop {
                     log: self.log.clone(),
                     blobs: self.blobs.clone(),
                     gateway: self.gateway.clone(),
-                    adapter: self.adapter().clone(),
-                    model: self.config.model.clone(),
-                    budget: self.config.budget,
+                    plugins: self.plugins.clone(),
+                    config: self.config.clone(),
+                    allowed: lock(&self.allowed)[run.c].clone(),
+                    nested: self.within.is_some(),
                     live: live.clone(),
                     asked: Mutex::new((run.open.clone(), None)),
                 });
@@ -1240,7 +1271,8 @@ impl AgentLoop {
     }
 }
 
-/// Answers the questions that one call of a tool asks the model.
+/// Answers the questions that one call of a tool asks the model, and runs
+/// its sub-agents.
 struct Asker {
     c: ConversationId,
     fence: Fence,
@@ -1248,12 +1280,15 @@ struct Asker {
     log: Arc<dyn LogStore + Send + Sync>,
     blobs: Arc<dyn BlobStore + Send + Sync>,
     gateway: Arc<Gateway>,
-    adapter: LoadedPlugin<ModelAdapter>,
-    model: Model,
-    budget: Budget,
+    plugins: Plugins,
+    config: Config,
+    /// What you allow in the conversation, and its workspace.
+    allowed: (Allow, String),
+    /// The conversation is a sub-agent's.
+    nested: bool,
     live: Arc<Running>,
-    /// The turn with what the questions spent, and why one could not be
-    /// logged, which ends the turn.
+    /// The turn with what the call spent on them, and why something could
+    /// not be logged, which ends the turn.
     asked: Mutex<(Open, Option<Error>)>,
 }
 
@@ -1267,6 +1302,15 @@ impl SideModel for Asker {
                 Err(why)
             })
     }
+
+    fn run_agent(&self, g: &Grant, task: &str, tools: &[String]) -> Result<String, String> {
+        let (open, broken) = &mut *lock(&self.asked);
+        self.delegate(open, g, task, tools).unwrap_or_else(|e| {
+            let why = e.to_string();
+            *broken = Some(e);
+            Err(why)
+        })
+    }
 }
 
 impl Asker {
@@ -1279,11 +1323,12 @@ impl Asker {
         text: &str,
     ) -> Result<Result<String, String>, Error> {
         // Before it is logged, which spends a model call (L4).
-        let left = open.left(&self.budget);
+        let left = open.left(&self.config.budget);
         if left.is_spent() {
             return Ok(Err("the turn's budget is spent".into()));
         }
-        let m = &self.model;
+        let m = &self.config.model;
+        let adapter = &self.plugins.models[&m.adapter];
         let messages = json!([
             {"role": "system", "content": instructions},
             {"role": "user", "content": text},
@@ -1296,7 +1341,7 @@ impl Asker {
             effort: m.effort.clone(),
             streaming: m.stream,
         };
-        let http = match encode(&self.adapter, m, &req) {
+        let http = match encode(adapter, m, &req) {
             Ok(http) => http,
             Err(e) => return Ok(Err(e)),
         };
@@ -1307,7 +1352,7 @@ impl Asker {
         self.append(open, g, self.tool.clone(), Body::ModelRequest(request))?;
         // Nothing of the answer is shown as it comes: it is not the agent's.
         let read = |events| {
-            piece(&self.adapter.plugin, events).map(|p| Piece {
+            piece(&adapter.plugin, events).map(|p| Piece {
                 text: String::new(),
                 reasoning: String::new(),
                 keep: p.keep,
@@ -1321,7 +1366,7 @@ impl Asker {
             Ok(resp) => resp,
             Err(e) => return Ok(Err(e.to_string())),
         };
-        let reply = match self.adapter.plugin.decode(&resp.into()) {
+        let reply = match adapter.plugin.decode(&resp.into()) {
             Ok(Ok(reply)) => reply,
             Ok(Err(e)) => return Ok(Err(e)),
             Err(crash) => return Ok(Err(format!("the model adapter crashed: {crash}"))),
@@ -1329,7 +1374,7 @@ impl Asker {
         let content = json!({"content": reply.content, "tool_calls": []}).to_string();
         let output = self.blobs.put(content.as_bytes())?;
         let answer = response(&*self.blobs, &m.name, output, &reply)?;
-        self.append(open, g, self.adapter.by(), Body::ModelAnswer(answer))?;
+        self.append(open, g, adapter.by(), Body::ModelAnswer(answer))?;
         Ok(match reply.content.trim() {
             "" => Err("the model gave no text".into()),
             _ => Ok(reply.content),
