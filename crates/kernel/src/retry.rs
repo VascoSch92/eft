@@ -11,10 +11,11 @@ pub struct RetrySettings {
     pub first_ms: u64,
 }
 
-/// A model call that failed before the model answered.
+/// A model call that got no reply, or only a part of one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failure {
-    /// The HTTP status, or `None` if the connection failed before any came.
+    /// The HTTP status, or the one that a stream gave with its error. `None` if
+    /// the connection failed, or the reply ended halfway.
     pub status: Option<u16>,
     /// How long the server said to wait.
     pub retry_after_ms: Option<u64>,

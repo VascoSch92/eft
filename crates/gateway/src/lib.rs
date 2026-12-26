@@ -110,6 +110,9 @@ pub enum GatewayError {
     /// The connection of an HTTP request failed before a response came. A
     /// plugin gets it as `failed`.
     NoResponse(String),
+    /// It failed in the middle of the response, whose status was no error. A
+    /// plugin gets it as `failed`.
+    BrokeOff(String),
     Failed(String),
 }
 
@@ -119,7 +122,9 @@ impl fmt::Display for GatewayError {
             GatewayError::NotGranted(what) => write!(f, "not granted: {what}"),
             GatewayError::StaleVersion(v) => write!(f, "stale version: the file is now at {v}"),
             GatewayError::SandboxRefused(why) => write!(f, "refused by the sandbox: {why}"),
-            GatewayError::NoResponse(why) | GatewayError::Failed(why) => {
+            GatewayError::NoResponse(why)
+            | GatewayError::BrokeOff(why)
+            | GatewayError::Failed(why) => {
                 write!(f, "failed: {why}")
             }
         }
@@ -1276,7 +1281,7 @@ impl Gateway {
         while body.len() <= OUTPUT_LIMIT {
             let read = match self.within(live, g, limit, r.chunk()).await? {
                 Err(_) if !answered => None,
-                read => read.map_err(failed)?,
+                read => read.map_err(|e| GatewayError::BrokeOff(e.to_string()))?,
             };
             let ended = read.is_none();
             match events {
@@ -1290,7 +1295,11 @@ impl Gateway {
                         )));
                     }
                     if !done.is_empty() {
-                        let keep = events(done)?;
+                        let keep = events(done).map_err(|e| match e {
+                            // Cut in the middle of an event.
+                            GatewayError::Failed(why) if ended => GatewayError::BrokeOff(why),
+                            e => e,
+                        })?;
                         if !keep.is_empty() {
                             body.extend_from_slice(keep.as_bytes());
                             body.push(b'\n');

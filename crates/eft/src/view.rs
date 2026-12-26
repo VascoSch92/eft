@@ -50,6 +50,12 @@ pub trait Show {
     /// Whether what is shown is at the start of a line.
     fn fresh(&self) -> bool;
 
+    /// Whether the model's text is shown while it is written. If not, a reply
+    /// is shown once it is whole.
+    fn live(&self) -> bool {
+        true
+    }
+
     /// Shows what the model wrote since last time. `markdown` reads it.
     fn written(&mut self, markdown: &mut Markdown, text: &str);
 
