@@ -588,11 +588,11 @@ impl LogStore for JsonlStore {
             None if new => 1,
             // Older versions emptied the file before they wrote it, and a
             // crash could leave it so. What it had is lost, but no count gets
-            // to the time in milliseconds.
+            // to the time in nanoseconds: a lease takes longer than one.
             None => SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(io::Error::other)?
-                .as_millis() as u64,
+                .as_nanos() as u64,
         });
         stop("before the token");
         lease.0.rewind()?;
