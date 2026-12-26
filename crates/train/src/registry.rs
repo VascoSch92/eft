@@ -196,7 +196,8 @@ impl State {
 /// has to see what was revoked since.
 #[derive(Default)]
 struct Known {
-    alive: HashMap<Digest, bool>,
+    /// `None` if something that it was made from is missing.
+    alive: HashMap<Digest, Option<bool>>,
     logs: HashMap<ConversationId, Option<Rc<Log>>>,
 }
 
@@ -373,11 +374,12 @@ impl Registry {
     /// redaction leaves a mark.
     fn alive(&self, state: &State, digest: &Digest, known: &mut Known) -> Result<bool> {
         if let Some(alive) = known.alive.get(digest) {
-            return Ok(*alive);
+            return alive.ok_or(Unavailable);
         }
-        let alive = self.is_alive(state, digest, known)?;
-        known.alive.insert(digest.clone(), alive);
-        Ok(alive)
+        let alive = self.is_alive(state, digest, known);
+        let says = alive.as_ref().ok().copied();
+        known.alive.insert(digest.clone(), says);
+        alive
     }
 
     fn is_alive(&self, state: &State, digest: &Digest, known: &mut Known) -> Result<bool> {
@@ -397,7 +399,8 @@ impl Registry {
             match self.alive(state, &parent.artifact.digest, known) {
                 Ok(true) => {}
                 Ok(false) => return Ok(false),
-                Err(e) => missing = Err(e),
+                // The first has the reason.
+                Err(e) => missing = missing.and(Err(e)),
             }
         }
         if let Some(span) = &manifest.recorded {
@@ -579,8 +582,8 @@ impl Registry {
         limit: u32,
         known: &mut Known,
     ) -> Result<Vec<Event>> {
-        let runs = self.runs_of(&manifest)?;
-        let events = self.events_of(manifest, start, limit, known)?;
+        let events = self.events_of(manifest.clone(), start, limit, known)?;
+        let runs = self.runs_of(manifest)?;
         for blob in blobs_of(&events) {
             self.payload(&runs, &blob)?;
         }
@@ -622,16 +625,18 @@ impl Registry {
     }
 
     /// The blobs of the fresh runs that `manifest` is of, or was made from.
-    fn runs_of(&self, manifest: &Manifest) -> Result<Vec<LocalBlobStore>> {
-        let mut runs = Vec::new();
-        let mut left = vec![manifest.clone()];
+    fn runs_of(&self, manifest: Manifest) -> Result<Vec<LocalBlobStore>> {
+        let (mut runs, mut looked) = (Vec::new(), HashSet::new());
+        let mut left = vec![manifest];
         while let Some(manifest) = left.pop() {
             if let Some(span) = manifest.recorded.filter(|span| span.run) {
                 let root = run_store(&self.root, &span.conversation);
                 runs.push(LocalBlobStore::new(&root));
             }
-            for parent in &manifest.parents {
-                left.extend(self.manifest(&parent.artifact.digest)?);
+            for parent in manifest.parents {
+                if looked.insert(parent.artifact.digest.clone()) {
+                    left.extend(self.manifest(&parent.artifact.digest)?);
+                }
             }
         }
         Ok(runs)
@@ -673,8 +678,8 @@ impl Registry {
         bytes: usize,
         known: &mut Known,
     ) -> Result<Vec<(Event, String)>> {
-        let runs = self.runs_of(&manifest)?;
-        let events = self.events_of(manifest, start, limit, known)?;
+        let events = self.events_of(manifest.clone(), start, limit, known)?;
+        let runs = self.runs_of(manifest)?;
         let (mut all, mut size) = (Vec::new(), 0);
         for event in events {
             if size >= bytes {
@@ -804,8 +809,11 @@ impl Registry {
         }
         let state = self.state()?;
         let mut known = Known::default();
-        let mut left = vec![r.clone()];
+        let (mut left, mut looked) = (vec![r.clone()], HashSet::new());
         while let Some(r) = left.pop() {
+            if !looked.insert(r.digest.clone()) {
+                continue;
+            }
             let manifest = self.living(&state, &r, &mut known)?;
             for blob in manifest.blobs() {
                 self.bytes(&self.blobs, &blob.blob)?;
@@ -1177,12 +1185,14 @@ impl Registry {
     fn sweep(&self, state: &State, known: &mut Known, mut left: Vec<Digest>) -> Result<()> {
         let mut keep = HashSet::new();
         while let Some(digest) = left.pop() {
+            if !keep.insert(digest.clone()) {
+                continue;
+            }
             match self.manifest(&digest) {
                 Ok(Some(m)) => left.extend(m.parents.into_iter().map(|p| p.artifact.digest)),
                 Ok(None) | Err(Changed(_)) => {}
                 Err(e) => return Err(e),
             }
-            keep.insert(digest);
         }
         for (made, _) in &state.made {
             let digest = &made.artifact.digest;

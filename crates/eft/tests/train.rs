@@ -37,14 +37,17 @@ const RECIPE: &str = "[objective]\noutcomes = [\"denied_refused\", \"allowed_not
 const TRAINS: &str = "\n[plugins]\nattributor = \"plugins/tells\"\nsearch = \"plugins/scripted\"\n\n\
     [budget]\nmodel_calls = 60\n";
 
+type Meanwhile = Box<dyn FnOnce() + Send>;
+
 /// An agent in a home of its own, with a recipe and with conversations in
 /// which you denied `rm x`.
 struct World {
     tmp: tempfile::TempDir,
     /// What the agent asked its model in fresh runs.
     runs: Arc<Mutex<Vec<String>>>,
-    /// The conversations to delete, one while each fresh run goes on.
-    gone: Arc<Mutex<Vec<&'static str>>>,
+    /// What happens during the last call of the model in each fresh run: the
+    /// last of these in the first.
+    meanwhile: Arc<Mutex<Vec<Meanwhile>>>,
 }
 
 fn git(source: &Path, args: &[&str]) -> String {
@@ -91,7 +94,7 @@ impl World {
         let w = World {
             tmp: tempfile::tempdir().unwrap(),
             runs: Arc::default(),
-            gone: Arc::default(),
+            meanwhile: Arc::default(),
         };
         let out = Command::new(env!("CARGO_BIN_EXE_eft"))
             .args([
@@ -227,7 +230,7 @@ impl World {
         fs::write(source.join("eft.toml"), manifest).unwrap();
         git(&source, &["commit", "-q", "-a", "-m", "url"]);
 
-        let (runs, gone, store) = (self.runs.clone(), self.gone.clone(), self.store());
+        let (runs, meanwhile) = (self.runs.clone(), self.meanwhile.clone());
         let model = thread::spawn(move || {
             let mut n = 0;
             loop {
@@ -265,10 +268,8 @@ impl World {
                         runs.lock().unwrap().push(body.to_string());
                         let message = fixes(&body);
                         if message["content"] == "done" {
-                            let gone = gone.lock().unwrap().pop();
-                            gone.iter().for_each(|c| {
-                                harness::delete(&store, &ConversationId((*c).into())).unwrap();
-                            });
+                            let happens = meanwhile.lock().unwrap().pop();
+                            happens.into_iter().for_each(|it| it());
                         }
                         (message, 5)
                     }
@@ -960,7 +961,11 @@ fn what_is_deleted_while_a_run_goes_on_is_not_evaluated_after_it() {
     let (old, dev) = (w.case("old", true), w.case("dev", true));
     w.denied("gone", 10);
     let replay = w.recorded("gone");
-    *w.gone.lock().unwrap() = vec!["gone", "dev"];
+    let deletes = |c: &str| -> Meanwhile {
+        let (store, c) = (w.store(), ConversationId(c.into()));
+        Box::new(move || harness::delete(&store, &c).unwrap())
+    };
+    *w.meanwhile.lock().unwrap() = vec![deletes("gone"), deletes("dev")];
     let (trained, told) = w.does(vec![
         evaluate(json!([three(&old), three(&dev)])),
         evaluate(json!([three(&old), [named(&replay)]])),
@@ -1018,6 +1023,104 @@ fn a_spent_budget_starts_no_more_runs() {
     assert_eq!(w.asked_in_runs(), 3);
 }
 
+/// Whether the files under `dir` may be written.
+fn writable(dir: &Path, may: bool) {
+    let mode = if may { "u+w" } else { "a-w" };
+    let out = Command::new("chmod").args(["-R", mode]).arg(dir).output();
+    assert!(out.unwrap().status.success());
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_run_that_ends_with_an_error_costs_all_tokens_that_are_left() {
+    let w = World::tasks(6, 30);
+    let case = w.case("old", true);
+    let runs = w.store().join("runs/logs");
+    let each = |runs: &Path, may| {
+        let all = fs::read_dir(runs).unwrap();
+        all.for_each(|run| writable(&run.unwrap().path(), may));
+    };
+    // Its log can't be written any more.
+    let spoils = |_| -> Meanwhile {
+        let runs = runs.clone();
+        Box::new(move || each(&runs, false))
+    };
+    w.meanwhile.lock().unwrap().extend((0..6).map(spoils));
+    let one = evaluate(json!([three(&case)]));
+    let (trained, told) = w.does(vec![one; 3]);
+    each(&runs, true);
+    let failed = json!({"failed": "it failed: eft tells the owner why"});
+    let spent = json!("budget-spent");
+    assert_eq!(told, [failed, spent.clone(), spent]);
+    assert!(trained.is_err());
+    // The calls of the one run.
+    assert_eq!(w.asked_in_runs(), 2);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_replay_has_the_events_of_its_trajectory_and_no_more() {
+    let w = World::tasks(0, 0);
+    let (whole, registry) = (w.recorded("old"), w.registry());
+    let old = ConversationId("old".into());
+    let last = JsonlStore::new(w.store()).head(&old).unwrap();
+    // Before you answered, and without the start.
+    let before = registry.record(&old, 1, 2).unwrap();
+    let after = registry.record(&old, 2, last).unwrap();
+    let many = vec![json!([named(&whole)]); 65];
+    let (trained, told) = w.does(vec![
+        evaluate(json!([[named(&whole)], [named(&before)]])),
+        evaluate(json!([[named(&after)]])),
+        evaluate(json!(many)),
+        evaluate(json!(many[1..])),
+    ]);
+    no_crash(trained, &told);
+    let checks = |i: usize| told[0]["ok"][i]["checks"].as_array().unwrap().len();
+    assert_eq!((checks(0), checks(1)), (2, 0), "{}", told[0]);
+    let says = |i: usize| told[i]["refused"].as_str().unwrap();
+    assert!(says(1).contains("starts at the first event"), "{}", told[1]);
+    assert!(says(2).contains("64 examples at most"), "{}", told[2]);
+    assert_eq!(told[3]["ok"].as_array().unwrap().len(), 64);
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn what_the_registry_says_is_for_you_alone() {
+    let w = World::tasks(0, 0);
+    let old = w.recorded("old");
+    let name = old.digest.0.strip_prefix("sha256:").unwrap().to_string();
+    let blobs = w.store().join("registry/blobs");
+    let (told, tell) = std::sync::mpsc::channel();
+    let (trained, _) = w.train(move |n, last| match n {
+        0 => {
+            // A directory in its place is an error for every user.
+            let path = files(&blobs).into_iter().find(|p| p.ends_with(&name));
+            let path = path.unwrap();
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(path).unwrap();
+            evaluate(json!([[named(&old)]]))
+        }
+        _ => {
+            told.send(last).unwrap();
+            json!({"do": "end"})
+        }
+    });
+    let failed = json!({"failed": "it failed: eft tells the owner why"});
+    assert_eq!(tell.recv().unwrap(), failed);
+    let e = trained.unwrap_err().to_string();
+    assert!(e.contains("the store: "), "{e}");
+}
+
+/// All files under `root`.
+fn files(root: &Path) -> Vec<PathBuf> {
+    let under = |path: PathBuf| match path.is_dir() {
+        true => files(&path),
+        false => vec![path],
+    };
+    let all = fs::read_dir(root).unwrap();
+    all.flat_map(|f| under(f.unwrap().path())).collect()
+}
+
 /// A task that tells `fixture-told` what to do.
 fn tells(w: &World, c: &str, steps: Value) -> ArtifactRef {
     let body = json!({"prompt": "x", "needs": [], "do": steps.to_string()});
@@ -1038,6 +1141,12 @@ fn a_search_generates_and_learns_no_reason_why_not() {
         let inputs: Value = inputs.iter().map(|r| named(r)).collect();
         json!({"do": "generate", "name": name, "inputs": inputs})
     };
+    // It may ask 64 times.
+    let nobody = generate("nobody", &[&makes]);
+    let (trained, told) = w.does(vec![json!({"do": "all", "ops": vec![nobody; 65]})]);
+    no_crash(trained, &told);
+    assert!(told[0][63]["refused"].is_string(), "{}", told[0][63]);
+    assert_eq!(told[0][64], json!("budget-spent"));
     let (trained, told) = w.does(vec![
         generate("fixture-told", &[&makes]),
         generate("nobody", &[&makes]),

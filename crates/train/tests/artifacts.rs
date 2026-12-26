@@ -1571,3 +1571,48 @@ fn a_fresh_run_goes_with_what_its_case_was_made_from() {
     assert!(!there(&of_b));
     assert_eq!(s.kept(), Vec::<PathBuf>::new());
 }
+
+/// Each artifact here is made from both of the generation before, so there
+/// are 2^40 ways up to the first.
+#[test]
+fn a_family_of_many_generations_is_read_in_no_time() {
+    let s = Store::new();
+    let place = [("a", 100, Train), ("b", 200, Train)];
+    s.conversation("a", 100, '1', &["a"]);
+    s.conversation("b", 200, '1', &["b"]);
+    let host = s.host(&place);
+    let r = s.registry();
+    let first = r.record(&id("a"), 1, 2).unwrap();
+    let mut last = vec![first.clone()];
+    for i in 0..40 {
+        let call = r.making(host.clone(), maker(1), &last).unwrap();
+        let two = ["x", "y"].map(|x| task(&format!("{x}{i}")));
+        last = call.finish(two.into()).unwrap();
+    }
+    last.push(first.clone());
+    let call = r.making(host.clone(), maker(1), &last).unwrap();
+    call.events(&first, 1, 9).unwrap();
+    let body = json!({"source": "derived", "events": [{"seq": 2}]});
+    let cut = call.finish(vec![draft(Trajectory, body, &[])]).unwrap();
+    let cut = cut[0].clone();
+
+    let (done, ended) = std::sync::mpsc::channel();
+    let root = s.root().to_path_buf();
+    std::thread::spawn(move || {
+        assert_eq!(r.events(&host, &cut, 1, 9).unwrap().len(), 1);
+        assert_eq!(r.events_shown(&host, &cut, 1, 9, 99).unwrap().len(), 1);
+        r.verify(&cut).unwrap();
+        // What a deletion could not finish keeps all that it was made from.
+        let left = |_: &mut dyn FnMut(&Digest) -> bool| Ok(vec![cut.digest.clone()]);
+        r.revoke_after::<ArtifactError>(&id("b"), left).unwrap();
+        assert!(r.get(&host, &cut).is_ok());
+        // Nor is it looked for again on each way if the first is lost.
+        let name = first.digest.0.strip_prefix("sha256:").unwrap();
+        let kept = files(&root.join("registry/blobs"));
+        fs::remove_file(kept.iter().find(|p| p.ends_with(name)).unwrap()).unwrap();
+        assert!(r.get(&host, &cut).is_err());
+        done.send(()).unwrap();
+    });
+    let ended = ended.recv_timeout(std::time::Duration::from_secs(60));
+    ended.expect("it takes no time");
+}
