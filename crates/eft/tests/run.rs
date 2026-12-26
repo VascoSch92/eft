@@ -4604,6 +4604,55 @@ fn control_goes_through_its_pages_and_gives_the_terminal_back() {
     assert!(s.history().is_empty(), "{:?}", s.history());
 }
 
+/// A click on the logo of GitHub opens the page of the project, with a program that
+/// is given its address; over ssh it is only said.
+#[test]
+fn a_click_on_github_opens_the_page_of_the_project() {
+    for ssh in [false, true] {
+        let h = home();
+        let source = h.home.join(".eft/source");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(h.home.join(".eft/store")).unwrap();
+        fs::write(source.join("eft.toml"), "").unwrap();
+        git(&source, &["init", "-q", "-b", "main"]);
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-q", "-m", "The first version"]);
+        for name in ["open", "xdg-open"] {
+            let open = h.home.join(name);
+            fs::write(&open, "#!/bin/sh\necho \"$1\" > \"$HOME/opened\"\n").unwrap();
+            fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::var("PATH").unwrap_or_default();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
+        cmd.env("HOME", &h.home)
+            .env("PATH", format!("{}:{path}", h.home.display()))
+            .env_remove("SSH_CONNECTION")
+            .current_dir(&h.work);
+        if ssh {
+            cmd.env("SSH_CONNECTION", "1");
+        }
+        let mut s = Session::spawn(cmd, Some((30, 90)), false);
+        let shown = s.shows("⢀⣿ eft");
+        let row = shown.iter().position(|r| r.contains("⢀⣿ eft")).unwrap();
+        let col = shown[row].chars().position(|c| c == '⣿').unwrap();
+        s.send(&format!("\x1b[<0;{};{}M", col + 3, row + 1));
+        let (opened, url) = (h.home.join("opened"), "https://github.com/VascoSch92/eft");
+        if ssh {
+            s.shows(&format!("It is at {url}"));
+            assert!(!opened.exists());
+        } else {
+            let end = Instant::now() + WAIT;
+            let read = || fs::read_to_string(&opened).unwrap_or_default();
+            while read() != format!("{url}\n") {
+                assert!(Instant::now() < end, "{:?}", read());
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        s.send("\x1b[Aq");
+        assert_eq!(s.end().0, 0);
+    }
+}
+
 #[test]
 fn a_setting_changed_in_control_is_a_commit() {
     let h = home();

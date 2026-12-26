@@ -2,8 +2,9 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
-  eft                                                                                     ┊
-                                                                                     [⚙]  ┊
+  ⣠⡞⠿⠿⢳⣄                                                                                  ┊
+  ⣿⡀⠀⠀⢀⣿ eft                                                                              ┊
+  ⠑⠽⡃⢸⠿⠃                                                                             [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊
@@ -18,11 +19,11 @@ expression: "all.join(\"\\n\")"
  ╭ New conversation ────────────────────────────────────────────────────────────────────╮ ┊
  │ ❯  What should eft do?                                                               │ ┊
  ╰ /w/app ────────────────────────────────────────────────────────────────── tab folder ╯ ┊
-                                                                                          ┊
             enter start   tab folder   ↑ cards   ↓ conversations   /exit leave            ┊
 
-  eft                                                                                     ┊
-                                                                                     [⚙]  ┊
+  ⣠⡞⠿⠿⢳⣄                                                                                  ┊
+  ⣿⡀⠀⠀⢀⣿ eft                                                                              ┊
+  ⠑⠽⡃⢸⠿⠃                                                                             [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊
@@ -37,63 +38,62 @@ expression: "all.join(\"\\n\")"
  ╭ New conversation ────────────────────────────────────────────────────────────────────╮ ┊
  │ ❯ q1 rn                                                                              │ ┊
  ╰ /w/app ────────────────────────────────────────────────────────────────── tab folder ╯ ┊
-                                                                                          ┊
             enter start   tab folder   ↑ cards   ↓ conversations   /exit leave            ┊
-0 #d65480+1|e
-0 #e288a4+1|f
-0 #fab2c8+1|t
-1 dim|[⚙]
-2 border|╭
-2 dim| Archive 
-2 border|─────────────────────────────────╮╭
-2 dim| Data 
-2 border|────────────────────────────────────╮
-3 border|│
-3 1|4 conversations
-3 border|││
-3 1|3 trajectories
-3 border|│
+1 #d65480+1|e
+1 #e288a4+1|f
+1 #fab2c8+1|t
+2 dim|[⚙]
+3 border|╭
+3 dim| Archive 
+3 border|─────────────────────────────────╮╭
+3 dim| Data 
+3 border|────────────────────────────────────╮
 4 border|│
-4 dim|4 this week
+4 1|4 conversations
 4 border|││
-4 dim|1 env
+4 1|3 trajectories
 4 border|│
 5 border|│
+5 dim|4 this week
 5 border|││
-5 dim|0 RL envs
+5 dim|1 env
 5 border|│
-6 border|╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯
-7 border|╭
-7 dim| Versions 
-7 border|────────────────────────────────╮╭
-7 dim| Plugins 
-7 border|─────────────────────────────────╮
-8 border|│
-8 1|2 versions
-8 border|││
-8 1|3 plugins
-8 border|│
+6 border|│
+6 border|││
+6 dim|0 RL envs
+6 border|│
+7 border|╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯
+8 border|╭
+8 dim| Versions 
+8 border|────────────────────────────────╮╭
+8 dim| Plugins 
+8 border|─────────────────────────────────╮
 9 border|│
-9 dim|eft 0.1.0 · yours aaaaaaaa
+9 1|2 versions
 9 border|││
-9 dim|2 active
+9 1|3 plugins
 9 border|│
 10 border|│
-10 ask|1 fork · not all committed
+10 dim|eft 0.1.0 · yours aaaaaaaa
 10 border|││
-10 error|1 missing
+10 dim|2 active
 10 border|│
-11 border|╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯
-13 you|╭
-13 you+1| New conversation 
-13 you|────────────────────────────────────────────────────────────────────╮
-14 you|│
-14 you|❯ 
-14 you|│
-15 you|╰ /w/app ──────────────────────────────────────────────────────────────────
-15 you+1| tab
-15 dim| folder 
-15 you|╯
+11 border|│
+11 ask|1 fork · not all committed
+11 border|││
+11 error|1 missing
+11 border|│
+12 border|╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯
+14 you|╭
+14 you+1| New conversation 
+14 you|────────────────────────────────────────────────────────────────────╮
+15 you|│
+15 you|❯ 
+15 you|│
+16 you|╰ /w/app ──────────────────────────────────────────────────────────────────
+16 you+1| tab
+16 dim| folder 
+16 you|╯
 17 1|enter
 17 dim| start
 17 1|tab
@@ -105,8 +105,9 @@ expression: "all.join(\"\\n\")"
 17 1|/exit
 17 dim| leave
 
-  eft                                                                                     ┊
-                                                                                     [⚙]  ┊
+  ⣠⡞⠿⠿⢳⣄                                                                                  ┊
+  ⣿⡀⠀⠀⢀⣿ eft                                                                              ┊
+  ⠑⠽⡃⢸⠿⠃                                                                             [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊
@@ -116,7 +117,6 @@ expression: "all.join(\"\\n\")"
  │ 2 versions                               ││ 3 plugins                                │ ┊
  │ eft 0.1.0 · yours aaaaaaaa               ││ 2 active                                 │ ┊
  │ 1 fork · not all committed               ││ 1 missing                                │ ┊
- ╰──────────────────────────────────────────╯╰──────────────────────────────────────────╯ ┊
  ╭ Folder ──────────────────────────────────────────────────────────────────────────────╮ ┊
  │ ❯  Type to find one, or a path                                                       │ ┊
  │  /w/app                                                                 1 minute ago │ ┊
@@ -124,8 +124,9 @@ expression: "all.join(\"\\n\")"
  ╰──────────────────────────────────────────────────────────────────────────────────────╯ ┊
                       ↑↓ choose   enter take   tab go in   esc back                       ┊
 
-  eft                                                                                     ┊
-                                                                                     [⚙]  ┊
+  ⣠⡞⠿⠿⢳⣄                                                                                  ┊
+  ⣿⡀⠀⠀⢀⣿ eft                                                                              ┊
+  ⠑⠽⡃⢸⠿⠃                                                                             [⚙]  ┊
  ╭ Archive ─────────────────────────────────╮╭ Data ────────────────────────────────────╮ ┊
  │ 4 conversations                          ││ 3 trajectories                           │ ┊
  │ 4 this week                              ││ 1 env                                    │ ┊
@@ -140,5 +141,4 @@ expression: "all.join(\"\\n\")"
  ╭ New conversation ────────────────────────────────────────────────────────────────────╮ ┊
  │ ❯ q1 rn                                                                              │ ┊
  ╰ /w/web ────────────────────────────────────────────────────────────────── tab folder ╯ ┊
-                                                                                          ┊
                                      no \u{1b}[2J key                                     ┊

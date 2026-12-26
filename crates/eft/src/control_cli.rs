@@ -8,6 +8,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tui::buffer::{look, spans};
@@ -63,6 +64,11 @@ const FOLLOW_MS: u64 = 2_000;
 
 /// What opens the settings, above the card of the data, and how wide they are.
 const GEAR: &str = "[⚙]";
+
+/// The logo of GitHub, which opens the page of the project: no font that
+/// every terminal has holds it, so it is drawn in dots.
+const GITHUB: [&str; 3] = ["⣠⡞⠿⠿⢳⣄", "⣿⡀⠀⠀⢀⣿", "⠑⠽⡃⢸⠿⠃"];
+const PROJECT: &str = "https://github.com/VascoSch92/eft";
 const SETTINGS: u16 = 72;
 
 const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
@@ -155,6 +161,7 @@ fn control(store: Option<PathBuf>) -> Result<(), String> {
                     panel.copy(&text);
                     pbcopy(&text);
                 }
+                Then::Project => control.failed = browse(PROJECT).err(),
                 Then::Leave => return Ok(()),
             }
         }
@@ -276,6 +283,27 @@ fn pbcopy(text: &str) {
     }
 }
 
+/// Opens `url` in your browser. Over ssh that would be one on the other
+/// machine, so there it is only said.
+fn browse(url: &str) -> Result<(), String> {
+    let open = match cfg!(target_os = "macos") {
+        true => "open",
+        false => "xdg-open",
+    };
+    let there = std::env::var_os("SSH_CONNECTION").is_some();
+    let child = (!there).then(|| {
+        let mut open = Command::new(open);
+        open.arg(url).stdin(Stdio::null());
+        open.stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    });
+    let Some(Ok(mut child)) = child else {
+        return Err(format!("It is at {url}"));
+    };
+    // It may last as long as the browser.
+    thread::spawn(move || child.wait());
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Archive,
@@ -342,6 +370,8 @@ enum Then {
     Chat(Chat),
     /// Delete this conversation: you said yes.
     Delete(String),
+    /// Open the page of the project.
+    Project,
     Leave,
 }
 
@@ -401,6 +431,7 @@ struct Control {
     /// opens it is, as last drawn.
     settings: Option<Settings>,
     gear: Rect,
+    github: Rect,
     /// What it does now, while it takes no keys.
     busy: Option<&'static str>,
     /// Why the last chat could not run.
@@ -494,6 +525,7 @@ impl Control {
             deleting: None,
             settings: None,
             gear: Rect::ZERO,
+            github: Rect::ZERO,
             busy: None,
             failed: None,
             now,
@@ -927,6 +959,8 @@ impl Control {
                 // The list of folders may be over it.
                 if self.gear.contains(at) && !self.start.picking() {
                     self.toggle_settings();
+                } else if self.github.contains(at) && !self.start.picking() {
+                    return Then::Project;
                 } else if self.home && self.start.click(at) {
                     // It was for the box.
                     self.listed = None;
@@ -1494,6 +1528,7 @@ impl Control {
         self.frames = [Rect::ZERO; 3];
         self.steps = [(Rect::ZERO, 0); 8];
         self.gear = Rect::ZERO;
+        self.github = Rect::ZERO;
         if self.settings.is_some() {
             return self.draw_settings(buffer);
         }
@@ -1719,8 +1754,10 @@ impl Control {
         // Under it the lists, each with its name, if there is room.
         let lists = 1 + 1 + most.clamp(1, LISTED) as u16;
         let high = 1 + 1 + cards + 1 + 3;
-        let high = (high + lists).min(body.height.max(high));
-        let above = body.height.saturating_sub(high) / 2;
+        // They leave a row above the name, for the top of the logo.
+        let high = (high + lists).min(body.height.saturating_sub(1).max(high));
+        let left = body.height.saturating_sub(high);
+        let above = (left / 2).max(left.min(1));
         let gap = u16::from(body.height >= high);
         let [_, name, under, rest] = Layout::vertical([
             Constraint::Length(above),
@@ -1729,10 +1766,27 @@ impl Control {
             Constraint::Min(0),
         ])
         .areas(body);
-        self.bar(name, buffer);
+        let beside = self.draw_logo(name, above.min(gap) > 0, buffer);
+        self.bar(beside, buffer);
         self.draw_gear(if gap > 0 { under } else { name }, buffer);
         self.draw_cards(rest, buffer);
         self.keys(keys, buffer);
+    }
+
+    /// The logo of GitHub, before the name in the row `name`, and as high as
+    /// the rows above and under it too, if there is `room` in them. Returns
+    /// what it leaves of the row.
+    fn draw_logo(&mut self, name: Rect, room: bool, buffer: &mut Buffer) -> Rect {
+        let wide = GITHUB[0].chars().count() as u16;
+        if !room || name.width < 8 * wide {
+            return name;
+        }
+        self.github = Rect::new(name.x + 1, name.y - 1, wide, GITHUB.len() as u16);
+        for (row, y) in GITHUB.into_iter().zip(self.github.top()..) {
+            buffer.set_string(self.github.x, y, row, look(Style::Plain));
+        }
+        let before = 1 + wide;
+        Rect::new(name.x + before, name.y, name.width - before, 1)
     }
 
     /// A card for each page, and the box that starts a conversation.
@@ -3457,6 +3511,28 @@ mod tests {
         // In the box it is a letter.
         c.key(Key::Char('s'));
         assert!(c.settings.is_none() && c.failed.is_none());
+    }
+
+    #[test]
+    fn a_click_on_the_logo_of_github_opens_the_page_of_the_project() {
+        let mut c = home();
+        let shown = after(&mut c, &[], 100, 30);
+        let at = |l: &str| Some(l[..l.find(GITHUB[1])?].chars().count() as u16);
+        let mut rows = shown.lines().enumerate();
+        let (row, col) = rows.find_map(|(y, l)| Some((y as u16, at(l)?))).unwrap();
+        for (col, row) in [(col, row - 1), (col + 5, row + 1)] {
+            assert_eq!(c.key(press(col, row)), Then::Project);
+        }
+        for (col, row) in [(col - 1, row), (col + 6, row), (col, row - 2)] {
+            assert_eq!(c.key(press(col, row)), Then::Stay);
+        }
+        // Not on a page, nor with no room for all of it.
+        assert!(!after(&mut c, &[Key::Up, Key::Char('3')], 100, 30).contains(GITHUB[1]));
+        assert_eq!(c.key(press(col, row - 1)), Then::Stay);
+        assert!(after(&mut home(), &[], 80, 24).contains(GITHUB[1]));
+        for (width, height) in [(30, 30), (100, 14)] {
+            assert!(!after(&mut home(), &[], width, height).contains(GITHUB[1]));
+        }
     }
 
     #[test]
