@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use event_log::Content;
+use tui::draw::escaped;
 
 /// `text` cut after `max` characters, with `...` if it was.
 pub(crate) fn cut(text: &str, max: usize) -> String {
@@ -20,18 +21,18 @@ pub(crate) fn cut(text: &str, max: usize) -> String {
 pub(crate) fn clean(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        match c {
-            '\n' | '\t' => out.push(c),
-            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
-            '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}' => out.push_str(&format!("\\u{{{:04x}}}", c as u32)),
-            c => out.push(c),
+        match escaped(c) {
+            Some(escaped) if !matches!(c, '\n' | '\t') => out.push_str(&escaped),
+            _ => out.push(c),
         }
     }
     out
+}
+
+/// `text` as [`clean`] has it, on one line: a newline and a tab are escaped
+/// too.
+pub(crate) fn clean_line(text: &str) -> String {
+    clean(text).replace('\n', "\\n").replace('\t', "\\t")
 }
 
 /// `path` with `~` for the home directory.
@@ -88,5 +89,6 @@ mod tests {
             clean(text),
             "a\tb\nc\\x1b[2J\\x0d\\x07\\x7f\\x9bd\\u{202e}e\\u{2066}f é"
         );
+        assert_eq!(clean_line("a\tb\n\x1b[2J é"), "a\\tb\\n\\x1b[2J é");
     }
 }

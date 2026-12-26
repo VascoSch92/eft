@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use harness::FileSecrets;
 use tui::buffer::look;
-use tui::keys::Key;
+use tui::keys::{Key, MouseDid};
 use tui::ratatui::buffer::Buffer;
 use tui::ratatui::layout::{Position, Rect};
 use tui::ratatui::style::{Modifier, Style as Look};
@@ -22,9 +22,9 @@ use tui::{Style, draw::one_row};
 use types::Allow;
 use versions::{KeyEntry, Manifest, McpServer, Setting, Versions, check_server};
 
-use crate::log_cli::clean;
 use crate::rename::{Named, Rename};
 use crate::run_cli::allowed;
+use crate::text::clean_line;
 
 /// The room for the names, before the values.
 const NAMES: usize = 18;
@@ -171,20 +171,62 @@ fn commas(n: u64) -> String {
     out
 }
 
+/// What the keys do now.
+#[derive(Default)]
+enum Doing {
+    /// They choose a row.
+    #[default]
+    Rows,
+    Typing(Typed, Box<Rename>),
+    /// The new permissions, between arrows.
+    Permitting(Allow),
+    /// You are asked if the chosen secret or MCP server goes for good.
+    Deleting,
+}
+
+impl Doing {
+    fn typing(what: Typed, from: Rename) -> Doing {
+        Doing::Typing(what, Box::new(from))
+    }
+}
+
+/// What is typed. A new secret and a new MCP server take several, one after
+/// the other: each holds those before it.
+enum Typed {
+    /// The value of the chosen one.
+    Value,
+    NewSecret,
+    Secret,
+    /// What a secret is for.
+    About,
+    NewServer,
+    Url {
+        server: String,
+    },
+    Key {
+        server: String,
+        url: String,
+    },
+}
+
+/// What a key did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Pressed {
+    /// It was for the page, or changed only a secret.
+    Here,
+    /// There is a version more.
+    Saved,
+    /// It is none of the page's.
+    Other,
+}
+
 pub struct Settings {
     /// Each with its value as it is shown, but for the unit.
     rows: Vec<(What, String)>,
     chosen: usize,
-    /// The new value of the chosen one, while you type it.
-    typing: Option<Rename>,
-    /// The new permissions, while you choose them.
-    choosing: Option<Allow>,
-    /// Whether you are asked if the chosen secret goes for good.
-    pub deleting: bool,
+    doing: Doing,
     /// Your MCP servers.
     servers: BTreeMap<String, McpServer>,
-    /// The name of the new server, and then its URL, once each is typed.
-    adding: Vec<String>,
     /// The names of your secrets, each with what it is for.
     keys: Vec<(String, String)>,
     /// The file they are in.
@@ -237,11 +279,8 @@ impl Settings {
         Settings {
             rows,
             chosen: 0,
-            typing: None,
-            choosing: None,
-            deleting: false,
+            doing: Doing::default(),
             servers: m.mcp.clone(),
-            adding: Vec::new(),
             keys,
             secrets,
             saved: false,
@@ -249,78 +288,120 @@ impl Settings {
         }
     }
 
-    pub fn typing(&self) -> bool {
-        self.typing.is_some()
+    /// Whether you are asked if the chosen one goes for good.
+    pub fn deleting(&self) -> bool {
+        matches!(self.doing, Doing::Deleting)
     }
 
-    pub fn choosing(&self) -> bool {
-        self.choosing.is_some()
-    }
-
-    /// Whether the name of a new secret is typed: its value is next.
-    pub fn naming(&self) -> bool {
-        self.typing.as_ref().is_some_and(|t| !t.hidden) && self.on() == What::NewSecret
-    }
-
-    /// What Enter does with what is typed for a new MCP server.
-    pub fn adding(&self) -> Option<&'static str> {
-        let typed = self.typing() && self.on() == What::NewMcp;
-        typed.then_some(match self.adding.len() {
-            0 => "its URL",
-            1 => "its key",
-            _ => "save, or leave it empty if it needs none",
-        })
-    }
-
-    /// Whether the chosen one is something that `D` deletes.
-    pub fn deletes(&self) -> bool {
-        matches!(self.on(), What::Mcp | What::Secret)
-    }
-
-    /// Whether what a secret is for is typed.
-    pub fn describing(&self) -> bool {
-        self.typing
-            .as_ref()
-            .is_some_and(|t| t.optional && !t.hidden)
-    }
-
-    pub fn on_a_secret(&self) -> bool {
-        self.on() == What::Secret
+    /// The keys that do something now.
+    pub fn keys(&self) -> &'static [(&'static str, &'static str)] {
+        match &self.doing {
+            Doing::Typing(typed, _) => match typed {
+                Typed::Value | Typed::Secret => &[("enter", "save"), ("esc", "cancel")],
+                Typed::NewSecret => &[("enter", "its value"), ("esc", "cancel")],
+                Typed::About => &[("enter", "save what it is for"), ("esc", "leave it")],
+                Typed::NewServer => &[("enter", "its URL"), ("esc", "cancel")],
+                Typed::Url { .. } => &[("enter", "its key"), ("esc", "cancel")],
+                Typed::Key { .. } => &[
+                    ("enter", "save, or leave it empty if it needs none"),
+                    ("esc", "cancel"),
+                ],
+            },
+            Doing::Permitting(_) => &[("←→", "choose"), ("enter", "save"), ("esc", "cancel")],
+            Doing::Deleting => &[("y", "delete"), ("esc", "keep")],
+            Doing::Rows => match self.on() {
+                What::Secret => &[
+                    ("↑↓", "choose"),
+                    ("enter", "change"),
+                    ("e", "describe"),
+                    ("D", "delete"),
+                    ("esc", "back"),
+                    ("q", "leave"),
+                ],
+                What::Mcp => &[
+                    ("↑↓", "choose"),
+                    ("enter", "change"),
+                    ("D", "delete"),
+                    ("esc", "back"),
+                    ("q", "leave"),
+                ],
+                _ => &[
+                    ("↑↓", "choose"),
+                    ("enter", "change"),
+                    ("esc", "back"),
+                    ("q", "leave"),
+                ],
+            },
+        }
     }
 
     fn on(&self) -> What {
         self.rows[self.chosen].0
     }
 
-    /// A key while no value is typed or chosen. Returns whether it was for the page.
-    pub fn key(&mut self, key: &Key) -> bool {
+    /// A key, whose change is saved in `source`. What can't be saved stays as
+    /// you typed or chose it.
+    pub fn key(&mut self, key: &Key, source: &Path) -> Result<Pressed, String> {
+        match &mut self.doing {
+            Doing::Rows => return Ok(self.row_key(key)),
+            Doing::Typing(..) => return self.typed(key.clone(), source),
+            Doing::Permitting(now) => match key {
+                Key::Left => *now = beside(*now).0,
+                Key::Right => *now = beside(*now).1,
+                Key::Enter => {
+                    let name = now.name();
+                    let saved = self.save(name, source)?;
+                    self.doing = Doing::Rows;
+                    return Ok(saved);
+                }
+                Key::Escape | Key::CtrlD => self.doing = Doing::Rows,
+                _ => {}
+            },
+            // The wheel does nothing; all but a yes keeps it.
+            Doing::Deleting if matches!(key, Key::Mouse(m) if m.what != MouseDid::Press) => {}
+            Doing::Deleting => {
+                self.doing = Doing::Rows;
+                if *key == Key::Char('y') {
+                    return self.delete(source);
+                }
+            }
+        }
+        Ok(Pressed::Here)
+    }
+
+    /// A key to the rows.
+    fn row_key(&mut self, key: &Key) -> Pressed {
         match key {
             Key::Up => self.chosen = self.chosen.saturating_sub(1),
             Key::Down => self.chosen = (self.chosen + 1).min(self.rows.len() - 1),
             Key::Home => self.chosen = 0,
             Key::End => self.chosen = self.rows.len() - 1,
             Key::Enter => self.edit(),
-            Key::Char('D') if self.deletes() => self.deleting = true,
-            Key::Char('e') if self.on_a_secret() => self.describe(),
-            _ => return false,
+            Key::Char('D') if matches!(self.on(), What::Mcp | What::Secret) => {
+                self.doing = Doing::Deleting;
+            }
+            Key::Char('e') if self.on() == What::Secret => self.describe(),
+            _ => return Pressed::Other,
         }
-        true
+        Pressed::Here
     }
 
     /// The chosen value is typed now, from what it is. The permissions are
     /// one of three, and the value of a secret starts empty.
     fn edit(&mut self) {
-        self.adding.clear();
         let (what, value) = &self.rows[self.chosen];
-        match what {
-            What::Permissions => self.choosing = allowed(value).ok(),
-            What::Secret => self.typing = Some(hidden(value.clone())),
+        let name = || what.name().to_string();
+        self.doing = match what {
+            What::Permissions => allowed(value).map_or(Doing::Rows, Doing::Permitting),
+            What::Secret => Doing::typing(Typed::Secret, hidden(value.clone())),
+            What::NewSecret => Doing::typing(Typed::NewSecret, Rename::new(name())),
+            What::NewMcp => Doing::typing(Typed::NewServer, Rename::new(name())),
             What::Mcp => {
                 let url = &self.servers[value].url;
-                self.typing = Some(Rename::from(value.clone(), url));
+                Doing::typing(Typed::Value, Rename::from(value.clone(), url))
             }
-            _ => self.typing = Some(Rename::from(what.name().into(), value)),
-        }
+            _ => Doing::typing(Typed::Value, Rename::from(name(), value)),
+        };
     }
 
     /// What the chosen secret is for is typed now, from what it is.
@@ -328,7 +409,7 @@ impl Settings {
         let name = &self.rows[self.chosen].1;
         let mut typing = Rename::from(name.clone(), self.about(name));
         typing.optional = true;
-        self.typing = Some(typing);
+        self.doing = Doing::typing(Typed::About, typing);
     }
 
     fn about(&self, name: &str) -> &str {
@@ -336,177 +417,124 @@ impl Settings {
         of.map_or("", |(_, about)| about)
     }
 
-    /// A key while the permissions are chosen. Returns whether they were
-    /// saved in `source`.
-    pub fn choose(&mut self, key: Key, source: &Path) -> Result<bool, String> {
-        let Some(now) = self.choosing else {
-            return Ok(false);
+    /// A key while something is typed. If it can't be taken, it stays as you
+    /// typed it.
+    fn typed(&mut self, key: Key, source: &Path) -> Result<Pressed, String> {
+        let Doing::Typing(what, mut typing) = std::mem::take(&mut self.doing) else {
+            return Ok(Pressed::Here);
         };
-        match key {
-            Key::Left => self.choosing = Some(beside(now).0),
-            Key::Right => self.choosing = Some(beside(now).1),
-            Key::Enter => {
-                self.save(now.name(), source)?;
-                self.choosing = None;
-                return Ok(self.saved);
-            }
-            Key::Escape | Key::CtrlD => self.choosing = None,
-            _ => {}
-        }
-        Ok(false)
-    }
-
-    /// A key while a value is typed. Returns whether it was saved in
-    /// `source`. If it can't be, it stays as you typed it.
-    pub fn typed(&mut self, key: Key, source: &Path) -> Result<bool, String> {
-        let Some(typing) = &mut self.typing else {
-            return Ok(false);
-        };
-        if typing.hidden && matches!(&key, Key::Paste(text) if text.trim().contains('\n')) {
-            let why = "That is more than one line: `eft secret set NAME < FILE` takes it";
-            return Err(why.into());
-        }
-        let named = typing.key(key);
-        let typed = match named {
-            Named::NotYet => return Ok(false),
-            Named::Never => {
-                self.typing = None;
-                return Ok(false);
-            }
-            Named::As(typed) => typed,
-        };
-        if self.on() == What::NewMcp {
-            return self.server(typed.trim(), source);
-        }
-        if matches!(self.on(), What::Secret | What::NewSecret) {
-            return self.secret(typed.trim(), source).map(|()| false);
-        }
-        self.typing = None;
-        let saved = self.save(&typed, source);
-        if saved.is_err() {
-            let name = match &self.rows[self.chosen] {
-                (What::Mcp, name) => name.clone(),
-                (what, _) => what.name().into(),
-            };
-            self.typing = Some(Rename::from(name, &typed));
-        }
-        saved
-    }
-
-    /// Takes what was typed for a secret: the name of a new one, whose value
-    /// is typed next, or the value, or what it is for, which it saves. What
-    /// a new one is for is typed last. If it can't, it stays as you typed it.
-    fn secret(&mut self, typed: &str, source: &Path) -> Result<(), String> {
-        let id = match self.typing.take() {
-            Some(mut typing) if typing.optional => {
-                if let Err(e) = FileSecrets::describe(&self.secrets, &typing.id, typed) {
-                    typing.set(typed);
-                    self.typing = Some(typing);
-                    return Err(e.to_string());
+        let lines = matches!(&key, Key::Paste(text) if text.trim().contains('\n'));
+        let taken = if typing.hidden && lines {
+            Err("That is more than one line: `eft secret set NAME < FILE` takes it".into())
+        } else {
+            match typing.key(key) {
+                Named::NotYet => {
+                    self.doing = Doing::Typing(what, typing);
+                    return Ok(Pressed::Here);
                 }
+                Named::Never => return Ok(Pressed::Here),
+                Named::As(typed) => {
+                    let taken = self.take(&what, &typing.id, &typed, source);
+                    if taken.is_err() {
+                        typing.set(&typed);
+                    }
+                    taken
+                }
+            }
+        };
+        if taken.is_err() {
+            self.doing = Doing::Typing(what, typing);
+        }
+        taken
+    }
+
+    /// Takes what was typed: saves it, or has the next thing typed. `id` is
+    /// the name of the secret it is of.
+    fn take(
+        &mut self,
+        what: &Typed,
+        id: &str,
+        typed: &str,
+        source: &Path,
+    ) -> Result<Pressed, String> {
+        let said = |e: harness::Error| e.to_string();
+        if let Typed::Value = what {
+            return self.save(typed, source);
+        }
+        let typed = typed.trim();
+        match what {
+            Typed::Value => {}
+            Typed::NewSecret => {
+                if self.keys.iter().any(|(k, _)| k == typed) {
+                    return Err("A secret has that name: choose it to change it".into());
+                }
+                if !FileSecrets::is_name(typed) {
+                    return Err("A name has only letters, digits, `-`, `_` and `.`".into());
+                }
+                self.doing = Doing::typing(Typed::Secret, hidden(typed.into()));
+            }
+            Typed::Secret => {
+                FileSecrets::set(&self.secrets, id, typed).map_err(said)?;
+                let new = self.on() == What::NewSecret;
+                self.read(source)?;
+                self.choose(What::Secret, id);
+                self.saved = true;
+                if new && self.on() == What::Secret {
+                    self.describe();
+                }
+            }
+            Typed::About => {
+                FileSecrets::describe(&self.secrets, id, typed).map_err(said)?;
                 self.read(source)?;
                 self.saved = true;
-                return Ok(());
             }
-            Some(typing) if typing.hidden => typing.id,
-            _ => {
-                let why = match typed {
-                    name if self.keys.iter().any(|(k, _)| k == name) => {
-                        "A secret has that name: choose it to change it"
-                    }
-                    name if FileSecrets::is_name(name) => {
-                        self.typing = Some(hidden(name.into()));
-                        return Ok(());
-                    }
-                    _ => "A name has only letters, digits, `-`, `_` and `.`",
-                };
-                let name = What::NewSecret.name().into();
-                self.typing = Some(Rename::from(name, typed));
-                return Err(why.into());
-            }
-        };
-        if let Err(e) = FileSecrets::set(&self.secrets, &id, typed) {
-            let mut typing = Rename::from(id, typed);
-            typing.hidden = true;
-            self.typing = Some(typing);
-            return Err(e.to_string());
-        }
-        let new = self.on() == What::NewSecret;
-        self.read(source)?;
-        let on = |(what, name): &(What, String)| *what == What::Secret && *name == id;
-        self.chosen = self.rows.iter().position(on).unwrap_or(self.chosen);
-        self.saved = true;
-        if new && self.on_a_secret() {
-            self.describe();
-        }
-        Ok(())
-    }
-
-    /// Takes what was typed for a new MCP server: its name, its URL, and
-    /// then its key, which saves it. The key goes to your secrets, as
-    /// `mcp-<name>`, and only that name to `eft.toml`. Returns whether it
-    /// was saved. If it can't be, what was typed stays.
-    fn server(&mut self, typed: &str, source: &Path) -> Result<bool, String> {
-        let result = self.server_step(typed, source);
-        if result.is_err() {
-            self.typing = Some(match self.adding.len() {
-                0 => Rename::from(What::NewMcp.name().into(), typed),
-                1 => Rename::from("Its URL".into(), typed),
-                _ => {
-                    let mut key = its_key();
-                    key.key(Key::Paste(typed.into()));
-                    key
+            Typed::NewServer => {
+                // Any safe URL: only the name is there to check.
+                check_server(typed, "https://localhost").map_err(|e| sentence(&e))?;
+                if self.servers.contains_key(typed) {
+                    return Err("A server has that name: choose it to change it".into());
                 }
-            });
+                let server = typed.into();
+                self.doing = Doing::typing(Typed::Url { server }, Rename::new("Its URL".into()));
+            }
+            Typed::Url { server } => {
+                check_server(server, typed).map_err(|e| sentence(&e))?;
+                let (server, url) = (server.clone(), typed.into());
+                self.doing = Doing::typing(Typed::Key { server, url }, its_key());
+            }
+            Typed::Key { server, url } => return self.add(server, url, typed, source),
         }
-        result
+        Ok(Pressed::Here)
     }
 
-    fn server_step(&mut self, typed: &str, source: &Path) -> Result<bool, String> {
-        let [name, rest @ ..] = &self.adding[..] else {
-            // Any safe URL: only the name is there to check.
-            check_server(typed, "https://localhost").map_err(|e| sentence(&e))?;
-            if self.servers.contains_key(typed) {
-                return Err("A server has that name: choose it to change it".into());
-            }
-            self.adding.push(typed.into());
-            self.typing = Some(Rename::new("Its URL".into()));
-            return Ok(false);
-        };
-        let [url, ..] = rest else {
-            check_server(name, typed).map_err(|e| sentence(&e))?;
-            self.adding.push(typed.into());
-            self.typing = Some(its_key());
-            return Ok(false);
-        };
-        let secret = (!typed.is_empty()).then(|| format!("mcp-{name}"));
+    /// Saves a new MCP server. Its `key` goes to your secrets, as
+    /// `mcp-<name>`, and only that name to `eft.toml`.
+    fn add(&mut self, name: &str, url: &str, key: &str, source: &Path) -> Result<Pressed, String> {
+        let secret = (!key.is_empty()).then(|| format!("mcp-{name}"));
         if let Some(secret) = &secret {
-            FileSecrets::set(&self.secrets, secret, typed).map_err(|e| e.to_string())?;
+            FileSecrets::set(&self.secrets, secret, key).map_err(|e| e.to_string())?;
         }
         let server = McpServer {
-            url: url.clone(),
+            url: url.into(),
             about: None,
             key: secret.map(KeyEntry::bearer),
         };
-        let name = name.clone();
-        let added = Versions::open(source).and_then(|v| v.add_mcp(&name, &server));
+        let added = Versions::open(source).and_then(|v| v.add_mcp(name, &server));
         added.map_err(|e| e.to_string())?;
-        self.adding.clear();
-        self.typing = None;
         self.read(source)?;
-        let on = |row: &(What, String)| *row == (What::Mcp, name.clone());
-        self.chosen = self.rows.iter().position(on).unwrap_or(self.chosen);
+        self.choose(What::Mcp, name);
         self.saved = true;
-        Ok(true)
+        Ok(Pressed::Saved)
     }
 
-    /// Your answer to whether the chosen secret or MCP server goes: only a
-    /// yes deletes it. Returns whether `eft.toml` changed.
-    pub fn delete(&mut self, key: Key, source: &Path) -> Result<bool, String> {
-        self.deleting = false;
-        if key != Key::Char('y') {
-            return Ok(false);
-        }
+    /// Chooses the row of the secret or the MCP server `name`.
+    fn choose(&mut self, what: What, name: &str) {
+        let on = |row: &(What, String)| row.0 == what && row.1 == name;
+        self.chosen = self.rows.iter().position(on).unwrap_or(self.chosen);
+    }
+
+    /// Deletes the chosen secret or MCP server.
+    fn delete(&mut self, source: &Path) -> Result<Pressed, String> {
         let (what, name) = &self.rows[self.chosen];
         let server = *what == What::Mcp;
         if server {
@@ -516,7 +544,10 @@ impl Settings {
             FileSecrets::remove(&self.secrets, name).map_err(|e| e.to_string())?;
         }
         self.read(source)?;
-        Ok(server)
+        Ok(match server {
+            true => Pressed::Saved,
+            false => Pressed::Here,
+        })
     }
 
     /// The settings and the secrets as they are now, whatever else changed
@@ -528,14 +559,14 @@ impl Settings {
         Ok(())
     }
 
-    /// Saves what was typed for the chosen one. Returns whether that is
-    /// another value than it had.
-    fn save(&mut self, typed: &str, source: &Path) -> Result<bool, String> {
+    /// Saves what was typed for the chosen one, if that is another value than
+    /// it had.
+    fn save(&mut self, typed: &str, source: &Path) -> Result<Pressed, String> {
         let (what, was) = &self.rows[self.chosen];
         let server = (*what == What::Mcp).then_some(was);
         let was = server.map_or(was, |name| &self.servers[name].url);
         if typed.trim() == was {
-            return Ok(false);
+            return Ok(Pressed::Here);
         }
         let (path, to) = match server {
             Some(name) => {
@@ -549,7 +580,10 @@ impl Settings {
         let set = set.map_err(|e| e.to_string())?;
         self.read(source)?;
         self.saved = set.is_some();
-        Ok(self.saved)
+        Ok(match self.saved {
+            true => Pressed::Saved,
+            false => Pressed::Here,
+        })
     }
 
     /// A click: on a value it changes that one, and anywhere else it
@@ -557,11 +591,10 @@ impl Settings {
     pub fn click(&mut self, at: Position) {
         let on = self.drawn.iter().find(|(row, _)| row.contains(at));
         let on = on.map(|(_, k)| *k);
-        if (self.typing() || self.choosing()) && on == Some(self.chosen) {
+        if !matches!(self.doing, Doing::Rows) && on == Some(self.chosen) {
             return;
         }
-        (self.typing, self.choosing) = (None, None);
-        self.adding.clear();
+        self.doing = Doing::Rows;
         if let Some(k) = on {
             self.chosen = k;
             self.edit();
@@ -588,15 +621,20 @@ impl Settings {
         let at = all.iter().position(|k| *k == Some(self.chosen));
         let top = (at.unwrap_or(0) + 1).saturating_sub(area.height.into());
         let width = usize::from(area.width).saturating_sub(NAMES + 3);
+        let (typing, permitting) = match &self.doing {
+            Doing::Typing(_, typing) => (Some(typing), None),
+            Doing::Permitting(allow) => (None, Some(*allow)),
+            Doing::Rows | Doing::Deleting => (None, None),
+        };
         for (k, y) in all.into_iter().skip(top).zip(area.top()..area.bottom()) {
             let Some(k) = k else { continue };
             let row = Rect::new(area.x, y, area.width, 1);
             self.drawn.push((row, k));
             let (what, value) = &self.rows[k];
             let on = k == self.chosen;
-            let name = match (&self.typing, what) {
-                (Some(typing), _) if on => clean(&typing.id),
-                (_, What::Secret | What::Mcp) => clean(value),
+            let name = match (typing, what) {
+                (Some(typing), _) if on => clean_line(&typing.id),
+                (_, What::Secret | What::Mcp) => clean_line(value),
                 _ => what.name().into(),
             };
             let name = one_row(&vec![(Style::Dim, name)], NAMES - 1);
@@ -605,12 +643,12 @@ impl Settings {
             if width == 0 {
                 continue;
             }
-            let value = match &self.typing {
+            let value = match typing {
                 Some(typing) if on => typing.row(width),
                 _ => {
-                    let mut shown = vec![(Style::Plain, clean(&with_unit(*what, value)))];
+                    let mut shown = vec![(Style::Plain, clean_line(&with_unit(*what, value)))];
                     if *what == What::Permissions {
-                        shown = permissions(value, self.choosing.filter(|_| on));
+                        shown = permissions(value, permitting.filter(|_| on));
                     }
                     if *what == What::Secret {
                         shown = vec![(Style::Plain, HIDDEN.into())];
@@ -619,16 +657,16 @@ impl Settings {
                         }
                         let about = self.about(value);
                         if !about.is_empty() {
-                            shown.push((Style::Dim, format!(" · {}", clean(about))));
+                            shown.push((Style::Dim, format!(" · {}", clean_line(about))));
                         }
                         let of = self.servers.iter().filter(|(_, s)| uses(s, value));
                         for (name, _) in of {
-                            shown.push((Style::Dim, format!(" · the key of {}", clean(name))));
+                            shown.push((Style::Dim, format!(" · the key of {}", clean_line(name))));
                         }
                     }
                     if *what == What::Mcp {
                         let server = &self.servers[value];
-                        shown = vec![(Style::Plain, clean(&server.url))];
+                        shown = vec![(Style::Plain, clean_line(&server.url))];
                         if let Some(key) = &server.key {
                             let missing = !self.keys.iter().any(|(k, _)| *k == key.secret);
                             shown.push(match missing {
@@ -745,6 +783,20 @@ pub(crate) mod tests {
         Settings::new(&manifest, keys, "/nonexistent/secrets.toml".into())
     }
 
+    impl Settings {
+        pub(crate) fn typing(&self) -> bool {
+            matches!(self.doing, Doing::Typing(..))
+        }
+    }
+
+    /// What is typed, as the screen has it.
+    fn shown(s: &Settings) -> String {
+        match &s.doing {
+            Doing::Typing(_, typing) => typing.row(40).to_string(),
+            _ => String::new(),
+        }
+    }
+
     #[test]
     fn a_number_is_read_as_people_write_it() {
         let read = |what: What, typed: &str| what.read(typed, &[]);
@@ -788,25 +840,27 @@ pub(crate) mod tests {
     fn a_new_secret_has_a_name_and_then_a_value_that_is_not_shown() {
         let nowhere = Path::new("/nonexistent");
         let mut s = settings(&["openai"]);
-        s.key(&Key::End);
-        s.key(&Key::Enter);
+        s.key(&Key::End, nowhere).unwrap();
+        s.key(&Key::Enter, nowhere).unwrap();
         let typed = |s: &mut Settings, text: &str| {
-            s.typed(Key::DeleteToStart, nowhere).unwrap();
-            s.typed(Key::Paste(text.into()), nowhere)?;
-            s.typed(Key::Enter, nowhere)
+            s.key(&Key::DeleteToStart, nowhere).unwrap();
+            s.key(&Key::Paste(text.into()), nowhere)?;
+            s.key(&Key::Enter, nowhere)
         };
         // Neither one that is there, which would be lost, nor a bad one.
         for name in ["openai", "my key", "a/b"] {
-            assert!(typed(&mut s, name).is_err() && s.naming(), "{name}");
+            assert!(
+                typed(&mut s, name).is_err() && s.keys()[0].1 == "its value",
+                "{name}"
+            );
         }
-        assert_eq!(typed(&mut s, "github"), Ok(false));
-        assert!(s.typing() && !s.naming());
+        assert_eq!(typed(&mut s, "github"), Ok(Pressed::Here));
+        assert!(s.typing() && s.keys()[0].1 == "save");
         // Neither the screen nor an error has the value.
         assert!(typed(&mut s, "sk-one\nsk-two").is_err());
         let e = typed(&mut s, " sk-12345\n").unwrap_err();
         assert!(!e.contains("sk-1"), "{e}");
-        let typing = s.typing.as_ref().unwrap();
-        assert_eq!(typing.row(40).to_string(), "•••••••• ");
+        assert_eq!(shown(&s), "•••••••• ");
     }
 
     #[test]
@@ -814,35 +868,35 @@ pub(crate) mod tests {
         let nowhere = Path::new("/nonexistent");
         let mut s = settings(&["openai"]);
         for key in [Key::End, Key::Up, Key::Up, Key::Enter] {
-            s.key(&key);
+            s.key(&key, nowhere).unwrap();
         }
         let typed = |s: &mut Settings, text: &str| {
-            s.typed(Key::DeleteToStart, nowhere).unwrap();
-            s.typed(Key::Paste(text.into()), nowhere)?;
-            s.typed(Key::Enter, nowhere)
+            s.key(&Key::DeleteToStart, nowhere).unwrap();
+            s.key(&Key::Paste(text.into()), nowhere)?;
+            s.key(&Key::Enter, nowhere)
         };
         for name in ["docs", "a b", "a.b"] {
             assert!(typed(&mut s, name).is_err(), "{name}");
-            assert_eq!(s.adding(), Some("its URL"));
+            assert_eq!(s.keys()[0].1, "its URL");
         }
-        assert_eq!(typed(&mut s, "issues"), Ok(false));
+        assert_eq!(typed(&mut s, "issues"), Ok(Pressed::Here));
         for url in ["b.example", "http://b.example/mcp"] {
             assert!(typed(&mut s, url).is_err(), "{url}");
-            assert_eq!(s.adding(), Some("its key"));
+            assert_eq!(s.keys()[0].1, "its key");
         }
-        assert_eq!(typed(&mut s, "https://b.example/mcp"), Ok(false));
+        assert_eq!(typed(&mut s, "https://b.example/mcp"), Ok(Pressed::Here));
         // Neither the screen nor an error has the key, and it stays typed.
         let e = typed(&mut s, "sk-12345").unwrap_err();
         assert!(!e.contains("sk-1"), "{e}");
-        assert_eq!(s.typing.as_ref().unwrap().row(40).to_string(), "•••••••• ");
+        assert_eq!(shown(&s), "•••••••• ");
         // Without a key there is no secret to write: it gets to the source.
-        s.typed(Key::DeleteToStart, nowhere).unwrap();
-        let e = s.typed(Key::Enter, nowhere).unwrap_err();
-        assert!(e.contains("/nonexistent") && s.adding().is_some(), "{e}");
+        s.key(&Key::DeleteToStart, nowhere).unwrap();
+        let e = s.key(&Key::Enter, nowhere).unwrap_err();
+        assert!(e.contains("/nonexistent") && s.typing(), "{e}");
         // Another one starts from its name.
-        s.typed(Key::Escape, nowhere).unwrap();
-        s.key(&Key::Enter);
-        assert_eq!(s.adding(), Some("its URL"));
+        s.key(&Key::Escape, nowhere).unwrap();
+        s.key(&Key::Enter, nowhere).unwrap();
+        assert_eq!(s.keys()[0].1, "its URL");
     }
 
     #[test]
@@ -850,7 +904,7 @@ pub(crate) mod tests {
         let mut s = settings(&[]);
         let nowhere = Path::new("/nonexistent");
         s.chosen = s.rows.len() - 5;
-        s.key(&Key::Enter);
+        s.key(&Key::Enter, nowhere).unwrap();
         assert!(!s.typing());
         for (key, now) in [
             (Key::Left, Allow::Ask),
@@ -860,13 +914,13 @@ pub(crate) mod tests {
             (Key::Right, Allow::All),
             (Key::Left, Allow::Edits),
         ] {
-            assert_eq!(s.choose(key, nowhere), Ok(false));
-            assert_eq!(s.choosing, Some(now));
+            assert_eq!(s.key(&key, nowhere), Ok(Pressed::Here));
+            assert!(matches!(s.doing, Doing::Permitting(is) if is == now));
         }
         // What can't be saved stays chosen, and Escape leaves it as it was.
-        assert!(s.choose(Key::Enter, nowhere).is_err() && s.choosing());
-        assert_eq!(s.choose(Key::Escape, nowhere), Ok(false));
-        assert!(!s.choosing() && s.rows[s.chosen].1 == "ask");
+        assert!(s.key(&Key::Enter, nowhere).is_err() && matches!(s.doing, Doing::Permitting(_)));
+        assert_eq!(s.key(&Key::Escape, nowhere), Ok(Pressed::Here));
+        assert!(matches!(s.doing, Doing::Rows) && s.rows[s.chosen].1 == "ask");
     }
 
     #[test]

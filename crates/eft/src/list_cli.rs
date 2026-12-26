@@ -10,7 +10,7 @@ use serde_json::json;
 use types::{Body, ConversationId, ConversationState, Timestamp};
 
 use crate::exit_codes;
-use crate::log_cli::clean;
+use crate::text::clean_line;
 
 /// Events read from the store at a time.
 const PAGE: u64 = 256;
@@ -151,7 +151,7 @@ fn print(rows: &[Row], json: bool) -> io::Result<()> {
                 r.id,
                 words(&r.state),
                 r.last_activity,
-                clean(r.workspace.as_deref().unwrap_or("-")),
+                clean_line(r.workspace.as_deref().unwrap_or("-")),
             )?;
         }
     }

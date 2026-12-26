@@ -24,7 +24,7 @@ expression: "all.join(\"\\n\")"
    Pinned                        Needs you                     Recent                     ┊
    none                          none                          Sort the photos         3h ┊
                                                              ▌                         1d ┊
-                                                               Fix the \u{1b}[2J bui…  3d ┊
+                                                               Fix the \x1b[2J build   3d ┊
                                                                                           ┊
                                                                                           ┊
                                  enter save   esc cancel                                  ┊
@@ -51,7 +51,7 @@ expression: "all.join(\"\\n\")"
    Pinned                        Needs you                     Recent                     ┊
    none                          none                          Sort the photos         3h ┊
                                                              ▌ Date parser q           1d ┊
-                                                               Fix the \u{1b}[2J bui…  3d ┊
+                                                               Fix the \x1b[2J build   3d ┊
                                                                                           ┊
                                                                                           ┊
                                  enter save   esc cancel                                  ┊
@@ -78,7 +78,7 @@ expression: "all.join(\"\\n\")"
    Pinned                        Needs you                     Recent                     ┊
    none                          none                          Sort the photos         3h ┊
                                                              ▌ Date parser q           1d ┊
-                                                               Fix the \u{1b}[2J bui…  3d ┊
+                                                               Fix the \x1b[2J build   3d ┊
                                                                                           ┊
                                                                                           ┊
             ←→↑↓ choose   enter open   p pin   R rename   n new chat   q leave            ┊
@@ -94,7 +94,7 @@ expression: "all.join(\"\\n\")"
 │  (nothing sent)                ││                                                      │┊
 │  2026-12-02 10:15 · 9 calls ·… ││                                                      │┊
 │                                ││                                                      │┊
-│  Fix the \u{1b}[2J build       ││                                                      │┊
+│  Fix the \x1b[2J build         ││                                                      │┊
 │  2026-12-01 10:15 · 9 calls ·… ││                                                      │┊
 │                                ││                                                      │┊
 ╰────────────────────────────────╯╰──────────────────────────────────────────────────────╯┊

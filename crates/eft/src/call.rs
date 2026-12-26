@@ -174,9 +174,46 @@ pub(crate) fn summary(tool: &str, args: &str) -> String {
     }
 }
 
-/// What `call` did, how it ended, and `output`, what it gave, as rows of
-/// a name and what it means.
-pub(crate) fn call_rows(call: &Call, output: Option<String>) -> Vec<(String, String)> {
+/// What a call gave, as the line of its group opens on it.
+pub(crate) struct Gave {
+    rows: Vec<(String, String)>,
+    exit_code: Option<i64>,
+}
+
+impl Gave {
+    /// Of `call`, which gave `output`.
+    pub fn new(call: &Call, output: &str) -> Gave {
+        let (text, exit_code) = call.gave(output);
+        let lines: Vec<&str> = text.trim_end().lines().collect();
+        let row = |line: &&str| (String::new(), cut(&clean(line), LINE_CHARS));
+        let mut rows: Vec<_> = lines.iter().take(OUTPUT_LINES).map(row).collect();
+        if lines.len() > OUTPUT_LINES {
+            let more = format!("… {} more lines", lines.len() - OUTPUT_LINES);
+            rows.push((String::new(), more));
+        }
+        Gave { rows, exit_code }
+    }
+}
+
+/// Reads with `read` what each of `calls` gave, once it did, unless `gave`
+/// has it.
+pub(crate) fn read_gave(
+    gave: &mut HashMap<CallId, Gave>,
+    calls: &[(&CallId, &Call)],
+    mut read: impl FnMut(&BlobRef) -> String,
+) {
+    for (id, call) in calls {
+        if let Some(output) = &call.output
+            && !gave.contains_key(id)
+        {
+            gave.insert((*id).clone(), Gave::new(call, &read(output)));
+        }
+    }
+}
+
+/// What `call` did, how it ended, and what it `gave`, as rows of a name and
+/// what it means.
+pub(crate) fn call_rows(call: &Call, gave: Option<&Gave>) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = Vec::new();
     // The tool, and for a file its operation, then what it is on.
     let what = summary(&call.tool, &call.args);
@@ -184,7 +221,6 @@ pub(crate) fn call_rows(call: &Call, output: Option<String>) -> Vec<(String, Str
     let at = what.match_indices(' ').nth(words - 1).map(|(k, _)| k);
     let (tool, what) = at.map_or((what.as_str(), ""), |k| (&what[..k], &what[k + 1..]));
     rows.push((tool.into(), what.into()));
-    let (text, exit_code) = call.gave(output.as_deref().unwrap_or(""));
     let mut state = match call.state {
         None if call.running => "running".to_string(),
         None => "waiting".into(),
@@ -202,18 +238,11 @@ pub(crate) fn call_rows(call: &Call, output: Option<String>) -> Vec<(String, Str
             None => format!("{state}: {why}"),
         };
     }
-    if let Some(code) = exit_code {
+    if let Some(code) = gave.and_then(|g| g.exit_code) {
         state.push_str(&format!(" · exit code {code}"));
     }
     rows.push((String::new(), state));
-    let lines: Vec<&str> = text.trim_end().lines().collect();
-    for line in lines.iter().take(OUTPUT_LINES) {
-        rows.push((String::new(), cut(&clean(line), LINE_CHARS)));
-    }
-    if lines.len() > OUTPUT_LINES {
-        let more = format!("… {} more lines", lines.len() - OUTPUT_LINES);
-        rows.push((String::new(), more));
-    }
+    rows.extend(gave.into_iter().flat_map(|g| g.rows.iter().cloned()));
     rows
 }
 
@@ -291,6 +320,29 @@ mod tests {
         assert_eq!(tail.lines[0].chars().count(), LINE_CHARS + 1);
         let row = tail.rows().next().unwrap().1;
         assert_eq!(row, "é".repeat(LINE_CHARS) + "...");
+    }
+
+    #[test]
+    fn what_a_call_gave_is_read_once() {
+        let ids = ["a", "b", "c"].map(|id| CallId(id.into()));
+        let mut calls = ids.each_ref().map(|_| Call::default());
+        let (mut gave, mut reads) = (HashMap::new(), Vec::new());
+        // One after the other gives something; each time all are shown.
+        for k in 0..calls.len() {
+            let output = BlobRef {
+                blob: types::Digest(format!("output {k}")),
+                size: 8,
+            };
+            calls[k].output = Some(output);
+            let all: Vec<_> = ids.iter().zip(&calls).collect();
+            read_gave(&mut gave, &all, |o| {
+                reads.push(o.blob.0.clone());
+                o.blob.0.clone()
+            });
+        }
+        assert_eq!(reads, ["output 0", "output 1", "output 2"]);
+        let rows = call_rows(&calls[1], gave.get(&ids[1]));
+        assert_eq!(rows[2].1, "output 1");
     }
 
     #[test]
@@ -384,7 +436,8 @@ mod tests {
         let all: Vec<String> = cases
             .into_iter()
             .map(|(name, call, output)| {
-                let rows = call_rows(&call, output);
+                let gave = output.map(|o| Gave::new(&call, &o));
+                let rows = call_rows(&call, gave.as_ref());
                 let rows: Vec<String> = rows
                     .iter()
                     .map(|(name, what)| format!("{name:8} │ {what}"))

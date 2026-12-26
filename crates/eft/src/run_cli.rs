@@ -54,7 +54,7 @@ use types::{
 use versions::Versions;
 
 use crate::ask::{describe, named, question};
-use crate::call::{self, Call, Calls, call_rows, summary};
+use crate::call::{self, Call, Calls, Gave, call_rows, read_gave, summary};
 use crate::ctrl_c;
 use crate::exit_codes;
 use crate::lines::{self, Lines, say};
@@ -292,6 +292,8 @@ struct Log {
     /// The tool calls since eft run started, or since the last /clear, in
     /// the groups that a line counts, the first first.
     groups: Vec<Vec<CallId>>,
+    /// What each of those calls gave, once it did: it is read only once.
+    gave: HashMap<CallId, Gave>,
     streams: HashMap<CallId, Stream>,
     /// What --allow or /permissions said between two turns, until the next
     /// message: sent with it, as sending takes the lease, and with it a
@@ -317,6 +319,7 @@ impl Log {
             seen: 0,
             calls: Calls::new(),
             groups: Vec::new(),
+            gave: HashMap::new(),
             streams: HashMap::new(),
             allow: None,
             allowed: None,
@@ -814,7 +817,6 @@ impl Chat {
                 // open: the turn may ask you something.
                 tui::Event::Back => self.back = self.within && !self.back,
                 tui::Event::Chose(k) => self.chose(k),
-                tui::Event::Resize => {}
                 tui::Event::PasteDropped => self.view.say_line(Kind::Ask, NO_PASTE),
             }
         }
@@ -835,7 +837,7 @@ impl Chat {
     }
 
     /// The line of group `k`, and its calls in full, which it opens on.
-    fn fold(&self, k: usize) -> tui::Fold {
+    fn fold(&mut self, k: usize) -> tui::Fold {
         let group = self
             .log
             .groups
@@ -846,6 +848,8 @@ impl Chat {
             .iter()
             .filter_map(|id| Some((id, self.log.calls.get(id)?)))
             .collect();
+        let conv = &self.conv;
+        read_gave(&mut self.log.gave, &calls, |o| text::blob(conv.blob(o)));
         let n = calls.len();
         let head = format!("{n} tool call{}", if n == 1 { "" } else { "s" });
         let mut rows = Vec::new();
@@ -853,8 +857,7 @@ impl Chat {
             if !rows.is_empty() {
                 rows.push(Default::default());
             }
-            let output = call.output.as_ref().map(|o| self.text(o));
-            rows.extend(call_rows(call, output));
+            rows.extend(call_rows(call, self.log.gave.get(id)));
             // What it printed so far, while it runs.
             if let Some(s) = self.log.streams.get(id) {
                 rows.extend(s.tail.rows());

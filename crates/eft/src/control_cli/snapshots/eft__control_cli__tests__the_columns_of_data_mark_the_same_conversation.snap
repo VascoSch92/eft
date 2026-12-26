@@ -134,7 +134,7 @@ expression: "all.join(\"\\n\")"
 │▌ Write a parser for … │ → │ eft kept them        │ → │                       │┊
 │▌ 9 calls · 4 answers  │   │                      │   │                       │┊
 │                       │   │                      │   │                       │┊
-│  Fix the \u{1b}[2J b… │   │                      │   │                       │┊
+│  Fix the \x1b[2J bui… │   │                      │   │                       │┊
 │  9 calls · 4 answers  │   │                      │   │                       │┊
 │                       │   │                      │   │                       │┊
 ╰───────────────────────╯   ╰──────────────────────╯   ╰───────────────────────╯┊
