@@ -12,6 +12,9 @@ const FILE: &str = "eft.toml";
 /// The plugin that uses the MCP servers of `eft.toml`.
 pub const MCP_TOOL: &str = "tool-mcp";
 
+/// The plugin that tells the agent of your skills.
+pub const SKILLS: &str = "context-skills";
+
 /// Whether an MCP server may have this name and URL, or why not.
 pub fn check_server(name: &str, url: &str) -> Result<(), String> {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
@@ -103,14 +106,35 @@ fn with_server(text: &str, name: &str, server: &McpServer) -> Result<String, Err
         }
     }
     servers.insert(name, Item::Table(table));
-    let plugins = all["plugins"].as_table_like_mut();
-    let tools = plugins
+    bind(&mut all, "tools", MCP_TOOL)?;
+    Ok(all.to_string())
+}
+
+/// Puts the plugin `name` in the list `slot` of `[plugins]`, if it is not
+/// there.
+fn bind(all: &mut DocumentMut, slot: &str, name: &str) -> Result<(), Error> {
+    let odd = |what: &str| Error::Manifest(format!("{what} is not as eft writes it"));
+    let plugins = all.get_mut("plugins").and_then(Item::as_table_like_mut);
+    let names = plugins
         .ok_or_else(|| odd("[plugins]"))?
-        .entry("tools")
+        .entry(slot)
         .or_insert(Item::Value(Array::new().into()));
-    let tools = tools.as_array_mut().ok_or_else(|| odd("plugins.tools"))?;
-    if !tools.iter().any(|t| t.as_str() == Some(MCP_TOOL)) {
-        tools.push(MCP_TOOL);
+    let names = names
+        .as_array_mut()
+        .ok_or_else(|| odd(&format!("plugins.{slot}")))?;
+    if !names.iter().any(|n| n.as_str() == Some(name)) {
+        names.push(name);
+    }
+    Ok(())
+}
+
+/// `text` with [`SKILLS`] in the context, or without it.
+fn with_skills(text: &str, on: bool) -> Result<String, Error> {
+    let mut all = parse(text)?;
+    if on {
+        bind(&mut all, "context", SKILLS)?;
+    } else if let Some(names) = all["plugins"]["context"].as_array_mut() {
+        take_out(names, |name| name == SKILLS);
     }
     Ok(all.to_string())
 }
@@ -138,11 +162,7 @@ impl Versions {
     /// tools, as [`set`](Self::set) changes a value.
     pub fn add_mcp(&self, name: &str, server: &McpServer) -> Result<Commit, Error> {
         check_server(name, &server.url).map_err(Error::Source)?;
-        let main = self.resolve(MAIN)?;
-        if !self.installed(&main)?.iter().any(|p| p.name == MCP_TOOL) {
-            let why = format!("the source has no plugin `{MCP_TOOL}`; `eft bump` brings it");
-            return Err(Error::Source(why));
-        }
+        self.has(&self.resolve(MAIN)?, MCP_TOOL)?;
         let message = format!("Add the MCP server {name}");
         let added = self.edit(&message, |text| with_server(text, name, server))?;
         Ok(added.expect("a server more is a change"))
@@ -153,6 +173,25 @@ impl Versions {
         let message = format!("Remove the MCP server {name}");
         let removed = self.edit(&message, |text| without_server(text, name))?;
         Ok(removed.expect("a server less is a change"))
+    }
+
+    /// Tells the agent of your skills from now on, or no more, in the same
+    /// way. `None` if it is so already.
+    pub fn set_skills(&self, on: bool) -> Result<Option<Commit>, Error> {
+        if on {
+            self.has(&self.resolve(MAIN)?, SKILLS)?;
+        }
+        let message = format!("Turn skills {}", if on { "on" } else { "off" });
+        self.edit(&message, |text| with_skills(text, on))
+    }
+
+    /// Fails if `commit` has no plugin `name`, one that eft ships.
+    pub fn has(&self, commit: &Commit, name: &str) -> Result<(), Error> {
+        if self.installed(commit)?.iter().any(|p| p.name == name) {
+            return Ok(());
+        }
+        let why = format!("the source has no plugin `{name}`; `eft bump` brings it");
+        Err(Error::Source(why))
     }
 
     /// Changes the value at `path` of `eft.toml`, as one commit on `main`
@@ -273,6 +312,21 @@ mod tests {
         assert_eq!(without_server(&two, "b").unwrap(), one);
         assert_eq!(without_server(&one, "a").unwrap(), text);
         assert!(without_server(&one, "c").is_err());
+    }
+
+    #[test]
+    fn skills_go_on_and_off_and_the_rest_stays_as_written() {
+        let off = "[plugins]\ncontext = [\"a\"]  # what it adds\ntools = []\n";
+        let on = off.replace("[\"a\"]", "[\"a\", \"context-skills\"]");
+        assert_eq!(with_skills(off, true).unwrap(), on);
+        assert_eq!(with_skills(&on, true).unwrap(), on);
+        assert_eq!(with_skills(&on, false).unwrap(), off);
+        assert_eq!(with_skills(off, false).unwrap(), off);
+        // With no list yet.
+        let none = "[plugins]\ntools = []\n";
+        assert_eq!(with_skills(none, false).unwrap(), none);
+        let one = format!("{none}context = [\"context-skills\"]\n");
+        assert_eq!(with_skills(none, true).unwrap(), one);
     }
 
     #[test]
