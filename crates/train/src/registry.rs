@@ -655,7 +655,8 @@ impl Registry {
 
     /// The same for a plugin: each event with its body as JSON, and next to
     /// the hash of each blob its text. They end after `bytes` of these, but
-    /// with one event at least if there is one.
+    /// with one event at least if there is one. A text of which `keep_back`
+    /// says so is null.
     pub fn events_shown(
         &self,
         access: &Access,
@@ -663,10 +664,11 @@ impl Registry {
         start: Seq,
         limit: u32,
         bytes: usize,
+        keep_back: &dyn Fn(&Event, &str) -> bool,
     ) -> Result<Vec<(Event, String)>> {
         let mut known = Known::default();
         let manifest = self.readable(access, r, &mut known)?;
-        self.shown_of(manifest, start, limit, bytes, &mut known)
+        self.shown_of(manifest, start, limit, bytes, &mut known, keep_back)
             .map_err(|e| access.hide(e))
     }
 
@@ -677,6 +679,7 @@ impl Registry {
         limit: u32,
         bytes: usize,
         known: &mut Known,
+        keep_back: &dyn Fn(&Event, &str) -> bool,
     ) -> Result<Vec<(Event, String)>> {
         let events = self.events_of(manifest.clone(), start, limit, known)?;
         let runs = self.runs_of(manifest)?;
@@ -685,7 +688,7 @@ impl Registry {
             if size >= bytes {
                 break;
             }
-            let body = self.shown(&runs, &event)?;
+            let body = self.shown(&runs, &event, keep_back)?;
             size += body.len();
             all.push((event, body));
         }
@@ -695,7 +698,12 @@ impl Registry {
     /// The body of an event of an artifact that may be read, with the text of
     /// what it refers to. The bytes are checked as a whole, and read now: one
     /// that was redacted since is not there.
-    fn shown(&self, runs: &[LocalBlobStore], event: &Event) -> Result<String> {
+    fn shown(
+        &self,
+        runs: &[LocalBlobStore],
+        event: &Event,
+        keep_back: &dyn Fn(&Event, &str) -> bool,
+    ) -> Result<String> {
         let mut body = event.body.to_json();
         let body = body.as_mut().map_err(|e| Refused(e.to_string()))?;
         let most = match &event.body {
@@ -706,7 +714,8 @@ impl Registry {
             Body::ModelRequest(_) => 8 << 10,
             _ => SHOWN,
         };
-        show(body, most, &|blob, _| self.payload(runs, blob).map(Some))?;
+        let read = |blob: &Digest| self.payload(runs, blob).map(Some);
+        show(body, most, &read, &|text| keep_back(event, text))?;
         Ok(body.to_string())
     }
 
@@ -1430,12 +1439,13 @@ impl Making {
         start: Seq,
         limit: u32,
         bytes: usize,
+        keep_back: &dyn Fn(&Event, &str) -> bool,
     ) -> Result<Vec<(Event, String)>> {
         let mut known = Known::default();
         let input = self.input(r, &mut known)?;
         let shown = self
             .registry
-            .shown_of(input, start, limit, bytes, &mut known);
+            .shown_of(input, start, limit, bytes, &mut known, keep_back);
         let shown = shown.map_err(|e| self.access.hide(e))?;
         let events: Vec<Event> = shown.iter().map(|(event, _)| event.clone()).collect();
         self.reads(r, &events);
