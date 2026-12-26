@@ -308,6 +308,29 @@ fn examples() -> Vec<Event> {
         event(
             26,
             c,
+            By::Kernel,
+            Body::AgentEnded(AgentEnded {
+                conversation: ConversationId("conv_01JE7Q.agent-5.1.2-1".into()),
+                reason: EndReason::Completed,
+                model_calls: 7,
+                tokens: Tokens {
+                    input: 40_000,
+                    output: 900,
+                    reasoning: 300,
+                },
+            }),
+        ),
+        event(
+            25,
+            c,
+            By::Kernel,
+            Body::AgentStarted(AgentStarted {
+                conversation: ConversationId("conv_01JE7Q.agent-5.1.2-1".into()),
+            }),
+        ),
+        event(
+            26,
+            c,
             plugin("model-http"),
             Body::ModelAnswer(ModelResponse {
                 model: "claude-opus".into(),

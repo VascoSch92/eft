@@ -35,6 +35,7 @@ use types::{
 };
 use versions::Versions;
 
+use crate::contents::Contents;
 use crate::harness::{loader, new_id, now_ms, store};
 use crate::{Error, Harness, shipped, snapshot};
 
@@ -278,8 +279,9 @@ impl ExecutionPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
     pub end: RunEnd,
-    /// Whether the model's provider gave no reply to the last call, also
-    /// where the time was up first. A search takes that for a failed task.
+    /// Whether the model's provider gave no reply to the last call of the
+    /// agent or of a sub-agent, also where the time was up first. A search
+    /// takes that for a failed task.
     pub outage: bool,
     /// Why the workspace could not be set up, why there is no grade, or why
     /// what the run left was not even tried.
@@ -308,6 +310,8 @@ pub struct Run {
 pub struct Agent {
     commit: Commit,
     secrets: Arc<dyn Secrets>,
+    /// What none of its tasks may have in it.
+    contents: Arc<Contents>,
     /// The tokens that whoever pays for a run has left.
     left: u64,
 }
@@ -476,6 +480,35 @@ fn other_plan() -> Error {
     Error::Refused(why.into())
 }
 
+/// What secret is in one of `all`, each with what it is: in a file, or in the
+/// body. Of an environment it is also a file whose name often holds secrets.
+pub(crate) fn secret_in(contents: &Contents, all: &[(&str, &Input)]) -> Option<String> {
+    all.iter().find_map(|(what, input)| {
+        let named =
+            |f: &&File| *what == "environment" && may_hold_secret(&f.path, contents.allowed());
+        let why = if let (_, Some(had)) = contents.body(input.body.clone()) {
+            format!(" has {had} in it")
+        } else if let Some(f) = input.files.iter().find(named) {
+            format!(
+                " has `{}`, whose name often holds secrets: leave it out, or name it in \
+                 fresh.secret_files if the agent may read it",
+                f.path
+            )
+        } else {
+            let mut files = input.files.iter();
+            let why = files.find_map(|f| contents.file(&f.path, &f.data))?;
+            format!(": {why}")
+        };
+        Some(format!("the {what} {}{why}", input.digest.0))
+    })
+}
+
+/// Refuses them if there is one. It comes before all that reads them: an
+/// error can quote what it can't read.
+fn no_secrets_in(contents: &Contents, all: &[(&str, &Input)]) -> Result<(), Error> {
+    secret_in(contents, all).map_or(Ok(()), |why| Err(Error::Refused(why)))
+}
+
 /// Refuses a task or a verifier whose `needs` the environment does not
 /// require.
 fn fits(what: &str, needs: &[String], environment: &Input) -> Result<(), Error> {
@@ -541,16 +574,15 @@ impl Runs {
         secrets: Arc<dyn Secrets>,
     ) -> Result<Agent, Error> {
         let agent = Harness::load(&self.source, version, secrets.clone())?;
+        let commit = agent.version().clone();
+        let manifest = Versions::open(&self.source)?.manifest(&commit)?;
+        let contents = Contents::of(&manifest, secrets.clone(), &self.recipe.secret_files);
         Ok(Agent {
-            commit: agent.version().clone(),
+            commit,
+            contents: Arc::new(contents),
             secrets,
             left: kernel::Budget::UNLIMITED,
         })
-    }
-
-    /// As [`train::Fresh`] has it.
-    pub(crate) fn secret_files(&self) -> &[String] {
-        &self.recipe.secret_files
     }
 
     /// Refuses an artifact that was revoked since it was read, and one with a
@@ -602,6 +634,7 @@ impl Runs {
     /// the gateway says that the provider can't be reached. Nothing is
     /// opened.
     pub fn plan(&self, environment: &Input) -> Result<ExecutionPlan, Error> {
+        no_secrets_in(&self.formats(), &[("environment", environment)])?;
         let version = self.provider.version()?;
         let runtimes = self.runtimes();
         let offer = ProviderOffer {
@@ -627,6 +660,12 @@ impl Runs {
         self.planned(environment, version, &picked)
     }
 
+    /// What to look for where no agent is named, so that nobody's secrets are
+    /// known.
+    fn formats(&self) -> Contents {
+        Contents::formats(&self.recipe.secret_files)
+    }
+
     /// The plan for `environment` on the provider at `version` and on
     /// `runtime`, if the kernel admits it there.
     fn planned(
@@ -636,14 +675,6 @@ impl Runs {
         runtime: &str,
     ) -> Result<ExecutionPlan, Error> {
         let body: EnvironmentBody = environment.read("environment")?;
-        let secret = |f: &&File| may_hold_secret(&f.path, &self.recipe.secret_files);
-        if let Some(f) = environment.files.iter().find(secret) {
-            return Err(Error::Refused(format!(
-                "the environment {} has `{}`, whose name often holds secrets: leave it out, or \
-                 name it in fresh.secret_files if the agent may read it",
-                environment.digest.0, f.path
-            )));
-        }
         let offer = kernel::Offer {
             can: self.provider.capabilities(),
             runtimes: &self.runtimes(),
@@ -678,6 +709,8 @@ impl Runs {
         task: &Input,
         environment: &Input,
     ) -> Result<Run, Error> {
+        let all = [("task", task), ("environment", environment)];
+        no_secrets_in(&agent.contents, &all)?;
         let body: TaskBody = task.read("task")?;
         fits("task", &body.needs, environment)?;
         self.one_source(&[task, environment])?;

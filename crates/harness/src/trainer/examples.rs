@@ -19,6 +19,7 @@ use types::{ArtifactKind, ArtifactRef, Commit, ConversationId, RunEnd, Seq};
 
 use super::{Asks, Step};
 use crate::Error;
+use crate::contents::Contents;
 use crate::fresh::{Agent, Case, Runs};
 use crate::index::{Index, Sampler};
 use crate::makers::{Makers, Unmade};
@@ -53,7 +54,7 @@ impl Tasks {
         root: &Path,
         recipe: &Recipe,
         [access, host]: [Access; 2],
-        asks: Arc<Asks>,
+        (asks, contents): (Arc<Asks>, Arc<Contents>),
         secrets: Arc<dyn Secrets>,
     ) -> Result<Tasks, Error> {
         let registry = Arc::new(Registry::open(root));
@@ -65,12 +66,18 @@ impl Tasks {
         };
         let sampler = Sampler::open(source)?;
         let generates = plugins.is_some_and(|p| !p.generators.is_empty());
-        let index = Index::open(registry.clone(), access.clone(), host, runs.clone());
+        let index = Index::open(
+            registry.clone(),
+            access.clone(),
+            host,
+            runs.clone(),
+            contents.clone(),
+        );
         Ok(Tasks {
             index: Arc::new(index),
             registry,
             access,
-            makers: Makers::asking(source, asks)?,
+            makers: Makers::asking(source, asks, contents)?,
             used: runs.is_some() || sampler.is_some() || generates,
             sampler,
             runs,
@@ -202,6 +209,8 @@ impl Step {
             Ok(run) => run.report,
             // It may be revoked since the last look.
             Err(e @ Error::Refused(_)) => {
+                // It never began.
+                *self.tasks.left() = left;
                 self.example(example)?;
                 return Err(self.failed(e));
             }

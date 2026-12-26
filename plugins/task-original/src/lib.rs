@@ -78,6 +78,12 @@ fn from_the_start(body: &str) -> bool {
 fn prompt(body: &str) -> Result<String, String> {
     let body: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
     let message = &body["message"];
+    if message["text"].is_null() {
+        return Err(
+            "the first message can't be read, so no task is made of it: use another conversation"
+                .into(),
+        );
+    }
     let text = message["text"].as_str().unwrap_or_default();
     if message["size"] != text.len() {
         return Err("the first message is too long to be read whole".into());
@@ -103,6 +109,8 @@ mod tests {
         assert!(of("fix", 6).unwrap_err().contains("too long"));
         assert!(of(" \n", 2).unwrap_err().contains("empty"));
         assert!(prompt("{}").is_err());
+        let kept_back = r#"{"message": {"blob": "sha256:…", "size": 3, "text": null}}"#;
+        assert!(prompt(kept_back).unwrap_err().contains("can't be read"));
     }
 
     #[test]

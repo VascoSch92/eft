@@ -171,6 +171,24 @@ proptest! {
     }
 
     /// What is left is never more than the budget, on every meter.
+    /// A sub-agent and its turn share what is left, so together they never
+    /// spend more, and a meter with no limit has none in either (L4).
+    #[test]
+    fn half_of_what_is_left_leaves_the_turn_the_other_half(left in limit()) {
+        let half = left.half();
+        for (left, half) in [
+            (left.tokens, half.tokens),
+            (left.model_calls, half.model_calls),
+            (left.wall_ms, half.wall_ms),
+        ] {
+            if Budget::is_limited(left) {
+                prop_assert!(half <= left - half);
+            } else {
+                prop_assert!(!Budget::is_limited(half));
+            }
+        }
+    }
+
     #[test]
     fn what_is_left_never_exceeds_the_budget(limit in limit(), used in limit()) {
         let left = limit.left(&used);

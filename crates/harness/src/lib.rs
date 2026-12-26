@@ -63,6 +63,7 @@
 //! [`Harness::version`] names exactly what runs; a source that is not a
 //! git repo is refused.
 
+mod contents;
 mod conversation;
 #[cfg(unix)]
 mod fresh;
@@ -84,6 +85,7 @@ use std::path::PathBuf;
 use types::{CallId, CandId, ConversationId};
 
 pub use agent_loop::{Model, UserAnswer};
+pub use contents::Contents;
 pub use conversation::{Chunk, Conversation, Watch};
 #[cfg(unix)]
 pub use fresh::{

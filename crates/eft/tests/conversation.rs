@@ -41,6 +41,10 @@ impl Secrets for Vault {
     fn resolve(&self, name: &str) -> Option<Secret> {
         (name == "model").then(|| Secret::new("test-key"))
     }
+
+    fn any_in(&self, _: &[u8]) -> bool {
+        false
+    }
 }
 
 /// Runs a future on this thread, parking it until the future is woken.
@@ -819,6 +823,10 @@ fn a_model_without_a_key_gets_no_header_and_needs_no_secret() {
     impl Secrets for NoSecrets {
         fn resolve(&self, name: &str) -> Option<Secret> {
             panic!("resolved `{name}`")
+        }
+
+        fn any_in(&self, _: &[u8]) -> bool {
+            false
         }
     }
     let d = dirs();

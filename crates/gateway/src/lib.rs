@@ -80,7 +80,7 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::pin;
 use std::process::{self, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -168,6 +168,33 @@ impl Secret {
     pub fn expose(&self) -> &str {
         &self.0
     }
+
+    /// Whether it is in `data`, as it is or as a JSON text has it, which can
+    /// be in another one. One that is shorter than [`Secret::SHORTEST`] is
+    /// never found: it could be a word.
+    pub fn is_in(&self, data: &[u8]) -> bool {
+        let mut form = self.0.clone();
+        if form.len() < Secret::SHORTEST {
+            return false;
+        }
+        for _ in 0..3 {
+            let bytes = form.as_bytes();
+            let same = |part: &[u8]| part[0] == bytes[0] && part == bytes;
+            if data.windows(bytes.len()).any(same) {
+                return true;
+            }
+            let quoted = serde_json::Value::from(&*form).to_string();
+            let inner = &quoted[1..quoted.len() - 1];
+            if inner == form {
+                break;
+            }
+            form = inner.into();
+        }
+        false
+    }
+
+    /// In bytes, see [`Secret::is_in`].
+    pub const SHORTEST: usize = 8;
 }
 
 impl fmt::Debug for Secret {
@@ -179,12 +206,29 @@ impl fmt::Debug for Secret {
 /// Where the gateway finds secrets, by name.
 pub trait Secrets: Send + Sync {
     fn resolve(&self, name: &str) -> Option<Secret>;
+
+    /// Whether any of them is in `data`. It gives no name and no value.
+    fn any_in(&self, data: &[u8]) -> bool;
+
+    /// The name of the first that is, which is for the owner alone. A source
+    /// need not say.
+    fn name_in(&self, _data: &[u8]) -> Option<String> {
+        None
+    }
 }
 
 /// One source shared by several gateways.
 impl<S: Secrets + ?Sized> Secrets for std::sync::Arc<S> {
     fn resolve(&self, name: &str) -> Option<Secret> {
         (**self).resolve(name)
+    }
+
+    fn any_in(&self, data: &[u8]) -> bool {
+        (**self).any_in(data)
+    }
+
+    fn name_in(&self, data: &[u8]) -> Option<String> {
+        (**self).name_in(data)
     }
 }
 
@@ -606,8 +650,8 @@ fn names_in(root: &Path, whose: &str, parts: &[&str]) -> Result<Vec<String>> {
 /// Makes every effect, each one checked against its grant, except
 /// [`Gateway::workspace_file`] and [`Gateway::matching_files`].
 pub struct Gateway {
-    sandbox: Box<dyn SandboxBackend>,
-    secrets: Box<dyn Secrets>,
+    sandbox: Arc<dyn SandboxBackend>,
+    secrets: Arc<dyn Secrets>,
     tap: Option<Tap>,
     /// Follows no redirect and uses no proxy, so a request reaches only
     /// the host its URL names.
@@ -651,6 +695,7 @@ pub struct FileStart {
 /// What the effects of a fresh run may touch, whatever their grant says:
 /// what the recipe allows without asking may be everything, and the files
 /// and the secrets are yours.
+#[derive(Clone)]
 struct Bounds {
     /// The workspace, an absolute, canonical path.
     dir: String,
@@ -666,8 +711,8 @@ impl Gateway {
             .map_err(failed)?;
         let net = NET.as_ref().map_err(failed)?;
         Ok(Gateway {
-            sandbox,
-            secrets,
+            sandbox: sandbox.into(),
+            secrets: secrets.into(),
             tap: None,
             http,
             net,
@@ -733,6 +778,22 @@ impl Gateway {
     pub fn with_tap(mut self, tap: Tap) -> Gateway {
         self.tap = Some(tap);
         self
+    }
+
+    /// The same gateway for a sub-agent: with no tap, which knows the calls
+    /// of one conversation only.
+    pub fn quiet(&self) -> Gateway {
+        Gateway {
+            sandbox: self.sandbox.clone(),
+            secrets: self.secrets.clone(),
+            tap: None,
+            http: self.http.clone(),
+            net: self.net,
+            exec_timeout: self.exec_timeout,
+            http_timeout: self.http_timeout,
+            bounds: self.bounds.clone(),
+            home: self.home.clone(),
+        }
     }
 
     /// The same gateway, failing an HTTP request that waits longer than

@@ -439,10 +439,12 @@ pub struct InputBody {
 
 impl Body {
     /// The tokens of a finished model call: a reply to the agent, or the
-    /// answer to a tool's question. Of a reply that broke off, about how many.
+    /// answer to a tool's question. Or those of all the calls of a sub-agent,
+    /// or about how many a reply that broke off took.
     pub fn tokens(&self) -> Option<&Tokens> {
         match self {
             Body::ModelResponse(r) | Body::ModelAnswer(r) => Some(&r.tokens),
+            Body::AgentEnded(a) => Some(&a.tokens),
             Body::ModelRetry(r) => r.tokens.as_ref(),
             _ => None,
         }
@@ -478,6 +480,24 @@ pub struct Tokens {
     /// Of `output`, those spent reasoning. 0 if the provider doesn't say.
     #[serde(default)]
     pub reasoning: u64,
+}
+
+/// Body of `agent.started`: the call of this event starts a sub-agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStarted {
+    /// The conversation of the sub-agent, with a log of its own.
+    pub conversation: ConversationId,
+}
+
+/// Body of `agent.ended`: the sub-agent that the call of this event started
+/// has ended, and what it spent, which counts in the turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentEnded {
+    pub conversation: ConversationId,
+    /// `Failed` too if eft crashed while it ran.
+    pub reason: EndReason,
+    pub model_calls: u64,
+    pub tokens: Tokens,
 }
 
 /// Body of `model.retry`: the model call just before it failed, as its final
@@ -820,6 +840,8 @@ kinds! {
     "model.response" => ModelResponse(ModelResponse),
     "model.answer" => ModelAnswer(ModelResponse),
     "model.retry" => ModelRetry(ModelRetry),
+    "agent.started" => AgentStarted(AgentStarted),
+    "agent.ended" => AgentEnded(AgentEnded),
     "call.proposed" => CallProposed(CallProposed),
     "call.declared" => CallDeclared(CallDeclared),
     "call.vote" => CallVote(CallVote),
