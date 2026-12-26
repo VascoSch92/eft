@@ -744,18 +744,20 @@ fn a_bad_last_line_does_not_hide_the_lines_before_it() {
     );
     assert_eq!(store.read_raw(&conv(), 4, 3).unwrap().len(), 3);
     assert!(store.read(&conv(), 1, 10).is_err());
-    // Nothing says where the log ends.
+    // The head file says where the log ends. Without it nothing does.
+    assert_eq!(store.head(&conv()).unwrap(), 10);
+    fs::remove_file(log_dir(&dir).parent().unwrap().join("head")).unwrap();
     assert!(matches!(store.head(&conv()), Err(Error::Corrupt(_))));
+    assert_eq!(store.read_raw(&conv(), 4, 3).unwrap().len(), 3);
 }
 
 #[test]
-fn anchored_is_the_seq_the_head_file_names() {
+fn nothing_past_the_head_file_is_read() {
     let dir = TempDir::new().unwrap();
     let store = store(&dir);
-    assert_eq!(store.anchored(&conv()).unwrap(), 0);
+    assert_eq!(store.head(&conv()).unwrap(), 0);
     let fence = store.acquire(&conv()).unwrap();
     append_n(&store, fence, 3);
-    assert_eq!(store.anchored(&conv()).unwrap(), 3);
 
     // A line in the file but not yet durable, as while its append waits for the fsync.
     let line = lines(&dir).pop().unwrap().1;
@@ -764,8 +766,8 @@ fn anchored_is_the_seq_the_head_file_names() {
         files(&dir, "jsonl").last().unwrap(),
         format!("{line}\n").as_bytes(),
     );
-    assert_eq!(read_all(&store).len(), 4);
-    assert_eq!(store.anchored(&conv()).unwrap(), 3);
+    assert_eq!(read_all(&store).len(), 3);
+    assert_eq!(store.head(&conv()).unwrap(), 3);
 }
 
 #[test]

@@ -184,7 +184,7 @@ fn show(
         (true, true) => Output::Json(Inliner::new(store, conv)?),
     };
     let mut out = BufWriter::new(io::stdout().lock());
-    each_event(store, conv, 1, Seq::MAX, |event, line| {
+    each_event(store, conv, 1, |event, line| {
         if !kinds.is_empty() && !kinds.iter().any(|k| k == event.kind()) {
             return Ok(());
         }
@@ -278,15 +278,11 @@ fn print_integrity(integrity: &Integrity, json: bool) -> Result<(), Failure> {
 /// of [`event_log::Log`] only see appends made in the writer's process, so a
 /// reader in another process reads the store. Stops when stdout is closed,
 /// as by `| head`, even while no event comes.
-///
-/// Reads only up to the seq the head file names: a line past it may not be
-/// durable yet, and a failed append takes it back and reuses its seq.
 fn tail(store: &JsonlStore, conv: &ConversationId) -> Result<ExitCode, Failure> {
     let mut out = io::stdout().lock();
     let mut next = 1;
     loop {
-        let anchored = store.anchored(conv)?;
-        next = each_event(store, conv, next, anchored, |event, _| {
+        next = each_event(store, conv, next, |event, _| {
             writeln!(out, "{}", text_line(event, None)?)?;
             Ok(())
         })?;
@@ -317,28 +313,26 @@ fn stdout_closed() -> bool {
     false
 }
 
-/// Call `f` on each event with `from <= seq <= to`, in order, with its
-/// line as stored. Returns the seq after the last one. A line that can't be
+/// Call `f` on each event with `seq >= from`, in order, with its line as
+/// stored. Returns the seq after the last one. A line that can't be
 /// read ends it with an error naming its seq, after the lines before it.
 fn each_event(
     store: &JsonlStore,
     conv: &ConversationId,
     mut from: Seq,
-    to: Seq,
     mut f: impl FnMut(&Event, &[u8]) -> Result<(), Failure>,
 ) -> Result<Seq, Failure> {
     let bad = |seq: Seq, e: &dyn std::fmt::Display| {
         Failure::Message(format!("seq {seq} can't be read: {e}"))
     };
-    while from <= to {
-        let limit = (to - from + 1).min(Seq::from(PAGE)) as u32;
+    loop {
         // The store parses only the first line of a page, so a bad line
         // later in it comes back as it is, and the lines before it show.
         let page = store
-            .read_raw(conv, from, limit)
+            .read_raw(conv, from, PAGE)
             .map_err(|e| bad(from, &e))?;
         if page.is_empty() {
-            break;
+            return Ok(from);
         }
         for line in &page {
             let event: Event = serde_json::from_slice(line).map_err(|e| bad(from, &e))?;
@@ -347,7 +341,6 @@ fn each_event(
             from = from.max(event.seq + 1);
         }
     }
-    Ok(from)
 }
 
 /// `seq  time  kind  [call=…]  body`, with blob contents if there is an inliner.
@@ -407,7 +400,7 @@ enum Shown {
 impl Inliner {
     fn new(store: &JsonlStore, conv: &ConversationId) -> Result<Self, Failure> {
         let mut redacted = HashMap::new();
-        each_event(store, conv, 1, Seq::MAX, |event, _| {
+        each_event(store, conv, 1, |event, _| {
             redacted.extend(event_log::redactions([event]));
             Ok(())
         })?;

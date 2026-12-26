@@ -96,7 +96,7 @@ pub struct Talk {
     pub did: BTreeMap<String, Did>,
     /// An eft runs a turn of it now.
     pub live: bool,
-    /// How long its log is, to tell whether there is more.
+    /// The last seq of its log, to tell whether there is more.
     pub size: u64,
 }
 
@@ -272,7 +272,8 @@ fn talks(store: &Path, mut known: Vec<Talk>) -> Result<(Vec<Talk>, Vec<String>),
     let mut names = names::read(store).unwrap_or_default();
     for id in log.conversations().map_err(|e| e.to_string())? {
         // Before it is read: what comes meanwhile is read the next time.
-        let size = size(&store.join("conversations").join(&id.0).join("log"));
+        // Not the size of its files: they can have a line that no reader sees yet.
+        let size = log.head(&id).unwrap_or(0);
         let same = known.iter().position(|t| t.id == id.0 && t.size == size);
         let mut talk = match same {
             Some(k) => known.swap_remove(k),
@@ -299,15 +300,6 @@ fn talks(store: &Path, mut known: Vec<Talk>) -> Result<(Vec<Talk>, Vec<String>),
     }
     all.sort_by(|a, b| (b.last, &a.id).cmp(&(a.last, &b.id)));
     Ok((all, unread))
-}
-
-/// How many bytes the files in `dir` have.
-fn size(dir: &Path) -> u64 {
-    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
-    files
-        .filter_map(|f| f.metadata().ok())
-        .map(|m| m.len())
-        .sum()
 }
 
 /// `eft.toml` of `version`.
@@ -460,6 +452,40 @@ mod tests {
         assert_eq!(agent.candidates[0].state, "rejected");
         let why = agent.candidates.remove(0).rejected;
         assert!(why.is_some_and(|why| why.contains("eft.toml")));
+    }
+
+    #[test]
+    fn a_line_that_no_reader_saw_yet_is_read_once_it_is_safe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, id) = (tmp.path(), ConversationId("c".into()));
+        let log = JsonlStore::new(store);
+        let fence = log.acquire(&id).unwrap();
+        let append = |state| {
+            let draft = event_log::EventDraft {
+                ts: types::Timestamp::from_ms(1),
+                call: None,
+                cand: None,
+                by: By::Kernel,
+                body: Body::ConversationState(state),
+            };
+            log.append(&id, draft, fence).unwrap();
+        };
+        append(ConversationState::Running { step: 1 });
+        // The page is drawn while the next line waits for its fsync: the head
+        // file does not name it yet.
+        let head = store.join("conversations/c/head");
+        let before = fs::read(&head).unwrap();
+        append(ConversationState::AwaitingAnswer);
+        let after = fs::read(&head).unwrap();
+        fs::write(&head, before).unwrap();
+        let (seen, _) = talks(store, Vec::new()).unwrap();
+        assert_eq!(seen[0].state, ConversationState::Running { step: 1 });
+        assert!(seen[0].live);
+
+        fs::write(&head, after).unwrap();
+        let (seen, _) = talks(store, seen).unwrap();
+        assert_eq!(seen[0].state, ConversationState::AwaitingAnswer);
+        assert!(seen[0].live);
     }
 
     #[test]
