@@ -530,6 +530,10 @@ impl Secrets for NoSecrets {
     fn resolve(&self, _name: &str) -> Option<Secret> {
         None
     }
+
+    fn any_in(&self, _: &[u8]) -> bool {
+        false
+    }
 }
 
 /// A model that answers each question with the same text, and keeps what it

@@ -139,6 +139,9 @@ interface artifact-read {
   /// `limit`, but none only after the last one. In a body, the text of a blob
   /// is next to its hash, as `text`. It is cut if it is long: `size` is that of
   /// the whole.
+  ///
+  /// What looks like it has a secret in it is not shown, here and in the body
+  /// of an artifact: the whole string is null then. Nothing says why.
   events: func(r: artifact-ref, start: seqno, limit: u32) -> option<list<event>>;
   /// The files of an artifact. Those of a trajectory are the files that its
   /// workspace started from, and `none` if they are not known. A link is
@@ -146,7 +149,8 @@ interface artifact-read {
   files: func(r: artifact-ref) -> option<list<file-entry>>;
   /// Bytes of one file, from byte `start` on. `none` for one that a workspace
   /// started from if its path has a name that often holds secrets, such as
-  /// `.env`, and `fresh.secret_files` of the recipe does not name it.
+  /// `.env`, and `fresh.secret_files` of the recipe does not name it. `none`
+  /// too for any file that looks like it has a secret in it.
   read-file: func(r: artifact-ref, path: string, start: u64, max-bytes: u32) -> option<list<u8>>;
 }
 

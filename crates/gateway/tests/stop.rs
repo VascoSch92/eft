@@ -21,6 +21,10 @@ impl Secrets for NoSecrets {
     fn resolve(&self, _: &str) -> Option<Secret> {
         None
     }
+
+    fn any_in(&self, _: &[u8]) -> bool {
+        false
+    }
 }
 
 fn claims(reads: &[&str], writes: &[&str]) -> Claims {
