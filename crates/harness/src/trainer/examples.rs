@@ -202,6 +202,8 @@ impl Step {
             Ok(run) => run.report,
             // It may be revoked since the last look.
             Err(e @ Error::Refused(_)) => {
+                // It never began.
+                *self.tasks.left() = left;
                 self.example(example)?;
                 return Err(self.failed(e));
             }
