@@ -1555,6 +1555,8 @@ fn the_wait_the_server_asks_for_is_used_instead() {
     server.bodies.join().unwrap();
     let log = events(&*store);
     assert_eq!(retries(&log), [(Some(429), 1000), (Some(503), 1000)]);
+    // It answered in the end.
+    assert_eq!(agent.unanswered(), None);
     // The next attempt came after the wait.
     let waits = position(&log, |e| matches!(e.body, Body::ModelRetry(_)));
     let next = position(&log, |e| e.call == Some(id("1.2.model")));
@@ -1587,6 +1589,8 @@ fn the_turn_fails_at_once_when_another_attempt_is_no_use_or_too_late() {
             "{first}"
         );
         assert_eq!(server.bodies.join().unwrap().len(), 1);
+        let status = agent.unanswered().unwrap().0.status;
+        assert_eq!(status, Some(first[..3].parse().unwrap()));
         let log = events(&*store);
         assert_eq!(retries(&log), []);
         let failed = position(&log, |e| is_state(e, &id("1.1.model"), CallState::Failed));
@@ -1618,6 +1622,7 @@ fn a_provider_that_always_fails_ends_the_turn_when_the_attempts_are_used_up() {
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::Failed)
     );
+    assert_eq!(agent.unanswered().unwrap().0.status, Some(500));
     let log = events(&*store);
     assert_eq!(retries(&log).len(), 3);
     assert_eq!(server.bodies.join().unwrap().len(), 5);
@@ -1651,6 +1656,10 @@ fn a_stop_during_a_wait_ends_the_turn_at_once() {
     );
     let took = start.elapsed();
     assert!(took < Duration::from_millis(MINUTE_MS), "{took:?}");
+    // Nor had the model answered by then.
+    let (failure, since) = agent.unanswered().unwrap();
+    assert_eq!(failure.status, Some(429));
+    assert!(since >= start && since <= start + took);
     sender.join().unwrap();
     assert_eq!(server.bodies.join().unwrap().len(), 1);
     let log = events(&*store);

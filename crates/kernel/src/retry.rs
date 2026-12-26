@@ -20,6 +20,12 @@ pub struct Failure {
     pub retry_after_ms: Option<u64>,
 }
 
+/// Whether it is one that passes: the provider can't be reached, or is busy
+/// or broken. What it was sent has no part in it.
+pub(crate) fn passes(failure: &Failure) -> bool {
+    matches!(failure.status, None | Some(408 | 429 | 500..=599))
+}
+
 /// How long to wait before the model is called again, in milliseconds, or
 /// `None` if the turn ends: another attempt would not help, `tried`, the
 /// attempts so far, are all there are, or `left`, what is left of the
@@ -34,8 +40,7 @@ pub fn retry(
     left: &Budget,
     random: u64,
 ) -> Option<u64> {
-    let passes = matches!(failure.status, None | Some(408 | 429 | 500..=599));
-    if !passes || tried >= settings.attempts {
+    if !passes(failure) || tried >= settings.attempts {
         return None;
     }
     // With no wait, all attempts would be over before the server is back.

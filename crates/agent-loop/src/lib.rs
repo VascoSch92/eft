@@ -315,6 +315,8 @@ pub struct AgentLoop {
     /// The tools as the model sees them, and each tool's index by name.
     tool_list: String,
     tool_index: HashMap<String, usize>,
+    /// See [`unanswered`](Self::unanswered).
+    unanswered: Mutex<Option<(Failure, Instant)>>,
 }
 
 impl Drop for AgentLoop {
@@ -365,6 +367,7 @@ impl AgentLoop {
             files: Mutex::default(),
             tool_list: Value::from(tools).to_string(),
             tool_index,
+            unanswered: Mutex::default(),
         })
     }
 
@@ -428,6 +431,7 @@ impl AgentLoop {
                 open
             }
         };
+        *lock(&self.unanswered) = None;
         let (reason, error) = self.steps(c, inbox, open)?;
         let commit = self.config.commit.clone();
         self.append(
@@ -444,6 +448,12 @@ impl AgentLoop {
         // Every call of the turn is final, so an answer left is for none.
         inbox.take(|i| matches!(i, InboxItem::Answer(..)));
         Ok(Some(reason))
+    }
+
+    /// How the last model call of the last turn failed, if the model gave no
+    /// answer after that, and when the first of those in a row did.
+    pub fn unanswered(&self) -> Option<(Failure, Instant)> {
+        *lock(&self.unanswered)
     }
 
     /// Logs what you allow that is still in the inbox, outside a turn: for
@@ -791,6 +801,7 @@ impl AgentLoop {
         }
         // The model call's final state says why it did not end Done.
         let failure = run.failure.take();
+        self.answered(run, failure);
         let Some((response, calls)) = run.reply.take() else {
             return match failure {
                 Some(failure) => self.retry(run, failure),
@@ -801,6 +812,18 @@ impl AgentLoop {
         let body = Body::ModelResponse(response);
         self.log(run.c, &mut run.open, None, by, body)?;
         Ok(StepStart::Calls(self.propose(run, calls)?))
+    }
+
+    /// Notes whether the model answered the call that ended now, which failed
+    /// with `failure` if it did not. One that the turn's time cut off is no
+    /// failure of the provider.
+    fn answered(&self, run: &Run, failure: Option<Failure>) {
+        let failure = failure.filter(|_| run.reply.is_none());
+        let mut unanswered = lock(&self.unanswered);
+        let since = unanswered.map(|(_, since)| since);
+        *unanswered = failure
+            .filter(|_| since.is_some() || self.left(run).wall_ms > 0)
+            .map(|failure| (failure, since.unwrap_or_else(Instant::now)));
     }
 
     /// Asks the kernel whether the model is called again after `failure`,
