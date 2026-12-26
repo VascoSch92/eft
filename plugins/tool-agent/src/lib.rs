@@ -16,12 +16,14 @@ use harness::api::sub_agent;
 use harness::api::types::{Retention, Risk};
 use serde::Deserialize;
 
-const DESCRIPTION: &str = "Give a task to a sub-agent, which reads the workspace on its own \
-and gives back only its answer. \
-Use it to find or understand something that takes reading many files: you keep the answer, \
-and not the files. For a file or two, read them yourself. \
-It can read and search files, and nothing else: it can't change them, run commands or use \
-the network. \
+const DESCRIPTION: &str = "Explore the workspace: a sub-agent reads and searches the files, \
+and gives you back only its answer. \
+Call this first, before you read or search yourself, when you are asked how something works, \
+where something is done, or what uses something, and nobody named the file. \
+Reading the files yourself costs far more: all you read is sent again with every step. \
+Then read yourself only the few lines that you still have to check. \
+When you know the file, or one search finds it, don't use this. \
+The sub-agent can't change files, run commands or use the network. \
 It sees nothing of this conversation, so say in the task all it needs to know, \
 and what the answer must have.";
 
