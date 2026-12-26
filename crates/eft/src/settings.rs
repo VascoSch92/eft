@@ -1,7 +1,8 @@
 //! The settings of the agent, on a page of `eft` alone: the values of its
 //! `eft.toml` that you may want to change, each typed in its place and
 //! saved as a commit. The plugins are not among them: one that is wrong
-//! can stop the agent, or let it do more than you want.
+//! can stop the agent, or let it do more than you want. Only the one that
+//! tells it of your skills goes on and off here, with the skills it finds.
 //!
 //! It opens on a list of windows, each with the settings of one kind. Those
 //! of your MCP servers are in `eft.toml` too. Your secrets are there by their
@@ -12,8 +13,9 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use harness::FileSecrets;
+use harness::{FileSecrets, Skill};
 use tui::buffer::look;
 use tui::keys::{Key, MouseDid};
 use tui::ratatui::buffer::Buffer;
@@ -22,7 +24,7 @@ use tui::ratatui::style::{Modifier, Style as Look};
 use tui::ratatui::text::Line;
 use tui::{Spans, Style, draw::one_row};
 use types::Allow;
-use versions::{KeyEntry, Manifest, McpServer, Setting, Versions, check_server};
+use versions::{KeyEntry, Manifest, McpServer, SKILLS, Setting, Versions, check_server};
 
 use crate::rename::{Named, Rename};
 use crate::run_cli::allowed;
@@ -43,14 +45,16 @@ enum Window {
     Model,
     Limits,
     Permissions,
+    Skills,
     Servers,
     Secrets,
 }
 
-const WINDOWS: [(Window, &str); 5] = [
+const WINDOWS: [(Window, &str); 6] = [
     (Window::Model, "Model"),
     (Window::Limits, "Limits"),
     (Window::Permissions, "Permissions"),
+    (Window::Skills, "Skills"),
     (Window::Servers, "MCP servers"),
     (Window::Secrets, "Secrets"),
 ];
@@ -67,6 +71,10 @@ enum What {
     Time,
     Permissions,
     Wait,
+    /// Whether the agent is told of your skills.
+    Skills,
+    /// One of them: its name is in place of the value.
+    Skill,
     /// One of your MCP servers: its name is in place of the value.
     Mcp,
     NewMcp,
@@ -88,6 +96,8 @@ impl What {
             What::Time => "Time per turn",
             What::Permissions => "Permissions",
             What::Wait => "Wait for you",
+            What::Skills => "Skills",
+            What::Skill => "Skill",
             What::Mcp => "MCP server",
             What::NewMcp => "New MCP server",
             What::Secret => "Secret",
@@ -108,6 +118,7 @@ impl What {
             What::Time => &["budget", "wall_ms"],
             What::Permissions => &["allow"],
             What::Wait => &["ask_ms"],
+            What::Skills | What::Skill => &[],
             What::Mcp | What::NewMcp | What::Secret | What::NewSecret => &[],
         }
     }
@@ -116,6 +127,7 @@ impl What {
         match self {
             What::Model | What::Url | What::Key => "",
             What::Calls | What::Tokens | What::Permissions => "",
+            What::Skills | What::Skill => "",
             What::Mcp | What::NewMcp | What::Secret | What::NewSecret => "",
             What::Reply | What::Context => " tokens",
             What::Time | What::Wait => " min",
@@ -128,6 +140,7 @@ impl What {
             What::Model | What::Url | What::Key | What::Reply | What::Context => Window::Model,
             What::Calls | What::Tokens | What::Time => Window::Limits,
             What::Permissions | What::Wait => Window::Permissions,
+            What::Skills | What::Skill => Window::Skills,
             What::Mcp | What::NewMcp => Window::Servers,
             What::Secret | What::NewSecret => Window::Secrets,
         }
@@ -200,6 +213,8 @@ enum Doing {
     Typing(Typed, Box<Rename>),
     /// The new permissions, between arrows.
     Permitting(Allow),
+    /// Whether the agent is told of your skills, between arrows.
+    Switching(bool),
     /// You are asked if the chosen secret or MCP server goes for good.
     Deleting,
 }
@@ -250,6 +265,8 @@ pub struct Settings {
     window: usize,
     open: bool,
     doing: Doing,
+    /// Your skills, or why they can't be read, once their window opened.
+    skills: Option<Result<Vec<Skill>, String>>,
     /// Your MCP servers.
     servers: BTreeMap<String, McpServer>,
     /// The names of your secrets, each with what it is for.
@@ -298,6 +315,8 @@ impl Settings {
             (What::Permissions, m.allow.name().into()),
             (What::Wait, minutes(m.ask_ms.unwrap_or(harness::ASK_MS))),
         ]);
+        let told = m.plugins.context.iter().any(|name| name == SKILLS);
+        rows.push((What::Skills, on_off(told).into()));
         rows.extend(m.mcp.keys().map(|name| (What::Mcp, name.clone())));
         rows.push((What::NewMcp, String::new()));
         rows.extend(keys.iter().map(|(name, _)| (What::Secret, name.clone())));
@@ -308,6 +327,7 @@ impl Settings {
             window: 0,
             open: false,
             doing: Doing::default(),
+            skills: None,
             servers: m.mcp.clone(),
             keys,
             secrets,
@@ -339,6 +359,42 @@ impl Settings {
         self.chosen = self.shown().start;
     }
 
+    /// Whether the window of the skills is open, and they are not read yet.
+    pub fn wants_skills(&self) -> bool {
+        self.open && WINDOWS[self.window].0 == Window::Skills && self.skills.is_none()
+    }
+
+    /// Reads the skills of a conversation in `workspace`.
+    pub fn read_skills(&mut self, source: &Path, workspace: &Path) {
+        let read = || {
+            let secrets = FileSecrets::open(&self.secrets).map_err(|e| e.to_string())?;
+            let found = harness::skills(source, workspace, Arc::new(secrets));
+            found.map_err(|e| e.to_string())
+        };
+        self.found(read());
+    }
+
+    fn found(&mut self, skills: Result<Vec<Skill>, String>) {
+        self.skills = Some(skills);
+        self.list_skills();
+    }
+
+    /// Puts the skills below what turns them on.
+    fn list_skills(&mut self) {
+        let Some(Ok(skills)) = &self.skills else {
+            return;
+        };
+        let at = self.within(Window::Skills).start + 1;
+        let rows = skills.iter().map(|s| (What::Skill, s.name.clone()));
+        self.rows.splice(at..at, rows);
+    }
+
+    /// The skill in the `k`th row.
+    fn skill(&self, k: usize) -> Option<&Skill> {
+        let skills = self.skills.as_ref()?.as_ref().ok()?;
+        skills.get(k.checked_sub(self.within(Window::Skills).start + 1)?)
+    }
+
     /// The keys that do something now.
     pub fn keys(&self) -> &'static [(&'static str, &'static str)] {
         match &self.doing {
@@ -353,7 +409,9 @@ impl Settings {
                     ("esc", "cancel"),
                 ],
             },
-            Doing::Permitting(_) => &[("←→", "choose"), ("enter", "save"), ("esc", "cancel")],
+            Doing::Permitting(_) | Doing::Switching(_) => {
+                &[("←→", "choose"), ("enter", "save"), ("esc", "cancel")]
+            }
             Doing::Deleting => &[("y", "delete"), ("esc", "keep")],
             Doing::Rows if !self.open => &[
                 ("↑↓", "choose"),
@@ -362,6 +420,7 @@ impl Settings {
                 ("q", "leave"),
             ],
             Doing::Rows => match self.on() {
+                What::Skill => &[("↑↓", "choose"), ("esc", "back"), ("q", "leave")],
                 What::Secret => &[
                     ("↑↓", "choose"),
                     ("enter", "change"),
@@ -406,6 +465,18 @@ impl Settings {
                     let saved = self.save(name, source)?;
                     self.doing = Doing::Rows;
                     return Ok(saved);
+                }
+                Key::Escape | Key::CtrlD => self.doing = Doing::Rows,
+                _ => {}
+            },
+            Doing::Switching(on) => match key {
+                Key::Left | Key::Right => *on = !*on,
+                Key::Enter => {
+                    let on = *on;
+                    let set = Versions::open(source).and_then(|v| v.set_skills(on));
+                    let set = set.map_err(|e| e.to_string())?;
+                    self.doing = Doing::Rows;
+                    return self.wrote(set.is_some(), source);
                 }
                 Key::Escape | Key::CtrlD => self.doing = Doing::Rows,
                 _ => {}
@@ -461,6 +532,8 @@ impl Settings {
         let name = || what.name().to_string();
         self.doing = match what {
             What::Permissions => allowed(value).map_or(Doing::Rows, Doing::Permitting),
+            What::Skills => Doing::Switching(value == on_off(true)),
+            What::Skill => Doing::Rows,
             What::Secret => Doing::typing(Typed::Secret, hidden(value.clone())),
             What::NewSecret => Doing::typing(Typed::NewSecret, Rename::new(name())),
             What::NewMcp => Doing::typing(Typed::NewServer, Rename::new(name())),
@@ -623,6 +696,7 @@ impl Settings {
     fn read(&mut self, source: &Path) -> Result<(), String> {
         let now = Settings::open(source)?;
         (self.rows, self.keys, self.servers) = (now.rows, now.keys, now.servers);
+        self.list_skills();
         // It may be gone, and it was in this window.
         let rows = self.within(WINDOWS[self.window].0);
         self.chosen = self.chosen.clamp(rows.start, rows.end - 1);
@@ -648,9 +722,14 @@ impl Settings {
         let message = format!("Set {} to {}", path.join("."), said(*what, &to));
         let set = Versions::open(source).and_then(|v| v.set(&path, &to, &message));
         let set = set.map_err(|e| e.to_string())?;
+        self.wrote(set.is_some(), source)
+    }
+
+    /// Reads the settings again, after a commit or none if nothing changed.
+    fn wrote(&mut self, saved: bool, source: &Path) -> Result<Pressed, String> {
         self.read(source)?;
-        self.saved = set.is_some();
-        Ok(match self.saved {
+        self.saved = saved;
+        Ok(match saved {
             true => Pressed::Saved,
             false => Pressed::Here,
         })
@@ -678,9 +757,12 @@ impl Settings {
     }
 
     /// How many rows it needs: those of the largest window, so that opening
-    /// one moves nothing.
+    /// one moves nothing. The skills are known only then, and scroll.
     pub fn height(&self) -> u16 {
-        let each = WINDOWS.map(|(window, _)| self.within(window).len());
+        let each = WINDOWS.map(|(window, _)| match window {
+            Window::Skills => 1,
+            _ => self.within(window).len(),
+        });
         each.into_iter().fold(WINDOWS.len(), usize::max) as u16
     }
 
@@ -710,8 +792,14 @@ impl Settings {
                 (open, doing) => {
                     let (name, value) = match (open, doing) {
                         (false, _) => (WINDOWS[k].1.into(), self.sum(WINDOWS[k].0)),
-                        (true, Doing::Permitting(allow)) if on => self.row(k, Some(*allow)),
-                        (true, _) => self.row(k, None),
+                        (true, Doing::Permitting(allow)) if on => {
+                            (self.rows[k].0.name().into(), permissions("", Some(*allow)))
+                        }
+                        (true, Doing::Switching(told)) if on => {
+                            let told = format!("‹ {} ›", on_off(*told));
+                            (self.rows[k].0.name().into(), self.told(told))
+                        }
+                        (true, _) => self.row(k),
                     };
                     (
                         name,
@@ -756,6 +844,7 @@ impl Settings {
             }
             Window::Limits => vec![(Style::Plain, format!("{} calls per turn", first()))],
             Window::Permissions => permissions(&rows[0].1, None),
+            Window::Skills => self.told(first()),
             Window::Servers => {
                 let mut said = names(What::Mcp);
                 let keys = self.servers.values().filter_map(|s| s.key.as_ref());
@@ -773,17 +862,39 @@ impl Settings {
         self.keys.iter().any(|(key, _)| key == name)
     }
 
-    /// The name and the value of the `k`th row, while `permitting` is chosen
-    /// for it.
-    fn row(&self, k: usize, permitting: Option<Allow>) -> (String, Spans) {
+    /// Whether the agent is told of your skills, and how many there are.
+    fn told(&self, on: String) -> Spans {
+        let mut said = vec![(Style::Plain, on)];
+        match &self.skills {
+            None => {}
+            Some(Ok(skills)) => {
+                let n = skills.iter().filter(|s| s.about.is_ok()).count();
+                said.push((Style::Dim, format!(" · {n} found")));
+            }
+            Some(Err(why)) => said.push((Style::Error, format!(" · {}", clean_line(why)))),
+        }
+        said
+    }
+
+    /// The name and the value of the `k`th row.
+    fn row(&self, k: usize) -> (String, Spans) {
         let (what, value) = &self.rows[k];
         let name = match what {
-            What::Secret | What::Mcp => clean_line(value),
+            What::Secret | What::Mcp | What::Skill => clean_line(value),
             _ => what.name().into(),
         };
         let mut shown = vec![(Style::Plain, clean_line(&with_unit(*what, value)))];
         if *what == What::Permissions {
-            shown = permissions(value, permitting);
+            shown = permissions(value, None);
+        }
+        if *what == What::Skills {
+            shown = self.told(value.clone());
+        }
+        if let Some(skill) = self.skill(k).filter(|_| *what == What::Skill) {
+            shown = vec![match &skill.about {
+                Ok(about) => (Style::Dim, clean_line(about)),
+                Err(why) => (Style::Error, clean_line(why)),
+            }];
         }
         if *what == What::Secret {
             shown = vec![(Style::Plain, HIDDEN.into())];
@@ -852,6 +963,10 @@ fn beside(allow: Allow) -> (Allow, Allow) {
     }
 }
 
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
 /// The permissions and what they mean: those of `value`, or between arrows
 /// those that are chosen now.
 fn permissions(value: &str, choosing: Option<Allow>) -> Vec<(Style, String)> {
@@ -908,6 +1023,18 @@ pub(crate) mod tests {
         let keys = keys.map(|(k, about)| (k.into(), about.into())).collect();
         // No file: a test here writes no secret.
         Settings::new(&manifest, keys, "/nonexistent/secrets.toml".into())
+    }
+
+    /// As if `n` skills were read, the second of them a bad one.
+    pub(crate) fn with_skills(s: &mut Settings, n: usize) {
+        let skill = |k: usize| Skill {
+            name: format!("skill-{k}"),
+            about: match k {
+                2 => Err("it has no description".into()),
+                _ => Ok(format!("Use it for the task {k}")),
+            },
+        };
+        s.found(Ok((1..=n).map(skill).collect()));
     }
 
     impl Settings {
@@ -1052,10 +1179,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_skills_are_read_once_their_window_opens_and_only_go_on_or_off() {
+        let nowhere = Path::new("/nonexistent");
+        let mut s = settings(&["openai"]);
+        assert!(!s.wants_skills());
+        s.enter(3);
+        assert!(s.wants_skills());
+        with_skills(&mut s, 3);
+        assert!(!s.wants_skills() && s.shown().len() == 4);
+        // A skill has nothing to change.
+        s.key(&Key::Down, nowhere).unwrap();
+        s.key(&Key::Enter, nowhere).unwrap();
+        assert!(s.on() == What::Skill && matches!(s.doing, Doing::Rows));
+        s.key(&Key::Home, nowhere).unwrap();
+        s.key(&Key::Enter, nowhere).unwrap();
+        s.key(&Key::Right, nowhere).unwrap();
+        assert!(matches!(s.doing, Doing::Switching(true)));
+        // What can't be saved stays chosen.
+        assert!(s.key(&Key::Enter, nowhere).is_err() && matches!(s.doing, Doing::Switching(true)));
+        s.key(&Key::Escape, nowhere).unwrap();
+        assert_eq!(s.rows[s.chosen], (What::Skills, "off".into()));
+        // The windows after it have their rows still.
+        s.key(&Key::Escape, nowhere).unwrap();
+        s.key(&Key::End, nowhere).unwrap();
+        s.key(&Key::Enter, nowhere).unwrap();
+        assert_eq!(s.on(), What::Secret);
+    }
+
+    #[test]
     fn what_is_shown_is_read_as_the_same_value() {
         let s = settings(&["openai"]);
         let m: Manifest = toml::from_str(TOML).unwrap();
-        let typed = |of: Window| !matches!(of, Window::Servers | Window::Secrets);
+        let typed = |of: Window| !matches!(of, Window::Skills | Window::Servers | Window::Secrets);
         for (what, value) in s.rows.iter().filter(|(what, _)| typed(what.window())) {
             let to = what.read(value, &s.keys).unwrap();
             let n = |n: u64| Setting::Number(n as u32);

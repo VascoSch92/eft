@@ -109,6 +109,13 @@ fn control(store: Option<PathBuf>) -> Result<(), String> {
             match control.key(key) {
                 Then::Stay => {}
                 Then::Read => control.renew(read()?, now_ms()),
+                Then::Skills => {
+                    // Their plugin may have to be built first.
+                    control.busy = Some("Reading the skills…");
+                    panel.draw(|buffer| control.draw(buffer));
+                    control.busy = None;
+                    control.read_skills();
+                }
                 Then::Chat(chat) => {
                     // Until the chat is drawn over it.
                     control.busy = Some("Starting…");
@@ -259,6 +266,8 @@ const PAGES: [(Page, &str); 4] = [
 enum Then {
     Stay,
     Read,
+    /// Read the skills, for their window of the settings.
+    Skills,
     /// Put this on the clipboard.
     Copy(String),
     Chat(Chat),

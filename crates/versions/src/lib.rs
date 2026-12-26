@@ -42,7 +42,7 @@ pub use bump::{Bumped, Upstream};
 pub use gate::{Candidate, Passed, Rejected, Review, Rules, SUPERSEDED, brief};
 pub use ledger::{Entry, Ledger};
 pub use plugin::PluginFile;
-pub use settings::{MCP_TOOL, Setting, check_server};
+pub use settings::{MCP_TOOL, SKILLS, Setting, check_server};
 
 /// What to do with an `eft.toml` made before eft built messages.
 const UPGRADE: &str = "[plugins] has no `messages`, the plugin that builds what the model sees. \

@@ -36,13 +36,14 @@ log, its name, and the messages, outputs and files that no other
 conversation has too.
 
 `[⚙]` above the card of Data, or `s`, opens the settings, a list of windows:
-Model, Limits, Permissions, MCP servers and Secrets. Enter or a click opens
+Model, Limits, Permissions, Skills, MCP servers and Secrets. Enter or a click opens
 one, and Escape goes back. Model has its URL too, the name of its key, and how
 long a reply and the context may be; Limits is what a turn may spend; and
-Permissions also says how long a question waits for you. Each is changed in
+Permissions also says how long a question waits for you. Skills lists yours,
+and turns them on or off. Each is changed in
 its place, and saved in `eft.toml` as a commit, so Versions has it
 and `eft rollback` takes it back. An open chat has it from its next turn. The
-plugins are changed in the file.
+other plugins are changed in the file.
 
 The agent uses the tools of your MCP servers. New MCP server asks
 for a name, a URL and, if the server needs one, a key, which goes to your
@@ -83,7 +84,8 @@ A skill is a folder with a `SKILL.md`: instructions for one kind of task, which
 begin with a `name` and a `description`. The plugin `context-skills` lists
 those in `.agents/skills` of the workspace and of your home folder in the
 system prompt, and the agent reads one when it fits the task. It is off until
-you name it in `eft.toml`, and commit that:
+you turn it on under Skills in the settings, or name it in `eft.toml` and commit
+that:
 
 ```toml
 context = ["context-agents-md", "context-skills"]

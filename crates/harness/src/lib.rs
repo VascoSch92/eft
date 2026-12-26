@@ -75,6 +75,7 @@ mod mcp;
 #[cfg(unix)]
 mod secrets;
 pub mod shipped;
+mod skills;
 mod snapshot;
 mod trainer;
 
@@ -103,6 +104,7 @@ pub use makers::Makers;
 pub use mcp::mcp_tools;
 #[cfg(unix)]
 pub use secrets::{FileSecrets, default_secrets};
+pub use skills::{Skill, skills};
 pub use trainer::{Trained, Tried, train};
 
 #[derive(Debug)]
