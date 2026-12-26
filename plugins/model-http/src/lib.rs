@@ -247,7 +247,9 @@ impl Guest for ModelHttp {
             }
             let mut sum = join(text.lines().map(|line| parse("response", line)))?;
             if !sum["error"].is_null() {
-                return Err(format!("the reply broke off: {}", sum["error"]));
+                let status = sum["error"]["code"].as_u64();
+                let status = status.map_or(String::new(), |s| format!(" with status {s}"));
+                return Err(format!("the reply broke off{status}: {}", sum["error"]));
             }
             json!({"choices": [{"message": sum["choices"][0]["delta"].take()}],
                    "usage": sum["usage"].take()})
@@ -511,11 +513,16 @@ mod tests {
                    "choices": [{"delta": {"content": ""}, "finish_reason": "error"}]})
             .to_string(),
         ];
+        // One that names no status says none.
+        let other = json!({"error": {"code": "overloaded"}}).to_string();
+        let e = streamed(&[events[0].clone(), other], &[]).0.unwrap_err();
+        assert!(e.starts_with("the reply broke off: {"), "{e}");
         for cuts in [vec![], vec![1]] {
             let (reply, content, _) = streamed(&events, &cuts);
             let e = reply.unwrap_err();
             assert!(
-                e.starts_with("the reply broke off: ") && e.contains("Provider disconnected"),
+                e.starts_with("the reply broke off with status 502: ")
+                    && e.contains("Provider disconnected"),
                 "{e}"
             );
             assert_eq!(content, "Half");

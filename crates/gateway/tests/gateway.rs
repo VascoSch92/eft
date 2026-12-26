@@ -1790,7 +1790,7 @@ fn a_connection_that_fails_before_the_response_is_told_from_one_that_fails_in_it
         server.join().unwrap();
         match r {
             Err(GatewayError::NoResponse(_)) => assert!(!responded),
-            Err(GatewayError::Failed(_)) => assert!(responded),
+            Err(GatewayError::BrokeOff(_)) => assert!(responded),
             r => panic!("{r:?}"),
         }
     }

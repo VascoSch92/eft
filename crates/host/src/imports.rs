@@ -413,7 +413,7 @@ fn wit_error(e: GatewayError) -> wit_gateway::GatewayError {
         GatewayError::NotGranted(what) => wit_gateway::GatewayError::NotGranted(what),
         GatewayError::StaleVersion(v) => wit_gateway::GatewayError::StaleVersion(v),
         GatewayError::SandboxRefused(why) => wit_gateway::GatewayError::SandboxRefused(why),
-        GatewayError::NoResponse(why) | GatewayError::Failed(why) => {
+        GatewayError::NoResponse(why) | GatewayError::BrokeOff(why) | GatewayError::Failed(why) => {
             wit_gateway::GatewayError::Failed(why)
         }
     }
