@@ -786,6 +786,19 @@ mod tests {
         let out = run(true);
         assert!(out.status.success(), "{}", said(&out));
         assert!(listener.accept().is_ok());
+
+        // Linux keeps the servers that know the hosts in a file, which
+        // may be a link to one elsewhere.
+        #[cfg(target_os = "linux")]
+        if fs::exists("/etc/resolv.conf").unwrap() {
+            let reach = Reach {
+                read: &[],
+                write: &[&own],
+                network: true,
+            };
+            let out = sh(way, &reach, "cat /etc/resolv.conf");
+            assert!(out.status.success(), "{}", said(&out));
+        }
     }
 
     #[test]
@@ -829,7 +842,7 @@ mod tests {
         use std::path::Path;
         use std::process::Command;
 
-        use libc::{EISCONN, ENOSYS, EOPNOTSUPP, EPERM, EPROTOTYPE};
+        use libc::{EACCES, EISCONN, ENOSYS, EOPNOTSUPP, EPERM, EPROTOTYPE};
 
         use super::super::linux::{NEWEST, OLDEST, abi, enough, filter, held, hold, rules, start};
         use super::{Reach, dirs, each, said};
@@ -856,6 +869,37 @@ mod tests {
                 }
             }
         }
+
+        /// Calls that nobody gets through, each with the error it gives.
+        /// With arguments that are none, the kernel would give another.
+        const REFUSED: &[(libc::c_long, i32)] = &[
+            (libc::SYS_io_uring_setup, EPERM),
+            (libc::SYS_add_key, EPERM),
+            (libc::SYS_request_key, EPERM),
+            (libc::SYS_keyctl, EPERM),
+            (libc::SYS_fchown, EPERM),
+            (libc::SYS_fchownat, EPERM),
+            (libc::SYS_setxattr, EOPNOTSUPP),
+            (libc::SYS_lsetxattr, EOPNOTSUPP),
+            (libc::SYS_fsetxattr, EOPNOTSUPP),
+            (libc::SYS_removexattr, EOPNOTSUPP),
+            (libc::SYS_lremovexattr, EOPNOTSUPP),
+            (libc::SYS_fremovexattr, EOPNOTSUPP),
+            // `setxattrat`, `removexattrat` and `file_setattr`.
+            (463, EOPNOTSUPP),
+            (466, EOPNOTSUPP),
+            (469, EPERM),
+            #[cfg(target_arch = "x86_64")]
+            (libc::SYS_chown, EPERM),
+            #[cfg(target_arch = "x86_64")]
+            (libc::SYS_lchown, EPERM),
+            #[cfg(target_arch = "x86_64")]
+            (libc::SYS_utime, EPERM),
+            #[cfg(target_arch = "x86_64")]
+            (libc::SYS_utimes, EPERM),
+            #[cfg(target_arch = "x86_64")]
+            (libc::SYS_futimesat, EPERM),
+        ];
 
         /// Run by itself this tests nothing. Held by the tests below it
         /// tries each of these, and tells how it went.
@@ -900,29 +944,27 @@ mod tests {
                 ] {
                     tell(what, paired(kind, &to(name), connect));
                 }
-                let mut ring = [0u8; 256];
-                let ring = ring.as_mut_ptr();
-                tell("io_uring", libc::syscall(libc::SYS_io_uring_setup, 8, ring));
-                tell("keyring", libc::syscall(libc::SYS_keyctl, 0, -3, 0));
+                // Refused before the kernel says that it has no such pair.
+                let (inet, stream) = (libc::AF_INET, libc::SOCK_STREAM);
+                let mut pair = [0; 2];
+                let paired = libc::socketpair(inet, stream, 0, pair.as_mut_ptr());
+                tell("inet pair", paired.into());
 
+                for (call, _) in REFUSED {
+                    tell(&call.to_string(), libc::syscall(*call, -1, 0, 0, 0, 0, 0));
+                }
+
+                tell("emptied", libc::truncate(yours, 0).into());
                 tell("open to all", libc::chmod(yours, 0o644).into());
+                tell("fchmodat", libc::fchmodat(at, yours, 0o644, 0).into());
                 tell("setuid", libc::chmod(own, 0o4700).into());
                 tell("own mode", libc::chmod(own, 0o700).into());
                 tell("fchmodat2", libc::syscall(452, at, yours, 0o604, 0));
                 tell("fchmod", libc::fchmod(fd, 0o755).into());
                 tell("fchmod for all", libc::fchmod(fd, 0o666).into());
-                let (you, group) = (libc::getuid(), libc::getgid());
-                tell("owner", libc::chown(yours, you, group).into());
-                tell("owner of a link", libc::lchown(yours, you, group).into());
-                tell("owner by an open file", libc::fchown(fd, you, group).into());
-                let name = c"user.x".as_ptr();
-                let set = libc::setxattr(yours, name, name.cast(), 1, 0);
-                tell("attribute", set.into());
-                tell("no attribute", libc::removexattr(yours, name).into());
                 let now = std::ptr::null();
                 tell("times", libc::utimensat(at, yours, now, 0).into());
                 tell("times by an open file", libc::futimens(fd, now).into());
-                tell("old times", libc::utimes(yours, std::ptr::null()).into());
 
                 tell("signal", libc::kill(pid, 0).into());
                 tell("newest", libc::syscall(NEWEST.into(), 0));
@@ -941,6 +983,11 @@ mod tests {
             println!(
                 "\n= child's tcp = {}",
                 i32::from(said.contains("not permitted"))
+            );
+            // It has none of the variables of the test.
+            println!(
+                "\n= home = {}",
+                i32::from(std::env::var_os("HOME").is_some())
             );
             assert_eq!(std::thread::spawn(|| 7).join().unwrap(), 7);
             assert!(fs::exists("own").unwrap() && fs::read_dir(".").unwrap().count() > 0);
@@ -984,33 +1031,28 @@ mod tests {
         }
 
         /// What is refused with and without the network, on each kernel.
-        const ALWAYS: [(&str, i32); 26] = [
+        const ALWAYS: [(&str, i32); 21] = [
             ("datagram to a path", EPERM),
             ("datagram pair", EPERM),
             ("raw pair", EPERM),
+            ("inet pair", EPERM),
             ("stream to a path", EISCONN),
             ("stream pair", EISCONN),
             ("seqpacket pair", EPROTOTYPE),
-            ("io_uring", EPERM),
-            ("keyring", EPERM),
+            ("emptied", EACCES),
             ("open to all", EPERM),
+            ("fchmodat", EPERM),
             ("setuid", EPERM),
             ("own mode", 0),
             ("fchmodat2", EPERM),
             ("fchmod", 0),
             ("fchmod for all", EPERM),
-            ("owner", EPERM),
-            ("owner of a link", EPERM),
-            ("owner by an open file", EPERM),
-            ("attribute", EOPNOTSUPP),
-            ("no attribute", EOPNOTSUPP),
             ("times", EPERM),
             ("times by an open file", 0),
-            ("old times", EPERM),
             ("newer", ENOSYS),
             ("openat2", 0),
+            ("home", 0),
             ("all", 0),
-            ("signal", EPERM),
         ];
 
         #[test]
@@ -1020,11 +1062,10 @@ mod tests {
                 for (network, abi) in [(false, here), (true, here), (false, OLDEST)] {
                     let tried = tried(network, abi, NEWEST);
                     let mut expected = BTreeMap::from(ALWAYS.map(|(k, v)| (k.to_string(), v)));
+                    expected.extend(REFUSED.iter().map(|(call, e)| (call.to_string(), *e)));
                     // A departure: Landlock holds back signals from
                     // version 6 on.
-                    if abi < 6 {
-                        expected.insert("signal".into(), 0);
-                    }
+                    expected.insert("signal".into(), if abi < 6 { 0 } else { EPERM });
                     let refused = if network { 0 } else { EPERM };
                     for what in ["tcp", "udp", "unix", "netlink"] {
                         expected.insert(what.into(), refused);
