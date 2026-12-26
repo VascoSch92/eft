@@ -31,6 +31,8 @@ mod log_cli;
 #[cfg(unix)]
 mod markdown;
 #[cfg(unix)]
+mod mcp_cli;
+#[cfg(unix)]
 mod names;
 #[cfg(unix)]
 mod overview;
@@ -110,6 +112,9 @@ enum Command {
     List(list_cli::ListArgs),
     /// Show, verify and tail conversation logs.
     Log(log_cli::LogArgs),
+    /// Add, list and remove MCP servers, whose tools the agent uses.
+    #[cfg(unix)]
+    Mcp(mcp_cli::McpArgs),
     /// Run an earlier version of the agent, or the latest again.
     Rollback(cand_cli::RollbackArgs),
     /// Chat with the agent in the terminal.
@@ -134,6 +139,8 @@ fn main() -> ExitCode {
         Command::Init(args) => init::run(args),
         Command::List(args) => list_cli::run(args),
         Command::Log(args) => log_cli::run(args),
+        #[cfg(unix)]
+        Command::Mcp(args) => mcp_cli::run(args),
         Command::Rollback(args) => cand_cli::rollback(args),
         #[cfg(unix)]
         Command::Run(args) => run_cli::run(args),

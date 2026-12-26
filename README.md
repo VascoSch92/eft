@@ -42,6 +42,13 @@ changed in its place, and saved in `eft.toml` as a commit, so Versions has it
 and `eft rollback` takes it back. An open chat has it from its next turn. The
 plugins are changed in the file.
 
+Your MCP servers are next, and the agent uses their tools. New MCP server asks
+for a name, a URL and, if the server needs one, a key, which goes to your
+secrets as `mcp-<name>`. Enter changes a server's URL and `D` deletes it. In a
+shell, `eft mcp add github https://api.githubcopilot.com/mcp/readonly --key
+github` adds one and says how many tools it has. Servers that ask you to sign
+in with a browser don't work yet.
+
 Your secrets are below them, by name. A value is never shown, and is in no
 commit: it goes to `~/.eft/secrets.toml`, which only you can read, as with
 `eft secret`. Enter gives one a new value, `D` deletes it, and New secret adds

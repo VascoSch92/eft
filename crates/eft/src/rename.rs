@@ -15,6 +15,8 @@ pub struct Rename {
     name: Input,
     /// It is the value of a secret: it is drawn as dots.
     pub hidden: bool,
+    /// It may be left empty, which says that there is none.
+    pub optional: bool,
 }
 
 /// What a key in it did.
@@ -33,6 +35,7 @@ impl Rename {
             id,
             name: Input::default(),
             hidden: false,
+            optional: false,
         }
     }
 
@@ -57,7 +60,9 @@ impl Rename {
                 self.name.key(Key::Paste(text));
             }
             key => match self.name.key(key) {
-                Some(Done::Line(name)) if name.trim().is_empty() => return Named::Never,
+                Some(Done::Line(name)) if name.trim().is_empty() && !self.optional => {
+                    return Named::Never;
+                }
                 Some(Done::Line(name)) => return Named::As(name),
                 Some(Done::Leave) => return Named::Never,
                 _ => {}

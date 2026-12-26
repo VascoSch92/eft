@@ -688,7 +688,12 @@ impl Control {
         if settings.deleting {
             // The wheel does nothing; all but a yes keeps it.
             if !matches!(&key, Key::Mouse(m) if m.what != MouseDid::Press) {
-                self.failed = settings.delete(key, source).err();
+                match settings.delete(key, source) {
+                    // There is a version more.
+                    Ok(true) => return Then::Read,
+                    Ok(false) => {}
+                    Err(e) => self.failed = Some(e),
+                }
             }
             return Then::Stay;
         }
@@ -1920,7 +1925,10 @@ impl Control {
     fn keys(&self, area: Rect, buffer: &mut Buffer) {
         let story = matches!(self.open, Some((.., Open::Story(_))));
         let typed = self.rename.is_some() || self.settings.as_ref().is_some_and(Settings::typing);
+        let adding = self.settings.as_ref().and_then(Settings::adding);
+        let next = adding.map(|does| [("enter", does), ("esc", "cancel")]);
         let keys: &[(&str, &str)] = match (self.inside, story) {
+            _ if next.is_some() => next.as_ref().map_or(&[], |keys| &keys[..]),
             _ if self.settings.as_ref().is_some_and(Settings::naming) => {
                 &[("enter", "its value"), ("esc", "cancel")]
             }
@@ -1928,7 +1936,7 @@ impl Control {
             _ if self.settings.as_ref().is_some_and(Settings::choosing) => {
                 &[("←→", "choose"), ("enter", "save"), ("esc", "cancel")]
             }
-            _ if self.settings.as_ref().is_some_and(Settings::on_a_secret) => &[
+            _ if self.settings.as_ref().is_some_and(Settings::deletes) => &[
                 ("↑↓", "choose"),
                 ("enter", "change"),
                 ("D", "delete"),
@@ -3404,8 +3412,22 @@ mod tests {
         };
         let down = [Key::Down, Key::Down, Key::Down];
         let typed = [Key::Enter, Key::DeleteToStart, Key::Char('9')];
-        let choose = [Key::End, Key::Up, Key::Up, Key::Up, Key::Enter, Key::Right];
+        let choose = [
+            &[Key::End][..],
+            &[const { Key::Up }; 5],
+            &[Key::Enter, Key::Right],
+        ]
+        .concat();
         let delete = [Key::End, Key::Up, Key::Char('D')];
+        let new = [Key::End, Key::Up, Key::Up, Key::Enter];
+        let paste = |text: &str| [Key::Paste(text.into()), Key::Enter];
+        let url = [
+            &new[..],
+            &paste("issues"),
+            &paste("https://b.example/mcp")[..1],
+        ]
+        .concat();
+        let key = [&url[..], &[Key::Enter, Key::Paste("sk-1234".into())]].concat();
         let mut name = vec![Key::End, Key::Enter, Key::Paste("github".into())];
         let naming = name.clone();
         name.extend([Key::Enter, Key::Paste("sk-1234".into())]);
@@ -3418,6 +3440,8 @@ mod tests {
             after(&mut open(&["openai"]), &delete, 80, 10),
             after(&mut open(&["openai"]), &naming, 80, 10),
             after(&mut open(&["openai"]), &name, 80, 10),
+            after(&mut open(&["openai"]), &url, 80, 10),
+            after(&mut open(&["openai"]), &key, 80, 10),
         ];
         insta::assert_snapshot!(all.join("\n"));
     }

@@ -1,13 +1,28 @@
 //! Changing a value of `eft.toml`, as one commit on `main`.
 
-use toml_edit::{DocumentMut, Item, Value};
+use toml_edit::{Array, DocumentMut, Item, Table, Value};
 use types::Commit;
 
-use crate::bump::Index;
+use crate::bump::{Index, take_out};
 use crate::gate::{MAIN, said};
-use crate::{Error, Versions, git};
+use crate::{Error, KeyEntry, McpServer, Versions, git};
 
 const FILE: &str = "eft.toml";
+
+/// The plugin that uses the MCP servers of `eft.toml`.
+pub const MCP_TOOL: &str = "tool-mcp";
+
+/// Whether an MCP server may have this name and URL, or why not.
+pub fn check_server(name: &str, url: &str) -> Result<(), String> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    if name.is_empty() || !name.bytes().all(plain) {
+        return Err("a server's name has only letters, digits, `-` and `_`".into());
+    }
+    if !gateway::encrypted_or_local(url) {
+        return Err("a server's URL starts with https://, or http:// on this machine".into());
+    }
+    Ok(())
+}
 
 /// What a value of `eft.toml` becomes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,9 +36,8 @@ pub enum Setting {
 /// `text` with the value at `path` changed, as `["model", "name"]`. The
 /// rest stays as it was written, with its comments.
 fn change(text: &str, path: &[&str], to: &Setting) -> Result<String, Error> {
-    let invalid = |e: toml_edit::TomlError| Error::Manifest(e.to_string());
     let none = || Error::Manifest(format!("there is no `{}`", path.join(".")));
-    let mut all: DocumentMut = text.parse().map_err(invalid)?;
+    let mut all = parse(text)?;
     let (key, tables) = path.split_last().ok_or_else(none)?;
     let mut table = all.as_item_mut();
     for name in tables {
@@ -51,7 +65,96 @@ fn change(text: &str, path: &[&str], to: &Setting) -> Result<String, Error> {
     Ok(all.to_string())
 }
 
+fn parse(text: &str) -> Result<DocumentMut, Error> {
+    text.parse()
+        .map_err(|e: toml_edit::TomlError| Error::Manifest(e.to_string()))
+}
+
+/// `text` with the server `name`, and with [`MCP_TOOL`] among the tools.
+fn with_server(text: &str, name: &str, server: &McpServer) -> Result<String, Error> {
+    let odd = |what: &str| Error::Manifest(format!("{what} is not as eft writes it"));
+    let mut all = parse(text)?;
+    let servers = all.entry("mcp").or_insert_with(|| {
+        let mut table = Table::new();
+        // No line `[mcp]` before the first server's.
+        table.set_implicit(true);
+        Item::Table(table)
+    });
+    let servers = servers.as_table_mut().ok_or_else(|| odd("[mcp]"))?;
+    if servers.contains_key(name) {
+        let why = format!("there is an MCP server `{name}` already");
+        return Err(Error::Manifest(why));
+    }
+    let mut table = Table::new();
+    table.decor_mut().set_prefix("\n");
+    table.insert("url", server.url.as_str().into());
+    if let Some(about) = &server.about {
+        table.insert("about", about.as_str().into());
+    }
+    if let Some(key) = &server.key {
+        if *key == KeyEntry::bearer(key.secret.clone()) {
+            table.insert("key", key.secret.as_str().into());
+        } else {
+            let mut entry = toml_edit::InlineTable::new();
+            entry.insert("secret", key.secret.as_str().into());
+            entry.insert("header", key.header.as_str().into());
+            entry.insert("prefix", key.prefix.as_str().into());
+            table.insert("key", Item::Value(entry.into()));
+        }
+    }
+    servers.insert(name, Item::Table(table));
+    let plugins = all["plugins"].as_table_like_mut();
+    let tools = plugins
+        .ok_or_else(|| odd("[plugins]"))?
+        .entry("tools")
+        .or_insert(Item::Value(Array::new().into()));
+    let tools = tools.as_array_mut().ok_or_else(|| odd("plugins.tools"))?;
+    if !tools.iter().any(|t| t.as_str() == Some(MCP_TOOL)) {
+        tools.push(MCP_TOOL);
+    }
+    Ok(all.to_string())
+}
+
+/// `text` without the server `name`. With the last one, [`MCP_TOOL`] goes
+/// from the tools too: it has nothing to do then.
+fn without_server(text: &str, name: &str) -> Result<String, Error> {
+    let mut all = parse(text)?;
+    let servers = all.get_mut("mcp").and_then(Item::as_table_like_mut);
+    let left = servers.and_then(|s| s.remove(name).map(|_| s.len()));
+    let Some(left) = left else {
+        return Err(Error::Manifest(format!("there is no MCP server `{name}`")));
+    };
+    if left == 0 {
+        all.remove("mcp");
+        if let Some(tools) = all["plugins"]["tools"].as_array_mut() {
+            take_out(tools, |tool| tool == MCP_TOOL);
+        }
+    }
+    Ok(all.to_string())
+}
+
 impl Versions {
+    /// Adds the MCP server `name` to `eft.toml`, and [`MCP_TOOL`] to its
+    /// tools, as [`set`](Self::set) changes a value.
+    pub fn add_mcp(&self, name: &str, server: &McpServer) -> Result<Commit, Error> {
+        check_server(name, &server.url).map_err(Error::Source)?;
+        let main = self.resolve(MAIN)?;
+        if !self.installed(&main)?.iter().any(|p| p.name == MCP_TOOL) {
+            let why = format!("the source has no plugin `{MCP_TOOL}`; `eft bump` brings it");
+            return Err(Error::Source(why));
+        }
+        let message = format!("Add the MCP server {name}");
+        let added = self.edit(&message, |text| with_server(text, name, server))?;
+        Ok(added.expect("a server more is a change"))
+    }
+
+    /// Takes the MCP server `name` out of `eft.toml`, in the same way.
+    pub fn remove_mcp(&self, name: &str) -> Result<Commit, Error> {
+        let message = format!("Remove the MCP server {name}");
+        let removed = self.edit(&message, |text| without_server(text, name))?;
+        Ok(removed.expect("a server less is a change"))
+    }
+
     /// Changes the value at `path` of `eft.toml`, as one commit on `main`
     /// that says `message`. `None` if it has that value.
     ///
@@ -59,6 +162,15 @@ impl Versions {
     /// last of `main`, if `eft.toml` has changes that are not committed,
     /// or if it would no longer be read.
     pub fn set(&self, path: &[&str], to: &Setting, message: &str) -> Result<Option<Commit>, Error> {
+        self.edit(message, |text| change(text, path, to))
+    }
+
+    /// Makes `eft.toml` what `to` makes of it, as `set` says.
+    fn edit(
+        &self,
+        message: &str,
+        to: impl FnOnce(&str) -> Result<String, Error>,
+    ) -> Result<Option<Commit>, Error> {
         let mut head = git(&self.git_dir);
         head.args(["symbolic-ref", "-q", "HEAD"]);
         if !said(head, "symbolic-ref").is_ok_and(|head| head == MAIN) {
@@ -72,7 +184,7 @@ impl Versions {
         let base = self.resolve(MAIN)?;
         let was = String::from_utf8(self.read(&base, FILE)?)
             .map_err(|e| Error::Manifest(e.to_string()))?;
-        let text = change(&was, path, to)?;
+        let text = to(&was)?;
         if text == was {
             return Ok(None);
         }
@@ -125,5 +237,56 @@ mod tests {
         assert!(first.ends_with(text), "{first}");
         // With no table for it, nothing is made up.
         assert!(change(text, &["none", "x"], &Setting::Number(1)).is_err());
+    }
+
+    #[test]
+    fn the_first_server_binds_the_tool_and_the_last_one_unbinds_it() {
+        let text =
+            "[plugins]\ntools = [\"tool-fs\"]  # what it does\n\n[budget]\nmodel_calls = 5\n";
+        let server = |key: Option<KeyEntry>| McpServer {
+            url: "https://a.example/mcp".into(),
+            about: Some("issues".into()),
+            key,
+        };
+        let one = with_server(text, "a", &server(Some(KeyEntry::bearer("k".into())))).unwrap();
+        assert_eq!(
+            one,
+            text.replace("\"tool-fs\"", "\"tool-fs\", \"tool-mcp\"")
+                + "\n[mcp.a]\nurl = \"https://a.example/mcp\"\nabout = \"issues\"\nkey = \"k\"\n"
+        );
+        let odd = KeyEntry {
+            secret: "k".into(),
+            header: "x-key".into(),
+            prefix: String::new(),
+        };
+        let two = with_server(&one, "b", &server(Some(odd.clone()))).unwrap();
+        // What is written is read as the same.
+        #[derive(serde::Deserialize)]
+        struct Read {
+            mcp: std::collections::BTreeMap<String, McpServer>,
+        }
+        let read: Read = toml::from_str(&two).unwrap();
+        assert_eq!(read.mcp["a"], server(Some(KeyEntry::bearer("k".into()))));
+        assert_eq!(read.mcp["b"], server(Some(odd)));
+        assert!(with_server(&two, "a", &server(None)).is_err());
+
+        assert_eq!(without_server(&two, "b").unwrap(), one);
+        assert_eq!(without_server(&one, "a").unwrap(), text);
+        assert!(without_server(&one, "c").is_err());
+    }
+
+    #[test]
+    fn a_server_has_a_plain_name_and_a_safe_url() {
+        assert!(check_server("my-server_2", "https://a.example/mcp").is_ok());
+        assert!(check_server("a", "http://localhost:8080/mcp").is_ok());
+        for (name, url) in [
+            ("", "https://a.example"),
+            ("a.b", "https://a.example"),
+            ("a b", "https://a.example"),
+            ("a", "http://a.example"),
+            ("a", "a.example"),
+        ] {
+            assert!(check_server(name, url).is_err(), "{name} {url}");
+        }
     }
 }

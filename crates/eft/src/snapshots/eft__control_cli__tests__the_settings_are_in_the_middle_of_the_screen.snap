@@ -2,7 +2,6 @@
 source: crates/eft/src/control_cli.rs
 expression: "all.join(\"\\n\")"
 ---
-                                                                                                    ┊
                eft › Settings                                                                       ┊
                                                                                                     ┊
               ╭──────────────────────────────────────────────────────────────────────╮              ┊
@@ -19,65 +18,75 @@ expression: "all.join(\"\\n\")"
               │  Permissions       ask · before each call a policy asks about        │              ┊
               │  Wait for you      5 min                                             │              ┊
               │                                                                      │              ┊
-              │  openai            •••••••• · the model's key                        │              ┊
+              │  docs              https://a.example/mcp · with a key                │              ┊
+              │  New MCP server                                                      │              ┊
+              │                                                                      │              ┊
+              │  openai            •••••••• · the model's key · the key of docs      │              ┊
               │  New secret                                                          │              ┊
               ╰──────────────────────────────────────────────────────────────────────╯              ┊
-                                                                                                    ┊
-                                                                                                    ┊
                            ↑↓ choose   enter change   esc back   q leave                            ┊
-1 #d65480+1|e
-1 #e288a4+1|f
-1 #fab2c8+1|t
-1 dim| › 
-1 1|Settings
-3 you|╭──────────────────────────────────────────────────────────────────────╮
+0 #d65480+1|e
+0 #e288a4+1|f
+0 #fab2c8+1|t
+0 dim| › 
+0 1|Settings
+2 you|╭──────────────────────────────────────────────────────────────────────╮
+3 you|│
+3 you+1|▌
+3 dim+1|Model
+3 1|             small-model                                       
+3 you|│
 4 you|│
-4 you+1|▌
-4 dim+1|Model
-4 1|             small-model                                       
+4 dim|URL
 4 you|│
 5 you|│
-5 dim|URL
+5 dim|Key
 5 you|│
 6 you|│
-6 dim|Key
+6 dim|Longest reply
 6 you|│
 7 you|│
-7 dim|Longest reply
+7 dim|Context
 7 you|│
 8 you|│
-8 dim|Context
 8 you|│
 9 you|│
+9 dim|Calls per turn
 9 you|│
 10 you|│
-10 dim|Calls per turn
+10 dim|Tokens per turn
 10 you|│
 11 you|│
-11 dim|Tokens per turn
+11 dim|Time per turn
 11 you|│
 12 you|│
-12 dim|Time per turn
 12 you|│
 13 you|│
+13 dim|Permissions
+13 dim| · before each call a policy asks about
 13 you|│
 14 you|│
-14 dim|Permissions
-14 dim| · before each call a policy asks about
+14 dim|Wait for you
 14 you|│
 15 you|│
-15 dim|Wait for you
 15 you|│
 16 you|│
+16 dim|docs
+16 dim| · with a key
 16 you|│
 17 you|│
-17 dim|openai
-17 dim| · the model's key
+17 dim|New MCP server
 17 you|│
 18 you|│
-18 dim|New secret
 18 you|│
-19 you|╰──────────────────────────────────────────────────────────────────────╯
+19 you|│
+19 dim|openai
+19 dim| · the model's key · the key of docs
+19 you|│
+20 you|│
+20 dim|New secret
+20 you|│
+21 you|╰──────────────────────────────────────────────────────────────────────╯
 22 1|↑↓
 22 dim| choose
 22 1|enter
@@ -87,7 +96,6 @@ expression: "all.join(\"\\n\")"
 22 1|q
 22 dim| leave
 
-                                                                                ┊
      eft › Settings                                                             ┊
                                                                                 ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
@@ -104,24 +112,23 @@ expression: "all.join(\"\\n\")"
     │  Permissions       ask · before each call a policy asks about        │    ┊
     │  Wait for you      5 min                                             │    ┊
     │                                                                      │    ┊
+    │  docs              https://a.example/mcp · its key is not set        │    ┊
+    │  New MCP server                                                      │    ┊
+    │                                                                      │    ┊
     │  New secret                                                          │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
-                                                                                ┊
-                                                                                ┊
                             enter save   esc cancel                             ┊
 
  eft › Settings                                   ┊
 ╭────────────────────────────────────────────────╮┊
-│  Wait for you      5 min                       │┊
+│  New MCP server                                │┊
 │                                                │┊
-│  openai            •••••••• · the model's key  │┊
+│  openai            •••••••• · the model's key… │┊
 │▌ New secret                                    │┊
 ╰────────────────────────────────────────────────╯┊
   ↑↓ choose   enter change   esc back   q leave   ┊
 
-                                                                                ┊
      eft › Settings                                                             ┊
-                                                                                ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
     │  Model             small-model                                       │    ┊
     │  URL               https://example.com/v1                            │    ┊
@@ -136,30 +143,32 @@ expression: "all.join(\"\\n\")"
     │▌ Permissions       ‹ edits › · files in the workspace without asking │    ┊
     │  Wait for you      5 min                                             │    ┊
     │                                                                      │    ┊
-    │  openai            •••••••• · the model's key                        │    ┊
+    │  docs              https://a.example/mcp · with a key                │    ┊
+    │  New MCP server                                                      │    ┊
+    │                                                                      │    ┊
+    │  openai            •••••••• · the model's key · the key of docs      │    ┊
     │  New secret                                                          │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
-                                                                                ┊
                       ←→ choose   enter save   esc cancel                       ┊
 
      eft › Settings                                                             ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
-    │  Time per turn     1.5 min                                           │    ┊
-    │                                                                      │    ┊
-    │  Permissions       ask · before each call a policy asks about        │    ┊
     │  Wait for you      5 min                                             │    ┊
     │                                                                      │    ┊
-    │▌ openai            •••••••• · the model's key                        │    ┊
+    │  docs              https://a.example/mcp · with a key                │    ┊
+    │  New MCP server                                                      │    ┊
+    │                                                                      │    ┊
+    │▌ openai            •••••••• · the model's key · the key of docs      │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
                    Delete it for good?   y delete   esc keep                    ┊
 
      eft › Settings                                                             ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
     │                                                                      │    ┊
-    │  Permissions       ask · before each call a policy asks about        │    ┊
-    │  Wait for you      5 min                                             │    ┊
+    │  docs              https://a.example/mcp · with a key                │    ┊
+    │  New MCP server                                                      │    ┊
     │                                                                      │    ┊
-    │  openai            •••••••• · the model's key                        │    ┊
+    │  openai            •••••••• · the model's key · the key of docs      │    ┊
     │▌ New secret        github                                            │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
                           enter its value   esc cancel                          ┊
@@ -167,10 +176,32 @@ expression: "all.join(\"\\n\")"
      eft › Settings                                                             ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
     │                                                                      │    ┊
-    │  Permissions       ask · before each call a policy asks about        │    ┊
-    │  Wait for you      5 min                                             │    ┊
+    │  docs              https://a.example/mcp · with a key                │    ┊
+    │  New MCP server                                                      │    ┊
     │                                                                      │    ┊
-    │  openai            •••••••• · the model's key                        │    ┊
+    │  openai            •••••••• · the model's key · the key of docs      │    ┊
     │▌ github            •••••••                                           │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
                             enter save   esc cancel                             ┊
+
+     eft › Settings                                                             ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │                                                                      │    ┊
+    │  Permissions       ask · before each call a policy asks about        │    ┊
+    │  Wait for you      5 min                                             │    ┊
+    │                                                                      │    ┊
+    │  docs              https://a.example/mcp · with a key                │    ┊
+    │▌ Its URL           https://b.example/mcp                             │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                           enter its key   esc cancel                           ┊
+
+     eft › Settings                                                             ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │                                                                      │    ┊
+    │  Permissions       ask · before each call a policy asks about        │    ┊
+    │  Wait for you      5 min                                             │    ┊
+    │                                                                      │    ┊
+    │  docs              https://a.example/mcp · with a key                │    ┊
+    │▌ Its key           •••••••                                           │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+          enter save, or leave it empty if it needs none   esc cancel           ┊

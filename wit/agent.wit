@@ -182,6 +182,17 @@ interface side-model {
   ask: func(g: borrow<grant>, instructions: string, text: string) -> result<string, string>;
 }
 
+/// What you set for the tools in `eft.toml`. It is the same for all calls of
+/// one version of the agent.
+interface settings {
+  /// The table `name`, as JSON, or none if no such table is for tools.
+  /// There is one: `mcp`, your MCP servers by name, each as
+  /// `{"url": "…", "about": "…", "key": {"secret": "…", "header": "…",
+  /// "prefix": "…"}}`. `about` and `key` may be null. A key names a secret,
+  /// for `fetch-with-secrets`, and has no value.
+  get: func(name: string) -> option<string>;
+}
+
 /// Types used by the plugin worlds below.
 interface plugin-types {
   use types.{seqno, retention, proposal};
@@ -296,6 +307,7 @@ world tool {
   import log-read;
   import gateway;
   import side-model;
+  import settings;
   use types.{claims, grant};
   use plugin-types.{tool-spec, tool-output};
   export spec: func() -> tool-spec;

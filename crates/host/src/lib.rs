@@ -17,6 +17,7 @@ mod imports;
 mod making;
 mod training;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,6 +68,7 @@ const WIRE_TYPES: &str = "harness:api/wire-types@0.1.0";
 const PLUGIN_TYPES: &str = "harness:api/plugin-types@0.1.0";
 const GATEWAY: &str = "harness:api/gateway@0.1.0";
 const SIDE_MODEL: &str = "harness:api/side-model@0.1.0";
+const SETTINGS: &str = "harness:api/settings@0.1.0";
 const CHECK: &str = "harness:api/check@0.1.0";
 const TRAIN_DATA: &str = "harness:api/train-data@0.1.0";
 const TRAIN_TYPES: &str = "harness:api/train-types@0.1.0";
@@ -372,8 +374,13 @@ impl Host {
         )
     }
 
-    /// Loads a tool and calls its `spec` once.
+    /// Loads a tool that has no settings, and calls its `spec` once.
     pub fn tool(&self, wasm: &[u8]) -> Result<Tool, LoadError> {
+        self.tool_with(wasm, ToolSettings::default())
+    }
+
+    /// The same for a tool that may read `settings`.
+    pub fn tool_with(&self, wasm: &[u8], settings: ToolSettings) -> Result<Tool, LoadError> {
         let Plugin {
             shared,
             limits,
@@ -387,6 +394,7 @@ impl Host {
                 PLUGIN_TYPES,
                 GATEWAY,
                 SIDE_MODEL,
+                SETTINGS,
             ],
             &["spec", "declare", "invoke"],
             |l| ToolWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c),
@@ -394,13 +402,14 @@ impl Host {
         )?;
         let spec = shared
             .run(&limits, None, |store| {
+                store.data_mut().settings = settings.clone();
                 pre.instantiate(&mut *store)?.call_spec(store)
             })
             .map_err(LoadError::Crash)?;
         Ok(Plugin {
             shared,
             limits,
-            pre: (pre, spec),
+            pre: (pre, spec, settings),
         })
     }
 
@@ -507,6 +516,7 @@ impl Shared {
             reads,
             effects: None,
             side_model: None,
+            settings: ToolSettings::default(),
             training: None,
             making: None,
             memory: Memory {
@@ -759,7 +769,10 @@ pub struct ToolOutput {
 
 /// A Tool: declares, then acts through the gateway with a grant (A5). It
 /// keeps the spec it returned when it was loaded.
-pub type Tool = Plugin<(ToolPre<Ctx>, ToolSpec)>;
+pub type Tool = Plugin<(ToolPre<Ctx>, ToolSpec, ToolSettings)>;
+
+/// What tools may read of `eft.toml`: tables as JSON, by name.
+pub type ToolSettings = Arc<BTreeMap<String, String>>;
 
 /// What answers a tool's questions to the model, the `side-model` import.
 /// `g` is the grant of the call that asks.
@@ -777,6 +790,7 @@ impl Tool {
         let claims = self
             .shared
             .run(&self.limits, Some(self.shared.reads_now(c)?), |store| {
+                store.data_mut().settings = self.pre.2.clone();
                 self.pre
                     .0
                     .instantiate(&mut *store)?
@@ -804,6 +818,7 @@ impl Tool {
         let out = self.shared.run(&self.limits, Some(reads), |store| {
             store.data_mut().effects = Some((gateway.clone(), live));
             store.data_mut().side_model = Some(model);
+            store.data_mut().settings = self.pre.2.clone();
             let g = store.data_mut().table.push(grant)?;
             self.pre
                 .0
