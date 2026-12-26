@@ -203,7 +203,8 @@ pub struct Fresh {
     #[serde(default)]
     pub hosts: Vec<String>,
     /// The files that may go into a workspace, and be read by what makes
-    /// artifacts, although their names often hold secrets: by their paths.
+    /// artifacts, although their names often hold secrets or something in them
+    /// looks like one: by their paths.
     #[serde(default)]
     pub secret_files: Vec<String>,
     /// Your answer to every ask of a run, given in advance.

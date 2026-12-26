@@ -1076,3 +1076,25 @@ fn a_step_has_one_count_of_model_calls() {
     no_crash(trained, &[]);
     assert_eq!(asked, 3);
 }
+
+/// Neither what it reads of a conversation nor what was made of one.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_search_gets_nothing_that_has_a_secret_in_it() {
+    let w = World::tasks(0, 0);
+    // The arguments of the call have the id in them.
+    let token = format!("ghp_{}", "aB3dE6gH9".repeat(4));
+    w.denied(&token, 999);
+    let task = json!({"prompt": token, "needs": []});
+    let task = w.add("old", ArtifactKind::Task, task, &[]);
+    let (_, told) = w.does(vec![
+        json!({"do": "trace", "c": token}),
+        json!({"do": "get", "of": named(&task)}),
+    ]);
+    assert_eq!(told[0].as_array().unwrap().len(), 5);
+    let args = told[0][1]["body"].as_str().unwrap();
+    let args: Value = serde_json::from_str(args).unwrap();
+    assert_eq!(args["args"]["text"], Value::Null, "{args}");
+    assert_eq!(told[1], r#"{"needs":[],"prompt":null}"#);
+    assert!(!json!(told).to_string().contains(&token));
+}

@@ -21,8 +21,8 @@
 //! conversations of one repo, and `must_have` refuses the others. A path is
 //! written as `a/b`. A file that is put over the others is never executable.
 //!
-//! It looks at no content of a file. eft refuses to open a workspace with a
-//! file whose name often holds secrets.
+//! It looks at no content of a file. eft does, and refuses to open a workspace
+//! with a file whose name often holds secrets or that has one in it.
 
 wit_bindgen::generate!({ path: "../../wit", world: "harness:api/generator" });
 

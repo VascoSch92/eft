@@ -29,6 +29,7 @@ use types::{
 };
 use versions::{Ledger, PluginFile, Rejected, Versions};
 
+use crate::contents::Contents;
 use crate::harness::{BASE, loader, own, store, submit, windows};
 use crate::{Error, shipped};
 use examples::{Examples, Tasks};
@@ -144,6 +145,8 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
         kernel::Window::Dev => Some((p.id.0, host::Window::Dev)),
         kernel::Window::Gate | kernel::Window::Test => None,
     });
+    let allowed = recipe.fresh.as_ref().map_or(&[][..], |f| &f.secret_files);
+    let contents = Arc::new(Contents::of(&manifest, &*secrets, allowed));
     let asks = Arc::new(Asks::new(
         Box::new(secrets.clone()),
         manifest.model,
@@ -151,7 +154,15 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
         budget.model_calls,
     )?);
     let step = Arc::new(Step {
-        tasks: Tasks::open(source, &root, &recipe, access, asks.clone(), secrets)?,
+        tasks: Tasks::open(
+            source,
+            &root,
+            &recipe,
+            access,
+            (asks.clone(), contents.clone()),
+            secrets,
+        )?,
+        contents,
         source: source.into(),
         ledger: Ledger::open(&root),
         log: JsonlStore::new(&root),
@@ -218,6 +229,8 @@ struct Step {
     policies: Vec<LoadedPlugin<Policy>>,
     /// The conversations that a plugin may see, oldest first (T3).
     seen: Vec<(String, host::Window)>,
+    /// What no plugin gets.
+    contents: Arc<Contents>,
     /// One count for all that the step asks the model.
     asks: Arc<Asks>,
     /// What a search may ask for besides replay.
@@ -598,7 +611,7 @@ impl Training for Step {
                 Err(e) => Err(text(e)),
             };
             train::show(&mut body, most, &read)?;
-            Ok((e, body.to_string()))
+            Ok((e, self.contents.body(body.to_string()).0))
         };
         events.into_iter().map(shown).collect()
     }

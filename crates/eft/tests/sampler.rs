@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore, line_digest};
 use gateway::{Secret, Secrets};
-use harness::{Error, Index, Input, Runs, Sampler};
+use harness::{Contents, Error, Index, Input, Runs, Sampler};
 use host::{Attempt, BuildReport, Example, Index as _, Outcome, ParamInfo, Rejection, Request};
 use host::{RunCase, Training};
 use kernel::Window;
@@ -189,9 +189,14 @@ impl World {
 
     /// The same, which started from the files of a commit.
     fn started_with(&mut self, c: &str, window: Window, commit: Option<Commit>) -> ArtifactRef {
+        self.said(c, window, commit, &format!("said in {c}"))
+    }
+
+    /// The same, in which you said `text`.
+    fn said(&mut self, c: &str, window: Window, commit: Option<Commit>, text: &str) -> ArtifactRef {
         let (id, log) = (ConversationId(c.into()), JsonlStore::new(&self.store));
         let message = LocalBlobStore::new(&self.store)
-            .put(format!("said in {c}").as_bytes())
+            .put(text.as_bytes())
             .unwrap();
         let started = ConversationStarted {
             workspace: "/w".into(),
@@ -303,7 +308,8 @@ impl World {
     fn index(&self, fresh: bool) -> Arc<Index> {
         let (search, host) = (self.access(false), self.access(true));
         let runs = fresh.then(|| Arc::new(Runs::open(&self.source).unwrap()));
-        Arc::new(Index::open(self.registry(), search, host, runs))
+        let contents = Arc::new(Contents::open(&self.source, &NoKey).unwrap());
+        Arc::new(Index::open(self.registry(), search, host, runs, contents))
     }
 
     fn told(&self, fails: &[&str], does: &Value) -> Arc<Told> {
@@ -789,4 +795,54 @@ fn a_case_is_left_out_for_its_check_and_not_for_the_engine() {
     });
     let alone = count(&|| assert_eq!(w.index(true).cases(TRAIN).unwrap(), cases));
     assert_eq!(during, alone);
+}
+
+/// It gets the same as for what is not there, and is not told why.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_sampler_gets_nothing_that_has_a_secret_in_it() {
+    let mut w = World::new();
+    let sampler = w.sampler(Some("fixture-chooses")).unwrap();
+    let token = format!("ghp_{}", "aB3dE6gH9".repeat(4));
+    let files = w.store.join("files");
+    fs::create_dir_all(&files).unwrap();
+    fs::write(files.join("n.txt"), &token).unwrap();
+    git(&files, &["init", "-q"]);
+    git(&files, &["add", "."]);
+    git(&files, &["commit", "-q", "-m", "x"]);
+    let commit = Commit(git(&files, &["rev-parse", "HEAD"]));
+    let to = w.store.join("snapshots.git");
+    git(
+        &files,
+        &["clone", "-q", "--bare", ".", to.to_str().unwrap()],
+    );
+    let c = w.said("c", Window::Train, Some(commit), &token);
+    let task = w.add(Task, &c, json!({"prompt": token, "needs": []}), &[]);
+    let steps = json!([
+        step("read", &c),
+        step("events", &c),
+        step("get", &task),
+        step("files", &c)
+    ]);
+    // Nor is there a case of it: one with the text in the task, and one with
+    // it in a file.
+    let plain = w.add(Task, &c, json!({"prompt": "a task", "needs": []}), &[]);
+    let fine = w.environment(&c, "scripted");
+    let limits = json!({"seconds": 60, "memory_mb": 64});
+    let body = json!({"requires": ["scripted"], "limits": limits, "files_from": c.digest});
+    let has = w.add(Environment, &c, body, &[]);
+    let good = [plain.clone(), fine.clone(), w.check(&plain, "1\n")];
+    w.check(&task, "1\n");
+    let cases = w.index(true).cases(TRAIN).unwrap();
+    assert_eq!(cases, [run(&good)]);
+    let bad = [plain, has, good[2].clone()];
+    assert!(w.index(true).case(&bad).unwrap().is_none());
+
+    let said = w.says(&sampler, &w.index(false), &steps);
+    assert_eq!(said[0], Value::Null);
+    let message: Value = serde_json::from_str(said[1][1].as_str().unwrap()).unwrap();
+    assert_eq!(message["message"]["text"], Value::Null);
+    assert_eq!(said[2], r#"{"needs":[],"prompt":null}"#);
+    assert_eq!(said[3], json!(["n.txt"]));
+    assert!(!json!(said).to_string().contains(&token));
 }

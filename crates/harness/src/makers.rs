@@ -22,6 +22,7 @@ use train::{Access, ArtifactError, Draft, Files, Maker, NewFile, Registry};
 use types::{ArtifactKind, ArtifactRef, Commit, Digest, Event};
 use versions::Versions;
 
+use crate::contents::Contents;
 use crate::fresh::may_hold_secret;
 use crate::harness::{loader, store};
 use crate::trainer::Asks;
@@ -51,8 +52,7 @@ pub struct Makers {
     asks: Arc<Asks>,
     /// The store, where the snapshots are.
     root: PathBuf,
-    /// As [`train::Fresh`] has it.
-    secret_files: Vec<String>,
+    contents: Arc<Contents>,
 }
 
 struct Loaded {
@@ -90,11 +90,17 @@ impl Makers {
     /// `secrets`, and `[budget] model_calls` times at most. Without that key
     /// it may ask none.
     pub fn open(source: &Path, secrets: Box<dyn Secrets>) -> Result<Makers, Error> {
-        Makers::asking(source, Arc::new(Asks::open(source, secrets)?))
+        let contents = Contents::open(source, &*secrets)?;
+        let asks = Asks::open(source, secrets)?;
+        Makers::asking(source, Arc::new(asks), Arc::new(contents))
     }
 
     /// The same with calls of the model that something else counts too.
-    pub(crate) fn asking(source: &Path, asks: Arc<Asks>) -> Result<Makers, Error> {
+    pub(crate) fn asking(
+        source: &Path,
+        asks: Arc<Asks>,
+        contents: Arc<Contents>,
+    ) -> Result<Makers, Error> {
         let versions = Versions::open(source)?;
         let main = versions.resolve("refs/heads/main")?;
         let recipe = train::Recipe::parse(&versions.recipe_file(&main)?.text)?;
@@ -132,7 +138,7 @@ impl Makers {
             generators,
             asks,
             root,
-            secret_files: recipe.fresh.map_or(vec![], |fresh| fresh.secret_files),
+            contents,
         })
     }
 
@@ -254,7 +260,8 @@ impl Makers {
             })?,
             asks: self.asks.clone(),
             root: self.root.clone(),
-            secret_files: self.secret_files.clone(),
+            contents: self.contents.clone(),
+            kept_back: Mutex::new(None),
             registry: self.registry.clone(),
             settings: Value::from(maker.settings.clone()).to_string(),
             left: Mutex::new(READS),
@@ -266,9 +273,17 @@ impl Makers {
             Kind::Transformer(t) => t.transform(call.clone(), &inputs[0], seed),
             Kind::Generator(g) => g.generate(call.clone(), inputs, seed),
         };
-        let made_none = |why: String| match call.spent.load(Relaxed) {
-            true => (Unmade::Spent, why),
-            false => (Unmade::Failed, why),
+        let made_none = |why: String| {
+            let kept_back = call.kept_back.lock();
+            let kept_back = kept_back.unwrap_or_else(PoisonError::into_inner);
+            let why = match &*kept_back {
+                Some(kept_back) => format!("{why}. eft kept something back: {kept_back}"),
+                None => why,
+            };
+            match call.spent.load(Relaxed) {
+                true => (Unmade::Spent, why),
+                false => (Unmade::Failed, why),
+            }
         };
         let proposed = proposed.map_err(|e| made_none(e.to_string()))?;
         let proposed = proposed.map_err(made_none)?;
@@ -333,7 +348,9 @@ struct Call {
     asks: Arc<Asks>,
     registry: Arc<Registry>,
     root: PathBuf,
-    secret_files: Vec<String>,
+    contents: Arc<Contents>,
+    /// The first that it did not get, since it has a secret in it.
+    kept_back: Mutex<Option<String>>,
     settings: String,
     /// The bytes that it may still read.
     left: Mutex<u64>,
@@ -346,6 +363,24 @@ struct Call {
 }
 
 impl Call {
+    /// Notes why something was kept back, for the owner. The plugin is not
+    /// told.
+    fn keeps_back(&self, why: String) {
+        let kept_back = self.kept_back.lock();
+        kept_back
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(why);
+    }
+
+    /// `body` as the plugin gets it, and `of` is what it is of.
+    fn body(&self, body: String, of: &str) -> String {
+        let (body, had) = self.contents.body(body);
+        if let Some(what) = had {
+            self.keeps_back(format!("{of} has {what} in it"));
+        }
+        body
+    }
+
     /// What the plugin gets: nothing for what it may not read, and then
     /// nothing is made of the call either. `size` counts against what it may
     /// read.
@@ -406,38 +441,55 @@ pub(crate) fn listed(root: &Path, files: Files) -> Result<Option<Vec<FileEntry>>
 }
 
 /// Bytes of a file that a workspace started from, for a plugin: nothing of
-/// one that was redacted, or whose name often holds secrets and is not among
-/// `secret_files`. The outer error is that the snapshot can't be read.
+/// one that was redacted, or whose name often holds secrets and is not
+/// allowed. The outer error is that the snapshot can't be read.
 pub(crate) fn started_from(
     registry: &Registry,
     commit: &Commit,
-    secret_files: &[String],
+    allowed: &[String],
     path: &str,
-    start: u64,
-    max: usize,
 ) -> Result<Result<Vec<u8>, ArtifactError>, String> {
     let files = snapshot::list(registry.root(), commit)?;
     let shown = |f: &&snapshot::Kept| f.path == path && !f.link;
     let shown = files.iter().find(shown);
     // As for a run: a plugin may put it in what it makes.
-    let Some(file) = shown.filter(|f| !may_hold_secret(&f.path, secret_files)) else {
+    let Some(file) = shown.filter(|f| !may_hold_secret(&f.path, allowed)) else {
         return Ok(Err(ArtifactError::Refused("it has no such file".into())));
     };
     let data = snapshot::read(registry.root(), &[file])?.remove(0);
     Ok(match registry.was_redacted(&data) {
         Ok(true) => Err(ArtifactError::Unavailable),
-        Ok(false) => {
-            let start = usize::try_from(start).unwrap_or(usize::MAX);
-            Ok(data.into_iter().skip(start).take(max).collect())
-        }
+        Ok(false) => Ok(data),
         Err(e) => Err(e),
     })
+}
+
+/// The part of a file that a plugin asked for. The whole of it is looked at
+/// first: if it has a secret in it, `kept_back` gets why, and the plugin gets
+/// what it gets for one that is not there.
+pub(crate) fn part(
+    contents: &Contents,
+    path: &str,
+    whole: Result<Vec<u8>, ArtifactError>,
+    (start, max): (u64, u32),
+    kept_back: impl FnOnce(String),
+) -> Result<Vec<u8>, ArtifactError> {
+    let whole = whole?;
+    if let Some(why) = contents.file(path, &whole) {
+        kept_back(why);
+        return Err(ArtifactError::Refused("it has no such file".into()));
+    }
+    let start = usize::try_from(start).unwrap_or(usize::MAX);
+    Ok(whole.into_iter().skip(start).take(max as usize).collect())
 }
 
 impl host::Reading for Call {
     fn get(&self, r: &ArtifactRef) -> Result<Option<host::Artifact>, String> {
         let artifact = self.answer(self.making.get(r), |a| a.body.len())?;
-        Ok(artifact.map(seen))
+        Ok(artifact.map(|mut a| {
+            a.body = self.body(a.body, "the body of an input");
+            seen(a)
+        }))
     }
 
     fn events(
@@ -447,7 +499,12 @@ impl host::Reading for Call {
         limit: u32,
     ) -> Result<Option<Vec<(Event, String)>>, String> {
         let shown = self.making.shown(r, start, limit, PAGE);
-        self.answer(shown, |all| all.iter().map(|(_, body)| body.len()).sum())
+        let shown = self.answer(shown, |all| all.iter().map(|(_, body)| body.len()).sum())?;
+        let look = |(event, body): (Event, String)| {
+            let body = self.body(body, &format!("event {}", event.seq));
+            (event, body)
+        };
+        Ok(shown.map(|all| all.into_iter().map(look).collect()))
     }
 
     fn files(&self, r: &ArtifactRef) -> Result<Option<Vec<FileEntry>>, String> {
@@ -469,15 +526,15 @@ impl host::Reading for Call {
         start: u64,
         max: u32,
     ) -> Result<Option<Vec<u8>>, String> {
-        let max = max as usize;
-        let read = match self.making.files(r) {
+        let whole = match self.making.files(r) {
             Ok(Files::Snapshot(commit)) => {
-                let secret = &self.secret_files;
-                started_from(&self.registry, &commit, secret, path, start, max)?
+                started_from(&self.registry, &commit, self.contents.allowed(), path)?
             }
-            Ok(_) => self.making.read_file(r, path, start, max),
+            Ok(_) => self.making.read_file(r, path, 0, usize::MAX),
             Err(e) => Err(e),
         };
+        let kept_back = |why| self.keeps_back(why);
+        let read = part(&self.contents, path, whole, (start, max), kept_back);
         self.answer(read, Vec::len)
     }
 }

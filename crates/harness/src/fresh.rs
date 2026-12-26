@@ -35,6 +35,7 @@ use types::{
 };
 use versions::Versions;
 
+use crate::contents::Contents;
 use crate::harness::{loader, new_id, now_ms, store};
 use crate::{Error, Harness, shipped, snapshot};
 
@@ -305,6 +306,8 @@ pub struct Run {
 pub struct Agent {
     commit: Commit,
     secrets: Arc<dyn Secrets>,
+    /// What none of its tasks may have in it.
+    contents: Arc<Contents>,
     /// The tokens that whoever pays for a run has left.
     left: u64,
 }
@@ -473,6 +476,35 @@ fn other_plan() -> Error {
     Error::Refused(why.into())
 }
 
+/// Refuses an environment with a file that has a secret in it.
+fn no_secret_files(contents: &Contents, environment: &Input) -> Result<(), Error> {
+    let mut files = environment.files.iter();
+    match files.find_map(|f| contents.file(&f.path, &f.data)) {
+        None => Ok(()),
+        Some(why) => Err(Error::Refused(format!(
+            "the environment {}: {why}",
+            environment.digest.0
+        ))),
+    }
+}
+
+/// The same, and a task that has one in its text. A plan is of no agent, so
+/// it has not looked for those that the owner's `eft.toml` names.
+pub(crate) fn no_secrets_in(
+    contents: &Contents,
+    task: &Input,
+    environment: &Input,
+) -> Result<(), Error> {
+    no_secret_files(contents, environment)?;
+    match contents.text(&task.read::<TaskBody>("task")?.prompt) {
+        None => Ok(()),
+        Some(what) => Err(Error::Refused(format!(
+            "the task {} has {what} in it",
+            task.digest.0
+        ))),
+    }
+}
+
 /// Refuses a task or a verifier whose `needs` the environment does not
 /// require.
 fn fits(what: &str, needs: &[String], environment: &Input) -> Result<(), Error> {
@@ -538,16 +570,15 @@ impl Runs {
         secrets: Arc<dyn Secrets>,
     ) -> Result<Agent, Error> {
         let agent = Harness::load(&self.source, version, secrets.clone())?;
+        let commit = agent.version().clone();
+        let manifest = Versions::open(&self.source)?.manifest(&commit)?;
+        let contents = Contents::of(&manifest, &*secrets, &self.recipe.secret_files);
         Ok(Agent {
-            commit: agent.version().clone(),
+            commit,
+            contents: Arc::new(contents),
             secrets,
             left: kernel::Budget::UNLIMITED,
         })
-    }
-
-    /// As [`train::Fresh`] has it.
-    pub(crate) fn secret_files(&self) -> &[String] {
-        &self.recipe.secret_files
     }
 
     /// Refuses an artifact that was revoked since it was read, and one with a
@@ -641,6 +672,7 @@ impl Runs {
                 environment.digest.0, f.path
             )));
         }
+        no_secret_files(&Contents::formats(&self.recipe.secret_files), environment)?;
         let offer = kernel::Offer {
             can: self.provider.capabilities(),
             runtimes: &self.runtimes(),
@@ -679,6 +711,7 @@ impl Runs {
         fits("task", &body.needs, environment)?;
         self.one_source(&[task, environment])?;
         self.readable(&[task, environment])?;
+        no_secrets_in(&agent.contents, task, environment)?;
         let not_set_up = |why: gateway::GatewayError| Run {
             report: Report {
                 end: RunEnd::SetupFailed,

@@ -19,9 +19,10 @@ use train::{Access, ArtifactError, Files, Now, Registry};
 use types::{ArtifactKind, ArtifactRef, Digest, Event};
 use versions::Versions;
 
-use crate::fresh::{Case, Input, Runs};
+use crate::contents::Contents;
+use crate::fresh::{Case, Input, Runs, no_secrets_in};
 use crate::harness::loader;
-use crate::makers::{PAGE, listed, seen, started_from};
+use crate::makers::{PAGE, listed, part, seen, started_from};
 use crate::{Error, shipped};
 
 /// What a search may find, and the cases that were admitted so far.
@@ -31,6 +32,7 @@ pub struct Index {
     /// Only to admit a case: a search may not read its verifier.
     host: Access,
     runs: Option<Arc<Runs>>,
+    contents: Arc<Contents>,
     admitted: Mutex<Admitted>,
 }
 
@@ -40,18 +42,21 @@ type Admitted = HashMap<([Digest; 3], Digest), Option<Arc<Case>>>;
 
 impl Index {
     /// `search` and `host` are of the same windows. Without `runs` there is
-    /// no case: training is replay only.
+    /// no case: training is replay only. What `contents` finds is not there
+    /// for a search, and nothing says so.
     pub fn open(
         registry: Arc<Registry>,
         search: Access,
         host: Access,
         runs: Option<Arc<Runs>>,
+        contents: Arc<Contents>,
     ) -> Index {
         Index {
             registry,
             search,
             host,
             runs,
+            contents,
             admitted: Mutex::default(),
         }
     }
@@ -116,6 +121,7 @@ impl Index {
         let read = |r| Input::stored(&self.registry, &self.host, r);
         let admit = || {
             let (task, environment) = (read(task)?, read(environment)?);
+            no_secrets_in(&self.contents, &task, &environment)?;
             runs.admit(&planned, &task, &environment, &read(verifier)?)
         };
         let case = match admit() {
@@ -183,7 +189,11 @@ fn answer<T>(read: Result<T, ArtifactError>) -> Result<Option<T>, String> {
 
 impl host::Reading for Index {
     fn get(&self, r: &ArtifactRef) -> Result<Option<host::Artifact>, String> {
-        Ok(answer(self.registry.get(&self.search, r))?.map(seen))
+        let artifact = answer(self.registry.get(&self.search, r))?;
+        Ok(artifact.map(|mut a| {
+            a.body = self.contents.body(a.body).0;
+            seen(a)
+        }))
     }
 
     fn events(
@@ -192,10 +202,10 @@ impl host::Reading for Index {
         start: u64,
         limit: u32,
     ) -> Result<Option<Vec<(Event, String)>>, String> {
-        answer(
-            self.registry
-                .events_shown(&self.search, r, start, limit, PAGE),
-        )
+        let registry = &self.registry;
+        let shown = answer(registry.events_shown(&self.search, r, start, limit, PAGE))?;
+        let look = |(event, body)| (event, self.contents.body(body).0);
+        Ok(shown.map(|all| all.into_iter().map(look).collect()))
     }
 
     fn files(&self, r: &ArtifactRef) -> Result<Option<Vec<FileEntry>>, String> {
@@ -212,19 +222,15 @@ impl host::Reading for Index {
         start: u64,
         max: u32,
     ) -> Result<Option<Vec<u8>>, String> {
-        let (registry, max) = (&self.registry, max as usize);
-        let read = match registry.files(&self.search, r) {
+        let registry = &self.registry;
+        let whole = match registry.files(&self.search, r) {
             Ok(Files::Snapshot(commit)) => {
-                let secret = self
-                    .runs
-                    .as_ref()
-                    .map_or(&[][..], |runs| runs.secret_files());
-                started_from(registry, &commit, secret, path, start, max)?
+                started_from(registry, &commit, self.contents.allowed(), path)?
             }
-            Ok(_) => registry.read_file(&self.search, r, path, start, max),
+            Ok(_) => registry.read_file(&self.search, r, path, 0, usize::MAX),
             Err(e) => Err(e),
         };
-        answer(read)
+        answer(part(&self.contents, path, whole, (start, max), drop))
     }
 }
 
