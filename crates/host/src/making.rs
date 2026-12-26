@@ -7,7 +7,7 @@ use std::sync::Arc;
 use types::{ArtifactKind, ArtifactRef, Digest};
 use wasmtime::component::HasSelf;
 
-use crate::bindings::generator::harness::api::{artifact_read, settings};
+use crate::bindings::generator::harness::api::{artifact_read, generator_settings};
 use crate::bindings::generator::{Generator as GeneratorWorld, GeneratorPre};
 use crate::bindings::resolver::harness::api::task_types as wit;
 use crate::bindings::tool::harness::api::types::Event;
@@ -15,15 +15,16 @@ use crate::bindings::transformer::{Transformer as TransformerWorld, TransformerP
 use crate::imports::Ctx;
 use crate::training::event;
 use crate::{
-    ARTIFACT_READ, Artifact, Crash, Host, LoadError, PROPOSER_MODEL, Plugin, Request, SETTINGS,
-    TASK_TYPES, TYPES,
+    ARTIFACT_READ, Artifact, Crash, GENERATOR_SETTINGS, Host, LoadError, PROPOSER_MODEL, Plugin,
+    Request, TASK_TYPES, TYPES,
 };
 
 pub use wit::{ArtifactDraft, FileEntry, NewFile};
 
 /// What such a plugin imports: `artifact-read` of `wit/tasks.wit`, and
-/// `proposer-model` and `settings`, which a transformer has not. `None` is the answer for
-/// all that the call may not read. An `Err` ends the call as a crash.
+/// `proposer-model` and `generator-settings`, which a transformer has not.
+/// `None` is the answer for all that the call may not read. An `Err` ends the
+/// call as a crash.
 pub trait Making: Send + Sync {
     fn get(&self, r: &ArtifactRef) -> Result<Option<Artifact>, String>;
     /// The events, each with its body as JSON. They may be fewer than
@@ -101,7 +102,13 @@ impl Host {
             pre,
         } = self.load(
             wasm,
-            &[TYPES, TASK_TYPES, ARTIFACT_READ, PROPOSER_MODEL, SETTINGS],
+            &[
+                TYPES,
+                TASK_TYPES,
+                ARTIFACT_READ,
+                PROPOSER_MODEL,
+                GENERATOR_SETTINGS,
+            ],
             &["kinds", "generate"],
             |l| GeneratorWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c),
             GeneratorPre::new,
@@ -193,7 +200,7 @@ impl Ctx {
     }
 }
 
-impl settings::Host for Ctx {
+impl generator_settings::Host for Ctx {
     fn get(&mut self) -> wasmtime::Result<String> {
         self.making(|m| Ok(m.settings()))
     }
