@@ -687,5 +687,15 @@ fn a_window_stays_open_whatever_else_changes() {
     w.conversation(4, "good", true);
     w.conversation(5, "good", true);
     assert_eq!(w.window(FRESH).unwrap(), full);
+    // Nor does a store say anything of a case while it can't be read.
+    let blobs = LocalBlobStore::new(w.store.join(REGISTRY));
+    let blob = blobs.path(&line_digest(b"0\n")).unwrap();
+    fs::remove_file(&blob).unwrap();
+    fs::create_dir(&blob).unwrap();
+    assert!(w.window(FRESH).is_err());
+    assert_eq!(w.record().len(), 3);
+    fs::remove_dir(&blob).unwrap();
+    fs::write(&blob, "0\n").unwrap();
+    assert_eq!(w.window(FRESH).unwrap(), full);
     assert_eq!(w.record().len(), 3);
 }
