@@ -42,6 +42,11 @@ changed in its place, and saved in `eft.toml` as a commit, so Versions has it
 and `eft rollback` takes it back. An open chat has it from its next turn. The
 plugins are changed in the file.
 
+Your secrets are below them, by name. A value is never shown, and is in no
+commit: it goes to `~/.eft/secrets.toml`, which only you can read, as with
+`eft secret`. Enter gives one a new value, `e` says what it is for, `D` deletes it,
+and New secret adds one. An open chat has the change once you open it again.
+
 Every new conversation starts with the permissions of the settings: `ask`,
 `edits` or `all`. `/permissions` in a chat, or `eft run --allow`, changes them
 for that conversation alone, and one that has begun keeps its own.
