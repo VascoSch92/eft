@@ -105,6 +105,8 @@ impl Start {
                 // As in a chat.
                 let message = self.message.text().trim();
                 if message == "/exit" {
+                    // You may still stay.
+                    self.message.take();
                     return Asked::Leave;
                 }
                 if message.starts_with('/') {

@@ -197,6 +197,12 @@ pub trait View: Show {
     }
 
     fn signaled(&mut self) {}
+
+    /// Gives the screen back to `eft` alone, until [`View::take_again`].
+    fn give_back(&mut self) {}
+
+    /// Has the screen again, with all that was shown meanwhile.
+    fn take_again(&mut self) {}
 }
 
 /// The box, under the conversation.
@@ -399,5 +405,13 @@ impl View for Boxed {
 
     fn signaled(&mut self) {
         self.tui.signaled();
+    }
+
+    fn give_back(&mut self) {
+        self.tui.give_back();
+    }
+
+    fn take_again(&mut self) {
+        self.tui.take_again();
     }
 }

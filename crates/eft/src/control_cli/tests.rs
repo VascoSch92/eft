@@ -993,7 +993,7 @@ fn a_conversation_is_deleted_in_the_archive_once_you_say_yes() {
 
     // Not while it runs. Then all of it is gone.
     let why = delete(store, &id.0).unwrap_err();
-    assert!(why.contains("another terminal"), "{why}");
+    assert!(why.contains("still running"), "{why}");
     assert!(Pins::read(store).has(&id.0));
     log.release(&id, fence).unwrap();
     delete(store, &id.0).unwrap();

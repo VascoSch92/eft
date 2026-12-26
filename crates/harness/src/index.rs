@@ -39,8 +39,27 @@ pub struct Index {
 }
 
 /// The digests of a case, that of its plan, and the case if it was admitted
-/// there.
-type Admitted = HashMap<([Digest; 3], Digest), Option<Arc<Case>>>;
+/// there, or why not.
+type Admitted = HashMap<([Digest; 3], Digest), Result<Arc<Case>, LeftOut>>;
+
+/// Why a case is not there. That is for the owner alone.
+#[derive(Clone, Debug)]
+pub(crate) struct LeftOut {
+    pub(crate) why: String,
+    /// Whether no workspace could be set up for its check, or the files for one
+    /// could not be read. Nothing was found out then, and it may be there the
+    /// next time.
+    pub(crate) not_set_up: bool,
+}
+
+impl From<String> for LeftOut {
+    fn from(why: String) -> LeftOut {
+        LeftOut {
+            why,
+            not_set_up: false,
+        }
+    }
+}
 
 impl Index {
     /// `search` and `host` are of the same windows. Without `runs` there is
@@ -71,16 +90,14 @@ impl Index {
         why.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// Whether one of a case has a secret in it. The reason is kept.
-    fn leaves_out(&self, all: &[(&str, &Input)]) -> bool {
-        let Some(why) = secret_in(&self.contents, all) else {
-            return false;
-        };
+    /// The secret that one of a case has in it, if one has. The first is kept.
+    fn leaves_out(&self, all: &[(&str, &Input)]) -> Option<String> {
+        let why = secret_in(&self.contents, all)?;
         let first = self.left_out.lock();
         first
             .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert(why);
-        true
+            .get_or_insert(why.clone());
+        Some(why)
     }
 
     /// The case of this task, environment and verifier, if a search may name
@@ -93,27 +110,29 @@ impl Index {
     /// the case is tried again the next time.
     pub fn case(&self, case: &[ArtifactRef; 3]) -> Result<Option<Arc<Case>>, Error> {
         let case = self.case_in(&self.registry.now()?, case)?;
-        Ok(case.map(|(_, case)| case))
+        Ok(case.ok().map(|(_, case)| case))
     }
 
-    /// The same with the window that it is in.
-    fn case_in(
+    /// The same with the window that it is in, or why it is not there.
+    pub(crate) fn case_in(
         &self,
         now: &Now,
         case: &[ArtifactRef; 3],
-    ) -> Result<Option<(Window, Arc<Case>)>, Error> {
+    ) -> Result<Result<(Window, Arc<Case>), LeftOut>, Error> {
         let [task, environment, verifier] = case;
         let named = [task, environment, verifier];
         // First, so that nothing of what is held back is read.
-        let Ok(window) = now.case(&self.search, named) else {
-            return Ok(None);
+        let window = match now.case(&self.search, named) {
+            Ok(window) => window,
+            Err(e) => return Ok(Err(text(e).into())),
         };
         let Some(runs) = &self.runs else {
-            return Ok(None);
+            return Ok(Err("the recipe has no [fresh]".to_string().into()));
         };
         // A plan goes by what the environment says, and not by its files.
-        let Ok(says) = now.get(&self.host, environment) else {
-            return Ok(None);
+        let says = match now.get(&self.host, environment) {
+            Ok(says) => says,
+            Err(e) => return Ok(Err(text(e).into())),
         };
         let says = Input {
             digest: environment.digest.clone(),
@@ -122,16 +141,17 @@ impl Index {
             files: Vec::new(),
         };
         // The resolver reads it too.
-        if self.leaves_out(&[("environment", &says)]) {
-            return Ok(None);
+        if let Some(why) = self.leaves_out(&[("environment", &says)]) {
+            return Ok(Err(why.into()));
         }
         let plan = || match runs.plan(&says) {
-            Ok(plan) => Ok(Some(plan)),
-            Err(Error::Refused(_)) => Ok(None),
+            Ok(plan) => Ok(Ok(plan)),
+            Err(Error::Refused(why)) => Ok(Err(why)),
             Err(e) => Err(e),
         };
-        let Some(planned) = plan()? else {
-            return Ok(None);
+        let planned = match plan()? {
+            Ok(plan) => plan,
+            Err(why) => return Ok(Err(why.into())),
         };
         let key = (named.map(|r| r.digest.clone()), planned.digest());
         let admitted = || self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
@@ -140,8 +160,9 @@ impl Index {
             // `now` says of the three that they may be read, and not of the
             // files that an environment has from a snapshot.
             return Ok(match known {
-                Some(case) if runs.still(&case)? => Some((window, case)),
-                _ => None,
+                Ok(case) if runs.still(&case)? => Ok((window, case)),
+                Ok(_) => Err("a file of it was redacted".to_string().into()),
+                Err(why) => Err(why),
             });
         }
         let read = |r| Input::stored(&self.registry, &self.host, r);
@@ -153,27 +174,52 @@ impl Index {
                 ("environment", &environment),
                 ("verifier", &verifier),
             ];
-            if self.leaves_out(&all) {
-                return Ok(None);
+            if let Some(why) = self.leaves_out(&all) {
+                return Ok(Err(why));
             }
-            runs.admit(&planned, &task, &environment, &verifier)
-                .map(Some)
+            runs.admit(&planned, &task, &environment, &verifier).map(Ok)
         };
         let case = match admit() {
-            Ok(None) => None,
-            Ok(Some(admission)) => {
+            Ok(Err(why)) => Err(why.into()),
+            Ok(Ok(admission)) => {
                 // It may be the provider that failed, and not the check.
-                if let Err(Exclusion::NoGrade(_)) = admission.case {
-                    plan()?;
+                if let Err(Exclusion::NotSetUp(_) | Exclusion::NoGrade(_)) = admission.case {
+                    let _ = plan()?;
                 }
-                admission.case.ok().map(Arc::new)
+                admission.case.map(Arc::new).map_err(|e| LeftOut {
+                    not_set_up: matches!(e, Exclusion::NotSetUp(_)),
+                    why: text(e),
+                })
             }
             // They don't fit, or the recipe names nothing that grades.
-            Err(Error::Refused(_) | Error::Recipe(_)) => None,
+            Err(Error::Refused(why) | Error::Recipe(why)) => Err(why.into()),
+            // It may be read the next time.
+            Err(Error::Snapshot(why)) => {
+                return Ok(Err(LeftOut {
+                    why,
+                    not_set_up: true,
+                }));
+            }
             Err(e) => return Err(e),
         };
         admitted().insert(key, case.clone());
         Ok(case.map(|case| (window, case)))
+    }
+
+    /// What in `family` could be a case: each verifier with the task that it
+    /// checks, in each environment.
+    pub(crate) fn pairs(&self, now: &Now, family: &[ArtifactRef]) -> Vec<[ArtifactRef; 3]> {
+        use ArtifactKind::*;
+        let of = |kind| family.iter().filter(move |r| r.kind == kind);
+        let mut pairs = Vec::new();
+        for verifier in of(Verifier) {
+            let checks = self.checks(now, verifier);
+            for task in of(Task).filter(|task| Some(&task.digest) == checks.as_ref()) {
+                let pair = |environment| [task, environment, verifier].map(Clone::clone);
+                pairs.extend(of(Environment).map(pair));
+            }
+        }
+        pairs
     }
 
     /// The task that a verifier says it checks.
@@ -197,7 +243,7 @@ impl Index {
             Example::Fresh(case) => {
                 let case = [&case.task, &case.environment, &case.verifier];
                 let case = self.case_in(now, &case.map(|r| r.clone().into()))?;
-                Ok(case.is_some_and(|(window, _)| window == w))
+                Ok(case.is_ok_and(|(window, _)| window == w))
             }
         }
     }
@@ -279,7 +325,6 @@ impl host::Index for Index {
     }
 
     fn cases(&self, w: host::Window) -> Result<Vec<RunCase>, String> {
-        use ArtifactKind::*;
         let mut cases = Vec::new();
         // What is revoked while the checks run may still be read by this look:
         // what the environment says, for the resolver, and which task a
@@ -287,20 +332,14 @@ impl host::Index for Index {
         // again. If it was admitted before, it is gone at the next call.
         let now = self.registry.now().map_err(text)?;
         for family in now.families(&self.search, window(w)) {
-            let of = |kind| family.iter().filter(move |r| r.kind == kind);
-            for verifier in of(Verifier) {
-                let checks = self.checks(&now, verifier);
-                for task in of(Task).filter(|task| Some(&task.digest) == checks.as_ref()) {
-                    for environment in of(Environment) {
-                        let case = [task, environment, verifier].map(Clone::clone);
-                        if self.case_in(&now, &case).map_err(text)?.is_some() {
-                            cases.push(RunCase {
-                                task: task.into(),
-                                environment: environment.into(),
-                                verifier: verifier.into(),
-                            });
-                        }
-                    }
+            for case in self.pairs(&now, &family) {
+                if self.case_in(&now, &case).map_err(text)?.is_ok() {
+                    let [task, environment, verifier] = &case;
+                    cases.push(RunCase {
+                        task: task.into(),
+                        environment: environment.into(),
+                        verifier: verifier.into(),
+                    });
                 }
             }
         }

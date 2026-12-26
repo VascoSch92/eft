@@ -8,7 +8,7 @@
 
 pub use types::Window;
 
-/// How many conversations with an outcome a window holds.
+/// How many conversations that count a window holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sizes {
     pub dev: usize,
@@ -39,7 +39,8 @@ fn newest(counts: &[bool], n: usize) -> usize {
 }
 
 /// The window of each conversation. `counts` says of each, in the order of
-/// time, whether it has an outcome.
+/// time, whether it has an outcome. `gated` says whether it counts for the size
+/// of the gate window: with fresh runs that is another question.
 ///
 /// The test window fills first, then the gate window, then the dev window.
 /// So with few conversations, all are held back.
@@ -57,7 +58,13 @@ fn newest(counts: &[bool], n: usize) -> usize {
 /// stays shown, and the test window then fills with what comes after. The
 /// window that the gate reads stays the gate window, with all of it: what
 /// leaves the test window meanwhile waits behind it.
-pub fn windows(counts: &[bool], sizes: Sizes, closed: &[usize], fixed: Fixed) -> Vec<Window> {
+pub fn windows(
+    counts: &[bool],
+    gated: &[bool],
+    sizes: Sizes,
+    closed: &[usize],
+    fixed: Fixed,
+) -> Vec<Window> {
     let len = counts.len();
     // A closed gate window ended where the test window began then.
     let then = |n: &usize| newest(&counts[..(*n).min(len)], sizes.test);
@@ -70,7 +77,7 @@ pub fn windows(counts: &[bool], sizes: Sizes, closed: &[usize], fixed: Fixed) ->
         }
         None => {
             let test = newest(counts, sizes.test).max(shown);
-            (newest(&counts[..test], sizes.gate).max(shown), test)
+            (newest(&gated[..test], sizes.gate).max(shown), test)
         }
     };
     let dev = newest(&counts[..gate], sizes.dev);

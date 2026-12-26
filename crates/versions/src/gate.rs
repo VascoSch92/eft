@@ -711,15 +711,7 @@ impl Versions {
             Ok(new) => (new.model.adapter, new.plugins),
             Err(e) => return Ok(Err(Rejected::Load(e.to_string()))),
         };
-        let rest = |commit: &Commit| -> Result<toml::Table, Error> {
-            let text = self.read(commit, "eft.toml")?;
-            let text = String::from_utf8_lossy(&text);
-            let mut all: toml::Table =
-                toml::from_str(&text).map_err(|e| Error::Manifest(e.to_string()))?;
-            all.remove("plugins");
-            Ok(all)
-        };
-        if rest(base)? != rest(tip)? {
+        if self.settings(base)? != self.settings(tip)? {
             let what = "eft.toml outside [plugins]";
             return Ok(Err(Rejected::Frozen(what.into())));
         }

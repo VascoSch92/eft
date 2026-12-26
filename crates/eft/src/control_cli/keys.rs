@@ -164,6 +164,14 @@ impl Control {
                 self.over = None;
                 return then;
             }
+            Some(Over::Leave) => {
+                // The end of input is a yes too: no other answer can come.
+                if matches!(key, Key::Char('y') | Key::CtrlD) {
+                    return Then::Leave;
+                }
+                self.over = None;
+                return Then::Stay;
+            }
             None => {}
         }
         match self.focus {
@@ -339,6 +347,7 @@ impl Control {
             Some(Over::Settings(settings)) => return settings.keys(),
             Some(Over::Rename(_)) => return &[("enter", "save"), ("esc", "cancel")],
             Some(Over::Delete(_)) => return &[("y", "delete"), ("esc", "keep")],
+            Some(Over::Leave) => return &[("y", "stop and leave"), ("esc", "stay")],
             None => {}
         }
         let story = matches!(self.open, Some((.., Open::Story(_))));
@@ -436,6 +445,14 @@ impl Control {
             || self.settings().is_some_and(Settings::deleting)
         {
             let ask = Span::styled("Delete it for good?", look(Style::Error));
+            return in_the_middle(self.said(vec![ask]), area, buffer);
+        }
+        if matches!(self.over, Some(Over::Leave)) {
+            let ask = match self.running.len() {
+                1 => "1 conversation still works".into(),
+                n => format!("{n} conversations still work"),
+            };
+            let ask = Span::styled(ask, look(Style::Ask));
             return in_the_middle(self.said(vec![ask]), area, buffer);
         }
         if let Some(why) = &self.failed {

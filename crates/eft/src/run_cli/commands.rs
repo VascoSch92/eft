@@ -26,7 +26,7 @@ const COMMANDS: [Slash; 5] = [
         help: ("/help", "Show this"),
         choices: &[],
         takes: false,
-        run: |chat, _| chat.view.table("help", &help(chat.within)),
+        run: |chat, _| chat.view.table("help", &help(chat.eft.is_some())),
     },
     Slash {
         menu: ("/permissions", "What runs without asking you"),
@@ -112,7 +112,7 @@ fn help(within: bool) -> Vec<(&'static str, &'static str)> {
 /// What `/help` shows first on the screen of `eft` alone.
 const BACK: (&str, &str) = (
     "Left, on an empty box",
-    "Go back to where you were, as Ctrl-D does; /exit leaves eft",
+    "Go back, as Ctrl-D does: a turn goes on; /exit leaves eft",
 );
 
 /// What `/help` shows before the commands.

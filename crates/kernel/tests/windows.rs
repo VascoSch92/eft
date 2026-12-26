@@ -1,9 +1,14 @@
 //! The windows of training (T5): every conversation is in one, in the order
 //! of time, and a gate window that closed is no longer held back.
 
-use kernel::{Fixed, Sizes, Window, windows};
+use kernel::{Fixed, Sizes, Window};
 
 use Window::{Dev, Gate, Test, Train};
+
+/// The windows where what has an outcome counts for the gate window too.
+fn windows(counts: &[bool], sizes: Sizes, closed: &[usize], fixed: Fixed) -> Vec<Window> {
+    kernel::windows(counts, counts, sizes, closed, fixed)
+}
 
 /// How many conversations that count are in `window`.
 fn held(counts: &[bool], windows: &[Window], window: Window) -> usize {
@@ -238,4 +243,29 @@ fn the_window_that_the_gate_reads_stays_as_it_is() {
         windows(&[true; 5], sizes, &[], fixed),
         [Gate, Gate, Gate, Gate, Test]
     );
+}
+
+/// With fresh runs the gate window counts something else, and the others count
+/// as before.
+#[test]
+fn only_the_size_of_the_gate_window_goes_by_what_counts_for_it() {
+    let sizes = Sizes {
+        dev: 1,
+        gate: 2,
+        test: 1,
+    };
+    for counts in all(6) {
+        for gated in all(6).filter(|g| g.len() == counts.len()) {
+            let w = kernel::windows(&counts, &gated, sizes, &[], Fixed::default());
+            let plain = windows(&counts, sizes, &[], Fixed::default());
+            let why = format!("{counts:?} {gated:?}");
+            assert!(w.is_sorted(), "{why}");
+            let test = |w: &[Window]| w.iter().filter(|w| **w == Test).count();
+            assert_eq!(test(&w), test(&plain), "{why}");
+            let n = held(&gated, &w, Gate);
+            assert!(n <= 2, "{why}");
+            // If it is not full, all that is older is held back.
+            assert!(n == 2 || w.iter().all(|w| *w >= Gate), "{why}");
+        }
+    }
 }

@@ -280,6 +280,8 @@ pub struct Tui {
     changed: bool,
     width: usize,
     height: usize,
+    /// The process group it was in before [`Tui::give_back`].
+    group: libc::pid_t,
 }
 
 impl Tui {
@@ -319,6 +321,7 @@ impl Tui {
             changed: true,
             width,
             height,
+            group: 0,
         };
         tui.draw();
         Ok(tui)
@@ -415,6 +418,10 @@ impl Tui {
     /// Drops what was typed and not read yet, and a key or paste half
     /// read, with its rest when that comes. What is in the box stays.
     pub fn flush_input(&mut self) {
+        if STATE.load(SeqCst) == OFF {
+            // What is typed is for the program that has the terminal.
+            return;
+        }
         // Read, not flushed: a flush could drop a paste's start mark or its
         // end mark, and the rest of the paste would pass for typing, or
         // typing for the rest of the paste.
@@ -552,10 +559,12 @@ impl Tui {
                 key => rest.push(key.clone()),
             }
         }
-        if let Some((asking, _)) = &mut self.asking
-            && let Did::Chose(k) = asking.keys(&rest, Instant::now())
-        {
-            events.push(self.answered(k));
+        if let Some((asking, _)) = &mut self.asking {
+            match asking.keys(&rest, Instant::now()) {
+                Did::Chose(k) => events.push(self.answered(k)),
+                Did::Back => events.push(Event::Back),
+                Did::Nothing => {}
+            }
         }
     }
 
@@ -604,6 +613,33 @@ impl Tui {
         (self.width, self.height) = size;
         self.changed = true;
         self.draw();
+    }
+
+    /// Gives the terminal back to the program that started this one, as its
+    /// end would, until [`Tui::take_again`]. Nothing is drawn or read
+    /// meanwhile, and what you print or ask is seen after. Ctrl-C and Ctrl-Z
+    /// don't reach this program then: it is in a process group of its own.
+    pub fn give_back(&mut self) {
+        restore();
+        // SAFETY: neither takes a pointer.
+        unsafe {
+            self.group = libc::getpgrp();
+            libc::setpgid(0, 0);
+        }
+    }
+
+    /// Takes the terminal again, after [`Tui::give_back`], once the other
+    /// program is in [`Panel::aside`]. Nothing typed before answers what is
+    /// asked.
+    pub fn take_again(&mut self) {
+        // First: in the background it may not set the terminal's mode.
+        // SAFETY: setpgid takes no pointer. The other program is in the group.
+        unsafe { libc::setpgid(0, self.group) };
+        take_on();
+        if self.asking.is_some() {
+            self.flush_input();
+        }
+        self.signaled();
     }
 
     /// A drag selects what it goes over, and its text is put on the
@@ -703,7 +739,7 @@ impl Tui {
     /// or until [`Tui::read`] or [`Tui::signaled`], which draw: so draw
     /// before you wait for anything.
     pub fn draw(&mut self) {
-        if !std::mem::take(&mut self.changed) {
+        if STATE.load(SeqCst) == OFF || !std::mem::take(&mut self.changed) {
             return;
         }
         self.lay_out();
@@ -814,12 +850,7 @@ impl Panel {
         for signal in [libc::SIGINT, libc::SIGQUIT] {
             install(signal, on_exit)?;
         }
-        STATE.store(ON, SeqCst);
-        if let Some((_, raw)) = MODES.get() {
-            // SAFETY: tcsetattr reads a valid termios.
-            unsafe { libc::tcsetattr(IN, libc::TCSANOW, raw) };
-        }
-        write_all(TAKE_ON);
+        take_on();
         self.term.drawn.clear();
         Ok(done)
     }
@@ -993,6 +1024,16 @@ fn take() {
         write_all(TAKE);
         poke();
     }
+}
+
+/// Takes the terminal from the other program that shows the same screen.
+fn take_on() {
+    STATE.store(ON, SeqCst);
+    if let Some((_, raw)) = MODES.get() {
+        // SAFETY: tcsetattr reads a valid termios.
+        unsafe { libc::tcsetattr(IN, libc::TCSANOW, raw) };
+    }
+    write_all(TAKE_ON);
 }
 
 /// The `errno` a signal handler found, given back as it returns, so the

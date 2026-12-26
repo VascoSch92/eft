@@ -2495,6 +2495,37 @@ fn a_reply_that_broke_off_is_shown_apart_from_the_one_that_comes_after() {
     assert_eq!(server.join().unwrap().len(), 6);
 }
 
+/// A stream that ends as it should, but before the model was done: in its
+/// text, or in a call. No tool runs, and the model is asked again.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_stream_that_ends_halfway_is_asked_for_again() {
+    let call = json!({"tool_calls": [{"index": 0, "id": "x0", "type": "function",
+        "function": {"name": "fs", "arguments": "{\"op\": \"read_"}}]});
+    for more in [None, Some(chunk(call))] {
+        let h = home();
+        let chunks = [Some(chunk(json!({"content": "Half an ans"}))), more];
+        let chunks = chunks.iter().flatten();
+        let step = Step {
+            rest: Some(chunks.map(|c| format!("data: {c}\n\n")).collect()),
+            ..now(String::new())
+        };
+        let (port, _, server) = serve(vec![step, now(reply("Whole.", &[]))]);
+        source(&h, port, 60_000);
+
+        let out = piped(eft(&h, &["-p", "Go."]), "");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        assert_eq!(out.stdout, b"Whole.\n", "{stderr}");
+        let again = stderr
+            .matches("the reply broke off, trying again in ")
+            .count();
+        assert_eq!(again, 1, "{stderr}");
+        let sent = server.join().unwrap();
+        assert_eq!(sent[0], sent[1]);
+    }
+}
+
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_source_can_turn_streaming_off() {
@@ -5098,11 +5129,11 @@ fn exit_in_a_chat_leaves_control_too() {
     server.join().unwrap();
 }
 
-/// Left during a turn waits for its end, with the asks still answered; a
-/// second one stays.
+/// Left during a turn goes back at once, and the turn goes on: when it asks,
+/// you can open it, leave the question for later, and answer it.
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn left_during_a_turn_goes_back_after_it_and_you_can_still_answer() {
+fn left_during_a_turn_goes_back_at_once_and_the_turn_goes_on() {
     let h = home();
     let (first, release) = held(reply("", &[shell(&h.work, "echo made > out.txt")]));
     let (port, arrivals, server) = serve(vec![first, now(reply("All done.", &[]))]);
@@ -5110,31 +5141,147 @@ fn left_during_a_turn_goes_back_after_it_and_you_can_still_answer() {
     s.shows("0 conversations");
     s.send("Make it\r");
     arrivals.recv_timeout(WAIT).unwrap();
-    let waits = "goes back after this turn";
+    s.shows("running");
     s.send("\x1b[D");
-    s.shows(waits);
-    s.send("\x1b[D");
-    s.until("the status without it", |screen| {
-        let shown = rows(screen).join("\n");
-        shown.contains("running") && !shown.contains(waits)
-    });
-    s.send("\x1b[D");
-    s.shows(waits);
-    drop(release);
-    // The turn asks before it is over, and Left is no answer.
-    s.shows("enter confirm");
-    s.send("\x1b[D");
-    s.send("y");
-    // Back by itself, once the turn is over.
+    // The model has not answered yet.
     s.shows("1 conversation");
-    s.shows("What should eft do?");
+    s.shows(" works");
+    s.resize(30, 90);
+    drop(release);
+    s.shows(" asks");
+    for _ in 0..2 {
+        s.send("\x1b[B");
+        s.shows("p pin");
+        s.send("\r");
+        s.shows("enter confirm");
+        s.shows("❯ Make it");
+        s.send("\x1b[D");
+        s.shows("enter start");
+    }
+    assert!(!h.work.join("out.txt").exists());
+    s.send("\x1b[B");
+    s.shows("p pin");
+    s.send("\r");
+    s.shows("enter confirm");
+    s.send("y");
+    s.shows("All done.");
+    s.shows("· idle");
     let made = fs::read_to_string(h.work.join("out.txt")).unwrap();
     assert_eq!(made, "made\n");
-    // Ready for the next one.
-    s.shows("enter start");
+    s.send("/exit\r");
+    assert_eq!(s.end().0, 0);
+    assert_eq!(s.mode(), s.before);
+    server.join().unwrap();
+}
+
+/// Two at once: a Ctrl-C in the chat you see does not reach the other one,
+/// which ends by itself and can be gone on with.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_turn_goes_on_while_you_are_in_another_conversation() {
+    let h = home();
+    let waits = "until [ -e go ]; do sleep 0.05; done; echo made > out.txt";
+    let (port, _, server) = serve(vec![
+        now(reply("", &[shell(&h.work, waits)])),
+        now(reply("Hello.", &[])),
+        now(reply("All done.", &[])),
+        now(reply("Still here.", &[])),
+    ]);
+    let mut s = control_of(&h, port);
+    s.shows("0 conversations");
+    s.send("Make it\r");
+    s.shows("enter confirm");
+    s.send("y");
+    s.shows("running");
+    s.send("\x1b[D");
+    s.shows("1 conversation");
+    s.send("Hi\r");
+    s.shows("Hello.");
+    s.shows("· idle");
+    s.send("\x03");
+    s.shows("2 conversations");
+    s.shows(" works");
+    fs::write(h.work.join("go"), "").unwrap();
+    s.until("the end of the turn", |screen| {
+        !rows(screen).join("\n").contains(" works")
+    });
+    let made = fs::read_to_string(h.work.join("out.txt")).unwrap();
+    assert_eq!(made, "made\n");
+    // It did something last, so it is the first one.
+    s.send("\x1b[B");
+    s.shows("p pin");
+    s.send("\r");
+    s.shows("All done.");
+    s.shows("❯ Make it");
+    s.send("And now?\r");
+    s.shows("Still here.");
+    s.shows("· idle");
     s.send("/exit\r");
     assert_eq!(s.end().0, 0);
     server.join().unwrap();
+}
+
+/// Waits until `ready`.
+fn wait_for(what: &str, ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !ready() {
+        assert!(Instant::now() < deadline, "it never came: {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Leaving stops what goes on, so it asks first. So does the end of eft.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn leaving_while_a_turn_goes_on_asks_and_stops_it() {
+    for killed in [false, true] {
+        let h = home();
+        let forever = "echo $$ > pid; while :; do sleep 0.05; done";
+        let (port, _, server) = serve(vec![now(reply("", &[shell(&h.work, forever)]))]);
+        let mut s = control_of(&h, port);
+        s.shows("0 conversations");
+        s.send("Make it\r");
+        s.shows("enter confirm");
+        s.send("y");
+        s.shows("running");
+        wait_for("the command", || {
+            fs::read_to_string(h.work.join("pid")).is_ok_and(|pid| pid.ends_with('\n'))
+        });
+        s.send("\x1b[D");
+        s.shows("1 conversation");
+        if killed {
+            s.signal(libc::SIGTERM);
+        } else {
+            s.send("/exit\r");
+            s.shows("1 conversation still works");
+            s.send("\x1b");
+            s.shows("enter start");
+            s.shows(" works");
+            s.send("/exit\r");
+            s.shows("y stop and leave");
+            s.send("y");
+        }
+        let (code, _) = s.end();
+        assert_eq!(code == 0, !killed);
+        assert_eq!(s.mode(), s.before);
+        // The chat stops by itself, once it sees that eft is gone: it gives
+        // the conversation up, and the turn has an end.
+        let log = event_log::JsonlStore::new(h.home.join(".eft/store"));
+        let store = h.home.join(".eft/store/conversations");
+        let id = fs::read_dir(store).unwrap().next().unwrap().unwrap();
+        let id = id.file_name().into_string().unwrap();
+        wait_for("the end of the chat", || {
+            !log.held(&types::ConversationId(id.clone())).unwrap()
+        });
+        let last = h.log(&["show", &id]);
+        assert!(last.contains("StoppedByYou"), "{last}");
+        // And so did its command.
+        let pid = fs::read_to_string(h.work.join("pid")).unwrap();
+        // SAFETY: signal 0 only asks whether it is there.
+        let there = unsafe { libc::kill(pid.trim().parse().unwrap(), 0) } == 0;
+        assert!(!there);
+        server.join().unwrap();
+    }
 }
 
 /// A conversation gone on with is there as it was: what you sent, what was

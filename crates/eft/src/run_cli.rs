@@ -31,8 +31,9 @@
 //! told apart.
 
 use std::collections::{HashMap, VecDeque};
-use std::io;
-use std::os::fd::RawFd;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
@@ -148,9 +149,10 @@ pub struct RunArgs {
     /// What the agent may do without asking you: ask (nothing), edits or all.
     #[arg(long, value_name = "WHAT", value_parser = allowed)]
     allow: Option<Allow>,
-    /// On the screen of `eft` alone, which has it back after.
-    #[arg(long, hide = true)]
-    within: bool,
+    /// On the screen of `eft` alone, which has it back after, and the other
+    /// end of this socket.
+    #[arg(long, hide = true, value_name = "FD")]
+    within: Option<RawFd>,
 }
 
 pub(crate) fn allowed(what: &str) -> Result<Allow, String> {
@@ -216,7 +218,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
 
     let mut chat = Chat::new(harness, conv)?;
     chat.log.allow = args.allow;
-    chat.within = args.within;
+    chat.eft = args.within.map(socket).transpose()?;
     let past;
     (chat.workspace, past) = chat.catch_up()?;
     // A version you named is run as it is, whatever is not committed.
@@ -226,7 +228,7 @@ fn chat(args: RunArgs) -> Result<ExitCode, String> {
             source.display()
         )
     });
-    if !args.plain && args.prompt.is_none() && chat.tty && (args.within || boxable()) {
+    if !args.plain && args.prompt.is_none() && chat.tty && (chat.eft.is_some() || boxable()) {
         chat.open_box(past, warning)?;
     } else {
         say(&format!(
@@ -266,6 +268,18 @@ fn keyed(harness: &Harness, secrets: &FileSecrets) -> Result<(), String> {
         }
         _ => Ok(()),
     }
+}
+
+/// The socket to the `eft` that started this one, which it left open as `fd`.
+fn socket(fd: RawFd) -> Result<UnixStream, String> {
+    // The commands that the agent runs don't get it.
+    // SAFETY: fcntl fails if `fd` is not open.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        let e = io::Error::last_os_error();
+        return Err(format!("--within is for eft itself: {e}"));
+    }
+    // SAFETY: it is open, and nothing else here has it.
+    Ok(unsafe { UnixStream::from_raw_fd(fd) })
 }
 
 /// Whether stdout is a terminal that can draw the box.
@@ -360,12 +374,16 @@ struct Chat {
     tty: bool,
     /// Stdin has ended.
     eof: bool,
-    /// On the screen of `eft` alone.
-    within: bool,
+    /// On the screen of `eft` alone: the socket to it. See
+    /// `control_cli::running` for what they say.
+    eft: Option<UnixStream>,
     /// `/exit` was sent.
     exit: bool,
-    /// Left was pressed: back to `eft` alone once nothing runs or waits.
+    /// Left was pressed: back to `eft` alone, which this ends for once
+    /// nothing runs or waits.
     back: bool,
+    /// `eft` alone has the screen, and the turn goes on.
+    away: bool,
     asking: Option<Ask>,
     /// What you allowed at an ask of this turn. The calls that came with it
     /// may still ask, as it lands with the next step.
@@ -400,9 +418,10 @@ impl Chat {
             wake,
             tty,
             eof: false,
-            within: false,
+            eft: None,
             exit: false,
             back: false,
+            away: false,
             asking: None,
             ahead: Allow::Ask,
             view: Box::new(Lines::new(tty)),
@@ -415,9 +434,9 @@ impl Chat {
 
     /// Draws the box, with the turns of `past` above it, then `warning`.
     fn open_box(&mut self, past: Vec<Event>, warning: Option<String>) -> Result<(), String> {
-        let start = match self.within {
-            true => Tui::start_within,
-            false => Tui::start,
+        let start = match self.eft {
+            Some(_) => Tui::start_within,
+            None => Tui::start,
         };
         let tui = start(Colors::from_env()).map_err(|e| format!("the terminal: {e}"))?;
         ctrl_c::wakes(self.wake);
@@ -453,7 +472,9 @@ impl Chat {
                 }
                 None => match self.read_line()? {
                     Some(line) => line,
-                    None if self.within && self.exit => return Ok(ExitCode::from(LEAVE_ALL)),
+                    None if self.eft.is_some() && self.exit => {
+                        return Ok(ExitCode::from(LEAVE_ALL));
+                    }
                     None => return Ok(ExitCode::SUCCESS),
                 },
             };
@@ -742,7 +763,7 @@ impl Chat {
         self.time_left();
         self.view.draw();
         let answers = self.asking.is_some() && self.tty;
-        let typing = !self.eof && (self.view.always_reads() || answers);
+        let typing = !self.eof && !self.away && (self.view.always_reads() || answers);
         let pollfd = |fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -751,8 +772,12 @@ impl Chat {
         // A negative fd is not polled.
         let stdin = if typing { libc::STDIN_FILENO } else { -1 };
         let signals = self.view.signal_fd().unwrap_or(-1);
-        let mut fds = [pollfd(self.woken), pollfd(stdin), pollfd(signals)];
-        let timeout = if self.log.calls.values().any(|c| c.running) {
+        let eft = self.eft.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        let mut fds = [self.woken, stdin, signals, eft].map(pollfd);
+        let timeout = if self.away {
+            // Nothing is seen of what moves.
+            ALIVE_MS
+        } else if self.log.calls.values().any(|c| c.running) {
             REFRESH_MS
         } else if self.log.working() && self.view.always_reads() {
             MARK_MS
@@ -761,8 +786,8 @@ impl Chat {
         } else {
             -1
         };
-        // SAFETY: three valid pollfds.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout) };
+        // SAFETY: four valid pollfds.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 4, timeout) };
         if ready < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -778,12 +803,54 @@ impl Chat {
         if fds[2].revents != 0 {
             self.view.signaled();
         }
+        if fds[3].revents != 0 {
+            self.told()?;
+        }
         if typing && fds[1].revents != 0 {
             self.fill()?;
             if self.eof && self.asking.is_some() {
                 self.view.no_answer("no more input: the ask will expire");
             }
         }
+        Ok(())
+    }
+
+    /// Goes back to `eft` alone: at once, and a turn that runs goes on
+    /// without the screen.
+    fn go_back(&mut self) {
+        let Some(eft) = &mut self.eft else {
+            return;
+        };
+        self.back = true;
+        if ctrl_c::in_turn() {
+            self.view.give_back();
+            self.away = true;
+            // If it is gone, the socket says so next.
+            let _ = eft.write_all(format!("{}\n", self.conv.id().0).as_bytes());
+        }
+    }
+
+    /// `eft` alone gives the screen again, or it ended: then a turn that
+    /// goes on without the screen stops, as nobody would know of it.
+    fn told(&mut self) -> Result<(), String> {
+        let Some(eft) = &mut self.eft else {
+            return Ok(());
+        };
+        if !matches!(eft.read(&mut [0]), Ok(1)) {
+            self.eft = None;
+            if self.away {
+                self.eof = true;
+                self.queued.clear();
+                self.conv.stop().map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
+        (self.away, self.back) = (false, false);
+        self.view.take_again();
+        let _ = eft.write_all(b"\n");
+        // You may have named it there.
+        self.name_place();
+        self.status();
         Ok(())
     }
 
@@ -817,10 +884,14 @@ impl Chat {
         for event in self.view.read().map_err(|e| format!("stdin: {e}"))? {
             match event {
                 tui::Event::Line(line) => self.entered(line),
-                tui::Event::Leave => self.eof = true,
-                // Pressed again while a turn runs, it stays. The input stays
-                // open: the turn may ask you something.
-                tui::Event::Back => self.back = self.within && !self.back,
+                tui::Event::Leave if self.eft.is_none() => self.eof = true,
+                tui::Event::Leave | tui::Event::Back => {
+                    self.go_back();
+                    if self.away {
+                        // What came with it is not for here.
+                        break;
+                    }
+                }
                 tui::Event::Chose(k) => self.chose(k),
                 tui::Event::PasteDropped => self.view.say_line(Kind::Ask, NO_PASTE),
             }
@@ -896,9 +967,17 @@ impl Chat {
     fn header(&mut self) {
         self.view.title("eft");
         let model = clean(&self.harness.model().name);
-        let back = if self.within { " · ← goes back" } else { "" };
+        let back = match self.eft {
+            Some(_) => " · ← goes back",
+            None => "",
+        };
         let about = format!("model: {model} · /help for help{back}\n");
         self.view.say(Kind::Header, &about);
+        self.name_place();
+    }
+
+    /// Takes the name of the conversation for the status line.
+    fn name_place(&mut self) {
         // One that can't be read is said when you give one.
         let name = names::read(self.harness.store()).unwrap_or_default();
         self.set_place(name.get(&self.conv.id().0).map(String::as_str));
@@ -1046,9 +1125,6 @@ impl Chat {
             0 => {}
             1 => status.push_str(" · 1 message waits"),
             n => status.push_str(&format!(" · {n} messages wait")),
-        }
-        if self.back && ctrl_c::in_turn() {
-            status.push_str(" · goes back after this turn, ← stays");
         }
         if self.eof && ctrl_c::in_turn() {
             status.push_str(" · eft leaves after this turn");
