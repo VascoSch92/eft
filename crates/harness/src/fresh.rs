@@ -278,8 +278,9 @@ impl ExecutionPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
     pub end: RunEnd,
-    /// Whether the model's provider gave no reply to the last call, also
-    /// where the time was up first. A search takes that for a failed task.
+    /// Whether the model's provider gave no reply to the last call of the
+    /// agent or of a sub-agent, also where the time was up first. A search
+    /// takes that for a failed task.
     pub outage: bool,
     /// Why the workspace could not be set up, why there is no grade, or why
     /// what the run left was not even tried.

@@ -324,6 +324,8 @@ pub struct AgentLoop {
     tool_index: HashMap<String, usize>,
     /// See [`unanswered`](Self::unanswered).
     unanswered: Mutex<Option<Failure>>,
+    /// The same of a sub-agent of the turn, if the provider was to blame.
+    agent_unanswered: Arc<Mutex<Option<Failure>>>,
     /// For a sub-agent, the claims of the call that started it, which all
     /// its calls lie inside of (W3).
     within: Option<Claims>,
@@ -378,6 +380,7 @@ impl AgentLoop {
             tool_list: Value::from(tools).to_string(),
             tool_index,
             unanswered: Mutex::default(),
+            agent_unanswered: Arc::default(),
             within: None,
         })
     }
@@ -443,6 +446,7 @@ impl AgentLoop {
             }
         };
         *lock(&self.unanswered) = None;
+        *lock(&self.agent_unanswered) = None;
         let (reason, error) = self.steps(c, inbox, open)?;
         let commit = self.config.commit.clone();
         self.append(
@@ -464,8 +468,11 @@ impl AgentLoop {
     /// How the last model call of the last turn failed, if it did: it gave no
     /// reply that could be used, whatever its status. One that you stopped
     /// failed too, unless the model had begun to stream its reply.
+    ///
+    /// An outage that ended a sub-agent stays, whatever came after it: the
+    /// turn went on without the answer.
     pub fn unanswered(&self) -> Option<Failure> {
-        *lock(&self.unanswered)
+        lock(&self.agent_unanswered).or(*lock(&self.unanswered))
     }
 
     /// Logs what you allow that is still in the inbox, outside a turn: for
@@ -1152,6 +1159,7 @@ impl AgentLoop {
                     config: self.config.clone(),
                     allowed: lock(&self.allowed)[run.c].clone(),
                     nested: self.within.is_some(),
+                    unanswered: self.agent_unanswered.clone(),
                     live: live.clone(),
                     asked: Mutex::new((run.open.clone(), None)),
                 });
@@ -1309,6 +1317,8 @@ struct Asker {
     allowed: (Allow, String),
     /// The conversation is a sub-agent's.
     nested: bool,
+    /// Where the outage of a sub-agent goes.
+    unanswered: Arc<Mutex<Option<Failure>>>,
     live: Arc<Running>,
     /// The turn with what the call spent on them, and why something could
     /// not be logged, which ends the turn.

@@ -2179,6 +2179,43 @@ fn a_stop_ends_a_sub_agent_that_waits_for_the_model() {
     server.bodies.join().unwrap();
 }
 
+/// The turn goes on without its answer, which is not the version's fault,
+/// unless what the sub-agent sent is to blame.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn an_outage_that_ends_a_sub_agent_stays_with_the_turn() {
+    let ok = |text: &str, calls: &[(&str, Value)]| ("200 X".to_string(), reply(text, calls));
+    let task = ("agent", json!({"task": "Look."}));
+    for (first, outage) in [("401 X", Some(401)), ("400 X", None)] {
+        let d = dirs();
+        let replies = vec![
+            ok("", std::slice::from_ref(&task)),
+            head(first),
+            ok("I could not look.", &[]),
+            ok("Hello.", &[]),
+        ];
+        let server = serve_heads(replies, Box::new(|_, _| {}));
+        let setup = Setup {
+            tools: vec!["tool-fs", "tool-agent"],
+            ..Setup::default()
+        };
+        let (mut agent, store, _) = agent(&d.root, server.port, setup);
+        let inbox = Inbox::default();
+        let mut turn = |text: &str| {
+            inbox.send(InboxItem::Message(text.into()));
+            let end = agent.turn(&conv(), &inbox).unwrap();
+            assert_eq!(end, Some(EndReason::Completed));
+            agent.unanswered()
+        };
+        let failure = turn("Go.");
+        assert_eq!(failure.and_then(|f| f.status), outage);
+        assert_eq!(agent_ended(&events(&*store)).reason, EndReason::Failed);
+        // Of the next turn it says nothing.
+        assert_eq!(turn("Hi."), None);
+        server.bodies.join().unwrap();
+    }
+}
+
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_resumed_turn_keeps_what_a_sub_agent_spent() {
