@@ -754,9 +754,12 @@ impl Control {
             line.push(Span::styled(c, look(style).add_modifier(Modifier::BOLD)));
         }
         let page = match self.settings() {
-            Some(_) => Some("Settings"),
+            Some(settings) => match settings.window() {
+                Some(window) => Some(format!("Settings › {window}")),
+                None => Some("Settings".into()),
+            },
             None if self.home() => None,
-            None => Some(PAGES[self.at()].1),
+            None => Some(PAGES[self.at()].1.into()),
         };
         if let Some(page) = page {
             line.push(Span::styled(" › ", look(Style::Dim)));
