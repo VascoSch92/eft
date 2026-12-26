@@ -166,7 +166,7 @@ impl Guest for ModelResponses {
             let last = body
                 .lines()
                 .last()
-                .ok_or("response: the stream was empty")?;
+                .ok_or("the reply broke off halfway: its stream ended before it was whole")?;
             let mut event = parse("response", last)?;
             if event["type"] == "error" {
                 return Err(format!("the reply broke off: {event}"));
@@ -404,7 +404,10 @@ mod tests {
 
         // The stream ended, but no event said how the reply did.
         let (reply, ..) = streamed(&[text], &[]);
-        assert_eq!(reply.unwrap_err(), "response: the stream was empty");
+        assert_eq!(
+            reply.unwrap_err(),
+            "the reply broke off halfway: its stream ended before it was whole"
+        );
         let e = ModelResponses::piece(vec!["not json".into()]).unwrap_err();
         assert!(e.starts_with("stream: "), "{e}");
     }

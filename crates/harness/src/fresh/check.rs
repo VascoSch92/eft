@@ -19,7 +19,7 @@ use kernel::{Exclusion, Grade};
 use serde::Deserialize;
 use types::{Digest, RunEnd};
 
-use super::{Agent, ExecutionPlan, Input, Run, Runs, TaskBody, fits};
+use super::{Agent, ExecutionPlan, Input, Run, Runs, TaskBody, fits, no_secrets_in};
 use crate::Error;
 use crate::snapshot::{git, output};
 
@@ -106,6 +106,12 @@ impl Runs {
         verifier: &Input,
     ) -> Result<Admission, Error> {
         let (_, grader, _) = self.grader()?;
+        let all = [
+            ("task", task),
+            ("environment", environment),
+            ("verifier", verifier),
+        ];
+        no_secrets_in(&self.formats(), &all)?;
         let body: VerifierBody = verifier.read("verifier")?;
         if body.task != task.digest {
             let why = format!("the verifier checks the task {}, not this one", body.task.0);
@@ -167,6 +173,7 @@ impl Runs {
             let why = "the case was admitted with another build of the task verifier";
             return Err(Error::Refused(why.into()));
         }
+        no_secrets_in(&agent.contents, &[("verifier", &case.verifier)])?;
         self.readable(&[&case.verifier])?;
         let mut run = self.run(agent, &case.plan, &case.task, &case.environment)?;
         if let (Some(workspace), true) = (&run.workspace, run.report.end != RunEnd::CutShort) {

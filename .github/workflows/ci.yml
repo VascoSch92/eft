@@ -11,6 +11,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request stops the run of the one before. On main each
+# commit has its own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   WASM_TOOLS_VERSION: 1.264.0
@@ -75,14 +81,14 @@ jobs:
           cat "$RUNNER_TEMP/first"
           diff "$RUNNER_TEMP/first" "$RUNNER_TEMP/second"
 
-  # All tests, with those that need the plugins, in three parts that take
-  # about as long as each other.
+  # All tests, with those that need the plugins, in parts that take about as
+  # long as each other.
   tests:
     name: tests (${{ matrix.part }})
     strategy:
       fail-fast: false
       matrix:
-        part: [candidates, sources, the rest]
+        part: [candidates, sources, runs 1, runs 2, the rest]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -107,20 +113,29 @@ jobs:
       # run without a change here. A missing or changed snapshot fails, and so
       # does a .snap file that no test uses: a test with snapshots has to be
       # in the rest.
+      # The two parts of runs share their files: each takes every second test.
       - name: Tests
+        shell: bash
         env:
           PART: ${{ matrix.part }}
         run: |
           candidates="cand"
-          sources="init conversation fresh providers"
+          sources="init conversation providers"
+          runs="train fresh"
           files() { printf -- '--test %s ' "$@"; }
           case "$PART" in
             candidates) cargo test --workspace --locked $(files $candidates) -- --include-ignored ;;
             sources) cargo test --workspace --locked $(files $sources) -- --include-ignored ;;
+            runs*)
+              for file in $runs; do
+                all="$(cargo test --workspace --locked --test "$file" -- --list --format terse)"
+                half="$(sed -n 's/: test$//p' <<< "$all" | awk -v n="${PART#runs }" 'NR % 2 == n % 2')"
+                cargo test --workspace --locked --test "$file" -- --include-ignored --exact $half
+              done ;;
             "the rest")
               rest="$(cargo metadata --no-deps --locked --format-version 1 |
                 jq -r '.packages[].targets[] | select(.kind == ["test"]).name' | sort -u |
-                grep -vxF "$(printf '%s\n' $candidates $sources)")"
+                grep -vxF "$(printf '%s\n' $candidates $sources $runs)")"
               cargo insta test --workspace --lib --bins $(files $rest) \
                 --check --unreferenced=reject -- --include-ignored ;;
           esac

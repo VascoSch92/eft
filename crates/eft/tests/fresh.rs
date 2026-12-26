@@ -33,11 +33,18 @@ use types::{
     ConversationState, Event, InputBody, RunEnd, Timestamp,
 };
 
+/// The key of the model.
+const KEY: &str = "s3cr3t-of-the-model";
+
 struct Vault;
 
 impl Secrets for Vault {
     fn resolve(&self, name: &str) -> Option<Secret> {
-        (name == "model").then(|| Secret::new("s3cr3t"))
+        (name == "model").then(|| Secret::new(KEY))
+    }
+
+    fn any_in(&self, _: &[u8]) -> bool {
+        false
     }
 }
 
@@ -456,7 +463,7 @@ fn two_versions_go_their_own_way(w: &World, fresh: &str, requires: &str) {
             assert!(sent[3].contains("return sum(xs[1:])"), "{}", sent[3]);
         }
         // Nothing of the machine's own is in what the model was sent.
-        assert!(!sent.concat().contains("s3cr3t"));
+        assert!(!sent.concat().contains(KEY));
         drop(run);
         assert_eq!(w.left(), Vec::<PathBuf>::new());
         reports.push(report);
@@ -724,15 +731,35 @@ fn a_report_says_how_a_run_ended() {
     let began = Instant::now();
     let (run, ..) = go(silent.local_addr().unwrap().port());
     assert!(began.elapsed() < Duration::from_secs(60));
-    assert_eq!(run.report.end, RunEnd::Limit);
+    assert_eq!((run.report.end, run.report.outage), (RunEnd::Limit, true));
     assert_eq!(started(&run).len(), initial);
+    drop(run);
+
+    // A provider that fails until the time is up is told apart.
+    let (port, model) = serve("503 X", vec!["{}".into(), "{}".into()]);
+    let (run, ..) = go(port);
+    assert_eq!((run.report.end, run.report.outage), (RunEnd::Limit, true));
+    drop(run);
+    drop(model);
+
+    // So is one whose page is no reply. Nothing is tried again.
+    let (port, model) = serve("200 OK", vec!["<html>Back soon</html>".into()]);
+    let (run, ..) = go(port);
+    model.join().unwrap();
+    assert_eq!(
+        (run.report.end, run.report.outage),
+        (RunEnd::Finished, true)
+    );
     drop(run);
 
     // A turn that failed is a result.
     let (port, model) = serve("400 Bad Request", vec!["{}".into()]);
     let (run, runs, agent, plan) = go(port);
     model.join().unwrap();
-    assert_eq!(run.report.end, RunEnd::Finished);
+    assert_eq!(
+        (run.report.end, run.report.outage),
+        (RunEnd::Finished, false)
+    );
     assert_eq!(started(&run).len(), initial);
     drop(run);
 
@@ -1230,6 +1257,11 @@ impl World {
 
     /// A conversation: the agent fixes the bug, and then you correct it.
     fn conversation(&self) -> ConversationId {
+        self.asked("Fix total.")
+    }
+
+    /// The same with another first message.
+    fn asked(&self, first: &str) -> ConversationId {
         let work = self.work();
         let replies = vec![reply(&[becomes(FIXED)]), reply(&[]), reply(&[])];
         let (port, model) = serve("200 OK", replies);
@@ -1238,7 +1270,7 @@ impl World {
         let c = agent.start(ConversationSpec::new(&work)).unwrap();
         let log = JsonlStore::new(&self.store);
         let deadline = Instant::now() + Duration::from_secs(60);
-        for (turn, text) in ["Fix total.", "No, SUM ALL OF THEM."].iter().enumerate() {
+        for (turn, text) in [first, "No, SUM ALL OF THEM."].iter().enumerate() {
             c.send(text).unwrap();
             loop {
                 assert!(Instant::now() < deadline, "{:?}", c.state());
@@ -1250,8 +1282,10 @@ impl World {
                     ConversationState::Ended { .. } if over => break,
                     ConversationState::AwaitingAnswer => {
                         let asks = |e: &&Event| matches!(&e.body, Body::CallState(s) if s.state == CallState::Asking);
-                        let asked = events.iter().rfind(asks).unwrap();
-                        let _ = c.answer(asked.call.as_ref().unwrap(), UserAnswer::Allow);
+                        // It may have asked after the events were read.
+                        if let Some(asked) = events.iter().rfind(asks) {
+                            let _ = c.answer(asked.call.as_ref().unwrap(), UserAnswer::Allow);
+                        }
                     }
                     _ => {}
                 }
@@ -1412,6 +1446,199 @@ fn a_conversation_becomes_a_task_that_starts_where_it_did() {
     let why = open.admit(&plan, &task, &own, &v).err().unwrap();
     assert!(why.to_string().contains("one source"), "{why}");
     assert_eq!(fs::read_dir(w.store.join("runs")).unwrap().count(), before);
+}
+
+/// As a real one looks, and made here: no scanner finds it in this file.
+fn token() -> String {
+    format!("ghp_{}", "aB3dE6gH9".repeat(4))
+}
+
+fn private_key() -> String {
+    let (line, key) = ("-".repeat(5), "aB3dE6gH9".repeat(7));
+    format!("{line}BEGIN PRIVATE KEY{line}\n{key}\n{line}END PRIVATE KEY{line}\n")
+}
+
+/// The files of a home that have `text`, but for those of git: they are
+/// packed.
+fn having(dir: &Path, text: &str) -> BTreeSet<PathBuf> {
+    let mut all = BTreeSet::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            all.extend(having(&entry.path(), text));
+        } else if let Ok(bytes) = fs::read(entry.path())
+            && bytes.windows(text.len()).any(|w| w == text.as_bytes())
+        {
+            all.insert(entry.path());
+        }
+    }
+    all
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_first_message_with_a_secret_becomes_no_task() {
+    let w = World::new();
+    let home = w.source.parent().unwrap();
+    for (secret, what) in [
+        (token(), "what looks like a GitHub token"),
+        (private_key(), "what looks like a private key"),
+        (KEY.to_string(), "your secret `model`"),
+    ] {
+        let from = w.record(&w.asked(&format!("Fix total with {secret}")), 1);
+        // The conversation itself has it.
+        let line = secret.lines().nth(1).unwrap_or(&secret);
+        let before = having(home, line);
+        assert!(!before.is_empty());
+        let why = w.makes("task-original", &from, SETTINGS).unwrap_err();
+        assert!(why.contains("the first message can't be read"), "{why}");
+        assert!(why.contains(&format!("event 2 has {what} in it")), "{why}");
+        assert!(!why.contains(line), "{why}");
+        // Its files are fine.
+        w.makes("env-snapshot", &from, SETTINGS).unwrap();
+        assert_eq!(having(home, line), before);
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_file_with_a_secret_gets_into_no_run() {
+    let w = World::new();
+    let (home, work) = (w.source.parent().unwrap(), w.work());
+    // One that was gone before the conversation started is in no file of it.
+    fs::write(work.join("old.txt"), token()).unwrap();
+    git(&work, &["add", "old.txt"]);
+    git(&work, &["commit", "-q", "-m", "a secret"]);
+    fs::remove_file(work.join("old.txt")).unwrap();
+    git(&work, &["add", "-A", "old.txt"]);
+    git(&work, &["commit", "-q", "-m", "no secret"]);
+
+    let fresh = w.scripted("all", "scripted", &json!([]));
+    let tries = |environment: &Input, prompt: &str, allowed: &str, port: u16| {
+        let allowed = format!("secret_files = [\"{allowed}\"]\n{fresh}");
+        w.commit(port, &allowed);
+        let task = input(json!({"prompt": prompt, "needs": []}), vec![]);
+        let runs = Runs::open(&w.source).unwrap();
+        let agent = runs.agent(None, Arc::new(Vault)).unwrap();
+        let plan = runs.plan(environment)?;
+        runs.run(&agent, &plan, &task, environment)
+    };
+    let made = |first: &str| {
+        let from = w.record(&w.asked(first), 1);
+        let e = w.makes("env-snapshot", &from, SETTINGS).unwrap();
+        w.input(&from.1, &e).unwrap()
+    };
+    let refused = |e: Result<harness::Run, Error>, secret: &str| {
+        let Err(Error::Refused(why)) = e else {
+            panic!("it ran")
+        };
+        assert!(!why.contains(secret), "{why}");
+        why
+    };
+
+    let (port, model) = serve("200 OK", vec![reply(&[])]);
+    let clean = made("Fix total.");
+    assert!(!clean.files.iter().any(|f| f.path == "old.txt"));
+    tries(&clean, "Fix it.", "none", port).unwrap();
+    model.join().unwrap();
+    let before = w.runs();
+
+    fs::write(work.join("notes.txt"), token()).unwrap();
+    let held = made("Fix total again.");
+    let had = having(home, &token());
+    let why = refused(tries(&held, "Fix it.", "none", 1), &token());
+    let says = "`notes.txt` has what looks like a GitHub token in it";
+    assert!(
+        why.contains(says) && why.contains("fresh.secret_files"),
+        "{why}"
+    );
+    // It gets no plan, so no check of a case runs on it either.
+    let plan = Runs::open(&w.source).unwrap().plan(&held);
+    assert!(matches!(plan, Err(Error::Refused(why)) if why.contains(says)));
+    // A task that was not made here.
+    let why = refused(tries(&clean, &token(), "none", 1), &token());
+    assert!(why.contains("the task"), "{why}");
+    // No plan names the agent, whose key it is. To allow the file is not
+    // enough for that.
+    fs::write(work.join("notes.txt"), KEY).unwrap();
+    let own = made("Fix total once more.");
+    let why = refused(tries(&own, "Fix it.", "notes.txt", 1), KEY);
+    assert!(
+        why.contains("`notes.txt` has your secret `model` in it"),
+        "{why}"
+    );
+    assert_eq!(w.runs(), before);
+    fs::remove_file(work.join("notes.txt")).unwrap();
+    let had: BTreeSet<_> = had.into_iter().filter(|p| p.exists()).collect();
+    assert_eq!(having(home, &token()), had);
+    assert_eq!(having(home, KEY), BTreeSet::new());
+
+    // Unless you allow the file.
+    let (port, model) = serve("200 OK", vec![reply(&[])]);
+    let run = tries(&held, "Fix it.", "notes.txt", port).unwrap();
+    assert!(started(&run).contains_key("notes.txt"));
+    model.join().unwrap();
+}
+
+/// The error of what can't be read, or can't be had, quotes it. So it is
+/// looked at before.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn no_error_quotes_a_secret_and_no_check_has_one() {
+    let w = World::new();
+    w.commit(1, &w.scripted("all", "scripted", &answers()));
+    let runs = Runs::open(&w.source).unwrap();
+    let refused = |e: Error, what: &str| {
+        let Error::Refused(why) = e else {
+            panic!("{e}")
+        };
+        assert!(why.starts_with(&format!("the {what} ")), "{why}");
+        assert!(why.contains("what looks like a GitHub token"), "{why}");
+        assert!(!why.contains(&token()), "{why}");
+    };
+    let limits = json!({"seconds": 60, "memory_mb": 64});
+    for body in [
+        json!({"requires": [token()], "limits": limits}),
+        json!({"requires": ["scripted"], "limits": token()}),
+        json!({"requires": ["scripted"], "limits": {(token()): 1}}),
+    ] {
+        refused(runs.plan(&input(body, vec![])).unwrap_err(), "environment");
+    }
+
+    let (environment, task) = (environment(&["scripted"], 60), task(&["scripted"]));
+    let plan = runs.plan(&environment).unwrap();
+    let verifier = check(selected(&task, "scripted"));
+    let admit = |task: &Input, environment: &Input, verifier: &Input| {
+        runs.admit(&plan, task, environment, verifier)
+    };
+    let with = |of: &Input, text: &str| {
+        let mut files = of.files.clone();
+        files.push(file("notes", text));
+        input(serde_json::from_str(&of.body).unwrap(), files)
+    };
+    let odd = input(json!({"prompt": "x", "needs": token()}), vec![]);
+    refused(admit(&odd, &environment, &verifier).err().unwrap(), "task");
+    let e = admit(&task, &with(&environment, &token()), &verifier);
+    refused(e.err().unwrap(), "environment");
+    let e = admit(&task, &environment, &with(&verifier, &token()));
+    refused(e.err().unwrap(), "verifier");
+    let odd = input(json!({"task": token()}), vec![]);
+    refused(admit(&task, &environment, &odd).err().unwrap(), "verifier");
+    let agent = runs.agent(None, Arc::new(Vault)).unwrap();
+    let odd = input(json!({"prompt": "x", "needs": token()}), vec![]);
+    let e = runs.run(&agent, &plan, &odd, &environment);
+    refused(e.err().unwrap(), "task");
+
+    // An admission is of no agent, whose key this is.
+    let case = admit(&task, &environment, &with(&verifier, KEY)).unwrap();
+    let Err(Error::Refused(why)) = runs.measure(&agent, &case.case.unwrap()) else {
+        panic!("it ran")
+    };
+    assert!(
+        why.contains("`notes` has your secret `model` in it"),
+        "{why}"
+    );
+    assert_eq!(w.runs(), BTreeSet::new());
 }
 
 /// From the conversation to a run of what the default plugins made of it, and
@@ -2231,6 +2458,10 @@ fn a_deletion_while_a_run_starts_leaves_no_text() {
     impl Secrets for None {
         fn resolve(&self, _: &str) -> Option<Secret> {
             Option::None
+        }
+
+        fn any_in(&self, _: &[u8]) -> bool {
+            false
         }
     }
     let w = World::new();

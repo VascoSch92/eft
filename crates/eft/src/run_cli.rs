@@ -71,6 +71,10 @@ use commands::{MENU, command};
 /// leaves too. Any other end goes back to it.
 pub(crate) const LEAVE_ALL: u8 = 10;
 
+/// Shown after the text of a reply that broke off, if it was shown: what
+/// comes next is a new reply, and does not go on with it.
+const STARTS_ANEW: &str = "[the reply broke off here, and starts anew]";
+
 /// How often a running command's output is shown, in milliseconds.
 const REFRESH_MS: i32 = 50;
 
@@ -102,7 +106,8 @@ const NO_PASTE: &str = "a paste never answers an ask, so it was dropped";
     "  eft run --allow edits\n\n",
     "In a terminal, you type in a box under the conversation; /help lists\n",
     "the keys. With --plain, or without a terminal, it reads whole lines:\n",
-    "the model's text goes to stdout, and the rest goes to stderr.\n",
+    "the model's text goes to stdout, and the rest goes to stderr. A file\n",
+    "or a pipe gets each reply once it is whole.\n",
     "Ctrl-D leaves. Ctrl-C stops a turn, and a second one exits at once.\n\n",
     "With -p, it sends one message and exits when the turn ends: with 0 if\n",
     "the turn completed, 1 if it failed or its budget was spent, and 3 if\n",
@@ -1075,7 +1080,12 @@ impl Chat {
                     }
                 }
                 Body::ModelRetry(r) => {
+                    let (_, said) = std::mem::take(&mut self.log.streamed);
+                    if said {
+                        self.view.reply(STARTS_ANEW);
+                    }
                     let why = match r.status {
+                        _ if r.tokens.is_some() => "the reply broke off".to_string(),
                         Some(429) => "rate limited".to_string(),
                         Some(status) => format!("the model's server failed with status {status}"),
                         None => "the connection to the model failed".to_string(),

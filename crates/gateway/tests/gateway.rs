@@ -32,6 +32,10 @@ impl Secrets for Vault {
     fn resolve(&self, name: &str) -> Option<Secret> {
         self.0.get(name).map(|v| Secret::new(*v))
     }
+
+    fn any_in(&self, _: &[u8]) -> bool {
+        false
+    }
 }
 
 fn gateway() -> Gateway {
@@ -1786,7 +1790,7 @@ fn a_connection_that_fails_before_the_response_is_told_from_one_that_fails_in_it
         server.join().unwrap();
         match r {
             Err(GatewayError::NoResponse(_)) => assert!(!responded),
-            Err(GatewayError::Failed(_)) => assert!(responded),
+            Err(GatewayError::BrokeOff(_)) => assert!(responded),
             r => panic!("{r:?}"),
         }
     }
@@ -1882,6 +1886,10 @@ fn a_model_call_without_a_key_adds_no_header_and_reads_no_secret() {
     impl Secrets for NoSecrets {
         fn resolve(&self, name: &str) -> Option<Secret> {
             panic!("resolved `{name}`")
+        }
+
+        fn any_in(&self, _: &[u8]) -> bool {
+            false
         }
     }
     let gw = Gateway::new(Box::new(UnconfinedBackend), Box::new(NoSecrets)).unwrap();

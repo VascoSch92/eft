@@ -26,6 +26,8 @@ interface train-data {
   }
 
   conversations: func(w: window) -> list<conversation-ref>;
+  /// In a body, the text of a blob is next to its hash, as `text`. It is null
+  /// if it looks like it has a secret in it, and so is any string that does.
   trace: func(c: conversation-ref) -> list<event>;
   score: func(c: conversation-ref, at: commit) -> outcome;
   params: func() -> list<param-info>;

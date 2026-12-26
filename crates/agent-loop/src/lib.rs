@@ -33,6 +33,7 @@ mod error;
 mod inbox;
 mod sub_agent;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
@@ -191,7 +192,10 @@ impl Open {
                 self.used.tokens += r.tokens.input + r.tokens.output;
                 self.retries = 0;
             }
-            (Body::ModelRetry(_), _) => self.retries += 1,
+            (Body::ModelRetry(r), _) => {
+                self.used.tokens += r.tokens.as_ref().map_or(0, |t| t.input + t.output);
+                self.retries += 1;
+            }
             // All that a sub-agent spent, once it ended.
             (Body::AgentEnded(a), _) => {
                 self.used.model_calls += a.model_calls;
@@ -279,8 +283,9 @@ struct Run<'a> {
     /// The model's reply in this step, once its call is done: its
     /// `model.response` body, and each call's tool and arguments.
     reply: Option<(types::ModelResponse, Vec<(String, String)>)>,
-    /// How the model call of this step failed, if the model did not answer.
-    failure: Option<Failure>,
+    /// How the model call of this step failed, if the model gave no whole
+    /// reply, and about what the part that came took.
+    failure: Option<(Failure, Option<Tokens>)>,
 }
 
 impl Run<'_> {
@@ -321,6 +326,10 @@ pub struct AgentLoop {
     /// The tools as the model sees them, and each tool's index by name.
     tool_list: String,
     tool_index: HashMap<String, usize>,
+    /// See [`unanswered`](Self::unanswered).
+    unanswered: Mutex<Option<Failure>>,
+    /// The same of a sub-agent of the turn, if the provider was to blame.
+    agent_unanswered: Arc<Mutex<Option<Failure>>>,
     /// For a sub-agent, the claims of the call that started it, which all
     /// its calls lie inside of (W3).
     within: Option<Claims>,
@@ -374,6 +383,8 @@ impl AgentLoop {
             files: Mutex::default(),
             tool_list: Value::from(tools).to_string(),
             tool_index,
+            unanswered: Mutex::default(),
+            agent_unanswered: Arc::default(),
             within: None,
         })
     }
@@ -438,6 +449,8 @@ impl AgentLoop {
                 open
             }
         };
+        *lock(&self.unanswered) = None;
+        *lock(&self.agent_unanswered) = None;
         let (reason, error) = self.steps(c, inbox, open)?;
         let commit = self.config.commit.clone();
         self.append(
@@ -454,6 +467,16 @@ impl AgentLoop {
         // Every call of the turn is final, so an answer left is for none.
         inbox.take(|i| matches!(i, InboxItem::Answer(..)));
         Ok(Some(reason))
+    }
+
+    /// How the last model call of the last turn failed, if it did: it gave no
+    /// reply that could be used, whatever its status. One that you stopped
+    /// failed too, unless the model had begun to stream its reply.
+    ///
+    /// An outage that ended a sub-agent stays, whatever came after it: the
+    /// turn went on without the answer.
+    pub fn unanswered(&self) -> Option<Failure> {
+        lock(&self.agent_unanswered).or(*lock(&self.unanswered))
     }
 
     /// Logs what you allow that is still in the inbox, outside a turn: for
@@ -816,7 +839,7 @@ impl AgentLoop {
         let failure = run.failure.take();
         let Some((response, calls)) = run.reply.take() else {
             return match failure {
-                Some(failure) => self.retry(run, failure),
+                Some((failure, tokens)) => self.retry(run, failure, tokens),
                 None => Ok(StepStart::End(EndReason::Failed, None)),
             };
         };
@@ -827,17 +850,27 @@ impl AgentLoop {
     }
 
     /// Asks the kernel whether the model is called again after `failure`,
-    /// and logs the wait before it starts.
-    fn retry(&self, run: &mut Run, failure: Failure) -> Result<StepStart, Error> {
+    /// and logs the wait before it starts. `tokens` is what a part of a reply
+    /// took.
+    fn retry(
+        &self,
+        run: &mut Run,
+        failure: Failure,
+        tokens: Option<Tokens>,
+    ) -> Result<StepStart, Error> {
         let (settings, tried) = (&self.config.retry, run.open.retries + 1);
         let random = RandomState::new().hash_one(tried);
-        let wait = kernel::retry(settings, &failure, tried, &self.left(run), random);
+        let mut left = self.left(run);
+        let took = tokens.as_ref().map_or(0, |t| t.input + t.output);
+        left.tokens = left.tokens.saturating_sub(took);
+        let wait = kernel::retry(settings, &failure, tried, &left, random);
         let Some(wait_ms) = wait else {
             return Ok(StepStart::End(EndReason::Failed, None));
         };
         let body = Body::ModelRetry(types::ModelRetry {
             status: failure.status,
             wait_ms,
+            tokens,
         });
         self.log(run.c, &mut run.open, None, By::Kernel, body)?;
         Ok(StepStart::Retry(Duration::from_millis(wait_ms)))
@@ -1140,6 +1173,7 @@ impl AgentLoop {
                     config: self.config.clone(),
                     allowed: lock(&self.allowed)[run.c].clone(),
                     nested: self.within.is_some(),
+                    unanswered: self.agent_unanswered.clone(),
                     live: live.clone(),
                     asked: Mutex::new((run.open.clone(), None)),
                 });
@@ -1172,28 +1206,59 @@ impl AgentLoop {
                 left.model_calls = left.model_calls.saturating_add(1);
                 let key = self.config.model.key.as_ref();
                 let adapter = &self.adapter().plugin;
-                let read = |events| piece(adapter, events);
+                let began = Cell::new(false);
+                let (sent, came) = (req.body.len(), Cell::new(0));
+                let read = |events| {
+                    began.set(true);
+                    let piece = piece(adapter, events)?;
+                    came.set(came.get() + piece.text.len() + piece.reasoning.len());
+                    Ok(piece)
+                };
+                let about = |bytes: usize| u64::try_from(bytes).unwrap_or(u64::MAX).div_ceil(4);
+                // Of a reply that broke off.
+                let took = || {
+                    Some(Tokens {
+                        input: about(sent),
+                        output: about(came.get()),
+                        reasoning: 0,
+                    })
+                };
+                // Until there is a reply that can be used.
+                let mut failure = Failure {
+                    status: None,
+                    retry_after_ms: None,
+                };
+                *lock(&self.unanswered) = Some(failure);
                 let resp = match self.gateway.model(&*live, &grant, &left, req, key, &read) {
                     Ok(resp) => resp,
                     Err(e) => {
-                        if matches!(e, GatewayError::NoResponse(_)) {
-                            run.failure = Some(Failure {
-                                status: None,
-                                retry_after_ms: None,
-                            });
+                        run.failure = match e {
+                            GatewayError::NoResponse(_) => Some((failure, None)),
+                            GatewayError::BrokeOff(_) => Some((failure, took())),
+                            _ => None,
+                        };
+                        if began.get() && run.inbox.stopping() {
+                            *lock(&self.unanswered) = None;
                         }
                         return Ok(Err(e.to_string()));
                     }
                 };
+                failure.status = Some(resp.status);
+                *lock(&self.unanswered) = Some(failure);
                 if !(200..300).contains(&resp.status) {
-                    run.failure = Some(Failure {
-                        status: Some(resp.status),
-                        retry_after_ms: retry_after_ms(&resp.headers, SystemTime::now()),
-                    });
+                    failure.retry_after_ms = retry_after_ms(&resp.headers, SystemTime::now());
+                    run.failure = Some((failure, None));
                 }
                 let reply = match adapter.decode(&resp.into()) {
                     Ok(Ok(reply)) => reply,
-                    Ok(Err(e)) => return Ok(Err(e)),
+                    Ok(Err(e)) => {
+                        if let Some(status) = broke_off(&e) {
+                            failure.status = status;
+                            *lock(&self.unanswered) = Some(failure);
+                            run.failure = Some((failure, took()));
+                        }
+                        return Ok(Err(e));
+                    }
                     Err(crash) => return Ok(Err(format!("the model adapter crashed: {crash}"))),
                 };
                 // Parse: a reply whose calls can't be read fails the call.
@@ -1215,6 +1280,7 @@ impl AgentLoop {
                 let model = &self.config.model.name;
                 let response = response(&*self.blobs, model, output.clone(), &reply)?;
                 run.reply = Some((response, parsed));
+                *lock(&self.unanswered) = None;
                 Ok(Ok(ToolOutput {
                     output,
                     retention: Retention::Summarizable,
@@ -1286,6 +1352,8 @@ struct Asker {
     allowed: (Allow, String),
     /// The conversation is a sub-agent's.
     nested: bool,
+    /// Where the outage of a sub-agent goes.
+    unanswered: Arc<Mutex<Option<Failure>>>,
     live: Arc<Running>,
     /// The turn with what the call spent on them, and why something could
     /// not be logged, which ends the turn.
@@ -1424,6 +1492,18 @@ fn encode(
         http.url.clone_from(url);
     }
     Ok(http)
+}
+
+/// Whether `error`, of an adapter's `decode`, says that only a part of the
+/// reply came, in the words that the WIT gives, and the status it names.
+fn broke_off(error: &str) -> Option<Option<u16>> {
+    let how = error.strip_prefix("the reply broke off ")?;
+    if how.starts_with("halfway") {
+        return Some(None);
+    }
+    let status = how.strip_prefix("with status ")?;
+    let status = status.split(|c: char| !c.is_ascii_digit()).next()?;
+    status.parse().ok().map(Some)
 }
 
 /// What the adapter makes of some events of a streamed reply.

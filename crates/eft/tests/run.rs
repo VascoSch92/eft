@@ -2391,32 +2391,37 @@ fn a_streamed_reply_runs_its_calls_and_says_how_much_the_model_thought() {
     let args = read(&h.work.join("a.txt")).1.to_string();
     let (half, rest) = args.split_at(args.len() / 2);
     let call = |f: Value| chunk(json!({"tool_calls": [{"index": 0, "function": f}]}));
-    let (first, _) = streamed(
-        &[
-            chunk(json!({"content": "Reading "})),
-            chunk(json!({"content": "it."})),
-            chunk(
-                json!({"tool_calls": [{"index": 0, "id": "x0", "type": "function",
+    let first = || {
+        streamed(
+            &[
+                chunk(json!({"content": "Reading "})),
+                chunk(json!({"content": "it."})),
+                chunk(
+                    json!({"tool_calls": [{"index": 0, "id": "x0", "type": "function",
                 "function": {"name": "fs", "arguments": ""}}]}),
-            ),
-            call(json!({"arguments": half})),
-            call(json!({"arguments": rest})),
-        ],
-        // The provider keeps this reasoning to itself.
-        &[usage(1024)],
-    );
-    let (port, _, server) = serve(vec![first, now(reply("It says hi.", &[]))]);
+                ),
+                call(json!({"arguments": half})),
+                call(json!({"arguments": rest})),
+            ],
+            // The provider keeps this reasoning to itself.
+            &[usage(1024)],
+        )
+        .0
+    };
+    let last = || now(reply("It says hi.", &[]));
+    let (port, _, server) = serve(vec![first(), last(), first(), last()]);
     source(&h, port, 60_000);
 
-    let out = piped(eft(&h, &[]), "What does a.txt say?\n");
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert_eq!(out.stdout, b"Reading it.\nIt says hi.\n", "{stderr}");
-    assert_eq!(
-        stderr.matches("thought for 1024 tokens\n").count(),
-        1,
-        "{stderr}"
-    );
-    assert!(!stderr.contains("thinking"), "{stderr}");
+    // The count comes after the text, which was shown by then.
+    let (code, screen) = Session::start(&h, &["-p", "What does a.txt say?"]).end();
+    assert_eq!(code, 0, "{screen}");
+    let text = "Reading it.\nthought for 1024 tokens\n- fs read ";
+    assert!(screen.contains(text), "{screen}");
+    assert!(screen.contains("It says hi.\n"), "{screen}");
+    assert!(!screen.contains("thinking"), "{screen}");
+    // A pipe gets each text once, in order.
+    let out = piped(eft(&h, &["-p", "What does a.txt say?"]), "");
+    assert_eq!(out.stdout, b"Reading it.\nIt says hi.\n");
     let bodies = server.join().unwrap();
     let next: Value = serde_json::from_str(&bodies[1]).unwrap();
     let id = &next["messages"][2]["tool_calls"][0]["id"];
@@ -2430,7 +2435,8 @@ fn a_streamed_reply_runs_its_calls_and_says_how_much_the_model_thought() {
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_streamed_reply_that_breaks_off_fails_the_turn() {
     let h = home();
-    let broke = json!({"error": {"code": 502, "message": "Provider disconnected"},
+    // It names no status, so whether another attempt helps is not known.
+    let broke = json!({"error": {"message": "Provider disconnected"},
         "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "error"}]});
     let (first, _) = streamed(&[chunk(json!({"content": "Half an ans"})), broke], &[]);
     let (port, _, _server) = serve(vec![first]);
@@ -2438,8 +2444,8 @@ fn a_streamed_reply_that_breaks_off_fails_the_turn() {
 
     let out = piped(eft(&h, &[]), "Go.\n");
     let stderr = String::from_utf8(out.stderr).unwrap();
-    // What came before it broke stays, on a line of its own.
-    assert_eq!(out.stdout, b"Half an ans\n", "{stderr}");
+    // Only a whole reply goes into a pipe.
+    assert_eq!(out.stdout, b"", "{stderr}");
     assert!(
         stderr.contains("the turn failed: the reply broke off: "),
         "{stderr}"
@@ -2447,11 +2453,54 @@ fn a_streamed_reply_that_breaks_off_fails_the_turn() {
     assert!(stderr.contains("Provider disconnected"), "{stderr}");
 }
 
-/// A stream that ends as it should, but before the model was done. What came
-/// of it stays on the screen, no tool runs, and the conversation goes on.
+/// The text that came is not a part of the answer: a terminal says so, and
+/// anything else gets only the answer.
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn a_stream_that_ends_halfway_fails_the_turn() {
+fn a_reply_that_broke_off_is_shown_apart_from_the_one_that_comes_after() {
+    let broke = json!({"error": {"code": 502, "message": "Provider disconnected"}});
+    let half = json!({"reasoning_content": "Hm", "content": "Half an ans"});
+    let half = || streamed(&[chunk(half.clone()), broke.clone()], &[]).0;
+    let h = home();
+    let whole = || now(reply("Whole.", &[]));
+    let steps = vec![half(), whole(), half(), whole(), half(), whole()];
+    let (port, _, server) = serve(steps);
+    source(&h, port, 60_000);
+
+    let (code, screen) = Session::start(&h, &["-p", "Go."]).end();
+    assert_eq!(code, 0, "{screen}");
+    let mark = "Half an ans\n[the reply broke off here, and starts anew]\n\
+                the reply broke off, trying again in ";
+    assert!(screen.contains(mark), "{screen}");
+    assert!(screen.contains("Whole.\n"), "{screen}");
+
+    let out = piped(eft(&h, &["-p", "Go."]), "");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "Whole.\n");
+    let again = "thinking\n  Hm\nthe reply broke off, trying again in ";
+    assert!(stderr.contains(again), "{stderr}");
+    assert!(!stderr.contains("Half"), "{stderr}");
+
+    // Of the half text, the events have nothing either.
+    let out = piped(eft(&h, &["-p", "Go.", "--json"]), "");
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let events: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect(l))
+        .collect();
+    let of = |kind: &str| events.iter().filter(|e| e["kind"] == kind).count();
+    assert_eq!((of("model.retry"), of("model.response")), (1, 1));
+    assert!(!stdout.contains("Half") && !stdout.contains("anew"));
+    assert_eq!(server.join().unwrap().len(), 6);
+}
+
+/// A stream that ends as it should, but before the model was done: in its
+/// text, or in a call. No tool runs, and the model is asked again.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_stream_that_ends_halfway_is_asked_for_again() {
     let call = json!({"tool_calls": [{"index": 0, "id": "x0", "type": "function",
         "function": {"name": "fs", "arguments": "{\"op\": \"read_"}}]});
     for more in [None, Some(chunk(call))] {
@@ -2465,16 +2514,16 @@ fn a_stream_that_ends_halfway_fails_the_turn() {
         let (port, _, server) = serve(vec![step, now(reply("Whole.", &[]))]);
         source(&h, port, 60_000);
 
-        let out = piped(eft(&h, &[]), "Go.\nAgain.\n");
+        let out = piped(eft(&h, &["-p", "Go."]), "");
         let stderr = String::from_utf8(out.stderr).unwrap();
-        assert_eq!(out.stdout, b"Half an ans\nWhole.\n", "{stderr}");
-        let why =
-            "the turn failed: the reply broke off halfway: its stream ended before it was whole\n";
-        assert_eq!(stderr.matches(why).count(), 1, "{stderr}");
-        // The next message goes to a model that is told of no half reply.
-        let sent: Value = serde_json::from_str(&server.join().unwrap()[1]).unwrap();
-        let sent = sent["messages"].to_string();
-        assert!(sent.contains("Again.") && !sent.contains("Half"), "{sent}");
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        assert_eq!(out.stdout, b"Whole.\n", "{stderr}");
+        let again = stderr
+            .matches("the reply broke off, trying again in ")
+            .count();
+        assert_eq!(again, 1, "{stderr}");
+        let sent = server.join().unwrap();
+        assert_eq!(sent[0], sent[1]);
     }
 }
 
@@ -2529,17 +2578,9 @@ fn openai_streams_its_reply_and_gets_its_reasoning_back() {
     let out = piped(eft(&h, &[]), "Hi.\nAnd again.\n");
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.stdout, b"Hello there.\nAgain.\n", "{stderr}");
-    // The first was shown as it came, so its count comes after it.
-    assert_eq!(
-        stderr.matches("thought for 4 tokens\n").count(),
-        1,
-        "{stderr}"
-    );
-    assert_eq!(
-        stderr.matches("thinking, 4 tokens\n").count(),
-        1,
-        "{stderr}"
-    );
+    // In a pipe each is shown whole, streamed or not.
+    let thought = stderr.matches("thinking, 4 tokens\n").count();
+    assert_eq!(thought, 2, "{stderr}");
     let bodies = server.join().unwrap();
     let asked: Value = serde_json::from_str(&bodies[0]).unwrap();
     assert_eq!(asked["stream"], true);

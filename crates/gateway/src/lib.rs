@@ -110,6 +110,9 @@ pub enum GatewayError {
     /// The connection of an HTTP request failed before a response came. A
     /// plugin gets it as `failed`.
     NoResponse(String),
+    /// It failed in the middle of the response, whose status was no error. A
+    /// plugin gets it as `failed`.
+    BrokeOff(String),
     Failed(String),
 }
 
@@ -119,7 +122,9 @@ impl fmt::Display for GatewayError {
             GatewayError::NotGranted(what) => write!(f, "not granted: {what}"),
             GatewayError::StaleVersion(v) => write!(f, "stale version: the file is now at {v}"),
             GatewayError::SandboxRefused(why) => write!(f, "refused by the sandbox: {why}"),
-            GatewayError::NoResponse(why) | GatewayError::Failed(why) => {
+            GatewayError::NoResponse(why)
+            | GatewayError::BrokeOff(why)
+            | GatewayError::Failed(why) => {
                 write!(f, "failed: {why}")
             }
         }
@@ -163,6 +168,33 @@ impl Secret {
     pub fn expose(&self) -> &str {
         &self.0
     }
+
+    /// Whether it is in `data`, as it is or as a JSON text has it, which can
+    /// be in another one. One that is shorter than [`Secret::SHORTEST`] is
+    /// never found: it could be a word.
+    pub fn is_in(&self, data: &[u8]) -> bool {
+        let mut form = self.0.clone();
+        if form.len() < Secret::SHORTEST {
+            return false;
+        }
+        for _ in 0..3 {
+            let bytes = form.as_bytes();
+            let same = |part: &[u8]| part[0] == bytes[0] && part == bytes;
+            if data.windows(bytes.len()).any(same) {
+                return true;
+            }
+            let quoted = serde_json::Value::from(&*form).to_string();
+            let inner = &quoted[1..quoted.len() - 1];
+            if inner == form {
+                break;
+            }
+            form = inner.into();
+        }
+        false
+    }
+
+    /// In bytes, see [`Secret::is_in`].
+    pub const SHORTEST: usize = 8;
 }
 
 impl fmt::Debug for Secret {
@@ -174,12 +206,29 @@ impl fmt::Debug for Secret {
 /// Where the gateway finds secrets, by name.
 pub trait Secrets: Send + Sync {
     fn resolve(&self, name: &str) -> Option<Secret>;
+
+    /// Whether any of them is in `data`. It gives no name and no value.
+    fn any_in(&self, data: &[u8]) -> bool;
+
+    /// The name of the first that is, which is for the owner alone. A source
+    /// need not say.
+    fn name_in(&self, _data: &[u8]) -> Option<String> {
+        None
+    }
 }
 
 /// One source shared by several gateways.
 impl<S: Secrets + ?Sized> Secrets for std::sync::Arc<S> {
     fn resolve(&self, name: &str) -> Option<Secret> {
         (**self).resolve(name)
+    }
+
+    fn any_in(&self, data: &[u8]) -> bool {
+        (**self).any_in(data)
+    }
+
+    fn name_in(&self, data: &[u8]) -> Option<String> {
+        (**self).name_in(data)
     }
 }
 
@@ -1232,7 +1281,7 @@ impl Gateway {
         while body.len() <= OUTPUT_LIMIT {
             let read = match self.within(live, g, limit, r.chunk()).await? {
                 Err(_) if !answered => None,
-                read => read.map_err(failed)?,
+                read => read.map_err(|e| GatewayError::BrokeOff(e.to_string()))?,
             };
             let ended = read.is_none();
             match events {
@@ -1246,7 +1295,11 @@ impl Gateway {
                         )));
                     }
                     if !done.is_empty() {
-                        let keep = events(done)?;
+                        let keep = events(done).map_err(|e| match e {
+                            // Cut in the middle of an event.
+                            GatewayError::Failed(why) if ended => GatewayError::BrokeOff(why),
+                            e => e,
+                        })?;
                         if !keep.is_empty() {
                             body.extend_from_slice(keep.as_bytes());
                             body.push(b'\n');

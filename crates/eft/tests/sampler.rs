@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore, line_digest};
 use gateway::{Secret, Secrets};
-use harness::{Error, Index, Input, Runs, Sampler};
+use harness::{Contents, Error, Index, Input, Runs, Sampler};
 use host::{Attempt, BuildReport, Example, Index as _, Outcome, ParamInfo, Rejection, Request};
 use host::{RunCase, Training};
 use kernel::Window;
@@ -189,12 +189,17 @@ impl World {
 
     /// The same, which started from the files of a commit.
     fn started_with(&mut self, c: &str, window: Window, commit: Option<Commit>) -> ArtifactRef {
+        self.said(c, window, commit, &format!("said in {c}"))
+    }
+
+    /// The same, in which you said `text`.
+    fn said(&mut self, c: &str, window: Window, commit: Option<Commit>, text: &str) -> ArtifactRef {
         let (id, log) = (ConversationId(c.into()), JsonlStore::new(&self.store));
         let message = LocalBlobStore::new(&self.store)
-            .put(format!("said in {c}").as_bytes())
+            .put(text.as_bytes())
             .unwrap();
         let started = ConversationStarted {
-            workspace: "/w".into(),
+            workspace: format!("/w/{text}"),
             snapshot: commit.is_some().then(|| Snapshot {
                 commit,
                 ..Snapshot::default()
@@ -303,7 +308,8 @@ impl World {
     fn index(&self, fresh: bool) -> Arc<Index> {
         let (search, host) = (self.access(false), self.access(true));
         let runs = fresh.then(|| Arc::new(Runs::open(&self.source).unwrap()));
-        Arc::new(Index::open(self.registry(), search, host, runs))
+        let contents = Arc::new(Contents::open(&self.source, Arc::new(Own)).unwrap());
+        Arc::new(Index::open(self.registry(), search, host, runs, contents))
     }
 
     fn told(&self, fails: &[&str], does: &Value) -> Arc<Told> {
@@ -588,13 +594,20 @@ fn only_a_case_whose_check_can_be_trusted_is_listed_and_it_is_tried_once() {
     assert_eq!(replays.find(TRAIN, Task).unwrap().len(), 2);
 }
 
-struct NoKey;
+/// The one secret that there is, if `eft.toml` names it.
+struct Own;
 
-impl Secrets for NoKey {
-    fn resolve(&self, _: &str) -> Option<Secret> {
-        None
+impl Secrets for Own {
+    fn resolve(&self, name: &str) -> Option<Secret> {
+        (name == "docs").then(|| Secret::new(OWN))
+    }
+
+    fn any_in(&self, _: &[u8]) -> bool {
+        false
     }
 }
+
+const OWN: &str = "own-docs-value";
 
 /// The text of a file may be redacted in another conversation than the one
 /// that has the file.
@@ -639,7 +652,7 @@ fn a_case_with_a_file_that_was_redacted_is_gone_and_is_not_run() {
     assert_eq!(w.index(true).cases(TRAIN).unwrap(), []);
     // Nor does one that was read before that get into a workspace.
     let runs = Runs::open(&w.source).unwrap();
-    let agent = runs.agent(None, Arc::new(NoKey)).unwrap();
+    let agent = runs.agent(None, Arc::new(Own)).unwrap();
     let plan = runs.plan(&read[1]).unwrap();
     for refused in [
         runs.run(&agent, &plan, &read[0], &read[1]).err(),
@@ -672,7 +685,7 @@ fn no_result_is_graded_with_a_check_that_was_redacted() {
     let case = w.index(true).case(&case).unwrap().unwrap();
     w.redact("held");
     let runs = Runs::open(&w.source).unwrap();
-    let agent = runs.agent(None, Arc::new(NoKey)).unwrap();
+    let agent = runs.agent(None, Arc::new(Own)).unwrap();
     let refused = runs.measure(&agent, &case).err();
     assert!(matches!(refused, Some(Error::Refused(_))), "{refused:?}");
 }
@@ -789,4 +802,127 @@ fn a_case_is_left_out_for_its_check_and_not_for_the_engine() {
     });
     let alone = count(&|| assert_eq!(w.index(true).cases(TRAIN).unwrap(), cases));
     assert_eq!(during, alone);
+}
+
+/// It gets the same as for what is not there, and is not told why.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_sampler_gets_nothing_that_has_a_secret_in_it() {
+    let mut w = World::new();
+    let sampler = w.sampler(Some("fixture-chooses")).unwrap();
+    let token = format!("ghp_{}", "aB3dE6gH9".repeat(4));
+    let files = w.store.join("files");
+    fs::create_dir_all(&files).unwrap();
+    fs::write(files.join("n.txt"), &token).unwrap();
+    git(&files, &["init", "-q"]);
+    git(&files, &["add", "."]);
+    git(&files, &["commit", "-q", "-m", "x"]);
+    let commit = Commit(git(&files, &["rev-parse", "HEAD"]));
+    let to = w.store.join("snapshots.git");
+    git(
+        &files,
+        &["clone", "-q", "--bare", ".", to.to_str().unwrap()],
+    );
+    let c = w.said("c", Window::Train, Some(commit), &token);
+    let task = w.add(Task, &c, json!({"prompt": token, "needs": []}), &[]);
+    let steps = json!([
+        step("read", &c),
+        step("events", &c),
+        step("get", &task),
+        step("files", &c)
+    ]);
+    // Nor is there a case of it: one with the text in the task, and one with
+    // it in a file.
+    let plain = w.add(Task, &c, json!({"prompt": "a task", "needs": []}), &[]);
+    let fine = w.environment(&c, "scripted");
+    let limits = json!({"seconds": 60, "memory_mb": 64});
+    let body = json!({"requires": ["scripted"], "limits": limits, "files_from": c.digest});
+    let has = w.add(Environment, &c, body, &[]);
+    let good = [plain.clone(), fine.clone(), w.check(&plain, "1\n")];
+    w.check(&task, "1\n");
+    let cases = w.index(true).cases(TRAIN).unwrap();
+    assert_eq!(cases, [run(&good)]);
+    let bad = [plain, has, good[2].clone()];
+    assert!(w.index(true).case(&bad).unwrap().is_none());
+
+    let said = w.says(&sampler, &w.index(false), &steps);
+    assert_eq!(said[0], Value::Null);
+    let message: Value = serde_json::from_str(said[1][1].as_str().unwrap()).unwrap();
+    assert_eq!(message["message"]["text"], Value::Null);
+    assert_eq!(said[2], r#"{"needs":[],"prompt":null}"#);
+    assert_eq!(said[3], json!(["n.txt"]));
+    assert!(!json!(said).to_string().contains(&token));
+}
+
+/// Wherever it is in one of the three. Only the owner learns of it.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_case_with_a_secret_of_the_owner_is_left_out() {
+    let mut w = World::new();
+    w.sampler(None);
+    let manifest = w.source.join("eft.toml");
+    let docs = "[mcp.docs]\nurl = \"https://a.example/mcp\"\nkey = \"docs\"\n";
+    let text = fs::read_to_string(&manifest).unwrap() + docs;
+    fs::write(&manifest, text).unwrap();
+    git(&w.source, &["commit", "-q", "-a", "-m", "docs"]);
+
+    let of = w.conversation("c", Window::Train);
+    let task = w.add(Task, &of, json!({"prompt": "a task", "needs": []}), &[]);
+    let environment = w.environment(&of, "scripted");
+    let good = [task.clone(), environment.clone(), w.check(&task, "1\n")];
+    let index = w.index(true);
+    assert!(index.case(&good).unwrap().is_some());
+    assert_eq!(index.left_out(), None);
+
+    let body = |r: &ArtifactRef| -> Value {
+        let body = w.registry().get(&w.access(true), r).unwrap().body;
+        serde_json::from_str(&body).unwrap()
+    };
+    let limits = json!({"seconds": 60, "memory_mb": 64});
+    let named = json!({"task": task.digest, "commands": [["cat", "n.txt"]], "prints": ["1\n"],
+        "names": [OWN], "reference": "reference.patch", "wrong": []});
+    let patch = "--- a/n.txt\n+++ b/n.txt\n@@ -1 +1 @@\n-0\n+1\n";
+    let with = |n: usize, r: ArtifactRef| {
+        let mut case = good.clone();
+        case[n] = r;
+        case
+    };
+    let told = w.add(Task, &of, json!({"prompt": OWN, "needs": []}), &[]);
+    let checks_told = w.check(&told, "1\n");
+    let requires = json!({"requires": [OWN], "limits": limits});
+    let has = json!({"requires": ["scripted"], "limits": limits});
+    let extra = [("reference.patch", patch), ("notes", OWN)];
+    let bad = [
+        ("task", [told, environment, checks_told]),
+        (
+            "environment",
+            with(1, w.add(Environment, &of, requires, &[])),
+        ),
+        (
+            "environment",
+            with(
+                1,
+                w.add(Environment, &of, has, &[("n.txt", "0\n"), ("a", OWN)]),
+            ),
+        ),
+        (
+            "verifier",
+            with(
+                2,
+                w.add(Verifier, &task, named, &[("reference.patch", patch)]),
+            ),
+        ),
+        (
+            "verifier",
+            with(2, w.add(Verifier, &task, body(&good[2]), &extra)),
+        ),
+    ];
+    for (n, (what, case)) in bad.iter().enumerate() {
+        let index = w.index(true);
+        assert!(index.case(case).unwrap().is_none(), "{n}");
+        let why = index.left_out().unwrap();
+        assert!(why.starts_with(&format!("the {what} ")), "{n}: {why}");
+        assert!(why.contains("your secret `docs`"), "{n}: {why}");
+        assert!(!why.contains(OWN), "{n}: {why}");
+    }
 }

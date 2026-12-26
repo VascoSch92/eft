@@ -29,6 +29,7 @@ use types::{
 };
 use versions::{Ledger, PluginFile, Rejected, Versions};
 
+use crate::contents::Contents;
 use crate::harness::{BASE, loader, own, store, submit, windows};
 use crate::{Error, shipped};
 use examples::{Examples, Tasks};
@@ -78,7 +79,15 @@ pub struct Tried {
 ///
 /// It builds what the search wrote, with nobody watching. Where eft has no
 /// sandbox for a build that is refused, unless `unconfined`.
-pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Result<Trained, Error> {
+///
+/// `tell` gets what the owner has to know of the step, however it ends, and
+/// no plugin does.
+pub fn train(
+    source: &Path,
+    secrets: Box<dyn Secrets>,
+    unconfined: bool,
+    tell: &mut dyn FnMut(String),
+) -> Result<Trained, Error> {
     if !unconfined && !gateway::confine::AVAILABLE {
         return Err(Error::Unconfined);
     }
@@ -141,9 +150,24 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
         kernel::Window::Dev => Some((p.id.0, host::Window::Dev)),
         kernel::Window::Gate | kernel::Window::Test => None,
     });
+    let allowed = recipe.fresh.as_ref().map_or(&[][..], |f| &f.secret_files);
+    let contents = Arc::new(Contents::of(&manifest, secrets.clone(), allowed));
+    for secret in contents.unknown() {
+        tell(format!(
+            "{secret}: nothing that the plugins read is searched for it."
+        ));
+    }
     let asks = Arc::new(Asks::open(source, Box::new(secrets.clone()))?);
     let step = Arc::new(Step {
-        tasks: Tasks::open(source, &root, &recipe, access, asks.clone(), secrets)?,
+        tasks: Tasks::open(
+            source,
+            &root,
+            &recipe,
+            access,
+            (asks.clone(), contents.clone()),
+            secrets,
+        )?,
+        contents,
         source: source.into(),
         ledger: Ledger::open(&root),
         log: JsonlStore::new(&root),
@@ -163,6 +187,26 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
             failed: None,
         }),
     });
+    let trained = tried(&step, &trainers, &attributor, &search);
+    if let Some((n, first)) = step.contents.kept_back() {
+        tell(format!(
+            "What was kept back from the plugins, since it has a secret in it: {n} texts or \
+             files. The first has {first} in it."
+        ));
+    }
+    if let Some(why) = step.tasks.index.left_out() {
+        tell(format!("A case was left out: {why}."));
+    }
+    trained
+}
+
+/// What the plugins do in one step, and what came of it.
+fn tried(
+    step: &Arc<Step>,
+    trainers: &train::Trainers,
+    attributor: &host::Attributor,
+    search: &host::Search,
+) -> Result<Trained, Error> {
     let failures = step.failures()?;
     if failures.is_empty() {
         return Ok(Trained::NoFailure);
@@ -210,6 +254,8 @@ struct Step {
     policies: Vec<LoadedPlugin<Policy>>,
     /// The conversations that a plugin may see, oldest first (T3).
     seen: Vec<(String, host::Window)>,
+    /// What no plugin gets.
+    contents: Arc<Contents>,
     /// One count for all that the step asks the model.
     asks: Arc<Asks>,
     /// What a search may ask for besides replay.
@@ -574,13 +620,14 @@ impl Training for Step {
                 Body::CallDeclared(call) if call.tool != agent_loop::MODEL_TOOL => ARGS,
                 _ => SHOWN,
             };
-            let read = |blob: &types::Digest, most| match self.blobs.get_prefix(blob, most) {
+            let read = |blob: &types::Digest| match self.blobs.get(blob) {
                 Ok(Content::Present(bytes)) => Ok(Some(bytes)),
                 Ok(_) => Ok(None),
                 Err(e) => Err(text(e)),
             };
-            train::show(&mut body, most, &read)?;
-            Ok((e, body.to_string()))
+            let keep_back = |text: &str| self.contents.text(text).is_some();
+            train::show(&mut body, most, &read, &keep_back)?;
+            Ok((e, self.contents.body(body.to_string()).0))
         };
         events.into_iter().map(shown).collect()
     }
