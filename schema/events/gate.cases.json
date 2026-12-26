@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gate.cases",
+  "description": "eft tried to make cases from a conversation that is held back, for the gate window, in the gate's record. The last one of a conversation holds. with is the hash of all that decides what is made and admitted: with another, or with none, it is tried again. Each of the cases has the digests of its task, environment and verifier, and the execution plan that it was admitted on. left_out says why there is no other.",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "gate.cases" },
+    "body": {
+      "type": "object",
+      "required": ["conversation", "cases"],
+      "properties": {
+        "conversation": { "type": "string", "minLength": 1 },
+        "with": { "$ref": "envelope.json#/$defs/digest" },
+        "cases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["task", "environment", "verifier", "plan"],
+            "properties": {
+              "task": { "$ref": "envelope.json#/$defs/digest" },
+              "environment": { "$ref": "envelope.json#/$defs/digest" },
+              "verifier": { "$ref": "envelope.json#/$defs/digest" },
+              "plan": { "type": "object" }
+            }
+          }
+        },
+        "left_out": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

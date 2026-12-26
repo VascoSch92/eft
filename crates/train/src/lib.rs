@@ -43,13 +43,13 @@ use types::{
 pub use artifact::{Draft, MAKES, Maker, Manifest, NewFile, Parent, SourceFile, Span, show};
 pub use gate::{Asked, Gate, Held, Measure, Record, Recorded};
 pub use recipe::{
-    Fresh, GateLimits, NetGain, Objective, Params, ProviderName, Recipe, TrainBudget, Trainers,
-    Validators, WindowSizes,
+    Evidence, Fresh, GateLimits, NetGain, Objective, Params, ProviderName, Recipe, TrainBudget,
+    Trainers, Validators, WindowSizes,
 };
 pub use registry::{
     Access, Artifact, ArtifactError, Files, Making, Now, Origin, Registry, run_store, run_stores,
 };
-pub use windows::{Placed, windows};
+pub use windows::{Conversations, Placed, windows};
 
 #[derive(Debug)]
 pub enum Error {

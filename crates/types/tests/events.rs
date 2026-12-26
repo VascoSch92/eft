@@ -278,7 +278,23 @@ fn examples() -> Vec<Event> {
                 conversations: vec![GateHead {
                     conversation: ConversationId("conv_01JE7Q".into()),
                     head: 41,
+                    cases: vec![gate_case()],
                 }],
+                inputs: Some(GateInputs {
+                    settings: digest('a'),
+                    grader: digest('b'),
+                }),
+            }),
+        ),
+        event(
+            23,
+            None,
+            By::Kernel,
+            Body::GateCases(GateCases {
+                conversation: ConversationId("conv_01JE7Q".into()),
+                with: Some(digest('c')),
+                cases: vec![gate_case()],
+                left_out: vec!["the check passes before anything was done".into()],
             }),
         ),
         Event {
@@ -410,6 +426,15 @@ fn examples() -> Vec<Event> {
             }),
         ),
     ]
+}
+
+fn gate_case() -> GateCase {
+    GateCase {
+        task: digest('1'),
+        environment: digest('2'),
+        verifier: digest('3'),
+        plan: json!({"runtime": "oci:x"}),
+    }
 }
 
 fn validator(kind: &str) -> jsonschema::Validator {

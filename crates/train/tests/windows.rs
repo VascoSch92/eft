@@ -103,6 +103,21 @@ fn the_recipe_is_read_whole_or_not_at_all() {
     }
     let tight = RECIPE.replace("net_gain >= 3", "net_gain>=12");
     assert_eq!(Recipe::parse(&tight).unwrap().gate.rule, NetGain(12));
+    // The gate measures the replay, also if the recipe says nothing of it.
+    let says = |evidence| RECIPE.replace("cap = 1", &format!("cap = 1\nevidence = {evidence}"));
+    for replay in [RECIPE, &says("[\"replay\"]")] {
+        let evidence = Recipe::parse(replay).unwrap().gate.evidence;
+        assert!(evidence.replay && !evidence.fresh);
+    }
+    for (evidence, says) in [
+        ("[\"fresh\"]", "can't measure `fresh` yet"),
+        ("[\"replay\", \"fresh\"]", "can't measure `fresh` yet"),
+        ("[]", "there is `[\"replay\"]`"),
+        ("[\"replay\", \"replay\"]", "there is `[\"replay\"]`"),
+    ] {
+        let e = why("cap = 1", &format!("cap = 1\nevidence = {evidence}"));
+        assert!(e.contains(says), "{e}");
+    }
     // An outcome is a check that eft can make.
     let e = why("\"denied_refused\"", "\"tests_pass\"");
     assert!(e.contains("no check is named `tests_pass`"), "{e}");

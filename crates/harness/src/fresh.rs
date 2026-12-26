@@ -660,6 +660,11 @@ impl Runs {
         self.planned(environment, version, &picked)
     }
 
+    /// The version of the provider. An error says that it can't be reached.
+    pub(crate) fn version(&self) -> Result<String, Error> {
+        Ok(self.provider.version()?)
+    }
+
     /// What to look for where no agent is named, so that nobody's secrets are
     /// known.
     fn formats(&self) -> Contents {

@@ -73,6 +73,8 @@ mod index;
 mod makers;
 mod mcp;
 #[cfg(unix)]
+mod sealed;
+#[cfg(unix)]
 mod secrets;
 pub mod shipped;
 mod snapshot;
@@ -101,6 +103,8 @@ pub use index::{Index, Sampler};
 pub use kernel::{Exclusion, Grade};
 pub use makers::Makers;
 pub use mcp::mcp_tools;
+#[cfg(unix)]
+pub use sealed::{Cases, gate_cases};
 #[cfg(unix)]
 pub use secrets::{FileSecrets, default_secrets};
 pub use trainer::{Trained, Tried, train};

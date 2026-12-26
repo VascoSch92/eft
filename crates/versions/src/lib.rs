@@ -400,6 +400,16 @@ impl Versions {
         Ok(m)
     }
 
+    /// `eft.toml` of `commit` without `[plugins]`: no candidate changes it.
+    pub fn settings(&self, commit: &Commit) -> Result<toml::Table, Error> {
+        let text = self.read(commit, "eft.toml")?;
+        let text = String::from_utf8_lossy(&text);
+        let mut all: toml::Table =
+            toml::from_str(&text).map_err(|e| Error::Manifest(e.to_string()))?;
+        all.remove("plugins");
+        Ok(all)
+    }
+
     /// The recipe at `main`, a commit of `main`, and when it changed. It is
     /// not read from the version that runs: `main` keeps every commit, so a
     /// rollback takes no change of it back.

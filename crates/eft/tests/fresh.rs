@@ -1079,7 +1079,10 @@ fn a_case_whose_check_can_not_be_trusted_is_left_out() {
 
     // The provider can't open a workspace any more.
     fs::write(w.source.join("answers.json"), "[]").unwrap();
-    no_grade(&of(&|_| {}), "is now sha256:");
+    match left_out(&of(&|_| {})) {
+        Exclusion::NotSetUp(why) => assert!(why.contains("is now sha256:"), "{why}"),
+        other => panic!("{other}"),
+    }
 }
 
 /// A check that gives no grade is told from one that says no, and only the
