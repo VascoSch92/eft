@@ -33,6 +33,7 @@ mod error;
 mod inbox;
 mod sub_agent;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
@@ -321,6 +322,10 @@ pub struct AgentLoop {
     /// The tools as the model sees them, and each tool's index by name.
     tool_list: String,
     tool_index: HashMap<String, usize>,
+    /// See [`unanswered`](Self::unanswered).
+    unanswered: Mutex<Option<Failure>>,
+    /// The same of a sub-agent of the turn, if the provider was to blame.
+    agent_unanswered: Arc<Mutex<Option<Failure>>>,
     /// For a sub-agent, the claims of the call that started it, which all
     /// its calls lie inside of (W3).
     within: Option<Claims>,
@@ -374,6 +379,8 @@ impl AgentLoop {
             files: Mutex::default(),
             tool_list: Value::from(tools).to_string(),
             tool_index,
+            unanswered: Mutex::default(),
+            agent_unanswered: Arc::default(),
             within: None,
         })
     }
@@ -438,6 +445,8 @@ impl AgentLoop {
                 open
             }
         };
+        *lock(&self.unanswered) = None;
+        *lock(&self.agent_unanswered) = None;
         let (reason, error) = self.steps(c, inbox, open)?;
         let commit = self.config.commit.clone();
         self.append(
@@ -454,6 +463,16 @@ impl AgentLoop {
         // Every call of the turn is final, so an answer left is for none.
         inbox.take(|i| matches!(i, InboxItem::Answer(..)));
         Ok(Some(reason))
+    }
+
+    /// How the last model call of the last turn failed, if it did: it gave no
+    /// reply that could be used, whatever its status. One that you stopped
+    /// failed too, unless the model had begun to stream its reply.
+    ///
+    /// An outage that ended a sub-agent stays, whatever came after it: the
+    /// turn went on without the answer.
+    pub fn unanswered(&self) -> Option<Failure> {
+        lock(&self.agent_unanswered).or(*lock(&self.unanswered))
     }
 
     /// Logs what you allow that is still in the inbox, outside a turn: for
@@ -1140,6 +1159,7 @@ impl AgentLoop {
                     config: self.config.clone(),
                     allowed: lock(&self.allowed)[run.c].clone(),
                     nested: self.within.is_some(),
+                    unanswered: self.agent_unanswered.clone(),
                     live: live.clone(),
                     asked: Mutex::new((run.open.clone(), None)),
                 });
@@ -1172,24 +1192,34 @@ impl AgentLoop {
                 left.model_calls = left.model_calls.saturating_add(1);
                 let key = self.config.model.key.as_ref();
                 let adapter = &self.adapter().plugin;
-                let read = |events| piece(adapter, events);
+                let began = Cell::new(false);
+                let read = |events| {
+                    began.set(true);
+                    piece(adapter, events)
+                };
+                // Until there is a reply that can be used.
+                let mut failure = Failure {
+                    status: None,
+                    retry_after_ms: None,
+                };
+                *lock(&self.unanswered) = Some(failure);
                 let resp = match self.gateway.model(&*live, &grant, &left, req, key, &read) {
                     Ok(resp) => resp,
                     Err(e) => {
                         if matches!(e, GatewayError::NoResponse(_)) {
-                            run.failure = Some(Failure {
-                                status: None,
-                                retry_after_ms: None,
-                            });
+                            run.failure = Some(failure);
+                        }
+                        if began.get() && run.inbox.stopping() {
+                            *lock(&self.unanswered) = None;
                         }
                         return Ok(Err(e.to_string()));
                     }
                 };
+                failure.status = Some(resp.status);
+                *lock(&self.unanswered) = Some(failure);
                 if !(200..300).contains(&resp.status) {
-                    run.failure = Some(Failure {
-                        status: Some(resp.status),
-                        retry_after_ms: retry_after_ms(&resp.headers, SystemTime::now()),
-                    });
+                    failure.retry_after_ms = retry_after_ms(&resp.headers, SystemTime::now());
+                    run.failure = Some(failure);
                 }
                 let reply = match adapter.decode(&resp.into()) {
                     Ok(Ok(reply)) => reply,
@@ -1215,6 +1245,7 @@ impl AgentLoop {
                 let model = &self.config.model.name;
                 let response = response(&*self.blobs, model, output.clone(), &reply)?;
                 run.reply = Some((response, parsed));
+                *lock(&self.unanswered) = None;
                 Ok(Ok(ToolOutput {
                     output,
                     retention: Retention::Summarizable,
@@ -1286,6 +1317,8 @@ struct Asker {
     allowed: (Allow, String),
     /// The conversation is a sub-agent's.
     nested: bool,
+    /// Where the outage of a sub-agent goes.
+    unanswered: Arc<Mutex<Option<Failure>>>,
     live: Arc<Running>,
     /// The turn with what the call spent on them, and why something could
     /// not be logged, which ends the turn.

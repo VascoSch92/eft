@@ -279,6 +279,10 @@ impl ExecutionPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
     pub end: RunEnd,
+    /// Whether the model's provider gave no reply to the last call of the
+    /// agent or of a sub-agent, also where the time was up first. A search
+    /// takes that for a failed task.
+    pub outage: bool,
     /// Why the workspace could not be set up, why there is no grade, or why
     /// what the run left was not even tried.
     pub why: Option<String>,
@@ -714,6 +718,7 @@ impl Runs {
         let not_set_up = |why: gateway::GatewayError| Run {
             report: Report {
                 end: RunEnd::SetupFailed,
+                outage: false,
                 why: Some(why.to_string()),
                 grade: None,
                 trajectory: None,
@@ -840,6 +845,7 @@ impl Runs {
         });
         let took = began.elapsed();
         let reason = ended?.expect("a message opens a turn");
+        let outage = agent.unanswered().is_some_and(|f| kernel::outage(&f));
         // It gives up the lease.
         drop(agent);
 
@@ -854,6 +860,7 @@ impl Runs {
         append(Body::RunEnded(ended.clone()))?;
         Ok(Report {
             end: kernel::cut_short(ended.end, ended.tokens, left, own),
+            outage,
             why: None,
             grade: None,
             trajectory: Some(id.clone()),

@@ -29,7 +29,8 @@ use types::{
 };
 
 use crate::{
-    AgentLoop, Asker, Error, EventDraft, Inbox, InboxItem, Open, Timestamp, is_model_call, now_ms,
+    AgentLoop, Asker, Error, EventDraft, Inbox, InboxItem, Open, Timestamp, is_model_call, lock,
+    now_ms,
 };
 
 /// How often the call that waits for a sub-agent looks for a stop.
@@ -105,6 +106,9 @@ impl Asker {
             run.join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         })?;
+        if let Some(outage) = agent.unanswered().filter(kernel::outage) {
+            *lock(&self.unanswered) = Some(outage);
+        }
         // It gives up the lease.
         drop(agent);
         let reason = reason.unwrap_or(EndReason::Failed);
