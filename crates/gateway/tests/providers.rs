@@ -456,7 +456,8 @@ image) case "$*" in *volume*) echo "/data " ;; esac ;;
 create) echo c1 > made; echo c1 ;;
 start) echo 67108864 ;;
 ps) [ -e down ] && exit 1
-    if [ -e stuck ] && grep -qx "${*##*=}" stuck; then echo c2; fi
+    for last; do :; done
+    if [ -e stuck ] && grep -qx "${last##*=}" stuck; then echo c2; fi
     cat made 2>/dev/null; exit 0 ;;
 rm) [ ! -e down ] && case "$*" in *c2) [ ! -e hangs ] || sleep 600; false ;; *) rm -f made ;; esac ;;
 esac
