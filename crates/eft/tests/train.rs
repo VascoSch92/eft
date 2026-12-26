@@ -34,7 +34,19 @@ impl Secrets for Own {
         };
         Some(Secret::new(value))
     }
+
+    fn any_in(&self, data: &[u8]) -> bool {
+        [OWN, UNNAMED].iter().any(|s| Secret::new(*s).is_in(data))
+    }
+
+    fn name_in(&self, data: &[u8]) -> Option<String> {
+        let unnamed = Secret::new(UNNAMED).is_in(data);
+        unnamed.then(|| "unnamed".into())
+    }
 }
+
+/// One that `eft.toml` does not name.
+const UNNAMED: &str = "a value of the secret file";
 
 const OWN: &str = "own-value-of-the-owner";
 
@@ -103,8 +115,10 @@ fn args(id: &str) -> String {
         why.push_str(&token());
         args["why"] = why.into();
     }
-    if id == "own" {
-        args["why"] = OWN.into();
+    match id {
+        "own" => args["why"] = OWN.into(),
+        "unnamed" => args["why"] = UNNAMED.into(),
+        _ => {}
     }
     args.to_string()
 }
@@ -1231,8 +1245,8 @@ fn a_search_gets_nothing_that_has_a_secret_in_it() {
     git(&w.source(), &["commit", "-q", "-a", "-m", "keys"]);
 
     // See `args`: it has the id in it too.
-    let secrets = [token(), OWN.to_string()];
-    let ids = [&*secrets[0], "own", "cut"];
+    let secrets = [token(), OWN.to_string(), UNNAMED.to_string()];
+    let ids = ["unnamed", &*secrets[0], "own", "cut"];
     for (n, id) in ids.iter().enumerate() {
         w.denied(id, 900 + n as u64);
     }
@@ -1250,24 +1264,28 @@ fn a_search_gets_nothing_that_has_a_secret_in_it() {
     ops.push(evaluate(json!([three(&case)])));
     let (trained, told) = w.does(ops);
     no_crash(trained, &told);
-    for told in &told[..3] {
+    for told in &told[..4] {
         assert_eq!(told.as_array().unwrap().len(), 5);
         let args = told[1]["body"].as_str().unwrap();
         let args: Value = serde_json::from_str(args).unwrap();
         assert_eq!(args["args"]["text"], Value::Null);
     }
-    for told in &told[3..5] {
+    for told in &told[4..7] {
         assert_eq!(*told, r#"{"needs":[],"prompt":null}"#);
     }
-    assert_eq!(told[5], "unavailable");
+    assert_eq!(told[7], "unavailable");
     let told = json!(told).to_string();
     assert!(!secrets.iter().any(|secret| told.contains(secret)));
 
     let notes = w.notes.lock().unwrap();
-    assert_eq!(notes.len(), 3, "{notes:?}");
+    assert_eq!(notes.len(), 4, "{notes:?}");
     assert!(notes[0].contains("`gone`, which eft.toml names, is not set"));
     assert!(notes[1].contains("`short`, which eft.toml names, is shorter"));
-    assert!(notes[2].contains("`notes` has your secret `own` in it"));
+    // Four arguments, the path with the token, and three tasks. The file has
+    // the same as one of these.
+    assert!(notes[2].contains(": 8 texts or files."), "{notes:?}");
+    assert!(notes[2].contains("The first has your secret `unnamed` in it"));
+    assert!(notes[3].contains("`notes` has your secret `own` in it"));
     assert!(!notes.concat().contains("a word"));
     assert!(!secrets.iter().any(|s| notes.concat().contains(s)));
 }

@@ -187,6 +187,26 @@ pub fn train(
             failed: None,
         }),
     });
+    let trained = tried(&step, &trainers, &attributor, &search);
+    if let Some((n, first)) = step.contents.kept_back() {
+        tell(format!(
+            "What was kept back from the plugins, since it has a secret in it: {n} texts or \
+             files. The first has {first} in it."
+        ));
+    }
+    if let Some(why) = step.tasks.index.left_out() {
+        tell(format!("A case was left out: {why}."));
+    }
+    trained
+}
+
+/// What the plugins do in one step, and what came of it.
+fn tried(
+    step: &Arc<Step>,
+    trainers: &train::Trainers,
+    attributor: &host::Attributor,
+    search: &host::Search,
+) -> Result<Trained, Error> {
     let failures = step.failures()?;
     if failures.is_empty() {
         return Ok(Trained::NoFailure);
@@ -205,9 +225,6 @@ pub fn train(
             searched.map(drop)
         }
     };
-    if let Some(why) = step.tasks.index.left_out() {
-        tell(format!("A case was left out: {why}."));
-    }
     let crash = searched.err().map(|e| crashed(&trainers.search, e));
     let (unanswered, failed) = {
         let mut state = step.state();
@@ -603,7 +620,7 @@ impl Training for Step {
                 Body::CallDeclared(call) if call.tool != agent_loop::MODEL_TOOL => ARGS,
                 _ => SHOWN,
             };
-            let read = |blob: &types::Digest, most| match self.blobs.get_prefix(blob, most) {
+            let read = |blob: &types::Digest| match self.blobs.get(blob) {
                 Ok(Content::Present(bytes)) => Ok(Some(bytes)),
                 Ok(_) => Ok(None),
                 Err(e) => Err(text(e)),

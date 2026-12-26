@@ -122,6 +122,11 @@ impl Secrets for FileSecrets {
     fn any_in(&self, data: &[u8]) -> bool {
         self.0.values().any(|(s, _)| s.is_in(data))
     }
+
+    fn name_in(&self, data: &[u8]) -> Option<String> {
+        let first = self.0.iter().find(|(_, (s, _))| s.is_in(data));
+        first.map(|(name, _)| name.clone())
+    }
 }
 
 fn dir(path: &Path) -> &Path {

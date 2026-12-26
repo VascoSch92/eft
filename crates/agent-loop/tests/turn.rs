@@ -53,6 +53,10 @@ impl Secrets for Vault {
     fn resolve(&self, name: &str) -> Option<Secret> {
         (name == "model").then(|| Secret::new("test-key"))
     }
+
+    fn any_in(&self, _: &[u8]) -> bool {
+        false
+    }
 }
 
 fn conv() -> ConversationId {

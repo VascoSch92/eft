@@ -714,7 +714,7 @@ impl Registry {
             Body::ModelRequest(_) => 8 << 10,
             _ => SHOWN,
         };
-        let read = |blob: &Digest, _| self.payload(runs, blob).map(Some);
+        let read = |blob: &Digest| self.payload(runs, blob).map(Some);
         show(body, most, &read, &|text| keep_back(event, text))?;
         Ok(body.to_string())
     }

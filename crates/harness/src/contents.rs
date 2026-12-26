@@ -8,11 +8,14 @@
 //! secrets of the owner, as they are, and a few formats that nothing
 //! else looks like. It guesses at nothing, since a false alarm costs a task.
 
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use event_log::line_digest;
 use gateway::{Secret, Secrets};
 use serde_json::Value;
+use types::Digest;
 use versions::{Manifest, Versions};
 
 use crate::Error;
@@ -57,6 +60,16 @@ pub struct Contents {
     all: Option<Arc<dyn Secrets>>,
     /// `fresh.secret_files` of the recipe.
     allowed: Vec<String>,
+    kept_back: Mutex<KeptBack>,
+}
+
+/// What was kept back so far, for the owner.
+#[derive(Default)]
+struct KeptBack {
+    /// What the first of them had, with the name of the secret.
+    first: Option<String>,
+    /// Each text and file, however often a plugin asked for it.
+    all: HashSet<Digest>,
 }
 
 impl Contents {
@@ -77,6 +90,7 @@ impl Contents {
             unknown: Vec::new(),
             all: None,
             allowed: allowed.to_vec(),
+            kept_back: Mutex::default(),
         }
     }
 
@@ -126,6 +140,7 @@ impl Contents {
             return Some(format!("`{path}` has {what} in it: leave it out"));
         }
         let what = format(data).filter(|_| !self.allowed.iter().any(|a| a == path))?;
+        self.keeps(data, || format!("what looks like {what}"));
         Some(format!(
             "`{path}` has what looks like {what} in it: leave it out, or name it in \
              fresh.secret_files if the agent may read it"
@@ -134,8 +149,29 @@ impl Contents {
 
     /// What secret is in `text`, if there is one.
     pub(crate) fn text(&self, text: &str) -> Option<String> {
-        self.own(text.as_bytes())
-            .or_else(|| format(text.as_bytes()).map(|what| format!("what looks like {what}")))
+        let data = text.as_bytes();
+        self.own(data).or_else(|| {
+            let what = format!("what looks like {}", format(data)?);
+            self.keeps(data, || what.clone());
+            Some(what)
+        })
+    }
+
+    /// Notes that `data` is kept back, and what the first had.
+    fn keeps(&self, data: &[u8], what: impl FnOnce() -> String) {
+        let kept = self.kept_back.lock();
+        let mut kept = kept.unwrap_or_else(PoisonError::into_inner);
+        kept.first.get_or_insert_with(what);
+        kept.all.insert(line_digest(data));
+    }
+
+    /// How many texts and files were kept back, and what the first had, if
+    /// there is one. It can name a secret that `eft.toml` does not, so it is
+    /// for the owner alone.
+    pub(crate) fn kept_back(&self) -> Option<(usize, String)> {
+        let kept = self.kept_back.lock();
+        let kept = kept.unwrap_or_else(PoisonError::into_inner);
+        Some((kept.all.len(), kept.first.clone()?))
     }
 
     /// `body`, a JSON text, with null in place of each string that has a
@@ -176,10 +212,17 @@ impl Contents {
     fn own(&self, data: &[u8]) -> Option<String> {
         let known = self.known.iter().find(|(_, secret)| secret.is_in(data));
         if let Some((name, _)) = known {
-            return Some(format!("your secret `{name}`"));
+            let what = format!("your secret `{name}`");
+            self.keeps(data, || what.clone());
+            return Some(what);
         }
-        let other = self.all.as_ref().is_some_and(|all| all.any_in(data));
-        other.then(|| "one of your secrets".into())
+        let all = self.all.as_ref().filter(|all| all.any_in(data))?;
+        let other = || "one of your secrets".to_string();
+        self.keeps(data, || {
+            let name = all.name_in(data);
+            name.map_or_else(other, |name| format!("your secret `{name}`"))
+        });
+        Some(other())
     }
 }
 
@@ -198,7 +241,8 @@ fn format(data: &[u8]) -> Option<&'static str> {
 }
 
 /// Whether a word may start after `before`: also after a character that is
-/// written as `\n`, `\u0022` or `%3D`, and after a colour of a terminal.
+/// written as `\n`, `\u0022` or `%3D`, and after a
+/// colour of a terminal.
 fn starts(before: &[u8]) -> bool {
     let coded = |lead: &[u8], digits: usize| {
         let (rest, code) = before.split_at(before.len().saturating_sub(digits));
@@ -211,9 +255,10 @@ fn starts(before: &[u8]) -> bool {
     }
 }
 
-/// Whether it ends with `ESC[…m`, raw or as JSON has it.
+/// Whether it ends with `ESC[…m`, or `ESC[K` that comes with it, raw or as
+/// JSON has it.
 fn coloured(before: &[u8]) -> bool {
-    let Some(codes) = before.strip_suffix(b"m") else {
+    let Some(codes) = before.strip_suffix(b"m").or(before.strip_suffix(b"K")) else {
         return false;
     };
     let code = |b: &u8| b.is_ascii_digit() || *b == b';';
@@ -225,8 +270,13 @@ fn coloured(before: &[u8]) -> bool {
 fn token(rest: &[u8]) -> Option<&'static str> {
     TOKENS.iter().find_map(|(what, start, least)| {
         let tail = rest.strip_prefix(start.as_bytes())?;
-        // One that starts with a `_` has none later: a name in code has.
-        let more: &[u8] = if start.ends_with('_') { b"" } else { b"-_" };
+        let more: &[u8] = match *start {
+            // That of an app is `ghs_<id>_<JWT>`.
+            "ghs_" => b"-_.",
+            // The others have no `_` later: a name in code has.
+            start if start.ends_with('_') => b"",
+            _ => b"-_",
+        };
         let ends = |b: &u8| !b.is_ascii_alphanumeric() && !more.contains(b);
         let tail = &tail[..tail.iter().position(ends).unwrap_or(tail.len())];
         // In a manual it is `ghp_xxxx…`.
@@ -248,12 +298,20 @@ fn private_key(rest: &[u8]) -> bool {
     if !kind.ends_with(b"PRIVATE KEY") && !kind.ends_with(b"PRIVATE KEY BLOCK") {
         return false;
     }
-    // An old one has its cipher first.
-    let rest = &rest[..rest.len().min(256)];
-    let base64 = |b: &u8| b.is_ascii_alphanumeric() || b"+/=".contains(b);
-    let lines = rest.split(|b| !base64(b)).map(<[u8]>::len);
-    // Not the words of a placeholder.
-    lines.filter(|len| *len >= 16).sum::<usize>() >= 40
+    // An old one has its cipher first. Where a text has a JSON text in it, the
+    // end of a line is `\n` there.
+    let rest = String::from_utf8_lossy(&rest[..rest.len().min(256)]);
+    let rest = rest.replace("\\r", "\n").replace("\\n", "\n");
+    let around = |c: char| c.is_whitespace() || "\"'\\,".contains(c);
+    let lines = rest.lines().skip(1).map(|line| line.trim_matches(around));
+    let base64 = |line: &&str| {
+        let mut all = line.bytes();
+        all.all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+            // Not what stands in for one, nor a word of code.
+            && line.len() >= 16
+            && line.bytes().any(|b| b != line.as_bytes()[0])
+    };
+    lines.filter(base64).map(str::len).sum::<usize>() >= 40
 }
 
 #[cfg(test)]
@@ -285,6 +343,9 @@ mod tests {
             .iter()
             .map(|(what, start, least)| (*what, format!("{start}{}", random(*least))))
             .collect();
+        // An app's, with its id and a JWT.
+        let jwt = [36, 200, 86].map(|n| format!("ey{}", random(n))).join(".");
+        all.push(("a GitHub token", format!("ghs_1234567_{jwt}")));
         for kind in ["PRIVATE KEY", "RSA PRIVATE KEY", "OPENSSH PRIVATE KEY"] {
             all.push(("a private key", pem(kind, "")));
         }
@@ -303,7 +364,7 @@ mod tests {
             let inner = Value::from(format!("x\n{secret}")).to_string();
             let coloured = format!("\x1b[1;32m{secret}\x1b[0m");
             let in_json = Value::from(&*coloured).to_string();
-            let empty = format!("\x1b[m{secret}");
+            let empty = format!("\x1b[m\x1b[K{secret}");
             let coded = [format!("k%3D{secret}"), format!("\\u0022{secret}")];
             for text in [&secret, &text, &inner, &coloured, &in_json, &empty]
                 .into_iter()
@@ -331,6 +392,11 @@ mod tests {
             "the task-proj-of-a-name-that-goes-on-and-on-and-on-for-long".into(),
             format!("if text.starts_with(\"{line}BEGIN PRIVATE KEY{line}\") {{"),
             format!("{line}BEGIN PRIVATE KEY{line}\n...\n{line}END PRIVATE KEY{line}"),
+            format!(
+                "grep '{line}BEGIN PRIVATE KEY{line}' /srv/{0} /srv/{0}",
+                random(30)
+            ),
+            format!("{line}BEGIN PRIVATE KEY{line}\n{}\n", "x".repeat(64)),
             pem("CERTIFICATE", ""),
             pem("PUBLIC KEY", ""),
             random(400),
@@ -384,6 +450,10 @@ mod tests {
             let found = contents.text(&format!("x{text}"));
             assert_eq!(found.unwrap(), "one of your secrets");
         }
+        // The owner learns which, and each text counts once.
+        assert!(contents.text(&format!("x{value}")).is_some());
+        let told = (3, "your secret `other`".to_string());
+        assert_eq!(contents.kept_back(), Some(told));
         assert_eq!(contents.text("a word"), None);
     }
 }

@@ -601,6 +601,10 @@ impl Secrets for Own {
     fn resolve(&self, name: &str) -> Option<Secret> {
         (name == "docs").then(|| Secret::new(OWN))
     }
+
+    fn any_in(&self, _: &[u8]) -> bool {
+        false
+    }
 }
 
 const OWN: &str = "own-docs-value";

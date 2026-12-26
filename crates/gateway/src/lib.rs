@@ -173,7 +173,9 @@ impl Secret {
             return false;
         }
         for _ in 0..3 {
-            if data.windows(form.len()).any(|part| part == form.as_bytes()) {
+            let bytes = form.as_bytes();
+            let same = |part: &[u8]| part[0] == bytes[0] && part == bytes;
+            if data.windows(bytes.len()).any(same) {
                 return true;
             }
             let quoted = serde_json::Value::from(&*form).to_string();
@@ -200,10 +202,13 @@ impl fmt::Debug for Secret {
 pub trait Secrets: Send + Sync {
     fn resolve(&self, name: &str) -> Option<Secret>;
 
-    /// Whether any of them is in `data`. It gives no name and no value. A
-    /// source that can't tell says no.
-    fn any_in(&self, _data: &[u8]) -> bool {
-        false
+    /// Whether any of them is in `data`. It gives no name and no value.
+    fn any_in(&self, data: &[u8]) -> bool;
+
+    /// The name of the first that is, which is for the owner alone. A source
+    /// need not say.
+    fn name_in(&self, _data: &[u8]) -> Option<String> {
+        None
     }
 }
 
@@ -215,6 +220,10 @@ impl<S: Secrets + ?Sized> Secrets for std::sync::Arc<S> {
 
     fn any_in(&self, data: &[u8]) -> bool {
         (**self).any_in(data)
+    }
+
+    fn name_in(&self, data: &[u8]) -> Option<String> {
+        (**self).name_in(data)
     }
 }
 

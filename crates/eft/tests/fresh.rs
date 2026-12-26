@@ -42,6 +42,10 @@ impl Secrets for Vault {
     fn resolve(&self, name: &str) -> Option<Secret> {
         (name == "model").then(|| Secret::new(KEY))
     }
+
+    fn any_in(&self, _: &[u8]) -> bool {
+        false
+    }
 }
 
 /// Where a reply says the workspace of the run, whose name nobody knows
@@ -2432,6 +2436,10 @@ fn a_deletion_while_a_run_starts_leaves_no_text() {
     impl Secrets for None {
         fn resolve(&self, _: &str) -> Option<Secret> {
             Option::None
+        }
+
+        fn any_in(&self, _: &[u8]) -> bool {
+            false
         }
     }
     let w = World::new();

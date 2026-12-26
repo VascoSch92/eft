@@ -206,26 +206,21 @@ pub(crate) fn sizes_in(
     }
 }
 
-/// How many bytes are looked at after those that are shown: a secret that
-/// starts in what is shown would else be cut, and not be found.
-const MORE: usize = 4 << 10;
-
 /// Puts the text of each blob that `value` refers to next to its hash: up to
-/// `most` bytes of what `read` gives of it, or null if `keep_back` says so of
-/// what there is before it is cut. Next to it is the size of the whole.
+/// `most` bytes of what `read` gives, or null if `keep_back` says so of all
+/// that it gives. Next to it is the size of the whole.
 pub fn show<E>(
     value: &mut Value,
     most: usize,
-    read: &impl Fn(&Digest, usize) -> Result<Option<Vec<u8>>, E>,
+    read: &impl Fn(&Digest) -> Result<Option<Vec<u8>>, E>,
     keep_back: &impl Fn(&str) -> bool,
 ) -> Result<(), E> {
     match value {
         Value::Object(fields) => {
             if let Some(Value::String(blob)) = fields.get("blob")
                 && is_digest(blob)
-                && let Some(mut bytes) = read(&Digest(blob.clone()), most + MORE)?
+                && let Some(mut bytes) = read(&Digest(blob.clone()))?
             {
-                bytes.truncate(most + MORE);
                 let text = match keep_back(&String::from_utf8_lossy(&bytes)) {
                     true => Value::Null,
                     false => {
@@ -427,10 +422,7 @@ mod tests {
     fn a_text_is_looked_at_before_it_is_cut() {
         let blob = format!("sha256:{}", "0".repeat(64));
         let shown = |text: &str| {
-            let read = |_: &Digest, most: usize| {
-                let bytes = text.as_bytes();
-                Ok::<_, ()>(Some(bytes[..most.min(bytes.len())].to_vec()))
-            };
+            let read = |_: &Digest| Ok::<_, ()>(Some(text.as_bytes().to_vec()));
             let mut value = serde_json::json!({"blob": blob});
             let secret = |text: &str| text.contains("secret");
             show(&mut value, 10, &read, &secret).unwrap();
@@ -439,5 +431,7 @@ mod tests {
         assert_eq!(shown("nothing is in here"), "nothing is");
         assert_eq!(shown("it is a secret"), Value::Null);
         assert_eq!(shown("a secret"), Value::Null);
+        let far = format!("it starts {}secret", " ".repeat(9_000));
+        assert_eq!(shown(&far), Value::Null);
     }
 }
