@@ -167,6 +167,7 @@ impl Runs {
             let why = "the case was admitted with another build of the task verifier";
             return Err(Error::Refused(why.into()));
         }
+        self.readable(&[&case.verifier])?;
         let mut run = self.run(agent, &case.plan, &case.task, &case.environment)?;
         if let (Some(workspace), true) = (&run.workspace, run.report.end != RunEnd::CutShort) {
             let left = left_in(Path::new(workspace.dir())).map_err(|e| e.to_string());
@@ -179,6 +180,15 @@ impl Runs {
             }
         }
         Ok(run)
+    }
+
+    /// Whether no file of `case` was redacted since it was admitted.
+    pub(crate) fn still(&self, case: &Case) -> Result<bool, Error> {
+        match self.unredacted(&[&case.task, &case.environment, &case.verifier]) {
+            Ok(()) => Ok(true),
+            Err(Error::Refused(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// The grade of a result, which is `files`, in a new workspace. Without

@@ -550,17 +550,33 @@ impl Runs {
         &self.recipe.secret_files
     }
 
-    /// Refuses an artifact that was revoked since it was read.
+    /// Refuses an artifact that was revoked since it was read, and one with a
+    /// file that was redacted.
     fn readable(&self, all: &[&Input]) -> Result<(), Error> {
         let digests: Vec<_> = all.iter().map(|input| &input.digest).collect();
         match self.registry.unusable(&digests)? {
-            None => Ok(()),
+            None => self.unredacted(all),
             Some(digest) => Err(Error::Refused(format!(
                 "the artifact {}: {}",
                 digest.0,
                 ArtifactError::Unavailable
             ))),
         }
+    }
+
+    /// Refuses a file that was redacted in any conversation since it was
+    /// read. What was revoked doesn't say so of those of a snapshot.
+    fn unredacted(&self, all: &[&Input]) -> Result<(), Error> {
+        for input in all {
+            for file in &input.files {
+                if self.registry.was_redacted(&file.data)? {
+                    let (digest, path) = (&input.digest.0, &file.path);
+                    let why = format!("the artifact {digest}: `{path}` was redacted");
+                    return Err(Error::Refused(why));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Refuses artifacts that were not made from one conversation.

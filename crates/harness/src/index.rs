@@ -104,8 +104,14 @@ impl Index {
         };
         let key = (named.map(|r| r.digest.clone()), planned.digest());
         let admitted = || self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(known) = admitted().get(&key) {
-            return Ok(known.clone().map(|case| (window, case)));
+        let known = admitted().get(&key).cloned();
+        if let Some(known) = known {
+            // `now` says of the three that they may be read, and not of the
+            // files that an environment has from a snapshot.
+            return Ok(match known {
+                Some(case) if runs.still(&case)? => Some((window, case)),
+                _ => None,
+            });
         }
         let read = |r| Input::stored(&self.registry, &self.host, r);
         let admit = || {
