@@ -174,3 +174,25 @@ expression: "all.join(\"\\n\")"
     │▌ github            •••••••                                           │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
                             enter save   esc cancel                             ┊
+
+     eft › Settings                                                             ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │                                                                      │    ┊
+    │  Permissions       ask · before each call a policy asks about        │    ┊
+    │  Wait for you      5 min                                             │    ┊
+    │                                                                      │    ┊
+    │  github            •••••••• · To open pull requests                  │    ┊
+    │▌ openai            •••••••• · the model's key · For work             │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+     ↑↓ choose   enter change   e describe   D delete   esc back   q leave      ┊
+
+     eft › Settings                                                             ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │                                                                      │    ┊
+    │  Permissions       ask · before each call a policy asks about        │    ┊
+    │  Wait for you      5 min                                             │    ┊
+    │                                                                      │    ┊
+    │  github            •••••••• · To open pull requests                  │    ┊
+    │▌ openai            For work!                                         │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                    enter save what it is for   esc leave it                    ┊

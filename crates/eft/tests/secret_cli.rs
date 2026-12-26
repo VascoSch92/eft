@@ -126,6 +126,39 @@ fn values_with_newlines_and_quotes_are_kept_exactly() {
     }
 }
 
+/// What a secret is for is kept beside its value, which reaches a call as
+/// before. A new value leaves it, and with it gone the line is plain again.
+#[test]
+fn a_secret_may_say_what_it_is_for() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    for name in ["a", "b.c", "d"] {
+        set(home, name, "one");
+    }
+    let (path, about) = (file(home), "To \"open\" pull requests");
+    assert!(FileSecrets::describe(&path, "b.c", about).unwrap());
+    assert!(!FileSecrets::describe(&path, "none", about).unwrap());
+    set(home, "b.c", "two");
+    let secrets = FileSecrets::open(&path).unwrap();
+    assert_eq!((secrets.about("b.c"), secrets.about("a")), (about, ""));
+    assert_eq!(resolve(home, "b.c").as_deref(), Some("two"));
+    assert_eq!(resolve(home, "d").as_deref(), Some("one"));
+    assert_eq!(text(&run(home, &["secret", "list"], "")), "a\nb.c\nd\n");
+    assert_eq!(mode(&path), 0o600);
+    assert!(FileSecrets::describe(&path, "b.c", "").unwrap());
+    let kept = fs::read_to_string(&path).unwrap();
+    assert_eq!(kept, "a = \"one\"\n\"b.c\" = \"two\"\nd = \"one\"\n");
+    // Anything else in its table is refused, and no value is said.
+    for table in ["value = \"sk-1\"", "value = \"sk-1\"\nabout = \"\"\nx = 1"] {
+        fs::write(&path, format!("[a]\n{table}\n")).unwrap();
+        let e = FileSecrets::open(&path).err().unwrap().to_string();
+        assert!(
+            e.contains("`a` is not a string") && !e.contains("sk-1"),
+            "{e}"
+        );
+    }
+}
+
 #[test]
 fn a_missing_file_holds_no_secrets() {
     let home = TempDir::new().unwrap();
