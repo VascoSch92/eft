@@ -1058,8 +1058,10 @@ impl Registry {
     fn sweep(&self, state: &State, known: &mut Known, mut left: Vec<Digest>) -> Result<()> {
         let mut keep = HashSet::new();
         while let Some(digest) = left.pop() {
-            if let Some(manifest) = self.manifest(&digest)? {
-                left.extend(manifest.parents.into_iter().map(|p| p.artifact.digest));
+            match self.manifest(&digest) {
+                Ok(Some(m)) => left.extend(m.parents.into_iter().map(|p| p.artifact.digest)),
+                Ok(None) | Err(Changed(_)) => {}
+                Err(e) => return Err(e),
             }
             keep.insert(digest);
         }
