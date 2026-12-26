@@ -167,25 +167,29 @@ enum Item {
     Break,
 }
 
-/// How a cluster is shown: control characters and those that change the
-/// direction of text escaped, a tab as four spaces. Nothing in it can move
-/// the cursor or change how text looks.
+/// `c` escaped, if it could take over the terminal: a control character, or
+/// one that changes the direction of text.
+pub fn escaped(c: char) -> Option<String> {
+    match c {
+        c if c.is_control() => Some(format!("\\x{:02x}", c as u32)),
+        '\u{061c}'
+        | '\u{200e}'
+        | '\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}' => Some(format!("\\u{{{:04x}}}", c as u32)),
+        _ => None,
+    }
+}
+
+/// How a cluster is shown: escaped, and a tab as four spaces. Nothing in it
+/// can move the cursor or change how text looks.
 pub fn shown(cluster: &str) -> String {
     let mut out = String::new();
     for c in cluster.chars() {
-        match c {
-            '\t' => out.push_str("    "),
-            c if c.is_control() => {
-                let _ = write!(out, "\\x{:02x}", c as u32);
-            }
-            '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}' => {
-                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
-            }
-            c => out.push(c),
+        match escaped(c) {
+            _ if c == '\t' => out.push_str("    "),
+            Some(escaped) => out.push_str(&escaped),
+            None => out.push(c),
         }
     }
     out

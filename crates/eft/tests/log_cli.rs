@@ -557,8 +557,8 @@ fn show_json_prints_a_line_byte_for_byte_and_text_escapes_control_characters() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(!text.contains('\u{1b}'), "{text}");
-    assert!(text.contains(r"x.custom\u{1b}[31m"), "{text}");
-    assert!(text.contains(r"call=c\u{1b}[2J"), "{text}");
+    assert!(text.contains(r"x.custom\x1b[31m"), "{text}");
+    assert!(text.contains(r"call=c\x1b[2J"), "{text}");
 }
 
 #[test]

@@ -475,7 +475,6 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
     }
 }
 
-/// The first row of `text` on `width` columns, with `…` if there is more.
 /// Ends `line` if anything of it is there; it is empty after, even if it
 /// only said how it goes on.
 fn end(line: &mut draw::Line, width: usize) -> Vec<draw::Row> {
@@ -487,6 +486,7 @@ fn end(line: &mut draw::Line, width: usize) -> Vec<draw::Row> {
     }
 }
 
+/// The first row of `text` on `width` columns, with `…` if there is more.
 fn one_row(text: &str, width: usize) -> String {
     let rows = wrapped(text, width);
     match rows.len() {

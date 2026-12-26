@@ -14,8 +14,8 @@ use tui::ratatui::text::{Line, Span};
 use tui::ratatui::widgets::{Block, BorderType, Clear, Widget};
 use tui::{Spans, Style};
 
-use crate::log_cli::clean;
 use crate::overview::Talk;
+use crate::text::clean_line;
 use crate::text::home_short;
 
 /// The most rows of the message, and of folders, that are shown at once.
@@ -271,7 +271,7 @@ impl Start {
         };
         let room = usize::from(area.width).saturating_sub(20);
         let folder = home_short(&self.folder.display().to_string());
-        let folder = one_row(&vec![(Style::Plain, clean(&folder))], room);
+        let folder = one_row(&vec![(Style::Plain, clean_line(&folder))], room);
         let mut place = vec![Span::raw(" ")];
         place.extend(spans(&folder));
         place.push(Span::raw(" "));
@@ -351,7 +351,7 @@ impl Start {
         for ((k, folder), y) in shown.zip(self.list.top()..self.list.bottom()) {
             let ago = folder.last.map_or(String::new(), |at| ago(at, now));
             let room = width.saturating_sub(ago.len() + 4);
-            let path = clean(&home_short(&folder.path.display().to_string()));
+            let path = clean_line(&home_short(&folder.path.display().to_string()));
             let path: Spans = vec![(Style::Plain, path)];
             let mut line = Line::from(spans(&one_row(&path, room)));
             if k == picker.chosen {

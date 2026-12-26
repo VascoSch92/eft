@@ -23,7 +23,7 @@ expression: "all.join(\"\\n\")"
                                                                                           ┊
    Pinned                        Needs you                     Recent                     ┊
    none                        ▌ Write a parser for …  asks    Sort the photos         3h ┊
-                                                               Fix the \u{1b}[2J bui…  3d ┊
+                                                               Fix the \x1b[2J build   3d ┊
                                                                                           ┊
                                                                                           ┊
                                                                                           ┊
@@ -90,7 +90,6 @@ expression: "all.join(\"\\n\")"
 20 dim+1|…
 20 ask|asks
 20 dim|3h
-21 dim|…
 21 dim|3d
 25 1|←→↑↓
 25 dim| choose
@@ -126,7 +125,7 @@ expression: "all.join(\"\\n\")"
  ╰ /w/app ──────────────────────────────────────────────────────────────────────────────╯ ┊
                                                                                           ┊
    Pinned                        Needs you                     Recent                     ┊
- ▌ Sort the photos         3h    Write a parser for …  asks    Fix the \u{1b}[2J bui…  3d ┊
+ ▌ Sort the photos         3h    Write a parser for …  asks    Fix the \x1b[2J build   3d ┊
                                                                                           ┊
                                                                                           ┊
                                                                                           ┊
@@ -143,7 +142,7 @@ expression: "all.join(\"\\n\")"
 │  (nothing sent)                ││                                                      │┊
 │  2026-12-02 10:15 · 9 calls ·… ││                                                      │┊
 │                                ││                                                      │┊
-│  Fix the \u{1b}[2J build       ││                                                      │┊
+│  Fix the \x1b[2J build         ││                                                      │┊
 │  2026-12-01 10:15 · 9 calls ·… ││                                                      │┊
 │                                ││                                                      │┊
 │                                ││                                                      │┊
