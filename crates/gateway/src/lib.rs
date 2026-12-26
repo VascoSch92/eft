@@ -22,10 +22,11 @@
 //! is followed, and so is a link put in place of a file before `read_file`
 //! opens it. For a listing or a search, only a directory above theirs is
 //! on that path. A command is not bound by any of this: what it reaches is
-//! up to the sandbox backend. One read has no grant, for no call makes it:
-//! [`Gateway::workspace_file`], with which the kernel reads what a context
-//! plugin names. It has limits of its own, and follows a link that stays in
-//! the workspace. [`confine`] holds a program to a few
+//! up to the sandbox backend. Two reads have no grant, for no call makes them:
+//! [`Gateway::workspace_file`] and [`Gateway::matching_files`], with which
+//! the kernel reads what a context plugin names. They have limits of their
+//! own, and follow a link that stays in the workspace, or in your home
+//! folder for a skill there. [`confine`] holds a program to a few
 //! directories by the system's sandbox; no backend uses it yet.
 //!
 //! A claim to a directory reads what is below it, but no name
@@ -75,7 +76,7 @@ use std::future::Future;
 use std::io::{self, ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::pin::pin;
 use std::process::{self, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -548,8 +549,57 @@ static NET: LazyLock<io::Result<Runtime>> = LazyLock::new(|| {
         .build()
 });
 
+/// Whether a name on the path often holds secrets or is eft's own.
+fn private(path: &Path) -> bool {
+    path.iter()
+        .any(|name| may_hold_secret(&name.to_string_lossy()) || name.eq_ignore_ascii_case(".eft"))
+}
+
+/// Where `path` below `root`, an absolute, canonical directory that `whose`
+/// names, leads: a canonical path below it too. `None` if nothing is there.
+fn real_below(root: &Path, whose: &str, path: &str) -> Result<Option<PathBuf>> {
+    let no = |why: &str| {
+        let why = format!("{path} {why} {whose}");
+        Err(GatewayError::NotGranted(why))
+    };
+    let inside = |c: Component| matches!(c, Component::Normal(_));
+    let named = Path::new(path);
+    let no_root = !root.is_absolute() || root.parent().is_none();
+    if no_root || path.is_empty() || !named.components().all(inside) {
+        return no("is not a path inside");
+    }
+    match fs::canonicalize(root.join(named)) {
+        Ok(real) if real.starts_with(root) => Ok(Some(real)),
+        Ok(_) => no("leads outside"),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(e) => Err(failed(e)),
+    }
+}
+
+/// The names in the directory `parts` below `root`, sorted: those that are
+/// UTF-8 and don't start with a dot. None if there is no such directory.
+fn names_in(root: &Path, whose: &str, parts: &[&str]) -> Result<Vec<String>> {
+    let dir = match parts {
+        [] => Some(root.into()),
+        _ => real_below(root, whose, &parts.join("/"))?,
+    };
+    let Some(dir) = dir else {
+        return Ok(vec![]);
+    };
+    if !dir.is_dir() {
+        return Ok(vec![]);
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir).map_err(failed)? {
+        let name = entry.map_err(failed)?.file_name();
+        names.extend(name.into_string().ok().filter(|n| !n.starts_with('.')));
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// Makes every effect, each one checked against its grant, except
-/// [`Gateway::workspace_file`].
+/// [`Gateway::workspace_file`] and [`Gateway::matching_files`].
 pub struct Gateway {
     sandbox: Box<dyn SandboxBackend>,
     secrets: Box<dyn Secrets>,
@@ -561,6 +611,36 @@ pub struct Gateway {
     exec_timeout: Duration,
     http_timeout: Duration,
     bounds: Option<Bounds>,
+    home: Option<PathBuf>,
+}
+
+/// The only file that a context plugin may read in your home folder.
+const SKILL_FILE: &str = "SKILL.md";
+
+/// The files that a pattern of a context plugin matches.
+#[derive(Debug, Default)]
+pub struct Matching {
+    pub files: Vec<MatchingFile>,
+    /// There are more than the limit.
+    pub more: bool,
+}
+
+/// One of them.
+#[derive(Debug)]
+pub struct MatchingFile {
+    /// Its path as the pattern has it, with the name that matched `*`.
+    pub path: String,
+    pub read: Result<FileStart>,
+}
+
+/// The start of a file.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileStart {
+    /// Its absolute, canonical path.
+    pub real: String,
+    pub data: Vec<u8>,
+    /// How many bytes come after `data`.
+    pub left_out: u64,
 }
 
 /// What the effects of a fresh run may touch, whatever their grant says:
@@ -589,6 +669,7 @@ impl Gateway {
             exec_timeout: EXEC_TIMEOUT,
             http_timeout: HTTP_TIMEOUT,
             bounds: None,
+            home: None,
         })
     }
 
@@ -600,6 +681,13 @@ impl Gateway {
             dir: dir.into(),
             hosts: hosts.to_vec(),
         });
+        self
+    }
+
+    /// The same gateway, for a conversation of yours: a context plugin may
+    /// also read the skills in `home`, your home folder.
+    pub fn with_home(mut self, home: Option<&Path>) -> Gateway {
+        self.home = home.and_then(|home| fs::canonicalize(home).ok());
         self
     }
 
@@ -672,33 +760,94 @@ impl Gateway {
         path: &str,
         limit: u64,
     ) -> Result<Option<(Vec<u8>, u64)>> {
-        let no = |why: &str| Err(GatewayError::NotGranted(format!("{path} {why}")));
-        let secret = |p: &Path| {
-            p.iter().any(|name| {
-                may_hold_secret(&name.to_string_lossy()) || name.eq_ignore_ascii_case(".eft")
-            })
-        };
-        let inside = |c: Component| matches!(c, Component::Normal(_));
-        let named = Path::new(path);
-        let root = Path::new(workspace);
-        let no_root = !root.is_absolute() || root.parent().is_none();
-        if no_root || path.is_empty() || !named.components().all(inside) {
-            return no("is not a path inside the workspace");
-        }
-        let real = match fs::canonicalize(root.join(named)) {
-            Ok(real) => real,
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                return Ok(None);
+        let start = self.file_below(Path::new(workspace), "the workspace", path, limit)?;
+        Ok(start.map(|start| (start.data, start.left_out)))
+    }
+
+    /// The files that `pattern` matches, by name, each read as
+    /// [`Gateway::workspace_file`] reads one: the first `most` of them. One
+    /// part of the pattern may be `*`, which is any name that doesn't start
+    /// with a dot. A pattern that starts with `~/` is one of files in your
+    /// home folder. It matches nothing if this gateway was not given one,
+    /// and it must end with `/SKILL.md`: a plugin may read your skills, and
+    /// nothing else of yours. A link is followed if it leads to such a file.
+    pub fn matching_files(
+        &self,
+        workspace: &str,
+        pattern: &str,
+        limit: u64,
+        most: usize,
+    ) -> Result<Matching> {
+        let no = |why: &str| Err(GatewayError::NotGranted(format!("{pattern} {why}")));
+        let (root, whose, before, below) = match pattern.strip_prefix("~/") {
+            Some(below) => {
+                if Path::new(below).file_name() != Some(SKILL_FILE.as_ref()) {
+                    return no("is not a skill, the only file read in your home folder");
+                }
+                let Some(home) = &self.home else {
+                    return Ok(Matching::default());
+                };
+                (home.as_path(), "your home folder", "~/", below)
             }
-            Err(e) => return Err(failed(e)),
+            None => (Path::new(workspace), "the workspace", "", pattern),
         };
-        let Ok(below) = real.strip_prefix(root) else {
-            return no("leads outside the workspace");
+        let parts: Vec<&str> = below.split('/').collect();
+        let mut stars = (0..parts.len()).filter(|&i| parts[i] == "*");
+        let paths = match (stars.next(), stars.next()) {
+            (None, _) => vec![below.to_string()],
+            (Some(star), None) => {
+                let names = names_in(root, whose, &parts[..star])?;
+                let path = |name: String| {
+                    let mut parts = parts.clone();
+                    parts[star] = &name;
+                    parts.join("/")
+                };
+                names.into_iter().map(path).collect()
+            }
+            _ => return no("has more than one *"),
         };
-        if secret(named) || secret(below) {
+        let mut found = Matching::default();
+        for path in paths {
+            let read = match self.file_below(root, whose, &path, limit) {
+                Ok(None) => continue,
+                Ok(Some(start)) if !before.is_empty() && !start.real.ends_with("/SKILL.md") => {
+                    let why = format!("{before}{path} leads to a file that is not a skill");
+                    Err(GatewayError::NotGranted(why))
+                }
+                Ok(Some(start)) => Ok(start),
+                Err(e) => Err(e),
+            };
+            if found.files.len() == most {
+                found.more = true;
+                break;
+            }
+            let path = format!("{before}{path}");
+            found.files.push(MatchingFile { path, read });
+        }
+        Ok(found)
+    }
+
+    /// The start of the file at `path` below `root`, which `whose` names.
+    fn file_below(
+        &self,
+        root: &Path,
+        whose: &str,
+        path: &str,
+        limit: u64,
+    ) -> Result<Option<FileStart>> {
+        let no = |why: &str| Err(GatewayError::NotGranted(format!("{path} {why}")));
+        let named = Path::new(path);
+        let Some(real) = real_below(root, whose, path)? else {
+            return Ok(None);
+        };
+        let below = real.strip_prefix(root).unwrap_or(&real);
+        if private(named) || private(below) {
             return no("has a name that often holds secrets, or is eft's own");
         }
-        self.in_bounds(&real.to_string_lossy())?;
+        let Some(real_path) = real.to_str() else {
+            return no("has a name that is not UTF-8");
+        };
+        self.in_bounds(real_path)?;
         // To open a pipe may wait forever.
         let meta = fs::metadata(&real).map_err(failed)?;
         if !meta.is_file() {
@@ -707,8 +856,11 @@ impl Gateway {
         let mut data = Vec::new();
         let file = fs::File::open(&real).map_err(failed)?;
         file.take(limit).read_to_end(&mut data).map_err(failed)?;
-        let left = meta.len().saturating_sub(data.len() as u64);
-        Ok(Some((data, left)))
+        Ok(Some(FileStart {
+            real: real_path.into(),
+            left_out: meta.len().saturating_sub(data.len() as u64),
+            data,
+        }))
     }
 
     /// The entries of the directory at `path`, not of those below it: the

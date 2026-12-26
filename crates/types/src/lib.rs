@@ -353,18 +353,27 @@ pub struct ConversationStarted {
     pub snapshot: Option<Snapshot>,
 }
 
-/// Body of `context.files`: the files of the workspace that the context
-/// plugins asked for and that the log did not have yet, as they were then.
+/// Body of `context.files`: the files that the context plugins asked for and
+/// that the log did not have yet, as they were then.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextFiles {
     pub files: Vec<ContextFile>,
+    /// The patterns they asked for, such as `.agents/skills/*/SKILL.md`. The
+    /// files that match are in `files`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<String>,
 }
 
 /// One of them. With neither `content` nor `error`, it was not there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextFile {
-    /// Its path in the workspace, as the plugin gave it.
+    /// Its path in the workspace, as the plugin gave it or as its pattern
+    /// matched it. One in your home folder starts with `~/`. It is the
+    /// pattern itself in an error that is about no single file.
     pub path: String,
+    /// Its absolute, canonical path, if a pattern matched it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real: Option<String>,
     /// Its start, or all of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<BlobRef>,

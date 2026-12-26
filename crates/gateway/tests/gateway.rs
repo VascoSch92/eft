@@ -185,6 +185,93 @@ fn a_workspace_file_is_read_only_inside_it_and_never_a_secret_or_a_pipe() {
     assert!(not_granted(read(&dir, "outside.md")));
 }
 
+/// The files that a context plugin's pattern matches: in the workspace, and
+/// in the home folder only the skills, for a gateway that was given one.
+#[cfg(unix)]
+#[test]
+fn a_pattern_matches_files_in_the_workspace_and_only_skills_at_home() {
+    use std::os::unix::fs::symlink;
+    let (_d, dir) = dir();
+    let (work, home) = (dir.join("work"), dir.join("home"));
+    let skill = |root: &Path, name: &str| {
+        let at = root.join("skills").join(name);
+        fs::create_dir_all(&at).unwrap();
+        fs::write(at.join("SKILL.md"), format!("{name}, a skill")).unwrap();
+    };
+    for name in ["b", "a", ".trash"] {
+        skill(&work, name);
+    }
+    fs::create_dir(work.join("skills/empty")).unwrap();
+    fs::write(work.join("skills/README.md"), "r").unwrap();
+    skill(&dir, "outside");
+    symlink(dir.join("skills/outside"), work.join("skills/out")).unwrap();
+    skill(&home, "h");
+    skill(&home, "secrets");
+    fs::write(home.join("diary.md"), "d").unwrap();
+    symlink("h", home.join("skills/link")).unwrap();
+    fs::create_dir(home.join("skills/trick")).unwrap();
+    symlink("../../diary.md", home.join("skills/trick/SKILL.md")).unwrap();
+
+    let gw = gateway().with_home(Some(&home));
+    let find = |gw: &Gateway, pattern: &str, most: usize| {
+        let found = gw.matching_files(s(&work), pattern, 4, most).unwrap();
+        let of = found.files.into_iter().map(|f| {
+            let read = f.read.map(|r| (r.real, r.data, r.left_out));
+            (f.path, read.ok())
+        });
+        (of.collect::<Vec<_>>(), found.more)
+    };
+    let hit = |path: &str, real: &Path, data: &str, left_out: u64| {
+        let read = (s(real).to_string(), data.as_bytes().to_vec(), left_out);
+        (path.to_string(), Some(read))
+    };
+    let a = hit(
+        "skills/a/SKILL.md",
+        &work.join("skills/a/SKILL.md"),
+        "a, a",
+        6,
+    );
+    let b = hit(
+        "skills/b/SKILL.md",
+        &work.join("skills/b/SKILL.md"),
+        "b, a",
+        6,
+    );
+    let out = ("skills/out/SKILL.md".to_string(), None);
+    let pattern = "skills/*/SKILL.md";
+    assert_eq!(find(&gw, pattern, 9), (vec![a.clone(), b, out], false));
+    assert_eq!(find(&gw, pattern, 1), (vec![a], true));
+    assert_eq!(find(&gw, "none/*/SKILL.md", 9), (vec![], false));
+    let readme = hit("skills/README.md", &work.join("skills/README.md"), "r", 0);
+    assert_eq!(find(&gw, "*/README.md", 9), (vec![readme], false));
+
+    let real = home.join("skills/h/SKILL.md");
+    let at_home = vec![
+        hit("~/skills/h/SKILL.md", &real, "h, a", 6),
+        hit("~/skills/link/SKILL.md", &real, "h, a", 6),
+        ("~/skills/secrets/SKILL.md".to_string(), None),
+        ("~/skills/trick/SKILL.md".to_string(), None),
+    ];
+    assert_eq!(find(&gw, "~/skills/*/SKILL.md", 9), (at_home, false));
+    // As in a fresh run.
+    assert_eq!(find(&gateway(), "~/skills/*/SKILL.md", 9), (vec![], false));
+
+    let refused = [
+        "~/diary.md",
+        "~/*",
+        "~/../skills/*/SKILL.md",
+        "../skills/*/SKILL.md",
+        "*/*/SKILL.md",
+    ];
+    for pattern in refused {
+        let found = gw.matching_files(s(&work), pattern, 4, 9);
+        assert!(
+            found.is_err_and(|e| matches!(e, GatewayError::NotGranted(_))),
+            "{pattern}"
+        );
+    }
+}
+
 #[test]
 fn writes_outside_the_claims_are_refused() {
     let gw = gateway();
