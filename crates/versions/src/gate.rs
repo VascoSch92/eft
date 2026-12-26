@@ -32,10 +32,10 @@
 //! - Every plugin it binds loads as the kind its slot needs, and a loop
 //!   can start with them.
 //!
-//! A crate's code runs when it is built. On macOS the build is held to
-//! its own directory. Elsewhere there is no sandbox yet: it runs as you,
-//! and a crate is only as safe to submit as its code is to run. So the
-//! first three are checked before anything is built.
+//! A crate's code runs when it is built. On macOS and Linux the build is
+//! held to its own directory. Elsewhere there is no sandbox yet: it runs
+//! as you, and a crate is only as safe to submit as its code is to run. So
+//! the first three are checked before anything is built.
 
 use std::collections::BTreeSet;
 use std::fmt;

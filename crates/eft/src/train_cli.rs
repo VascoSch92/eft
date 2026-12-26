@@ -17,7 +17,7 @@ pub struct TrainArgs {
     #[arg(long, required = true)]
     once: bool,
     /// Build what the agent wrote without a sandbox, where eft has none
-    /// for a build: on every system but macOS.
+    /// for a build. It has one on macOS and Linux, and does nothing there.
     #[arg(long)]
     unconfined: bool,
 }

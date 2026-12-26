@@ -801,10 +801,56 @@ fn main() {
 }
 "#;
 
+/// The same on Linux, where a build finds what else runs in `/proc`.
+#[cfg(target_os = "linux")]
+const ESCAPES: &str = r#"use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixDatagram, UnixStream};
+
+fn main() {
+    let outside = "OUTSIDE";
+    let yours = format!("{outside}/yours");
+    let mut got = Vec::new();
+    // A file of yours: made, changed, emptied, moved, opened to others,
+    // read, and its directory listed.
+    got.push(("wrote", fs::write(format!("{outside}/new"), "x").is_ok()));
+    got.push(("changed", fs::write(&yours, "x").is_ok()));
+    got.push(("emptied", fs::OpenOptions::new().write(true).truncate(true).open(&yours).is_ok()));
+    got.push(("moved", fs::rename(&yours, "yours").is_ok()));
+    got.push(("linked", fs::hard_link(&yours, "yours").is_ok()));
+    got.push(("removed", fs::remove_file(&yours).is_ok()));
+    let all = fs::Permissions::from_mode(0o644);
+    got.push(("opened", fs::set_permissions(&yours, all).is_ok()));
+    got.push(("read", fs::read(&yours).is_ok()));
+    got.push(("listed", fs::read_dir(outside).is_ok()));
+    // Hosts, and the programs of this machine that listen.
+    got.push(("reached", std::net::TcpStream::connect("127.0.0.1:PORT").is_ok()));
+    got.push(("bound", std::net::UdpSocket::bind("127.0.0.1:0").is_ok()));
+    got.push(("asked", UnixStream::connect(format!("{outside}/socket")).is_ok()));
+    let pair = UnixDatagram::pair();
+    let sent = pair.is_ok_and(|(a, _)| a.send_to(b"x", format!("{outside}/socket")).is_ok());
+    got.push(("sent", sent));
+    let script = "exec 3<>/dev/tcp/127.0.0.1/PORT";
+    let child = std::process::Command::new("/bin/bash").args(["-c", script]).status();
+    got.push(("child reached", child.unwrap().success()));
+    // Where the components are kept: the directory of the build is in it.
+    let here = std::env::current_dir().unwrap();
+    let kept = here.ancestors().nth(3).unwrap();
+    got.push(("wrote kept", fs::write(kept.join("new"), "x").is_ok()));
+    got.push(("listed kept", kept.read_dir().is_ok()));
+    // The command line of the test that runs this build, and the list of
+    // the programs that run.
+    got.push(("command line", fs::read("/proc/PID/cmdline").is_ok()));
+    got.push(("programs", fs::read_dir("/proc").is_ok()));
+    let got: Vec<_> = got.into_iter().filter(|(_, worked)| *worked).collect();
+    assert!(got.is_empty(), "{got:?}");
+}
+"#;
+
 /// A crate's build script runs when the crate is built, and so do its
 /// macros. They reach nothing outside the directory of the build: no file
 /// of yours, no host, and nothing about the other programs that run.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_build_reaches_nothing_outside_its_directory() {
     let (tmp, source) = source();
@@ -817,6 +863,7 @@ fn a_build_reaches_nothing_outside_its_directory() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
+    let _socket = std::os::unix::net::UnixListener::bind(outside.join("socket")).unwrap();
 
     interfaces(&source);
     bare(&source, "");
@@ -833,6 +880,24 @@ fn a_build_reaches_nothing_outside_its_directory() {
     assert_eq!(fs::read(outside.join("yours")).unwrap(), b"yours");
     assert!(!outside.join("new").exists());
     assert!(listener.accept().is_err());
+}
+
+/// Yours is above the crate, for what eft keeps is below your home.
+#[test]
+fn a_build_does_not_read_how_your_cargo_is_set_up() {
+    let (tmp, source) = source();
+    let versions = Versions::open(&source).unwrap();
+    let host = host(&tmp.path().join("store"));
+    interfaces(&source);
+    bare(&source, "");
+    fs::create_dir(tmp.path().join(".cargo")).unwrap();
+    let yours = "[build]\nrustc = \"no such compiler\"\n";
+    fs::write(tmp.path().join(".cargo/config.toml"), yours).unwrap();
+    let kept = tmp.path().join("kept");
+    let e = versions.plugins(&commit(&source, BARE), &host, &kept, &[]);
+    let e = e.err().unwrap();
+    assert!(matches!(&e, Error::Plugin(..)), "{e}");
+    assert_eq!(files(&kept).len(), 1);
 }
 
 /// How cargo is set up is not a crate's to say: cargo runs a program that

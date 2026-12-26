@@ -19,9 +19,10 @@
 //! none of your environment: your cargo's configuration is not read.
 //! What a build leaves is then read without following a link.
 //!
-//! That holds on macOS, with the Command Line Tools. Elsewhere there is no
-//! sandbox yet, and a build runs as you: a crate is then code that runs on
-//! your machine when you load a commit that binds it.
+//! That holds on macOS, with the Command Line Tools, and on Linux. On a
+//! Linux whose kernel can't hold a build, a crate is not built. Elsewhere
+//! there is no sandbox yet, and a build runs as you: a crate is then code
+//! that runs on your machine when you load a commit that binds it.
 //!
 //! One thing outside the commit can still change what is built, and is no
 //! part of the hash: a compiler that is not rustup's, which does not read
@@ -240,8 +241,8 @@ fn compile(
     fs::create_dir_all(kept).map_err(keep)?;
     sweep(kept);
     // It is in `kept`, not where the system keeps temporary files: cargo
-    // reads the `.cargo/config.toml` and the `Cargo.toml` of every
-    // directory above it, and anyone may write those of `/tmp`.
+    // reads the `Cargo.toml` of the directories above it, and anyone may
+    // write that of `/tmp`.
     let dir = tempfile::Builder::new().prefix(BUILD).tempdir_in(kept);
     let dir = dir.map_err(keep)?;
     // Cargo names files by their real path.
@@ -325,6 +326,9 @@ fn sysroot(root: &Path) -> Result<PathBuf, String> {
 /// Builds the crate at `krate`, which is under `root`, and returns its
 /// module.
 fn cargo(root: &Path, krate: &Path) -> Result<Vec<u8>, String> {
+    gateway::confine::check().map_err(|why| {
+        format!("{why}. A plugin that is as eft ships it is not built, and still works")
+    })?;
     let sysroot = sysroot(root)?;
     let bin = sysroot.join("bin");
     // What cargo and the programs it runs keep is kept in `root`.
@@ -341,14 +345,12 @@ fn cargo(root: &Path, krate: &Path) -> Result<Vec<u8>, String> {
             write: &[root],
             network,
         };
-        let mut cargo = match confined(&reach) {
-            Some(mut held) => {
-                held.arg(bin.join("cargo"));
-                held
-            }
+        let program = bin.join("cargo");
+        let mut cargo = match confined(&reach, &program)? {
+            Some(held) => held,
             // No sandbox on this system yet: it runs as you.
             None => {
-                let mut plain = Command::new(bin.join("cargo"));
+                let mut plain = Command::new(program);
                 plain.env_clear();
                 plain
             }
@@ -356,6 +358,7 @@ fn cargo(root: &Path, krate: &Path) -> Result<Vec<u8>, String> {
         // What it says is read and kept, not shown as it comes: no
         // colours.
         cargo.args(args).args(["--locked", "--color", "never"]);
+        cargo.arg("--manifest-path").arg(krate.join("Cargo.toml"));
         cargo.env("HOME", &home).env("TMPDIR", &tmp);
         let path = std::env::join_paths([bin.as_path(), "/usr/bin".as_ref(), "/bin".as_ref()]);
         cargo.env("PATH", path.map_err(|e| e.to_string())?);
@@ -367,7 +370,10 @@ fn cargo(root: &Path, krate: &Path) -> Result<Vec<u8>, String> {
             }
         }
         cargo.envs(with.iter().copied());
-        let out = cargo.current_dir(krate).stdin(Stdio::null()).output();
+        // Cargo looks for its configuration in the directory it runs in
+        // and in each above it. Yours is above the crate, where a held
+        // cargo sees it, may not read it, and stops.
+        let out = cargo.current_dir("/").stdin(Stdio::null()).output();
         let out = out.map_err(|e| format!("cargo: {e}"))?;
         match out.status.success() {
             true => Ok(out),

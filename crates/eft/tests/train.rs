@@ -328,8 +328,7 @@ impl World {
         });
         let mut notes = self.notes.lock().unwrap();
         notes.clear();
-        // CI has no sandbox for a build.
-        let trained = harness::train(&source, Box::new(Own), true, &mut |note| notes.push(note));
+        let trained = harness::train(&source, Box::new(Own), false, &mut |note| notes.push(note));
         drop(std::net::TcpStream::connect(("127.0.0.1", port)));
         (trained, model.join().unwrap())
     }
@@ -672,7 +671,7 @@ fn the_calls_of_the_model_stop_at_the_budget() {
 
 /// What a search writes is code that nobody looked at.
 #[test]
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn nothing_is_trained_where_a_build_has_no_sandbox() {
     let tmp = tempfile::tempdir().unwrap();
     let trained = harness::train(tmp.path(), Box::new(Own), false, &mut |_| {});
