@@ -256,7 +256,7 @@ impl Guest for ModelHttp {
         }
         let v = if streamed(&resp) {
             let whole = json!({"done": true}).to_string();
-            if text.lines().all(|line| line == whole) {
+            if !text.is_empty() && text.lines().all(|line| line == whole) {
                 return Err("response: the stream was empty".into());
             }
             let mut sum = join(text.lines().map(|line| parse("response", line)))?;
@@ -264,7 +264,9 @@ impl Guest for ModelHttp {
                 return Err(format!("the reply broke off: {}", sum["error"]));
             }
             if sum["done"] != true {
-                return Err("the reply broke off: its stream ended before it was whole".into());
+                return Err(
+                    "the reply broke off halfway: its stream ended before it was whole".into(),
+                );
             }
             json!({"choices": [{"message": sum["choices"][0]["delta"].take()}],
                    "usage": sum["usage"].take()})
@@ -547,6 +549,7 @@ mod tests {
             (vec![text(Value::Null), stop("stop"), usage.clone()], true),
             (vec![text(Value::Null), stop("stop"), done.clone()], true),
             (vec![text("length".into())], true),
+            (vec![], false),
             (vec![text(Value::Null), text(Value::Null)], false),
             (vec![text("".into()), text("".into())], false),
             (vec![text(Value::Null), usage], false),
@@ -563,7 +566,7 @@ mod tests {
                     true => assert!(reply.is_ok(), "{events:?}: {:?}", reply.err()),
                     false => assert_eq!(
                         reply.unwrap_err(),
-                        "the reply broke off: its stream ended before it was whole",
+                        "the reply broke off halfway: its stream ended before it was whole",
                         "{events:?}"
                     ),
                 }

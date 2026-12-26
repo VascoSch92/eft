@@ -2468,7 +2468,8 @@ fn a_stream_that_ends_halfway_fails_the_turn() {
         let out = piped(eft(&h, &[]), "Go.\nAgain.\n");
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert_eq!(out.stdout, b"Half an ans\nWhole.\n", "{stderr}");
-        let why = "the turn failed: the reply broke off: its stream ended before it was whole\n";
+        let why =
+            "the turn failed: the reply broke off halfway: its stream ended before it was whole\n";
         assert_eq!(stderr.matches(why).count(), 1, "{stderr}");
         // The next message goes to a model that is told of no half reply.
         let sent: Value = serde_json::from_str(&server.join().unwrap()[1]).unwrap();
