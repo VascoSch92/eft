@@ -46,7 +46,7 @@ pub use recipe::{
     Fresh, GateLimits, NetGain, Objective, Params, ProviderName, Recipe, TrainBudget, Trainers,
     Validators, WindowSizes,
 };
-pub use registry::{Access, Artifact, ArtifactError, Making, Origin, Registry};
+pub use registry::{Access, Artifact, ArtifactError, Files, Making, Origin, Registry};
 pub use windows::{Placed, windows};
 
 #[derive(Debug)]

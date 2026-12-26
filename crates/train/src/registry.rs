@@ -50,6 +50,8 @@ use crate::{Draft, Held, Maker, Manifest, Parent, Placed, SourceFile, Span};
 /// each is flushed to the disk: that took 9 s.
 const WAIT: Duration = Duration::from_secs(60);
 
+const TWO_SOURCES: &str = "they are not made from one source";
+
 #[derive(Debug)]
 pub enum ArtifactError {
     /// It is not there, it is held back, or it was revoked. The three are
@@ -232,6 +234,17 @@ pub struct Artifact {
     pub body: String,
 }
 
+/// The files that an artifact has, or that a trajectory started from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Files {
+    /// In the registry: [`Registry::read_file`] reads them.
+    Kept(Vec<SourceFile>),
+    /// In the store of the snapshots.
+    Snapshot(Commit),
+    /// Nothing says which files this trajectory started from.
+    Unknown,
+}
+
 /// Where something that you add belongs.
 #[derive(Clone, Debug)]
 pub enum Origin {
@@ -287,6 +300,11 @@ impl Registry {
             conversations: JsonlStore::new(root),
             payloads: LocalBlobStore::new(root),
         }
+    }
+
+    /// The store that it is the registry of.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     fn lock(&self) -> Result<Lock<'_>> {
@@ -601,8 +619,70 @@ impl Registry {
         Ok(body.to_string())
     }
 
+    /// The files of `r`, or those that it started from if it is a
+    /// trajectory. An environment has only its own here, not those of what
+    /// its `files_from` names.
+    pub fn files(&self, access: &Access, r: &ArtifactRef) -> Result<Files> {
+        let manifest = self.readable(access, r, &mut Known::default())?;
+        self.files_of(manifest)
+    }
+
+    fn files_of(&self, manifest: Manifest) -> Result<Files> {
+        let manifest = self.start(manifest)?;
+        let files = match &manifest.recorded {
+            Some(span) => span
+                .snapshot
+                .clone()
+                .map_or(Files::Unknown, Files::Snapshot),
+            None if manifest.kind == ArtifactKind::Trajectory && manifest.files.is_empty() => {
+                Files::Unknown
+            }
+            None => Files::Kept(manifest.files.clone()),
+        };
+        Ok(files)
+    }
+
+    /// The manifest that says which files a trajectory started from: its own
+    /// if it has files, or else that of what it was made from, up to the
+    /// recorded one. All parents are of one conversation, so the first will
+    /// do. What is no trajectory says it itself.
+    fn start(&self, mut manifest: Manifest) -> Result<Manifest> {
+        if manifest.kind != ArtifactKind::Trajectory {
+            return Ok(manifest);
+        }
+        loop {
+            let says = manifest.kind == ArtifactKind::Trajectory && !manifest.files.is_empty();
+            if says || manifest.recorded.is_some() {
+                return Ok(manifest);
+            }
+            let Some(parent) = manifest.parents.first() else {
+                return Ok(manifest);
+            };
+            let parent = self.manifest(&parent.artifact.digest)?;
+            manifest = parent.ok_or(Unavailable)?;
+        }
+    }
+
+    /// Refuses artifacts that are not made from one source. One that was
+    /// never here says nothing.
+    pub fn one_source(&self, all: &[&Digest]) -> Result<()> {
+        let state = self.state()?;
+        let mut of = all.iter().filter_map(|digest| Some(&state.find(digest)?.1));
+        let first = of.next();
+        match of.all(|family| Some(family) == first) {
+            true => Ok(()),
+            false => Err(Refused(TWO_SOURCES.into())),
+        }
+    }
+
+    /// Whether these bytes are something that was redacted in any
+    /// conversation. They are not to be shown again, wherever they are.
+    pub fn was_redacted(&self, bytes: &[u8]) -> Result<bool> {
+        self.redacted(&line_digest(bytes))
+    }
+
     /// Bytes of a file of `r`, from byte `start` on, `max` at most. Which
-    /// files there are is in its manifest.
+    /// files there are says [`files`](Registry::files).
     pub fn read_file(
         &self,
         access: &Access,
@@ -617,6 +697,7 @@ impl Registry {
     }
 
     fn file(&self, manifest: &Manifest, path: &str, start: u64, max: usize) -> Result<Vec<u8>> {
+        let manifest = self.start(manifest.clone())?;
         let file = manifest.files.iter().find(|f| f.path == path);
         let file = file.ok_or_else(|| Refused(format!("it has no file `{path}`")))?;
         let bytes = self.bytes(&self.blobs, &file.data.blob)?;
@@ -642,7 +723,7 @@ impl Registry {
         let all: Vec<_> = case.iter().filter_map(|r| state.find(&r.digest)).collect();
         let family = &all[0].1;
         if all.iter().any(|m| m.1 != *family) {
-            return Err(Refused("they are not made from one source".into()));
+            return Err(Refused(TWO_SOURCES.into()));
         }
         let window = access.window(family).ok_or(Unavailable)?;
         // Which of the three each family has that a search has seen.
@@ -711,7 +792,8 @@ impl Registry {
             first,
             last,
             lines: line_digest(&log.lines[part].join(&b'\n')),
-            snapshot: log.snapshot(),
+            // Before a later event the agent may have changed them.
+            snapshot: (first == 1).then(|| log.snapshot()).flatten(),
         };
         let body = json!({
             "source": "recorded",
@@ -889,23 +971,16 @@ impl Registry {
     }
 
     /// What says which files the trajectory `digest` started from, if they
-    /// were kept: the hash of its own, or else those of what it was made from,
-    /// up to the commit of the recorded one. All parents are of one
-    /// conversation, so the first will do.
+    /// were kept: their hash, or the commit of the snapshot.
     fn started(&self, digest: &Digest) -> Option<String> {
-        let mut manifest = self.manifest(digest).ok()??;
+        let manifest = self.manifest(digest).ok()??;
         if manifest.kind != ArtifactKind::Trajectory {
             return None;
         }
-        loop {
-            if manifest.kind == ArtifactKind::Trajectory && !manifest.files.is_empty() {
-                return Some(line_digest(json!(manifest.files).to_string().as_bytes()).0);
-            }
-            if let Some(span) = manifest.recorded {
-                return span.snapshot.map(|commit| commit.0);
-            }
-            let parent = &manifest.parents.first()?.artifact.digest;
-            manifest = self.manifest(parent).ok()??;
+        match self.files_of(manifest).ok()? {
+            Files::Kept(files) => Some(line_digest(json!(files).to_string().as_bytes()).0),
+            Files::Snapshot(commit) => Some(commit.0),
+            Files::Unknown => None,
         }
     }
 
@@ -1057,7 +1132,7 @@ fn one_family(state: &State, all: &[ArtifactRef]) -> Result<Family> {
     let family = of(family).ok_or(Unavailable)?;
     match all.iter().all(|r| of(r).as_ref() == Some(&family)) {
         true => Ok(family),
-        false => Err(Refused("they are not made from one source".into())),
+        false => Err(Refused(TWO_SOURCES.into())),
     }
 }
 
@@ -1146,9 +1221,11 @@ impl Making {
         Ok(shown)
     }
 
-    /// The files that it has itself.
-    pub fn files(&self, r: &ArtifactRef) -> Result<Vec<SourceFile>> {
-        Ok(self.input(r, &mut Known::default())?.files)
+    /// As [`Registry::files`].
+    pub fn files(&self, r: &ArtifactRef) -> Result<Files> {
+        let input = self.input(r, &mut Known::default())?;
+        let files = self.registry.files_of(input);
+        files.map_err(|e| self.access.hide(e))
     }
 
     fn reads(&self, r: &ArtifactRef, events: &[Event]) {

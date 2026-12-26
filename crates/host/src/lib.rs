@@ -76,6 +76,7 @@ const LEDGER: &str = "harness:api/ledger@0.1.0";
 const CANDIDATES: &str = "harness:api/candidates@0.1.0";
 const TASK_TYPES: &str = "harness:api/task-types@0.1.0";
 const ARTIFACT_READ: &str = "harness:api/artifact-read@0.1.0";
+const SETTINGS: &str = "harness:api/settings@0.1.0";
 const PROPOSER_MODEL: &str = "harness:api/proposer-model@0.1.0";
 
 /// What one plugin call may use. A plugin gets its host's limits unless it
@@ -131,7 +132,7 @@ impl std::error::Error for LoadError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Crash {
     pub kind: CrashKind,
-    /// The whole error chain.
+    /// The whole error chain, or its root cause if the host failed.
     pub msg: String,
 }
 
@@ -177,10 +178,12 @@ fn crash(e: wasmtime::Error) -> Crash {
         None if e.downcast_ref::<OverLimit>().is_some() => CrashKind::Memory,
         None => CrashKind::Host,
     };
-    Crash {
-        kind,
-        msg: format!("{e:#}"),
-    }
+    let msg = match kind {
+        // What is above it is where the plugin was, which is not why.
+        CrashKind::Host => e.root_cause().to_string(),
+        _ => format!("{e:#}"),
+    };
+    Crash { kind, msg }
 }
 
 fn mismatch(e: wasmtime::Error) -> LoadError {

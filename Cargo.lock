@@ -1030,6 +1030,7 @@ dependencies = [
  "host",
  "kernel",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
