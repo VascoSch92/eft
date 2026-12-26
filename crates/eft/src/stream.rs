@@ -57,6 +57,7 @@ pub(crate) fn print_stream(view: &mut dyn Show, s: &mut Stream) -> bool {
     while let Ok(chunk) = s.rx.try_recv() {
         match chunk.pipe {
             Pipe::Stdout | Pipe::Stderr => text.push_str(&decode(&mut s.cut, &chunk.bytes)),
+            Pipe::Text if !view.live() => {}
             part => print_piece(view, s, part, &String::from_utf8_lossy(&chunk.bytes)),
         }
     }

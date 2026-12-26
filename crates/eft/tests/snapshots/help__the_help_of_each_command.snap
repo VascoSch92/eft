@@ -422,7 +422,8 @@ Examples:
 
 In a terminal, you type in a box under the conversation; /help lists
 the keys. With --plain, or without a terminal, it reads whole lines:
-the model's text goes to stdout, and the rest goes to stderr.
+the model's text goes to stdout, and the rest goes to stderr. A file
+or a pipe gets each reply once it is whole.
 Ctrl-D leaves. Ctrl-C stops a turn, and a second one exits at once.
 
 With -p, it sends one message and exits when the turn ends: with 0 if
