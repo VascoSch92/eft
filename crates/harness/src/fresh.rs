@@ -301,9 +301,22 @@ pub struct Run {
 
 /// A version of the agent, to run tasks with. Each run loads it anew, since
 /// its plugins read the store of that run and no other.
+#[derive(Clone)]
 pub struct Agent {
     commit: Commit,
     secrets: Arc<dyn Secrets>,
+    /// The tokens that whoever pays for a run has left.
+    left: u64,
+}
+
+impl Agent {
+    /// The same, whose runs are stopped once they took `left` tokens.
+    pub(crate) fn within(&self, left: u64) -> Agent {
+        Agent {
+            left,
+            ..self.clone()
+        }
+    }
 }
 
 /// What the recipe of an agent says of fresh runs, ready to run them.
@@ -330,7 +343,7 @@ fn runs(store: PathBuf) -> PathBuf {
 
 /// Where each of them has a store of its own, by its id.
 fn logs(store: PathBuf) -> PathBuf {
-    runs(store).join("logs")
+    train::run_stores(&store)
 }
 
 /// The provider `name`, with its workspaces in the store of the runs at
@@ -514,7 +527,7 @@ impl Runs {
 
     /// The store of the run `id`.
     pub fn store(&self, id: &ConversationId) -> PathBuf {
-        logs(self.root.clone()).join(&id.0)
+        train::run_store(&self.root, id)
     }
 
     /// The version of the agent at `version`, as [`Harness::load`] has it,
@@ -528,6 +541,7 @@ impl Runs {
         Ok(Agent {
             commit: agent.version().clone(),
             secrets,
+            left: kernel::Budget::UNLIMITED,
         })
     }
 
@@ -685,7 +699,7 @@ impl Runs {
             return Err(other_plan());
         }
         let id = new_id();
-        let agent = Harness::load_in(
+        let loaded = Harness::load_in(
             &self.source,
             Some(&agent.commit),
             agent.secrets.clone(),
@@ -701,8 +715,8 @@ impl Runs {
             Ok(workspace) => workspace.into(),
             Err(why) => return Ok(not_set_up(why)),
         };
-        let run = (&id, &agent, &workspace);
-        let report = self.turn(run, plan, task, &body.prompt, environment)?;
+        let run = (&id, &loaded, &workspace);
+        let report = self.turn(run, agent.left, plan, task, &body.prompt, environment)?;
         Ok(Run {
             report,
             workspace: Some(workspace),
@@ -714,6 +728,7 @@ impl Runs {
     fn turn(
         &self,
         (id, agent, workspace): (&ConversationId, &Harness, &Arc<dyn Workspace>),
+        left: u64,
         plan: &ExecutionPlan,
         task: &Input,
         prompt: &str,
@@ -756,6 +771,8 @@ impl Runs {
         let mut config = shared.config.clone();
         // Nobody is there to answer an ask that the recipe does not.
         config.gate.ask_ms = 0;
+        let own = config.budget.tokens;
+        config.budget.tokens = own.min(left);
         let mut agent = AgentLoop::new(
             shared.plugins.clone(),
             shared.log.clone(),
@@ -804,7 +821,7 @@ impl Runs {
         };
         append(Body::RunEnded(ended.clone()))?;
         Ok(Report {
-            end: ended.end,
+            end: kernel::cut_short(ended.end, ended.tokens, left, own),
             why: None,
             grade: None,
             trajectory: Some(id.clone()),
