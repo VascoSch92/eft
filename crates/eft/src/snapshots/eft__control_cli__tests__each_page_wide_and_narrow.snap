@@ -13,7 +13,7 @@ expression: "all.join(\"\\n\")"
 │  (nothing sent)                  ││                                                                        │┊
 │  2026-12-02 10:15 · 9 calls · /… ││                                                                        │┊
 │                                  ││                                                                        │┊
-│  Fix the \u{1b}[2J build         ││                                                                        │┊
+│  Fix the \x1b[2J build           ││                                                                        │┊
 │  2026-12-01 10:15 · 9 calls · /… ││                                                                        │┊
 │                                  ││                                                                        │┊
 ╰──────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────╯┊
@@ -43,7 +43,7 @@ expression: "all.join(\"\\n\")"
 │  Write a parser for dates, wit… │ → │                                │ → │                                 │┊
 │  9 calls · 4 answers            │   │                                │   │                                 │┊
 │                                 │   │                                │   │                                 │┊
-│  Fix the \u{1b}[2J build        │   │                                │   │                                 │┊
+│  Fix the \x1b[2J build          │   │                                │   │                                 │┊
 │  9 calls · 4 answers            │   │                                │   │                                 │┊
 │                                 │   │                                │   │                                 │┊
 ╰─────────────────────────────────╯   ╰────────────────────────────────╯   ╰─────────────────────────────────╯┊
@@ -69,7 +69,7 @@ expression: "all.join(\"\\n\")"
 │    │                                          ││                                                           │┊
 │    ● Try another policy                       ││ Files that are not committed                              │┊
 │    │ cand/3f9a1c2e rejected · cccccccc · 202… ││ eft.toml                                                  │┊
-│    │                                          ││ new \u{1b}[2J.md                                          │┊
+│    │                                          ││ new \x1b[2J.md                                            │┊
 │  ● │ Add policy-no-rm                         ││                                                           │┊
 │  │ │ main · bbbbbbbb · 2026-12-02 · ran 3 ti… ││ To make a version of them                                 │┊
 │  │ │                                          ││ cd /c/3f9a1c2e && git add -A && git commit                │┊

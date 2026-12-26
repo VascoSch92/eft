@@ -23,7 +23,7 @@ expression: "all.join(\"\\n\")"
                   Pinned                        Needs you                     Recent                                    ┊
                   none                          none                          Sort the photos         3h                ┊
                                                                               Write a parser for da…  1d                ┊
-                                                                              Fix the \u{1b}[2J bui…  3d                ┊
+                                                                              Fix the \x1b[2J build   3d                ┊
                                                                                                                         ┊
                       n new chat   ←→↑↓ choose   enter open   s settings   r read again   q leave                       ┊
 1 #d65480+1|e
@@ -101,7 +101,6 @@ expression: "all.join(\"\\n\")"
 19 dim|3h
 20 dim|…
 20 dim|1d
-21 dim|…
 21 dim|3d
 23 1|n
 23 dim| new chat

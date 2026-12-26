@@ -595,21 +595,15 @@ impl Tui {
     }
 
     /// After a resize or a return from Ctrl-Z: draws all of it again.
-    pub fn signaled(&mut self) -> Vec<Event> {
+    pub fn signaled(&mut self) {
         self.term.signaled();
         let size = size();
-        let resized = size != (self.width, self.height);
-        if resized {
+        if size != (self.width, self.height) {
             (self.pressed, self.selection) = (None, None);
         }
         (self.width, self.height) = size;
         self.changed = true;
         self.draw();
-        if resized {
-            vec![Event::Resize]
-        } else {
-            Vec::new()
-        }
     }
 
     /// A drag selects what it goes over, and its text is put on the

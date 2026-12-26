@@ -10,7 +10,7 @@ use clap::{Args, Subcommand};
 use harness::FileSecrets;
 use versions::{KeyEntry, McpServer, Versions, check_server};
 
-use crate::log_cli::clean;
+use crate::text::clean_line;
 use crate::{exit_codes, secret_cli};
 
 #[derive(Args)]
@@ -104,9 +104,9 @@ fn add(
     versions.add_mcp(name, &server).map_err(|e| e.to_string())?;
     println!("Added {name}. Asking it for its tools.");
     let tools = harness::mcp_tools(source, Arc::new(open()?), name)
-        .map_err(|e| format!("{name} is added, but gave no tools: {}", clean(&e)))?;
+        .map_err(|e| format!("{name} is added, but gave no tools: {}", clean_line(&e)))?;
     // Its first line says how many there are.
-    println!("{name}: {}", clean(tools.lines().next().unwrap_or("")));
+    println!("{name}: {}", clean_line(tools.lines().next().unwrap_or("")));
     Ok(())
 }
 
@@ -120,7 +120,7 @@ fn list(source: &Path) -> Result<(), String> {
         .try_for_each(|(name, server)| {
             let key = server.key.as_ref().map(|k| format!("  key {}", k.secret));
             let line = format!("{name}  {}{}", server.url, key.unwrap_or_default());
-            writeln!(out, "{}", clean(&line))
+            writeln!(out, "{}", clean_line(&line))
         })
         .and_then(|()| out.flush());
     match written {

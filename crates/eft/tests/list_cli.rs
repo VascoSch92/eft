@@ -223,10 +223,7 @@ fn a_workspace_cannot_move_the_cursor_or_break_its_line() {
     log(&store, "conv_a", 1, vec![started("/w/\x1b[2J\n\u{202e}x")]);
     let lines = stdout(&run(dir.path(), &["list"]));
     assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(
-        lines[0].ends_with(r"  /w/\u{1b}[2J\n\u{202e}x"),
-        "{lines:?}"
-    );
+    assert!(lines[0].ends_with(r"  /w/\x1b[2J\n\u{202e}x"), "{lines:?}");
 }
 
 #[test]

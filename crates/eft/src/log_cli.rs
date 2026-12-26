@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use types::{Body, ConversationId, Digest, Event, Seq};
 
 use crate::exit_codes;
+use crate::text::clean_line;
 
 /// Events read from the store at a time.
 const PAGE: u32 = 256;
@@ -356,14 +357,14 @@ fn text_line(event: &Event, inliner: Option<&Inliner>) -> Result<String, Failure
         inliner.inline(&mut body, false);
     }
     let call = match &event.call {
-        Some(call) => format!("  call={}", clean(&call.0)),
+        Some(call) => format!("  call={}", clean_line(&call.0)),
         None => String::new(),
     };
     Ok(format!(
         "{:>6}  {}  {:<18}{call}  {body}",
         event.seq,
         event.ts,
-        clean(event.kind())
+        clean_line(event.kind())
     ))
 }
 
@@ -382,23 +383,6 @@ fn json_line(event: &Event, inliner: &Inliner) -> Result<String, Failure> {
 
 fn encode(e: serde_json::Error) -> Failure {
     Failure::Message(e.to_string())
-}
-
-/// `s` with its control characters escaped, and those that change the
-/// direction of text, so a log can't move the cursor, change the
-/// terminal's colours or show a line in another order. The body is JSON,
-/// already escaped.
-pub(crate) fn clean(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        let turns = matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-        if c.is_control() || turns {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// Puts blob contents into bodies for `--inline-blobs`.
