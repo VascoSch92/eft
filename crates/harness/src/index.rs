@@ -13,9 +13,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use host::{Example, FileEntry, RunCase, Training};
-use kernel::Window;
+use kernel::{Exclusion, Window};
 use serde_json::Value;
-use train::{Access, ArtifactError, Registry};
+use train::{Access, ArtifactError, Now, Registry};
 use types::{ArtifactKind, ArtifactRef, Digest, Event};
 use versions::Versions;
 
@@ -58,23 +58,34 @@ impl Index {
 
     /// The case of this task, environment and verifier, if a search may name
     /// them and it is admitted on the plan that it has now. `None` is the
-    /// answer for all else alike. An error says that there is no plan since
-    /// the provider can't be reached or the resolver crashed.
+    /// answer for all else alike. An error says that the provider can't be
+    /// reached or that the resolver crashed.
     ///
     /// A case is tried once on each plan, also if it is left out: that runs
-    /// its check many times.
+    /// its check many times. If the provider fails and still does after that,
+    /// the case is tried again the next time.
     pub fn case(&self, case: &[ArtifactRef; 3]) -> Result<Option<Arc<Case>>, Error> {
+        let case = self.case_in(&self.registry.now()?, case)?;
+        Ok(case.map(|(_, case)| case))
+    }
+
+    /// The same with the window that it is in.
+    fn case_in(
+        &self,
+        now: &Now,
+        case: &[ArtifactRef; 3],
+    ) -> Result<Option<(Window, Arc<Case>)>, Error> {
         let [task, environment, verifier] = case;
         let named = [task, environment, verifier];
         // First, so that nothing of what is held back is read.
-        if self.registry.case(&self.search, named).is_err() {
+        let Ok(window) = now.case(&self.search, named) else {
             return Ok(None);
-        }
+        };
         let Some(runs) = &self.runs else {
             return Ok(None);
         };
         // A plan goes by what the environment says, and not by its files.
-        let Ok(says) = self.registry.get(&self.host, environment) else {
+        let Ok(says) = now.get(&self.host, environment) else {
             return Ok(None);
         };
         let says = Input {
@@ -83,36 +94,64 @@ impl Index {
             body: says.body,
             files: Vec::new(),
         };
-        let plan = match runs.plan(&says) {
-            Ok(plan) => plan,
-            Err(Error::Refused(_)) => return Ok(None),
-            Err(e) => return Err(e),
+        let plan = || match runs.plan(&says) {
+            Ok(plan) => Ok(Some(plan)),
+            Err(Error::Refused(_)) => Ok(None),
+            Err(e) => Err(e),
         };
-        let key = (named.map(|r| r.digest.clone()), plan.digest());
+        let Some(planned) = plan()? else {
+            return Ok(None);
+        };
+        let key = (named.map(|r| r.digest.clone()), planned.digest());
         let admitted = || self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(known) = admitted().get(&key) {
-            return Ok(known.clone());
+            return Ok(known.clone().map(|case| (window, case)));
         }
-        let read = |r| Input::stored(&self.registry, &self.host, r);
+        let read = |r| Input::stored_in(now, &self.host, r);
         let admit = || {
             let (task, environment) = (read(task)?, read(environment)?);
-            runs.admit(&plan, &task, &environment, &read(verifier)?)
+            runs.admit(&planned, &task, &environment, &read(verifier)?)
         };
         let case = match admit() {
-            Ok(admission) => admission.case.ok().map(Arc::new),
+            Ok(admission) => {
+                // It may be the provider that failed, and not the check.
+                if let Err(Exclusion::NoGrade(_)) = admission.case {
+                    plan()?;
+                }
+                admission.case.ok().map(Arc::new)
+            }
             // They don't fit, or the recipe names nothing that grades.
             Err(Error::Refused(_) | Error::Recipe(_)) => None,
             Err(e) => return Err(e),
         };
         admitted().insert(key, case.clone());
-        Ok(case)
+        Ok(case.map(|case| (window, case)))
     }
 
     /// The task that a verifier says it checks.
-    fn checks(&self, verifier: &ArtifactRef) -> Option<Digest> {
-        let body = self.registry.get(&self.host, verifier).ok()?.body;
+    fn checks(&self, now: &Now, verifier: &ArtifactRef) -> Option<Digest> {
+        let body = now.get(&self.host, verifier).ok()?.body;
         let body: Value = serde_json::from_str(&body).ok()?;
         Some(Digest(body["task"].as_str()?.into()))
+    }
+
+    /// Whether `example` is of the window `w`, and can be used: as a replay
+    /// that is a recorded trajectory, since you answered in no other.
+    fn takes(&self, now: &Now, w: Window, example: &Example) -> Result<bool, Error> {
+        match example {
+            Example::Replay(r) => {
+                let r = r.clone().into();
+                let there = now.find(&self.search, w, ArtifactKind::Trajectory);
+                let body = now.get(&self.search, &r).ok().map(|a| a.body);
+                let body: Option<Value> = body.and_then(|b| serde_json::from_str(&b).ok());
+                Ok(there.contains(&r) && body.is_some_and(|b| b["source"] == "recorded"))
+            }
+            Example::Fresh(case) => {
+                let case = [&case.task, &case.environment, &case.verifier];
+                let case = self.case_in(now, &case.map(|r| r.clone().into()))?;
+                Ok(case.is_some_and(|(window, _)| window == w))
+            }
+        }
     }
 }
 
@@ -181,15 +220,16 @@ impl host::Index for Index {
     fn cases(&self, w: host::Window) -> Result<Vec<RunCase>, String> {
         use ArtifactKind::*;
         let mut cases = Vec::new();
-        let families = self.registry.families(&self.search, window(w));
-        for family in families.map_err(text)? {
+        // What is revoked while the checks run is not there at the next call.
+        let now = self.registry.now().map_err(text)?;
+        for family in now.families(&self.search, window(w)) {
             let of = |kind| family.iter().filter(move |r| r.kind == kind);
             for verifier in of(Verifier) {
-                let checks = self.checks(verifier);
+                let checks = self.checks(&now, verifier);
                 for task in of(Task).filter(|task| Some(&task.digest) == checks.as_ref()) {
                     for environment in of(Environment) {
                         let case = [task, environment, verifier].map(Clone::clone);
-                        if self.case(&case).map_err(text)?.is_some() {
+                        if self.case_in(&now, &case).map_err(text)?.is_some() {
                             cases.push(RunCase {
                                 task: task.into(),
                                 environment: environment.into(),
@@ -228,9 +268,9 @@ impl Sampler {
         }
     }
 
-    /// What it chooses of the window `w`, `want` examples at most. Each is a
-    /// trajectory or a case that `index` lists there, or all are refused. An
-    /// error is for you alone.
+    /// What it chooses of the window `w`, `want` examples at most. Each is
+    /// another one, a recorded trajectory or a case that `index` lists there,
+    /// or all are refused. An error is for you alone.
     pub fn sample(
         &self,
         training: Arc<dyn Training>,
@@ -247,18 +287,16 @@ impl Sampler {
             let n = chosen.len();
             return Err(failed(format!("it chose {n} examples, and not {want}")));
         }
-        let index: &dyn host::Index = &*index;
-        let found = index.find(w, ArtifactKind::Trajectory).map_err(failed)?;
-        let runs = chosen.iter().any(|e| matches!(e, Example::Fresh(_)));
-        let cases = if runs { index.cases(w) } else { Ok(vec![]) };
-        let cases = cases.map_err(failed)?;
-        let there = |example: &Example| match example {
-            Example::Replay(r) => found.contains(&r.clone().into()),
-            Example::Fresh(case) => cases.contains(case),
-        };
-        if !chosen.iter().all(there) {
-            let why = "it chose what is no trajectory and no admitted case of the window";
-            return Err(failed(why.into()));
+        let now = index.registry.now()?;
+        for (i, example) in chosen.iter().enumerate() {
+            if chosen[..i].contains(example) {
+                return Err(failed("it chose an example twice".into()));
+            }
+            if !index.takes(&now, window(w), example)? {
+                let why = "it chose what is no recorded trajectory and no admitted case of the \
+                           window";
+                return Err(failed(why.into()));
+            }
         }
         Ok(chosen)
     }
