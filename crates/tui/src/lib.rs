@@ -64,8 +64,6 @@ pub enum Event {
     Back,
     /// This choice is your answer to the [`Question`], which is gone.
     Chose(usize),
-    /// The window changed size; the box is drawn again at the new size.
-    Resize,
     /// A paste was dropped: it never answers a [`Question`], nor goes in a
     /// box that takes only what is typed, as [`Tui::only_typed`] said.
     PasteDropped,

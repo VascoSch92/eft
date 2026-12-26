@@ -30,7 +30,7 @@ expression: "all.join(\"\\n\")"
 │                                                                              │┊
 │ Files that are not committed                                                 │┊
 │ eft.toml                                                                     │┊
-│ new \u{1b}[2J.md                                                             │┊
+│ new \x1b[2J.md                                                               │┊
 │                                                                              │┊
 │ To make a version of them                                                    │┊
 │ cd /c/3f9a1c2e && git add -A && git commit                                   │┊
@@ -162,7 +162,7 @@ expression: "all.join(\"\\n\")"
 ╭ tool-old ────────────────────────────────────────────────────────────────────╮┊
 │ eft uses these for nothing now.                                              │┊
 │                                                                              │┊
-│ An old \u{1b}[2J tool.                                                       │┊
+│ An old \x1b[2J tool.                                                         │┊
 │ /no/source/plugins/tool-old                                                  │┊
 │                                                                              │┊
 │                                                                              │┊

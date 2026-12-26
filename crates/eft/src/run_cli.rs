@@ -817,7 +817,6 @@ impl Chat {
                 // open: the turn may ask you something.
                 tui::Event::Back => self.back = self.within && !self.back,
                 tui::Event::Chose(k) => self.chose(k),
-                tui::Event::Resize => {}
                 tui::Event::PasteDropped => self.view.say_line(Kind::Ask, NO_PASTE),
             }
         }
