@@ -9,13 +9,13 @@ mod keys;
 mod list;
 mod mouse;
 mod plugins;
+mod running;
 #[cfg(test)]
 mod tests;
 mod versions;
 
 use std::collections::HashSet;
-use std::io::{self, IsTerminal, Read, Write};
-use std::os::fd::AsRawFd;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -34,7 +34,6 @@ use crate::list_cli::words;
 use crate::overview::{Overview, Talk};
 use crate::recent::Pins;
 use crate::rename::Rename;
-use crate::run_cli::LEAVE_ALL;
 use crate::settings::Settings;
 use crate::start::{Start, folders};
 use crate::story::Story;
@@ -43,6 +42,7 @@ use archive::{delete, place, task};
 use data::{TRAJECTORIES, env};
 use list::{Item, List, count, framed};
 use plugins::{ROW, STEPS, about_plugin};
+use running::{Ended, Running};
 use versions::{Shown, about_changes, shown};
 
 pub(crate) use list::day;
@@ -93,6 +93,7 @@ fn control(store: Option<PathBuf>) -> Result<(), String> {
     let ms = |since: Instant| since.elapsed().as_millis() as u64;
     let (came, mut followed) = (Instant::now(), Instant::now());
     loop {
+        control.reap();
         let (pose, left) = axolotl::pose(ms(came));
         control.pose = pose;
         panel.draw(|buffer| control.draw(buffer));
@@ -122,10 +123,11 @@ fn control(store: Option<PathBuf>) -> Result<(), String> {
                     panel.draw(|buffer| control.draw(buffer));
                     control.busy = None;
                     let ran = other_store(&store, source.as_deref()).and_then(|()| {
-                        let ran = panel.aside(|| talk_in(&chat));
+                        let ran = panel.aside(|| control.talk_in(&chat));
                         ran.map_err(|e| format!("the terminal: {e}"))?
                     });
-                    if ran == Ok(Ended::Exit) {
+                    let exit = ran == Ok(Ended::Exit);
+                    if exit && control.leaves() {
                         return Ok(());
                     }
                     let ran = ran.map(|_| ());
@@ -147,7 +149,8 @@ fn control(store: Option<PathBuf>) -> Result<(), String> {
                     panel.copy(&text);
                     pbcopy(&text);
                 }
-                Then::Leave => return Ok(()),
+                Then::Leave if control.leaves() => return Ok(()),
+                Then::Leave => {}
             }
         }
     }
@@ -172,49 +175,6 @@ fn other_store(shown: &Path, source: Option<&Path>) -> Result<(), String> {
             agents.display()
         )),
         _ => Ok(()),
-    }
-}
-
-/// How you left a chat.
-#[derive(Debug, PartialEq, Eq)]
-enum Ended {
-    Back,
-    /// With `/exit`, which leaves all of it.
-    Exit,
-}
-
-/// Runs `eft run` in this terminal until you leave it. Fails with what it
-/// said if it could not run.
-fn talk_in(chat: &Chat) -> Result<Ended, String> {
-    let eft = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut run = Command::new(eft);
-    run.args(["run", "--within"]);
-    match chat {
-        Chat::New { folder, message } => run.arg("--workspace").arg(folder).arg("--").arg(message),
-        Chat::Resume(id) => run.arg("--resume").arg(id),
-    };
-    let mut child = run
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("eft run: {e}"))?;
-    let ended = child.wait().map_err(|e| format!("eft run: {e}"))?;
-    match ended.code() {
-        Some(0) => return Ok(Ended::Back),
-        Some(code) if code == i32::from(LEAVE_ALL) => return Ok(Ended::Exit),
-        _ => {}
-    }
-    // What is there now: a command it left running may hold the other end.
-    let mut said = Vec::new();
-    if let Some(mut err) = child.stderr.take() {
-        // SAFETY: fcntl sets the flags of a pipe this process owns.
-        unsafe { libc::fcntl(err.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
-        let _ = err.read_to_end(&mut said);
-    }
-    let said = String::from_utf8_lossy(&said);
-    // Without a word it was a Ctrl-C.
-    match said.lines().find_map(|line| line.strip_prefix("eft: ")) {
-        Some(why) => Err(why.into()),
-        None => Ok(Ended::Back),
     }
 }
 
@@ -298,6 +258,8 @@ enum Over {
     Rename(Rename),
     /// Whether to delete this conversation, which you are asked.
     Delete(String),
+    /// Whether to leave, which stops the chats that run.
+    Leave,
 }
 
 struct Control {
@@ -349,6 +311,8 @@ struct Control {
     gear: Rect,
     /// What it does now, while it takes no keys.
     busy: Option<&'static str>,
+    /// The chats you left in the middle of a turn, which go on.
+    running: Vec<Running>,
     /// Why the last chat could not run.
     failed: Option<String>,
     /// When all of it was read.
@@ -402,6 +366,7 @@ impl Control {
             pose: Pose::default(),
             gear: Rect::ZERO,
             busy: None,
+            running: Vec::new(),
             failed: None,
             now,
         }

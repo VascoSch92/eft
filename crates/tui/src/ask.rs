@@ -33,6 +33,8 @@ pub struct Question {
 pub enum Did {
     /// This choice is the answer.
     Chose(usize),
+    /// Left, which goes back: the question goes on waiting.
+    Back,
     /// Nothing, or only what is shown changed.
     Nothing,
 }
@@ -102,6 +104,7 @@ impl Asking {
                 Key::Down => self.chosen += 1,
                 Key::Enter => return Did::Chose(self.chosen),
                 Key::Escape => return Did::Chose(last),
+                Key::Left => return Did::Back,
                 Key::Char(_) => {
                     if let Some(k) = letter {
                         return Did::Chose(k);
@@ -383,7 +386,8 @@ mod tests {
         ] {
             assert_eq!(after(keys), Some(Did::Chose(chose)), "{keys:?}");
         }
-        for key in [Key::Left, Key::Backspace, Key::Char('x'), Key::Tab] {
+        assert_eq!(after(&[Key::Left]), Some(Did::Back));
+        for key in [Key::Backspace, Key::Char('x'), Key::Tab] {
             assert_eq!(
                 after(std::slice::from_ref(&key)),
                 Some(Did::Nothing),
@@ -418,7 +422,7 @@ mod tests {
         let burst = [Key::Char('y'), Key::Enter];
         assert_eq!(asking.keys(&burst, start), Did::Nothing);
         // An arrow is no text, so a letter after it counts.
-        let moved = [Key::Left, Key::Char('y')];
+        let moved = [Key::Right, Key::Char('y')];
         assert_eq!(asking.keys(&moved, at(800)), Did::Chose(0));
     }
 }

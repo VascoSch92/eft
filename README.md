@@ -30,7 +30,10 @@ agent's source as git has them: `main`, the forks that `eft cand new` makes,
 and what is not committed.
 
 `n` starts a conversation from there, and Enter in Archive goes on with one:
-each opens the chat of `eft run`, and leaving it comes back. The right arrow
+each opens the chat of `eft run`, and leaving it comes back. In the middle of
+a turn, the left arrow comes back at once, and the turn goes on: the lists under
+the box say whether it works or asks you something, and Enter opens it again.
+Leaving `eft` stops what goes on, once you say yes. The right arrow
 reads one instead. `D` in Archive deletes one for good, once you say yes: its
 log, its name, and the messages, outputs and files that no other
 conversation has too.
