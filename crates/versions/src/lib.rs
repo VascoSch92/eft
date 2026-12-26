@@ -15,6 +15,7 @@
 //! whole hashes. A name that you give is another matter: git reads some
 //! names as it reads no hash, so each is resolved by a git of its own.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -23,9 +24,9 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 
 use agent_loop::{LoadedPlugin, Plugins};
-use host::{Host, Validator};
+use host::{Host, ToolSettings, Validator};
 use kernel::is_name;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use types::{Allow, CandId, Commit, Digest, Timestamp};
 
 mod build;
@@ -41,7 +42,7 @@ pub use bump::{Bumped, Upstream};
 pub use gate::{Candidate, Passed, Rejected, Review, Rules, SUPERSEDED, brief};
 pub use ledger::{Entry, Ledger};
 pub use plugin::PluginFile;
-pub use settings::Setting;
+pub use settings::{MCP_TOOL, Setting, check_server};
 
 /// What to do with an `eft.toml` made before eft built messages.
 const UPGRADE: &str = "[plugins] has no `messages`, the plugin that builds what the model sees. \
@@ -98,6 +99,40 @@ pub struct Manifest {
     pub plugins: Slots,
     pub model: ModelEntry,
     pub budget: BudgetEntry,
+    /// The MCP servers that the plugin `tool-mcp` uses, by name.
+    #[serde(default)]
+    pub mcp: BTreeMap<String, McpServer>,
+}
+
+/// `[mcp.<name>]`: a remote MCP server.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServer {
+    /// `https`, or `http` to this machine.
+    pub url: String,
+    /// What it is for, so that the agent knows when to use it.
+    pub about: Option<String>,
+    /// The key it needs. The name of a secret alone is sent as
+    /// `authorization: Bearer <the secret>`.
+    #[serde(default, deserialize_with = "key")]
+    pub key: Option<KeyEntry>,
+}
+
+/// The key of an MCP server: the name of a secret, or a whole entry.
+fn key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<KeyEntry>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(
+        untagged,
+        expecting = "the name of a secret, or { secret, header, prefix }"
+    )]
+    enum Key {
+        Secret(String),
+        Entry(KeyEntry),
+    }
+    Ok(Some(match Key::deserialize(d)? {
+        Key::Secret(secret) => KeyEntry::bearer(secret),
+        Key::Entry(entry) => entry,
+    }))
 }
 
 /// `[plugins]`: the plugin in each slot, by name.
@@ -134,13 +169,24 @@ pub struct ModelEntry {
     pub key: Option<KeyEntry>,
 }
 
-/// The header that carries the model's key, and the secret that holds it.
-#[derive(Deserialize)]
+/// The header that carries a key, and the secret that holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyEntry {
     pub secret: String,
     pub header: String,
     pub prefix: String,
+}
+
+impl KeyEntry {
+    /// `secret`, sent as `authorization: Bearer <its value>`.
+    pub fn bearer(secret: String) -> KeyEntry {
+        KeyEntry {
+            secret,
+            header: "authorization".into(),
+            prefix: "Bearer ".into(),
+        }
+    }
 }
 
 /// `[budget]`: what one turn may spend. `None` is no limit.
@@ -347,6 +393,10 @@ impl Versions {
             );
             return Err(Error::Manifest(why));
         }
+        for (name, server) in &m.mcp {
+            check_server(name, &server.url)
+                .map_err(|why| Error::Manifest(format!("[mcp.{name}]: {why}")))?;
+        }
         Ok(m)
     }
 
@@ -459,7 +509,11 @@ impl Versions {
         kept: &Path,
         shipped: &[Shipped<'_>],
     ) -> Result<Plugins, Error> {
-        let s = self.manifest(commit)?.plugins;
+        let Manifest {
+            plugins: s, mcp, ..
+        } = self.manifest(commit)?;
+        let mcp = serde_json::to_string(&mcp).expect("names and text");
+        let settings = ToolSettings::new([("mcp".to_string(), mcp)].into());
         let load = |name: &String| self.plugin(commit, name, kept, shipped);
         fn named<T>(
             name: &str,
@@ -490,7 +544,8 @@ impl Versions {
                 .push(named(n, load(n)?, |b| host.policy(b))?);
         }
         for n in &s.tools {
-            plugins.tools.push(named(n, load(n)?, |b| host.tool(b))?);
+            let tool = named(n, load(n)?, |b| host.tool_with(b, settings.clone()))?;
+            plugins.tools.push(tool);
         }
         for n in &s.models {
             let adapter = named(n, load(n)?, |b| host.model_adapter(b))?;
