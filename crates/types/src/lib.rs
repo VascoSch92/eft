@@ -717,6 +717,9 @@ pub enum RunEnd {
     /// The workspace could not be set up. The agent did nothing, so this
     /// is in a report and in no log.
     SetupFailed,
+    /// The budget that paid for it was spent. This is in a report alone: the
+    /// log of one that had begun says `limit`.
+    CutShort,
     /// What checks the task gave no answer, so this is no failed task. The
     /// log ends before the check: this is in a report too, and in no log.
     Ungraded,

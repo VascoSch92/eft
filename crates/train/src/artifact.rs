@@ -62,12 +62,15 @@ pub struct SourceFile {
     pub executable: bool,
 }
 
-/// Events of a conversation, from `first` to `last`.
+/// Events of a conversation or of a fresh run, from `first` to `last`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {
     pub conversation: ConversationId,
     pub first: Seq,
     pub last: Seq,
+    /// It is a fresh run, whose log is in a store of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub run: bool,
     /// The hash of these lines of its log, as they are on disk.
     pub lines: Digest,
     /// The files that the first of these events started from, if they are

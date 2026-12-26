@@ -135,6 +135,25 @@ pub mod sampler {
     });
 }
 
+pub mod task_search {
+    wasmtime::component::bindgen!({
+        path: "../../wit",
+        world: "harness:api/task-search",
+        imports: { default: trappable },
+        with: {
+            "harness:api/types": super::tool::harness::api::types,
+            "harness:api/train-data": super::search::harness::api::train_data,
+            "harness:api/train-types": super::search::harness::api::train_types,
+            "harness:api/ledger": super::search::harness::api::ledger,
+            "harness:api/candidates": super::search::harness::api::candidates,
+            "harness:api/proposer-model": super::search::harness::api::proposer_model,
+            "harness:api/task-types": super::resolver::harness::api::task_types,
+            "harness:api/artifact-read": super::generator::harness::api::artifact_read,
+            "harness:api/artifact-index": super::sampler::harness::api::artifact_index,
+        },
+    });
+}
+
 pub mod task_verifier {
     wasmtime::component::bindgen!({
         path: "../../wit",

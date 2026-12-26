@@ -90,18 +90,22 @@ impl Makers {
     /// `secrets`, and `[budget] model_calls` times at most. Without that key
     /// it may ask none.
     pub fn open(source: &Path, secrets: Box<dyn Secrets>) -> Result<Makers, Error> {
+        Makers::asking(source, Arc::new(Asks::open(source, secrets)?))
+    }
+
+    /// The same with calls of the model that something else counts too.
+    pub(crate) fn asking(source: &Path, asks: Arc<Asks>) -> Result<Makers, Error> {
         let versions = Versions::open(source)?;
         let main = versions.resolve("refs/heads/main")?;
         let recipe = train::Recipe::parse(&versions.recipe_file(&main)?.text)?;
         let manifest = versions.manifest(&main)?;
-        let root = store(source, manifest.store.clone())?;
+        let root = store(source, manifest.store)?;
         let (host, kept) = loader(source, &versions)?;
         let built = shipped::built();
-        let component = |name: &String| versions.plugin(&main, name, &kept, &built);
         let bad = |name: &str, e| Error::Plugin(name.into(), e);
         let load = |names: &[String], transforms: bool| {
             let load = |name: &String| {
-                let (build, bytes) = component(name)?;
+                let (build, bytes) = versions.plugin(&main, name, &kept, &built)?;
                 let plugin = match transforms {
                     true => host.transformer(&bytes).map(Kind::Transformer),
                     false => host.generator(&bytes).map(Kind::Generator),
@@ -122,16 +126,11 @@ impl Makers {
             ),
             None => (vec![], vec![]),
         };
-        let adapter = &manifest.model.adapter;
-        let adapter = host
-            .model_adapter(&component(adapter)?.1)
-            .map_err(|e| bad(adapter, e))?;
-        let calls = recipe.budget.map_or(0, |budget| budget.model_calls);
         Ok(Makers {
             registry: Arc::new(Registry::open(&root)),
             transformers,
             generators,
-            asks: Arc::new(Asks::new(secrets, manifest.model, adapter, calls)?),
+            asks,
             root,
             secret_files: recipe.fresh.map_or(vec![], |fresh| fresh.secret_files),
         })
@@ -160,6 +159,22 @@ impl Makers {
             let why = "the recipe has no transformer and no generator of that name";
             Error::Makes(name.into(), why.into())
         })?;
+        let made = self.call(access, maker, inputs, seed, MAKES.drafts);
+        made.map_err(|(_, why)| Error::Makes(name.into(), why))
+    }
+
+    /// The same of a generator alone, for a search: it says which kind of
+    /// failure it is, since the search may not learn the reason of each.
+    pub(crate) fn generate(
+        &self,
+        access: &Access,
+        name: &str,
+        inputs: &[ArtifactRef],
+        seed: u64,
+    ) -> Result<Vec<ArtifactRef>, (Unmade, String)> {
+        let maker = self.generators.iter().find(|maker| maker.name == name);
+        let none = || "the recipe names no such generator".to_string();
+        let maker = maker.ok_or_else(|| (Unmade::Refused, none()))?;
         self.call(access, maker, inputs, seed, MAKES.drafts)
     }
 
@@ -188,7 +203,8 @@ impl Makers {
             };
             for inputs in calls {
                 let most = MAKES.drafts.min(FAMILY - made.len());
-                for new in self.call(access, maker, &inputs, seed, most)? {
+                let new = self.call(access, maker, &inputs, seed, most);
+                for new in new.map_err(|(_, why)| Error::Makes(maker.name.clone(), why))? {
                     if !family.contains(&new) {
                         family.push(new.clone());
                         made.push(new);
@@ -206,14 +222,15 @@ impl Makers {
         inputs: &[ArtifactRef],
         seed: u64,
         drafts: usize,
-    ) -> Result<Vec<ArtifactRef>, Error> {
-        let failed = |why: String| Error::Makes(maker.name.clone(), why);
-        let refused = |e: ArtifactError| failed(e.to_string());
+    ) -> Result<Vec<ArtifactRef>, (Unmade, String)> {
+        let failed = |why: String| (Unmade::Failed, why);
         if let Some(r) = inputs.iter().find(|r| !maker.takes().contains(&r.kind)) {
-            return Err(failed(format!("it does not take a {:?}", r.kind)));
+            let why = format!("it does not take a {:?}", r.kind);
+            return Err((Unmade::Refused, why));
         }
         if let (Kind::Transformer(_), false) = (&maker.plugin, inputs.len() == 1) {
-            return Err(failed("it takes one trajectory for each call".into()));
+            let why = "it takes one trajectory for each call";
+            return Err((Unmade::Refused, why.into()));
         }
         let mut config = json!({});
         if !maker.settings.is_empty() {
@@ -227,7 +244,14 @@ impl Makers {
         };
         let making = self.registry.making(access.clone(), by, inputs);
         let call = Arc::new(Call {
-            making: making.map_err(refused)?,
+            making: making.map_err(|e| {
+                let kind = match e {
+                    ArtifactError::Unavailable => Unmade::Unavailable,
+                    ArtifactError::Refused(_) => Unmade::Refused,
+                    _ => Unmade::Failed,
+                };
+                (kind, e.to_string())
+            })?,
             asks: self.asks.clone(),
             root: self.root.clone(),
             secret_files: self.secret_files.clone(),
@@ -236,13 +260,18 @@ impl Makers {
             left: Mutex::new(READS),
             forbidden: AtomicBool::new(false),
             asked: AtomicBool::new(false),
+            spent: AtomicBool::new(false),
         });
         let proposed = match &maker.plugin {
             Kind::Transformer(t) => t.transform(call.clone(), &inputs[0], seed),
             Kind::Generator(g) => g.generate(call.clone(), inputs, seed),
         };
-        let proposed = proposed.map_err(|e| failed(e.to_string()))?;
-        let proposed = proposed.map_err(failed)?;
+        let made_none = |why: String| match call.spent.load(Relaxed) {
+            true => (Unmade::Spent, why),
+            false => (Unmade::Failed, why),
+        };
+        let proposed = proposed.map_err(|e| made_none(e.to_string()))?;
+        let proposed = proposed.map_err(made_none)?;
         // The plugin's instance is gone, and with it the other handle.
         let call = Arc::into_inner(call).ok_or_else(|| failed("it still runs".into()))?;
         if call.forbidden.into_inner() {
@@ -259,8 +288,22 @@ impl Makers {
             making.maker.config["model"] = self.asks.model.name.clone().into();
         }
         let drafts = proposed.into_iter().map(draft).collect();
-        making.finish(drafts).map_err(refused)
+        making.finish(drafts).map_err(|e| failed(e.to_string()))
     }
+}
+
+/// Why a call made nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unmade {
+    /// An input is not there, held back or revoked.
+    Unavailable,
+    /// The inputs may be named, but are not what it takes. The plugin was not
+    /// called.
+    Refused,
+    /// No call of the model was left.
+    Spent,
+    /// All else. The reason can have what the plugin read in it.
+    Failed,
 }
 
 /// The kind of a draft, and the size of its body and of each file.
@@ -298,6 +341,8 @@ struct Call {
     forbidden: AtomicBool,
     /// Whether it asked the model.
     asked: AtomicBool,
+    /// Whether it did when no call of it was left.
+    spent: AtomicBool,
 }
 
 impl Call {
@@ -446,7 +491,10 @@ impl host::Making for Call {
         self.asked.store(true, Relaxed);
         // A plugin that went on without the model would make something else
         // than with it, and the manifest would still name the model.
-        let spent = || "the budget of model calls is spent".to_string();
+        let spent = || {
+            self.spent.store(true, Relaxed);
+            "the budget of model calls is spent".to_string()
+        };
         self.asks.complete(request).ok_or_else(spent)?
     }
 }
