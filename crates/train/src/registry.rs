@@ -665,7 +665,7 @@ impl Registry {
     /// its `files_from` names.
     pub fn files(&self, access: &Access, r: &ArtifactRef) -> Result<Files> {
         let manifest = self.readable(access, r, &mut Known::default())?;
-        self.files_of(manifest)
+        self.files_of(manifest).map_err(|e| access.hide(e))
     }
 
     fn files_of(&self, manifest: Manifest) -> Result<Files> {

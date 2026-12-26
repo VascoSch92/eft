@@ -12,15 +12,16 @@ use std::process::Command;
 use std::sync::Arc;
 
 use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore, line_digest};
-use harness::{Error, Index, Runs, Sampler};
+use gateway::{Secret, Secrets};
+use harness::{Error, Index, Input, Runs, Sampler};
 use host::{Attempt, BuildReport, Example, Index as _, Outcome, ParamInfo, Rejection, Request};
 use host::{RunCase, Training};
 use kernel::Window;
 use serde_json::{Value, json};
 use train::{Access, Draft, NewFile, Origin, Record, Registry};
 use types::{
-    ArtifactKind, ArtifactRef, Body, By, ConversationId, ConversationStarted, Digest, Event,
-    InputBody, Timestamp,
+    ArtifactKind, ArtifactRef, Body, By, Commit, ConversationId, ConversationStarted, Digest,
+    Event, InputBody, Snapshot, Timestamp,
 };
 
 use ArtifactKind::{Environment, Task, Trajectory, Verifier};
@@ -28,7 +29,7 @@ use ArtifactKind::{Environment, Task, Trajectory, Verifier};
 const TRAIN: host::Window = host::Window::Train;
 const DEV: host::Window = host::Window::Dev;
 
-fn git(source: &Path, args: &[&str]) {
+fn git(source: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
         .arg(source)
@@ -38,6 +39,7 @@ fn git(source: &Path, args: &[&str]) {
         .output()
         .unwrap();
     assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().into()
 }
 
 /// What a sampler is told of the conversations.
@@ -182,13 +184,21 @@ impl World {
 
     /// The conversation `c` in `window`, as a trajectory.
     fn conversation(&mut self, c: &str, window: Window) -> ArtifactRef {
+        self.started_with(c, window, None)
+    }
+
+    /// The same, which started from the files of a commit.
+    fn started_with(&mut self, c: &str, window: Window, commit: Option<Commit>) -> ArtifactRef {
         let (id, log) = (ConversationId(c.into()), JsonlStore::new(&self.store));
         let message = LocalBlobStore::new(&self.store)
             .put(format!("said in {c}").as_bytes())
             .unwrap();
         let started = ConversationStarted {
             workspace: "/w".into(),
-            snapshot: None,
+            snapshot: commit.is_some().then(|| Snapshot {
+                commit,
+                ..Snapshot::default()
+            }),
         };
         let fence = log.acquire(&id).unwrap();
         for body in [
@@ -274,8 +284,8 @@ impl World {
         }
     }
 
-    /// What a search finds now. `fresh` as if the recipe has `[fresh]`.
-    fn index(&self, fresh: bool) -> Arc<Index> {
+    /// As a search reads them now, or as eft itself.
+    fn access(&self, host: bool) -> Access {
         let placed = |(c, window): &(String, Window)| train::Placed {
             id: ConversationId(c.clone()),
             counts: true,
@@ -285,10 +295,13 @@ impl World {
         let placed: Vec<_> = self.windows.iter().map(placed).collect();
         let record = Record::open(&self.store);
         let held = record.hold().unwrap();
-        let (search, host) = (
-            Access::search(&held, &placed).unwrap(),
-            Access::host(&held, &placed).unwrap(),
-        );
+        let access = if host { Access::host } else { Access::search };
+        access(&held, &placed).unwrap()
+    }
+
+    /// What a search finds now. `fresh` as if the recipe has `[fresh]`.
+    fn index(&self, fresh: bool) -> Arc<Index> {
+        let (search, host) = (self.access(false), self.access(true));
         let runs = fresh.then(|| Arc::new(Runs::open(&self.source).unwrap()));
         Arc::new(Index::open(self.registry(), search, host, runs))
     }
@@ -573,6 +586,95 @@ fn only_a_case_whose_check_can_be_trusted_is_listed_and_it_is_tried_once() {
     let replays = w.index(false);
     assert_eq!(replays.cases(TRAIN).unwrap(), []);
     assert_eq!(replays.find(TRAIN, Task).unwrap().len(), 2);
+}
+
+struct NoKey;
+
+impl Secrets for NoKey {
+    fn resolve(&self, _: &str) -> Option<Secret> {
+        None
+    }
+}
+
+/// The text of a file may be redacted in another conversation than the one
+/// that has the file.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_case_with_a_file_that_was_redacted_is_gone_and_is_not_run() {
+    let mut w = World::new();
+    w.sampler(None);
+    let files = w.store.join("files");
+    fs::create_dir_all(&files).unwrap();
+    fs::write(files.join("n.txt"), "0\n").unwrap();
+    fs::write(files.join("notes.txt"), "said in held").unwrap();
+    git(&files, &["init", "-q"]);
+    git(&files, &["add", "."]);
+    git(&files, &["commit", "-q", "-m", "x"]);
+    let commit = Commit(git(&files, &["rev-parse", "HEAD"]));
+    let to = w.store.join("snapshots.git");
+    git(
+        &files,
+        &["clone", "-q", "--bare", ".", to.to_str().unwrap()],
+    );
+
+    let c = w.started_with("c", Window::Train, Some(commit));
+    w.conversation("held", Window::Gate);
+    let task = w.add(Task, &c, json!({"prompt": "a task", "needs": []}), &[]);
+    let limits = json!({"seconds": 60, "memory_mb": 64});
+    let body = json!({"requires": ["scripted"], "limits": limits, "files_from": c.digest});
+    let case = [
+        task.clone(),
+        w.add(Environment, &c, body, &[]),
+        w.check(&task, "1\n"),
+    ];
+    let index = w.index(true);
+    assert_eq!(index.cases(TRAIN).unwrap(), [run(&case)]);
+    let before = index.case(&case).unwrap().unwrap();
+    let host = w.access(true);
+    let read = [&case[0], &case[1]].map(|r| Input::stored(&w.registry(), &host, r).unwrap());
+
+    w.redact("held");
+    assert_eq!(index.cases(TRAIN).unwrap(), []);
+    assert!(index.case(&case).unwrap().is_none());
+    assert_eq!(w.index(true).cases(TRAIN).unwrap(), []);
+    // Nor does one that was read before that get into a workspace.
+    let runs = Runs::open(&w.source).unwrap();
+    let agent = runs.agent(None, Arc::new(NoKey)).unwrap();
+    let plan = runs.plan(&read[1]).unwrap();
+    for refused in [
+        runs.run(&agent, &plan, &read[0], &read[1]).err(),
+        runs.measure(&agent, &before).err(),
+    ] {
+        let why = refused.unwrap().to_string();
+        assert!(why.contains("`notes.txt` was redacted"), "{why}");
+    }
+}
+
+/// The agent does not get what it is graded by, but a workspace does.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn no_result_is_graded_with_a_check_that_was_redacted() {
+    let mut w = World::new();
+    w.sampler(None);
+    let made = w.made("a", Window::Train);
+    w.conversation("held", Window::Gate);
+    let [task, environment, verifier] = &made.case;
+    let body = w.registry().get(&w.access(true), verifier).unwrap().body;
+    let to = |n: u8| format!("--- a/n.txt\n+++ b/n.txt\n@@ -1 +1 @@\n-0\n+{n}\n");
+    let files = [
+        ("reference.patch", &*to(1)),
+        ("wrong.patch", &*to(2)),
+        ("notes.txt", "said in held"),
+    ];
+    let body = serde_json::from_str(&body).unwrap();
+    let verifier = w.add(Verifier, task, body, &files);
+    let case = [task.clone(), environment.clone(), verifier];
+    let case = w.index(true).case(&case).unwrap().unwrap();
+    w.redact("held");
+    let runs = Runs::open(&w.source).unwrap();
+    let agent = runs.agent(None, Arc::new(NoKey)).unwrap();
+    let refused = runs.measure(&agent, &case).err();
+    assert!(matches!(refused, Some(Error::Refused(_))), "{refused:?}");
 }
 
 /// A stand-in for Docker. With a file `fails` next to it, it goes away when
