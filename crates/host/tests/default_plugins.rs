@@ -1176,13 +1176,14 @@ fn model_http_reads_a_long_streamed_reply_within_its_limits() {
         "choices":[{"index":0,"delta":{"content":"word "},"logprobs":null}],"usage":null}"#;
     let piece = a.piece(&[chunk.into()]).unwrap().unwrap();
     assert_eq!(piece.content, "word ");
+    let end = a.piece(&["[DONE]".into()]).unwrap().unwrap();
     // The worst case: each chunk of a long reply came alone, so each has
     // a line of its own in what was kept.
     let chunks = 60_000;
     let resp = host::HttpResponse {
         status: 200,
         headers: vec![("content-type".into(), "text/event-stream".into())],
-        body: format!("{}\n", piece.keep).repeat(chunks).into_bytes(),
+        body: (format!("{}\n", piece.keep).repeat(chunks) + &end.keep).into_bytes(),
     };
     let reply = a.decode(&resp).unwrap().unwrap();
     assert_eq!(reply.content.len(), "word ".len() * chunks);

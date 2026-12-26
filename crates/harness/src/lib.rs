@@ -77,6 +77,7 @@ mod sealed;
 #[cfg(unix)]
 mod secrets;
 pub mod shipped;
+mod skills;
 mod snapshot;
 mod trainer;
 
@@ -107,6 +108,7 @@ pub use mcp::mcp_tools;
 pub use sealed::{Cases, gate_cases};
 #[cfg(unix)]
 pub use secrets::{FileSecrets, default_secrets};
+pub use skills::{Skill, skills};
 pub use trainer::{Trained, Tried, train};
 
 #[derive(Debug)]

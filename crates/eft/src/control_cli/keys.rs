@@ -89,8 +89,22 @@ impl Control {
         }
     }
 
+    pub(super) fn read_skills(&mut self) {
+        if let (Some(Over::Settings(settings)), Some(source)) = (&mut self.over, &self.source) {
+            settings.read_skills(source, &self.start.folder);
+        }
+    }
+
     /// A key while the settings are open.
     fn settings_key(&mut self, key: Key) -> Then {
+        let then = self.setting_key(key);
+        match self.settings().is_some_and(Settings::wants_skills) {
+            true => Then::Skills,
+            false => then,
+        }
+    }
+
+    fn setting_key(&mut self, key: Key) -> Then {
         let (Some(Over::Settings(settings)), Some(source)) = (&mut self.over, &self.source) else {
             return Then::Stay;
         };
@@ -99,8 +113,10 @@ impl Control {
             && !settings.deleting()
         {
             let at = Position::new(m.col, m.row);
-            if m.what != MouseDid::Press {
-                // The wheel and a drag do nothing.
+            if matches!(m.what, MouseDid::WheelUp | MouseDid::WheelDown) {
+                settings.wheel(m.what == MouseDid::WheelDown);
+            } else if m.what != MouseDid::Press {
+                // A drag does nothing.
             } else if self.name.contains(at) {
                 self.over = None;
                 self.go_home();

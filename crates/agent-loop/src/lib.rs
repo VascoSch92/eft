@@ -231,10 +231,10 @@ const CONTEXT_FILE_BYTES: u64 = 64 << 10;
 
 /// The same for a file that a pattern matches: of a skill, the log needs
 /// only what it says of itself at its start.
-const MATCHING_FILE_BYTES: u64 = 8 << 10;
+pub const MATCHING_FILE_BYTES: u64 = 8 << 10;
 
 /// The most files that one pattern matches.
-const MATCHING_FILES: usize = 100;
+pub const MATCHING_FILES: usize = 100;
 
 const NOTHING: Budget = Budget {
     tokens: 0,

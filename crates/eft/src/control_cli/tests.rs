@@ -7,7 +7,7 @@ use super::home::GEAR;
 use super::plugins::OFF;
 use super::*;
 use crate::overview::{Agent, Candidate, Changes, Did, Plugin};
-use crate::settings::tests::settings;
+use crate::settings::tests::{settings, with_skills};
 use crate::start::Folder;
 use crate::{names, recent};
 
@@ -1029,10 +1029,18 @@ fn the_settings_are_in_the_middle_of_the_screen() {
         }
         c
     };
-    let (model, permissions, servers, secrets) = (0, 2, 3, 4);
+    // With so many skills read.
+    let found = |mut c: Control, n: usize| {
+        if let Some(Over::Settings(settings)) = &mut c.over {
+            with_skills(settings, n);
+        }
+        c
+    };
+    let (model, permissions, skills, servers, secrets) = (0, 2, 3, 4, 5);
     let down = [Key::Down, Key::Down, Key::Down];
     let typed = [Key::Enter, Key::DeleteToStart, Key::Char('9')];
     let choose = [Key::Enter, Key::Right];
+    let read = |k: usize| [&vec![Key::Down; k][..], &[Key::Enter]].concat();
     let delete = [Key::End, Key::Up, Key::Char('D')];
     let new = [Key::End, Key::Enter];
     let paste = |text: &str| [Key::Paste(text.into()), Key::Enter];
@@ -1057,6 +1065,18 @@ fn the_settings_are_in_the_middle_of_the_screen() {
         // With no room for all, the chosen one is in sight.
         after(&mut open(model, &["openai"]), &[Key::End], 50, 6),
         after(&mut open(permissions, &["openai"]), &choose, 80, 12),
+        after(&mut found(open(skills, &[]), 3), &choose, 80, 12),
+        after(&mut found(open(skills, &[]), 9), &[Key::End], 80, 12),
+        after(&mut found(open(skills, &[]), 9), &[Key::Escape], 80, 12),
+        // One of them, a bad one, and one longer than the screen at its end.
+        after(&mut found(open(skills, &[]), 3), &read(1), 80, 20),
+        after(&mut found(open(skills, &[]), 3), &read(2), 80, 20),
+        after(
+            &mut found(open(skills, &[]), 3),
+            &[&read(3)[..], &[Key::End]].concat(),
+            80,
+            10,
+        ),
         after(&mut open(secrets, &["openai"]), &delete, 80, 10),
         after(&mut open(secrets, &["openai"]), &naming, 80, 10),
         after(&mut open(secrets, &["openai"]), &name, 80, 10),
@@ -1102,9 +1122,16 @@ fn a_window_of_the_settings_opens_and_goes_back_to_the_list() {
     let mut c = control();
     c.over = Some(Over::Settings(settings(&["openai"])));
     // Each opens the one of its row, and the way back is to that row.
-    for (k, first) in ["URL", "Tokens per", "Wait for", "New MCP", "New secret"]
-        .into_iter()
-        .enumerate()
+    for (k, first) in [
+        "URL",
+        "Tokens per",
+        "Wait for",
+        "› Skills",
+        "New MCP",
+        "New secret",
+    ]
+    .into_iter()
+    .enumerate()
     {
         for back in [Key::Escape, Key::Left, Key::Backspace] {
             let shown = after(&mut c, &[Key::Enter], 100, 20);
@@ -1153,6 +1180,17 @@ fn no_screen_is_too_small() {
         c.over = Some(Over::Settings(settings(&[])));
         after(&mut c, &[Key::End, Key::Enter, Key::End], width, height);
         after(&mut c, &[Key::Enter], width, height);
+        let mut skills = settings(&[]);
+        with_skills(&mut skills, 3);
+        c.over = Some(Over::Settings(skills));
+        let window = [Key::Down, Key::Down, Key::Down, Key::Enter];
+        for keys in [
+            &window[..],
+            &[Key::End, Key::Enter],
+            &[Key::End, Key::PageUp],
+        ] {
+            after(&mut c, keys, width, height);
+        }
         c.over = None;
         c.key(Key::Paste("long ".repeat(200)));
         after(&mut c, &[], width, height);
