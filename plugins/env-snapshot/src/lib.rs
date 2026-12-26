@@ -29,7 +29,7 @@ wit_bindgen::generate!({ path: "../../wit", world: "harness:api/generator" });
 use std::collections::BTreeMap;
 
 use harness::api::artifact_read::{events, files, get};
-use harness::api::settings;
+use harness::api::generator_settings;
 use harness::api::task_types::NewFile;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -45,7 +45,7 @@ impl Guest for EnvSnapshot {
     }
 
     fn generate(inputs: Vec<ArtifactRef>, _seed: u64) -> Result<Vec<ArtifactDraft>, String> {
-        let settings = Settings::parse(&settings::get())?;
+        let settings = Settings::parse(&generator_settings::get())?;
         // All inputs are of one source, so the first will do.
         let whole = |r: &&ArtifactRef| get(r).is_some_and(|input| from_the_start(&input.body));
         let input = inputs.iter().find(whole).ok_or(NOT_WHOLE)?;

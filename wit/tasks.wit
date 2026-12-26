@@ -152,7 +152,7 @@ interface artifact-read {
 }
 
 /// What you tell a generator in `train.toml`, in `[settings.<plugin>]`.
-interface settings {
+interface generator-settings {
   /// JSON: an object with what is in that table, and `{}` if there is none.
   /// The manifest of all that the call makes has it too, so it is no place
   /// for a secret.
@@ -204,7 +204,7 @@ world transformer {
 world generator {
   import artifact-read;
   import proposer-model;
-  import settings;
+  import generator-settings;
   use task-types.{artifact-kind, artifact-ref, artifact-draft};
 
   record generator-kinds {
