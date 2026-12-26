@@ -2447,6 +2447,36 @@ fn a_streamed_reply_that_breaks_off_fails_the_turn() {
     assert!(stderr.contains("Provider disconnected"), "{stderr}");
 }
 
+/// A stream that ends as it should, but before the model was done. What came
+/// of it stays on the screen, no tool runs, and the conversation goes on.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_stream_that_ends_halfway_fails_the_turn() {
+    let call = json!({"tool_calls": [{"index": 0, "id": "x0", "type": "function",
+        "function": {"name": "fs", "arguments": "{\"op\": \"read_"}}]});
+    for more in [None, Some(chunk(call))] {
+        let h = home();
+        let chunks = [Some(chunk(json!({"content": "Half an ans"}))), more];
+        let chunks = chunks.iter().flatten();
+        let step = Step {
+            rest: Some(chunks.map(|c| format!("data: {c}\n\n")).collect()),
+            ..now(String::new())
+        };
+        let (port, _, server) = serve(vec![step, now(reply("Whole.", &[]))]);
+        source(&h, port, 60_000);
+
+        let out = piped(eft(&h, &[]), "Go.\nAgain.\n");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.stdout, b"Half an ans\nWhole.\n", "{stderr}");
+        let why = "the turn failed: the reply broke off: its stream ended before it was whole\n";
+        assert_eq!(stderr.matches(why).count(), 1, "{stderr}");
+        // The next message goes to a model that is told of no half reply.
+        let sent: Value = serde_json::from_str(&server.join().unwrap()[1]).unwrap();
+        let sent = sent["messages"].to_string();
+        assert!(sent.contains("Again.") && !sent.contains("Half"), "{sent}");
+    }
+}
+
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_source_can_turn_streaming_off() {

@@ -19,6 +19,8 @@
 //!   text or a summary goes on the one before it, and a signed text ends
 //!   its block. The usage is asked for, since OpenAI leaves it out of a
 //!   stream otherwise.
+//! - A stream says that it is whole with a `finish_reason`, with `[DONE]`, or
+//!   with both: some servers send only one. Without either it broke off.
 //! - The effort goes as `reasoning_effort`. From GPT-5.4 on, OpenAI refuses
 //!   tools with any but `none` here: `model-responses` is for that.
 //! - The tools are `[{"name", "description", "parameters"}]`, with the
@@ -38,6 +40,9 @@ const URL: &str = "https://api.openai.com/v1/chat/completions";
 
 /// The fields of a reply that hold the model's reasoning.
 const REASONING: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_details"];
+
+/// The event that ends a stream. It is no chunk: of it `join` keeps `done`.
+const DONE: &str = "[DONE]";
 
 fn parse(what: &str, s: &str) -> Result<Value, String> {
     serde_json::from_str(s).map_err(|e| format!("{what}: {e}"))
@@ -145,7 +150,8 @@ fn detail(details: &mut Vec<Value>, d: &Value) {
 }
 
 /// One chunk that says what `chunks` of a streamed reply say, in order.
-/// It keeps the last usage and the first error. Each chunk is read and
+/// It keeps the last usage, the first error, and whether the stream said
+/// that it is whole. Each chunk is read and
 /// dropped before the next, so a long reply needs no more room than it
 /// has text.
 fn join(chunks: impl IntoIterator<Item = Result<Value, String>>) -> Result<Value, String> {
@@ -153,6 +159,7 @@ fn join(chunks: impl IntoIterator<Item = Result<Value, String>>) -> Result<Value
     let mut calls: BTreeMap<u64, Value> = BTreeMap::new();
     let mut details = Vec::new();
     let (mut usage, mut error) = (Value::Null, Value::Null);
+    let mut done = false;
     for chunk in chunks {
         let chunk = chunk?;
         if !chunk["usage"].is_null() {
@@ -161,6 +168,9 @@ fn join(chunks: impl IntoIterator<Item = Result<Value, String>>) -> Result<Value
         if error.is_null() {
             error = chunk["error"].clone();
         }
+        // Some servers have an empty one in every chunk.
+        let reason = chunk["choices"][0]["finish_reason"].as_str();
+        done |= chunk["done"] == true || reason.is_some_and(|r| !r.is_empty());
         let d = &chunk["choices"][0]["delta"];
         for k in ["content", REASONING[0], REASONING[1]] {
             if let Some(more) = d[k].as_str() {
@@ -199,6 +209,9 @@ fn join(chunks: impl IntoIterator<Item = Result<Value, String>>) -> Result<Value
         if !v.is_null() {
             sum[k] = v;
         }
+    }
+    if done {
+        sum["done"] = true.into();
     }
     Ok(sum)
 }
@@ -242,12 +255,16 @@ impl Guest for ModelHttp {
             return Err(format!("status {}: {text}", resp.status));
         }
         let v = if streamed(&resp) {
-            if text.is_empty() {
+            let whole = json!({"done": true}).to_string();
+            if text.lines().all(|line| line == whole) {
                 return Err("response: the stream was empty".into());
             }
             let mut sum = join(text.lines().map(|line| parse("response", line)))?;
             if !sum["error"].is_null() {
                 return Err(format!("the reply broke off: {}", sum["error"]));
+            }
+            if sum["done"] != true {
+                return Err("the reply broke off: its stream ended before it was whole".into());
             }
             json!({"choices": [{"message": sum["choices"][0]["delta"].take()}],
                    "usage": sum["usage"].take()})
@@ -291,14 +308,18 @@ impl Guest for ModelHttp {
     fn piece(events: Vec<String>) -> Result<ModelPiece, String> {
         let chunks: Vec<Value> = events
             .iter()
-            .filter(|e| *e != "[DONE]")
+            .filter(|e| *e != DONE)
             .map(|e| parse("stream", e))
             .collect::<Result<_, _>>()?;
+        let done = events.iter().any(|e| e == DONE);
         if chunks.is_empty() {
             return Ok(ModelPiece {
                 content: String::new(),
                 reasoning: String::new(),
-                keep: String::new(),
+                keep: match done {
+                    true => json!({"done": true}).to_string(),
+                    false => String::new(),
+                },
             });
         }
         // Chunk by chunk, so that what is shown does not depend on how the
@@ -307,7 +328,10 @@ impl Guest for ModelHttp {
             .iter()
             .map(|c| thought(&c["choices"][0]["delta"]))
             .collect();
-        let sum = join(chunks.into_iter().map(Ok))?;
+        let mut sum = join(chunks.into_iter().map(Ok))?;
+        if done {
+            sum["done"] = true.into();
+        }
         Ok(ModelPiece {
             content: sum["choices"][0]["delta"]["content"]
                 .as_str()
@@ -490,7 +514,7 @@ mod tests {
 
     #[test]
     fn reasoning_that_comes_only_as_details_is_shown() {
-        let events: Vec<String> = ["Think", "ing."]
+        let mut events: Vec<String> = ["Think", "ing."]
             .iter()
             .map(|t| {
                 json!({"choices": [{"delta": {"reasoning_details": [
@@ -498,9 +522,53 @@ mod tests {
                 .to_string()
             })
             .collect();
+        events.push(DONE.into());
         let (reply, _, reasoning) = streamed(&events, &[1]);
         assert_eq!(reasoning, "Thinking.");
         assert_eq!(reply.unwrap().reasoning, "Thinking.");
+    }
+
+    /// One of the two marks is enough, wherever the events are cut. Without
+    /// one the reply is none, also if all that came could be read.
+    #[test]
+    fn a_stream_is_whole_only_if_it_says_so() {
+        let chunk = |delta: Value, reason: Value| {
+            json!({"choices": [{"delta": delta, "finish_reason": reason}]}).to_string()
+        };
+        let text = |reason| chunk(json!({"content": "Half"}), reason);
+        let call = json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+                          "function": {"name": "fs", "arguments": "{}"}}]});
+        let stop = |reason: &str| chunk(json!({}), reason.into());
+        let usage = json!({"choices": [], "usage": {"completion_tokens": 1}}).to_string();
+        let done = DONE.to_string();
+        for (events, whole) in [
+            (vec![text(Value::Null), done.clone()], true),
+            (vec![text(Value::Null), stop("stop")], true),
+            (vec![text(Value::Null), stop("stop"), usage.clone()], true),
+            (vec![text(Value::Null), stop("stop"), done.clone()], true),
+            (vec![text("length".into())], true),
+            (vec![text(Value::Null), text(Value::Null)], false),
+            (vec![text("".into()), text("".into())], false),
+            (vec![text(Value::Null), usage], false),
+            (
+                vec![text(Value::Null), chunk(call.clone(), Value::Null)],
+                false,
+            ),
+            (vec![chunk(call, Value::Null), stop("tool_calls")], true),
+        ] {
+            let each: Vec<usize> = (1..events.len()).collect();
+            for cuts in [vec![], each] {
+                let (reply, ..) = streamed(&events, &cuts);
+                match whole {
+                    true => assert!(reply.is_ok(), "{events:?}: {:?}", reply.err()),
+                    false => assert_eq!(
+                        reply.unwrap_err(),
+                        "the reply broke off: its stream ended before it was whole",
+                        "{events:?}"
+                    ),
+                }
+            }
+        }
     }
 
     #[test]
