@@ -46,6 +46,8 @@ mod run_cli;
 mod secret_cli;
 #[cfg(unix)]
 mod settings;
+
+mod skill;
 #[cfg(unix)]
 mod start;
 #[cfg(unix)]

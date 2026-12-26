@@ -147,7 +147,7 @@ expression: "all.join(\"\\n\")"
     │▌ skill-9           Use it for the task 9                             │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
                                                                                 ┊
-                         ↑↓ choose   esc back   q leave                         ┊
+                  ↑↓ choose   enter read   esc back   q leave                   ┊
 
      eft › Settings                                                             ┊
                                                                                 ┊
@@ -161,6 +161,59 @@ expression: "all.join(\"\\n\")"
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
                                                                                 ┊
                   ↑↓ choose   enter open   esc back   q leave                   ┊
+
+     eft › Settings › Skills › skill-1                                          ┊
+                                                                                ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │  ~/.agents/skills/skill-1/SKILL.md                                   │    ┊
+    │  Use it for the task 1                                               │    ┊
+    │                                                                      │    ┊
+    │  Task 1                                                              │    ┊
+    │                                                                      │    ┊
+    │  Do it in two steps:                                                 │    ┊
+    │                                                                      │    ┊
+    │    1. Read a.txt.                                                    │    ┊
+    │    2. Say what is in it, all of it, and in as many words as it takes │    ┊
+    │       to fill more than a row.                                       │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                         ↑↓ scroll   esc back   q leave                         ┊
+
+     eft › Settings › Skills › skill-2                                          ┊
+                                                                                ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │  ~/.agents/skills/skill-2/SKILL.md                                   │    ┊
+    │  it has no description                                               │    ┊
+    │                                                                      │    ┊
+    │  Task 2                                                              │    ┊
+    │                                                                      │    ┊
+    │  Do it in two steps:                                                 │    ┊
+    │                                                                      │    ┊
+    │    1. Read a.txt.                                                    │    ┊
+    │    2. Say what is in it, all of it, and in as many words as it takes │    ┊
+    │       to fill more than a row.                                       │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                         ↑↓ scroll   esc back   q leave                         ┊
+
+     eft › Settings › Skills › skill-3                                          ┊
+                                                                                ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │    1. Read a.txt.                                                    │    ┊
+    │    2. Say what is in it, all of it, and in as many words as it takes │    ┊
+    │       to fill more than a row.                                       │    ┊
+    │                                                                      │    ┊
+    │  … 1.2k more bytes in the file                                       │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                         ↑↓ scroll   esc back   q leave                         ┊
 
      eft › Settings › Secrets                                                   ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊

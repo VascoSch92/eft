@@ -20,6 +20,27 @@ mod skill;
 pub struct Skill {
     pub name: String,
     pub about: Result<String, String>,
+    /// Its file, as the plugin names it: in the workspace, or with `~/` in
+    /// your home folder.
+    pub path: String,
+    /// What the file says after its name and its description, or all of it if
+    /// it has none. Empty if it can't be read.
+    pub text: String,
+    /// How many bytes of the file come after `text`.
+    pub left_out: u64,
+}
+
+/// The most of one file that is in [`Skill::text`].
+const TEXT_BYTES: u64 = 64 << 10;
+
+/// `text` without what is between the first two `---`.
+fn after_front_matter(text: &str) -> &str {
+    let mut ends = text.split_inclusive('\n').scan(0, |end, line| {
+        *end += line.len();
+        Some((line.trim_end() == "---", *end))
+    });
+    let end = ends.by_ref().skip(1).find(|(rule, _)| *rule);
+    end.map_or(text, |(_, end)| &text[end..])
 }
 
 /// The skills of a conversation in `workspace` with the agent at `source`,
@@ -45,32 +66,72 @@ pub fn skills(
     let workspace = real.unwrap_or_else(|_| workspace.into());
     let mut found: Vec<Skill> = Vec::new();
     for pattern in plugin.files() {
-        let (limit, most) = (MATCHING_FILE_BYTES, MATCHING_FILES);
-        let matching = gateway.matching_files(&workspace.to_string_lossy(), pattern, limit, most);
+        let (workspace, most) = (workspace.to_string_lossy(), MATCHING_FILES);
+        let matching = gateway.matching_files(&workspace, pattern, TEXT_BYTES, most);
         let files = match matching {
             Ok(matching) => matching.files,
             Err(e) => {
-                let (name, about) = (pattern.clone(), Err(e.to_string()));
-                found.push(Skill { name, about });
+                found.push(Skill {
+                    name: pattern.clone(),
+                    about: Err(e.to_string()),
+                    path: pattern.clone(),
+                    text: String::new(),
+                    left_out: 0,
+                });
                 continue;
             }
         };
         for file in files {
             let folder = Path::new(&file.path).parent().and_then(Path::file_name);
             let folder = folder.unwrap_or_default().to_string_lossy().into_owned();
-            let read = file.read.map_err(|e| e.to_string()).and_then(|start| {
-                let text = String::from_utf8_lossy(&start.data);
-                skill::skill(&folder, &text).map_err(str::to_string)
-            });
-            let (name, about) = match read {
-                Ok((name, about)) => (name, Ok(about)),
-                Err(why) => (folder, Err(why)),
+            let skill = match file.read {
+                Ok(start) => {
+                    // As much of it as the plugin sees.
+                    let seen = start.data.len().min(MATCHING_FILE_BYTES as usize);
+                    let head = String::from_utf8_lossy(&start.data[..seen]);
+                    let all = String::from_utf8_lossy(&start.data);
+                    let (name, about, text) = match skill::skill(&folder, &head) {
+                        Ok((name, about)) => (name, Ok(about), after_front_matter(&all)),
+                        Err(why) => (folder, Err(why.to_string()), &*all),
+                    };
+                    Skill {
+                        name,
+                        about,
+                        path: file.path,
+                        text: text.into(),
+                        left_out: start.left_out,
+                    }
+                }
+                Err(e) => Skill {
+                    name: folder,
+                    about: Err(e.to_string()),
+                    path: file.path,
+                    text: String::new(),
+                    left_out: 0,
+                },
             };
-            let same = |s: &Skill| s.about.is_ok() && s.name == name;
-            if about.is_err() || !found.iter().any(same) {
-                found.push(Skill { name, about });
+            let same = |s: &Skill| s.about.is_ok() && s.name == skill.name;
+            if skill.about.is_err() || !found.iter().any(same) {
+                found.push(skill);
             }
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::after_front_matter;
+
+    #[test]
+    fn the_text_of_a_skill_is_what_comes_after_its_front_matter() {
+        for (all, text) in [
+            ("---\nname: a\n---\nDo it.\n", "Do it.\n"),
+            ("---\r\nname: a\r\n---\r\nDo it.", "Do it."),
+            ("---\nname: a\n---\nOne\n---\nTwo", "One\n---\nTwo"),
+            ("---\nname: a\n---", ""),
+        ] {
+            assert_eq!(after_front_matter(all), text, "{all:?}");
+        }
+    }
 }
