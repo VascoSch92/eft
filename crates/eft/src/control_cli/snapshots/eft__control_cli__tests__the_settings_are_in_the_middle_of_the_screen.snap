@@ -1,102 +1,94 @@
 ---
-source: crates/eft/src/control_cli.rs
+source: crates/eft/src/control_cli/tests.rs
 expression: "all.join(\"\\n\")"
 ---
+                                                                                                    ┊
                eft › Settings                                                                       ┊
                                                                                                     ┊
               ╭──────────────────────────────────────────────────────────────────────╮              ┊
               │▌ Model             small-model                                       │              ┊
-              │  URL               https://example.com/v1                            │              ┊
-              │  Key               openai                                            │              ┊
-              │  Longest reply     16,000 tokens                                     │              ┊
-              │  Context           64,000 tokens                                     │              ┊
-              │                                                                      │              ┊
-              │  Calls per turn    50                                                │              ┊
-              │  Tokens per turn   4,000,000                                         │              ┊
-              │  Time per turn     1.5 min                                           │              ┊
-              │                                                                      │              ┊
+              │  Limits            50 calls per turn                                 │              ┊
               │  Permissions       ask · before each call a policy asks about        │              ┊
-              │  Wait for you      5 min                                             │              ┊
-              │                                                                      │              ┊
-              │  docs              https://a.example/mcp · with a key                │              ┊
-              │  New MCP server                                                      │              ┊
-              │                                                                      │              ┊
-              │  openai            •••••••• · the model's key · the key of docs      │              ┊
-              │  New secret                                                          │              ┊
+              │  MCP servers       docs                                              │              ┊
+              │  Secrets           openai                                            │              ┊
               ╰──────────────────────────────────────────────────────────────────────╯              ┊
-                           ↑↓ choose   enter change   esc back   q leave                            ┊
-0 #d65480+1|e
-0 #e288a4+1|f
-0 #fab2c8+1|t
-0 dim| › 
-0 1|Settings
-2 you|╭──────────────────────────────────────────────────────────────────────╮
-3 you|│
-3 you+1|▌
-3 dim+1|Model
-3 1|             small-model                                       
-3 you|│
+                                                                                                    ┊
+                            ↑↓ choose   enter open   esc back   q leave                             ┊
+1 #d65480+1|e
+1 #e288a4+1|f
+1 #fab2c8+1|t
+1 dim| › 
+1 1|Settings
+3 you|╭──────────────────────────────────────────────────────────────────────╮
 4 you|│
-4 dim|URL
+4 you+1|▌
+4 dim+1|Model
+4 1|             small-model                                       
 4 you|│
 5 you|│
-5 dim|Key
+5 dim|Limits
 5 you|│
 6 you|│
-6 dim|Longest reply
+6 dim|Permissions
+6 dim| · before each call a policy asks about
 6 you|│
 7 you|│
-7 dim|Context
+7 dim|MCP servers
 7 you|│
 8 you|│
+8 dim|Secrets
 8 you|│
-9 you|│
-9 dim|Calls per turn
-9 you|│
-10 you|│
-10 dim|Tokens per turn
-10 you|│
-11 you|│
-11 dim|Time per turn
-11 you|│
-12 you|│
-12 you|│
-13 you|│
-13 dim|Permissions
-13 dim| · before each call a policy asks about
-13 you|│
-14 you|│
-14 dim|Wait for you
-14 you|│
-15 you|│
-15 you|│
-16 you|│
-16 dim|docs
-16 dim| · with a key
-16 you|│
-17 you|│
-17 dim|New MCP server
-17 you|│
-18 you|│
-18 you|│
-19 you|│
-19 dim|openai
-19 dim| · the model's key · the key of docs
-19 you|│
-20 you|│
-20 dim|New secret
-20 you|│
-21 you|╰──────────────────────────────────────────────────────────────────────╯
-22 1|↑↓
-22 dim| choose
-22 1|enter
-22 dim| change
-22 1|esc
-22 dim| back
-22 1|q
-22 dim| leave
+9 you|╰──────────────────────────────────────────────────────────────────────╯
+11 1|↑↓
+11 dim| choose
+11 1|enter
+11 dim| open
+11 1|esc
+11 dim| back
+11 1|q
+11 dim| leave
 
+                                                                                ┊
      eft › Settings                                                             ┊
+                                                                                ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │  Model             small-model · its key is not set                  │    ┊
+    │  Limits            50 calls per turn                                 │    ┊
+    │  Permissions       ask · before each call a policy asks about        │    ┊
+    │  MCP servers       docs · a key is not set                           │    ┊
+    │▌ Secrets           none                                              │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                                                                                ┊
+                  ↑↓ choose   enter open   esc back   q leave                   ┊
+
+                                                                                ┊
+     eft › Settings › Model                                                     ┊
+                                                                                ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │▌ Model             small-model                                       │    ┊
+    │  URL               https://example.com/v1                            │    ┊
+    │  Key               openai                                            │    ┊
+    │  Longest reply     16,000 tokens                                     │    ┊
+    │  Context           64,000 tokens                                     │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                                                                                ┊
+                 ↑↓ choose   enter change   esc back   q leave                  ┊
+
+                                                                                ┊
+     eft › Settings › Limits                                                    ┊
+                                                                                ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │▌ Calls per turn    50                                                │    ┊
+    │  Tokens per turn   4,000,000                                         │    ┊
+    │  Time per turn     1.5 min                                           │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                                                                                ┊
+                 ↑↓ choose   enter change   esc back   q leave                  ┊
+
+                                                                                ┊
+     eft › Settings › Model                                                     ┊
                                                                                 ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
     │  Model             small-model                                       │    ┊
@@ -104,126 +96,103 @@ expression: "all.join(\"\\n\")"
     │  Key               openai · not set                                  │    ┊
     │▌ Longest reply     9                                                 │    ┊
     │  Context           64,000 tokens                                     │    ┊
-    │                                                                      │    ┊
-    │  Calls per turn    50                                                │    ┊
-    │  Tokens per turn   4,000,000                                         │    ┊
-    │  Time per turn     1.5 min                                           │    ┊
-    │                                                                      │    ┊
-    │  Permissions       ask · before each call a policy asks about        │    ┊
-    │  Wait for you      5 min                                             │    ┊
-    │                                                                      │    ┊
-    │  docs              https://a.example/mcp · its key is not set        │    ┊
-    │  New MCP server                                                      │    ┊
-    │                                                                      │    ┊
-    │  New secret                                                          │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                                                                                ┊
                             enter save   esc cancel                             ┊
 
- eft › Settings                                   ┊
+ eft › Settings › Model                           ┊
 ╭────────────────────────────────────────────────╮┊
-│  New MCP server                                │┊
-│                                                │┊
-│  openai            •••••••• · the model's key… │┊
-│▌ New secret                                    │┊
+│  Longest reply     16,000 tokens               │┊
+│▌ Context           64,000 tokens               │┊
 ╰────────────────────────────────────────────────╯┊
   ↑↓ choose   enter change   esc back   q leave   ┊
 
-     eft › Settings                                                             ┊
+                                                                                ┊
+     eft › Settings › Permissions                                               ┊
+                                                                                ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
-    │  Model             small-model                                       │    ┊
-    │  URL               https://example.com/v1                            │    ┊
-    │  Key               openai                                            │    ┊
-    │  Longest reply     16,000 tokens                                     │    ┊
-    │  Context           64,000 tokens                                     │    ┊
-    │                                                                      │    ┊
-    │  Calls per turn    50                                                │    ┊
-    │  Tokens per turn   4,000,000                                         │    ┊
-    │  Time per turn     1.5 min                                           │    ┊
-    │                                                                      │    ┊
     │▌ Permissions       ‹ edits › · files in the workspace without asking │    ┊
     │  Wait for you      5 min                                             │    ┊
     │                                                                      │    ┊
-    │  docs              https://a.example/mcp · with a key                │    ┊
-    │  New MCP server                                                      │    ┊
     │                                                                      │    ┊
-    │  openai            •••••••• · the model's key · the key of docs      │    ┊
-    │  New secret                                                          │    ┊
+    │                                                                      │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                                                                                ┊
                       ←→ choose   enter save   esc cancel                       ┊
 
-     eft › Settings                                                             ┊
+     eft › Settings › Secrets                                                   ┊
+                                                                                ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
-    │  Wait for you      5 min                                             │    ┊
-    │                                                                      │    ┊
-    │  docs              https://a.example/mcp · with a key                │    ┊
-    │  New MCP server                                                      │    ┊
-    │                                                                      │    ┊
     │▌ openai            •••••••• · the model's key · the key of docs      │    ┊
+    │  New secret                                                          │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
                    Delete it for good?   y delete   esc keep                    ┊
 
-     eft › Settings                                                             ┊
+     eft › Settings › Secrets                                                   ┊
+                                                                                ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
-    │                                                                      │    ┊
-    │  docs              https://a.example/mcp · with a key                │    ┊
-    │  New MCP server                                                      │    ┊
-    │                                                                      │    ┊
     │  openai            •••••••• · the model's key · the key of docs      │    ┊
     │▌ New secret        github                                            │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
                           enter its value   esc cancel                          ┊
 
-     eft › Settings                                                             ┊
+     eft › Settings › Secrets                                                   ┊
+                                                                                ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
-    │                                                                      │    ┊
-    │  docs              https://a.example/mcp · with a key                │    ┊
-    │  New MCP server                                                      │    ┊
-    │                                                                      │    ┊
     │  openai            •••••••• · the model's key · the key of docs      │    ┊
     │▌ github            •••••••                                           │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
                             enter save   esc cancel                             ┊
 
-     eft › Settings                                                             ┊
+     eft › Settings › MCP servers                                               ┊
+                                                                                ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
-    │                                                                      │    ┊
-    │  Permissions       ask · before each call a policy asks about        │    ┊
-    │  Wait for you      5 min                                             │    ┊
-    │                                                                      │    ┊
     │  docs              https://a.example/mcp · with a key                │    ┊
     │▌ Its URL           https://b.example/mcp                             │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
                            enter its key   esc cancel                           ┊
 
-     eft › Settings                                                             ┊
+     eft › Settings › MCP servers                                               ┊
+                                                                                ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
-    │                                                                      │    ┊
-    │  Permissions       ask · before each call a policy asks about        │    ┊
-    │  Wait for you      5 min                                             │    ┊
-    │                                                                      │    ┊
     │  docs              https://a.example/mcp · with a key                │    ┊
     │▌ Its key           •••••••                                           │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
           enter save, or leave it empty if it needs none   esc cancel           ┊
 
-     eft › Settings                                                             ┊
+     eft › Settings › Secrets                                                   ┊
+                                                                                ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
-    │                                                                      │    ┊
-    │  docs              https://a.example/mcp · with a key                │    ┊
-    │  New MCP server                                                      │    ┊
-    │                                                                      │    ┊
     │  github            •••••••• · To open pull requests                  │    ┊
     │▌ openai            •••••••• · the model's key · For work · the key … │    ┊
+    │  New secret                                                          │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
      ↑↓ choose   enter change   e describe   D delete   esc back   q leave      ┊
 
-     eft › Settings                                                             ┊
+     eft › Settings › Secrets                                                   ┊
+                                                                                ┊
     ╭──────────────────────────────────────────────────────────────────────╮    ┊
-    │                                                                      │    ┊
-    │  docs              https://a.example/mcp · with a key                │    ┊
-    │  New MCP server                                                      │    ┊
-    │                                                                      │    ┊
     │  github            •••••••• · To open pull requests                  │    ┊
     │▌ openai            For work!                                         │    ┊
+    │  New secret                                                          │    ┊
+    │                                                                      │    ┊
+    │                                                                      │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
                     enter save what it is for   esc leave it                    ┊

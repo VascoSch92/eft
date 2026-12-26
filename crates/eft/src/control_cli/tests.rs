@@ -1016,21 +1016,25 @@ fn enter_in_the_archive_only_reads_one_that_runs_elsewhere() {
 
 #[test]
 fn the_settings_are_in_the_middle_of_the_screen() {
-    let open = |keys: &[&str]| {
+    let list = |keys: &[&str]| {
         let mut c = home();
         c.over = Some(Over::Settings(settings(keys)));
         c
     };
+    // In the window that is so many rows down the list.
+    let open = |downs: usize, keys: &[&str]| {
+        let mut c = list(keys);
+        for key in [&vec![Key::Down; downs][..], &[Key::Enter]].concat() {
+            c.key(key);
+        }
+        c
+    };
+    let (model, permissions, servers, secrets) = (0, 2, 3, 4);
     let down = [Key::Down, Key::Down, Key::Down];
     let typed = [Key::Enter, Key::DeleteToStart, Key::Char('9')];
-    let choose = [
-        &[Key::End][..],
-        &[const { Key::Up }; 5],
-        &[Key::Enter, Key::Right],
-    ]
-    .concat();
+    let choose = [Key::Enter, Key::Right];
     let delete = [Key::End, Key::Up, Key::Char('D')];
-    let new = [Key::End, Key::Up, Key::Up, Key::Enter];
+    let new = [Key::End, Key::Enter];
     let paste = |text: &str| [Key::Paste(text.into()), Key::Enter];
     let url = [
         &new[..],
@@ -1045,18 +1049,21 @@ fn the_settings_are_in_the_middle_of_the_screen() {
     let about = ["github To open pull requests", "openai For work"];
     name.extend([Key::Enter, Key::Paste("sk-1234".into())]);
     let all = [
-        snapshot(&drawn(&mut open(&["openai"]), &[], 100, 23), true),
-        after(&mut open(&[]), &[&down[..], &typed].concat(), 80, 22),
+        snapshot(&drawn(&mut list(&["openai"]), &[], 100, 12), true),
+        after(&mut list(&[]), &[Key::End], 80, 12),
+        after(&mut open(model, &["openai"]), &[], 80, 12),
+        after(&mut open(1, &[]), &[], 80, 12),
+        after(&mut open(model, &[]), &[&down[..], &typed].concat(), 80, 12),
         // With no room for all, the chosen one is in sight.
-        after(&mut open(&["openai"]), &[Key::End], 50, 8),
-        after(&mut open(&["openai"]), &choose, 80, 22),
-        after(&mut open(&["openai"]), &delete, 80, 10),
-        after(&mut open(&["openai"]), &naming, 80, 10),
-        after(&mut open(&["openai"]), &name, 80, 10),
-        after(&mut open(&["openai"]), &url, 80, 10),
-        after(&mut open(&["openai"]), &key, 80, 10),
-        after(&mut open(&about), &[Key::End, Key::Up], 80, 10),
-        after(&mut open(&about), &describe, 80, 10),
+        after(&mut open(model, &["openai"]), &[Key::End], 50, 6),
+        after(&mut open(permissions, &["openai"]), &choose, 80, 12),
+        after(&mut open(secrets, &["openai"]), &delete, 80, 10),
+        after(&mut open(secrets, &["openai"]), &naming, 80, 10),
+        after(&mut open(secrets, &["openai"]), &name, 80, 10),
+        after(&mut open(servers, &["openai"]), &url, 80, 10),
+        after(&mut open(servers, &["openai"]), &key, 80, 10),
+        after(&mut open(secrets, &about), &[Key::End, Key::Up], 80, 10),
+        after(&mut open(secrets, &about), &describe, 80, 10),
     ];
     insta::assert_snapshot!(all.join("\n"));
 }
@@ -1091,9 +1098,41 @@ fn the_settings_go_back_to_the_page_they_were_opened_on() {
 }
 
 #[test]
+fn a_window_of_the_settings_opens_and_goes_back_to_the_list() {
+    let mut c = control();
+    c.over = Some(Over::Settings(settings(&["openai"])));
+    // Each opens the one of its row, and the way back is to that row.
+    for (k, first) in ["URL", "Tokens per", "Wait for", "New MCP", "New secret"]
+        .into_iter()
+        .enumerate()
+    {
+        for back in [Key::Escape, Key::Left, Key::Backspace] {
+            let shown = after(&mut c, &[Key::Enter], 100, 20);
+            assert!(shown.contains(first), "{k} {shown}");
+            // The keys stop at the ends of the window.
+            after(&mut c, &[Key::Up, Key::Home, Key::Up], 100, 20);
+            after(&mut c, &[Key::End, Key::Down, Key::Down], 100, 20);
+            assert_eq!(shown, after(&mut c, &[Key::Home], 100, 20));
+            let list = after(&mut c, &[back], 100, 20);
+            assert!(list.contains("Limits") && !list.contains(first), "{list}");
+        }
+        c.key(Key::Down);
+    }
+    // From a window, `s` closes them all.
+    c.key(Key::Enter);
+    c.key(Key::Char('s'));
+    assert!(c.over.is_none());
+}
+
+#[test]
 fn a_click_on_a_setting_changes_it_and_a_click_beside_it_does_not() {
     let mut c = control();
     c.over = Some(Over::Settings(settings(&["openai"])));
+    let list = after(&mut c, &[], 100, 20);
+    let at = list.lines().position(|l| l.contains("Model")).unwrap() as u16;
+    click(&mut c, 2, at);
+    assert_eq!(after(&mut c, &[], 100, 20), list);
+    click(&mut c, 40, at);
     let shown = after(&mut c, &[], 100, 20);
     let row = |of: &str| shown.lines().position(|l| l.contains(of)).unwrap() as u16;
     let typing = |c: &Control| c.settings().is_some_and(Settings::typing);
@@ -1112,7 +1151,8 @@ fn no_screen_is_too_small() {
         after(&mut c, &[], width, height);
         after(&mut c, &[Key::Char('n')], width, height);
         c.over = Some(Over::Settings(settings(&[])));
-        after(&mut c, &[Key::End, Key::Enter], width, height);
+        after(&mut c, &[Key::End, Key::Enter, Key::End], width, height);
+        after(&mut c, &[Key::Enter], width, height);
         c.over = None;
         c.key(Key::Paste("long ".repeat(200)));
         after(&mut c, &[], width, height);
