@@ -1,7 +1,7 @@
 //! What a search finds among the training artifacts, and what a sampler may
 //! choose of it. `fixture-chooses` does what the test tells it to. What a
 //! sampler asks of the conversations is answered by the test itself. No
-//! model is asked, and no program runs.
+//! model is asked, and no program runs but a stand-in for an engine.
 
 #![cfg(unix)]
 
@@ -460,7 +460,11 @@ fn what_is_private_looks_like_what_is_not_there() {
     assert!(said[1][1].as_str().unwrap().contains("said in shown"));
     assert_eq!(said[2..], [json!(["n.txt"]), json!("0\n")]);
 
-    // Nor can it choose any of that. Nothing says which it was.
+    // Nor can it choose any of that, or what is no recorded trajectory.
+    // Nothing says which it was.
+    let fresh = json!({"source": "fresh", "conversation": "shown"});
+    let fresh = w.add(Trajectory, &shown.trajectory, fresh, &[]);
+    assert!(index.find(TRAIN, Trajectory).unwrap().contains(&fresh));
     let chooses = |examples: Vec<Vec<&ArtifactRef>>, want: u32| {
         let name = |r: &&ArtifactRef| json!([kind(r), r.digest]);
         let all: Vec<Value> = examples
@@ -480,6 +484,7 @@ fn what_is_private_looks_like_what_is_not_there() {
         vec![&gate.trajectory],
         vec![&gone.trajectory],
         vec![&nowhere],
+        vec![&fresh],
         vec![&shown.case[2]],
         dev.case.iter().collect(),
         gate.case.iter().collect(),
@@ -492,6 +497,11 @@ fn what_is_private_looks_like_what_is_not_there() {
         refused.insert(e.to_string());
     }
     assert_eq!(refused.len(), 1, "{refused:?}");
+    // Each would be paid for, and count, as often as it was chosen.
+    for one in &good {
+        let e = chooses(vec![one.clone(), one.clone()], 9).unwrap_err();
+        assert!(e.to_string().contains("an example twice"), "{e}");
+    }
     let e = chooses(good, 1).unwrap_err().to_string();
     assert!(e.contains("2 examples, and not 1"), "{e}");
 }
@@ -552,4 +562,86 @@ fn only_a_case_whose_check_can_be_trusted_is_listed_and_it_is_tried_once() {
     let replays = w.index(false);
     assert_eq!(replays.cases(TRAIN).unwrap(), []);
     assert_eq!(replays.find(TRAIN, Task).unwrap().len(), 2);
+}
+
+/// A stand-in for Docker. With a file `fails` next to it, it goes away when
+/// it is to make a container. With `wrong` no program prints what it should.
+const ENGINE: &str = r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+if [ -e down ]; then echo "no daemon" >&2; exit 1; fi
+case "$1" in
+  version) echo "$(cat version) linux/any" ;;
+  image) echo ;;
+  create)
+    if [ -e fails ]; then touch down; echo "no daemon" >&2; exit 1; fi
+    for arg; do case "$arg" in --workdir=*) dir="${arg#--workdir=}" ;; esac; done
+    case "$*" in
+      *memory.max*) echo 67108864 > "said.$$" ;;
+      *" n.txt") if [ -e wrong ]; then echo 9; else cat "$dir/n.txt"; fi > "said.$$" ;;
+      *) echo old > "said.$$" ;;
+    esac
+    echo $$ ;;
+  start) cat "said.$4" ;;
+  inspect) echo 2026 ;;
+esac
+"#;
+
+/// An engine that goes away while a check is tried says nothing of the case,
+/// and what was found out on one version of it says nothing of the next.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_case_is_left_out_for_its_check_and_not_for_the_engine() {
+    use std::os::unix::fs::PermissionsExt;
+    const NAME: &str = "a_case_is_left_out_for_its_check_and_not_for_the_engine";
+    let Some(bin) = std::env::var_os("STAND_IN") else {
+        // The stand-in is found by the PATH, which is the whole process's.
+        let bin = tempfile::tempdir().unwrap();
+        let docker = bin.path().join("docker");
+        fs::write(&docker, ENGINE).unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--include-ignored"])
+            .env("STAND_IN", bin.path())
+            .env("PATH", format!("{}:{path}", bin.path().display()))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        return;
+    };
+    let bin = PathBuf::from(bin);
+    let mut w = World::new();
+    w.sampler(None);
+    let recipe = fs::read_to_string(w.source.join("train.toml")).unwrap();
+    let (before, _) = recipe.split_once("[fresh]").unwrap();
+    let recipe = format!(
+        "{before}[fresh]\nprovider = \"container\"\n[fresh.runtimes]\n\
+         \"oci:python@sha256:{}\" = [\"python-3.13\"]\n",
+        "0".repeat(64)
+    );
+    fs::write(w.source.join("train.toml"), recipe).unwrap();
+    git(&w.source, &["commit", "-qam", "containers"]);
+    fs::write(bin.join("version"), "1").unwrap();
+    let from = w.conversation("a", Window::Train);
+    let body = json!({"prompt": "a task", "needs": []});
+    let task = w.add(Task, &from, body, &[]);
+    let (environment, verifier) = (w.environment(&task, "python-3.13"), w.check(&task, "1\n"));
+    let cases = vec![run(&[task, environment, verifier])];
+
+    let index = w.index(true);
+    fs::write(bin.join("fails"), "").unwrap();
+    let e = index.cases(TRAIN).unwrap_err();
+    assert!(e.contains("no daemon"), "{e}");
+    for file in ["fails", "down"] {
+        fs::remove_file(bin.join(file)).unwrap();
+    }
+    assert_eq!(index.cases(TRAIN).unwrap(), cases);
+
+    // It is tried again on another version, and only there.
+    fs::write(bin.join("wrong"), "").unwrap();
+    assert_eq!(index.cases(TRAIN).unwrap(), cases);
+    fs::write(bin.join("version"), "2").unwrap();
+    assert_eq!(index.cases(TRAIN).unwrap(), []);
+    fs::write(bin.join("version"), "1").unwrap();
+    assert_eq!(index.cases(TRAIN).unwrap(), cases);
 }
