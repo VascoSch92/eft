@@ -4646,6 +4646,59 @@ fn control_goes_through_its_pages_and_gives_the_terminal_back() {
 }
 
 #[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn the_skills_are_listed_and_turned_on_in_the_settings() {
+    let h = home();
+    let out = Command::new(env!("CARGO_BIN_EXE_eft"))
+        .arg("init")
+        .env("HOME", &h.home)
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let skill = |dir: &Path, name: &str, text: &str| {
+        let dir = dir.join(".agents/skills").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), text).unwrap();
+    };
+    let of = |about: &str| format!("---\ndescription: {about}\n---\n");
+    skill(&h.home, "pdf", &of("Fill in forms"));
+    skill(&h.home, "both", &of("The one at home"));
+    skill(&h.work, "both", &of("The one at work"));
+    skill(&h.work, "bad", "No front matter");
+    let file = h.home.join(".eft/source/eft.toml");
+    let was = fs::read_to_string(&file).unwrap();
+    assert!(!was.contains("context-skills"), "{was}");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eft"));
+    cmd.env("HOME", &h.home).current_dir(&h.work);
+    let mut s = Session::spawn(cmd, Some((20, 100)), false);
+    s.shows("enter start");
+    s.send("\x1b[A");
+    s.shows("s settings");
+    s.send("s");
+    s.shows("› Settings");
+    s.send("\x1b[B\x1b[B\x1b[B\r");
+    s.shows("Settings › Skills");
+    s.shows("off · 2 found");
+    s.shows("bad               it does not begin with a name and a description");
+    s.shows("both              The one at work");
+    s.shows("pdf               Fill in forms");
+    s.send("\r");
+    s.shows("‹ off ›");
+    s.send("\x1b[C\r");
+    s.shows("Saved");
+    s.shows("on · 2 found");
+    let now = fs::read_to_string(&file).unwrap();
+    let bound = "context = [\"context-agents-md\", \"context-skills\"]";
+    assert!(now.contains(bound), "{now}");
+    s.send("\r\x1b[C\r");
+    s.shows("off · 2 found");
+    assert_eq!(fs::read_to_string(&file).unwrap(), was);
+    s.send("q");
+}
+
+#[test]
 fn a_setting_changed_in_control_is_a_commit() {
     let h = home();
     let source = h.home.join(".eft/source");
