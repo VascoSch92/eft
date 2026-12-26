@@ -23,8 +23,8 @@ impl Control {
         }
     }
 
-    /// Opens the chat of the conversation `id`. While another eft runs it,
-    /// only its page: one at a time writes to it.
+    /// Opens the chat of the conversation `id`. While an eft in another
+    /// terminal runs it, only its page: one at a time writes to it.
     pub(super) fn open_listed(&mut self, id: &str) -> Then {
         let is = |t: &Talk| t.id == id;
         match self.seen.conversations.iter().position(is) {
@@ -38,7 +38,7 @@ impl Control {
         let Some(talk) = self.seen.conversations.get(k) else {
             return Then::Stay;
         };
-        if !talk.live {
+        if !talk.live || self.runs(&talk.id) {
             return Then::Chat(Chat::Resume(talk.id.clone()));
         }
         self.go(Page::Archive as usize);
@@ -70,7 +70,7 @@ pub(super) fn delete(store: &Path, id: &str) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(e @ harness::Error::Left(_)) => Err(format!("it is deleted, but {e}")),
         Err(harness::Error::Leased) => {
-            return Err("It runs in another terminal, so it was not deleted".into());
+            return Err("It is still running, so it was not deleted".into());
         }
         Err(e) => return Err(format!("it can't be deleted: {e}")),
     };
