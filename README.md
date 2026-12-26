@@ -35,21 +35,23 @@ reads one instead. `D` in Archive deletes one for good, once you say yes: its
 log, its name, and the messages, outputs and files that no other
 conversation has too.
 
-`[⚙]` above the card of Data, or `s`, opens the settings: the model, its URL
-and the name of its key, how long a reply and the context may be, what a turn
-may spend, the permissions, and how long a question waits for you. Each is
-changed in its place, and saved in `eft.toml` as a commit, so Versions has it
+`[⚙]` above the card of Data, or `s`, opens the settings, a list of windows:
+Model, Limits, Permissions, MCP servers and Secrets. Enter or a click opens
+one, and Escape goes back. Model has its URL too, the name of its key, and how
+long a reply and the context may be; Limits is what a turn may spend; and
+Permissions also says how long a question waits for you. Each is changed in
+its place, and saved in `eft.toml` as a commit, so Versions has it
 and `eft rollback` takes it back. An open chat has it from its next turn. The
 plugins are changed in the file.
 
-Your MCP servers are next, and the agent uses their tools. New MCP server asks
+The agent uses the tools of your MCP servers. New MCP server asks
 for a name, a URL and, if the server needs one, a key, which goes to your
 secrets as `mcp-<name>`. Enter changes a server's URL and `D` deletes it. In a
 shell, `eft mcp add github https://api.githubcopilot.com/mcp/readonly --key
 github` adds one and says how many tools it has. Servers that ask you to sign
 in with a browser don't work yet.
 
-Your secrets are below them, by name. A value is never shown, and is in no
+Your secrets are there by name. A value is never shown, and is in no
 commit: it goes to `~/.eft/secrets.toml`, which only you can read, as with
 `eft secret`. Enter gives one a new value, `e` says what it is for, `D` deletes it,
 and New secret adds one. An open chat has the change once you open it again.
