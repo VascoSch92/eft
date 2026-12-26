@@ -303,15 +303,16 @@ fn private_key(rest: &[u8]) -> bool {
     let rest = String::from_utf8_lossy(&rest[..rest.len().min(256)]);
     let rest = rest.replace("\\r", "\n").replace("\\n", "\n");
     let around = |c: char| c.is_whitespace() || "\"'\\,".contains(c);
-    let lines = rest.lines().skip(1).map(|line| line.trim_matches(around));
-    let base64 = |line: &&str| {
-        let mut all = line.bytes();
-        all.all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
-            // Not what stands in for one, nor a word of code.
-            && line.len() >= 16
-            && line.bytes().any(|b| b != line.as_bytes()[0])
-    };
-    lines.filter(base64).map(str::len).sum::<usize>() >= 40
+    // A tool can put something in front of each line, as a diff does.
+    let code = |c: char| c.is_ascii_alphanumeric() || "+/=".contains(c);
+    let end = |line| str::rsplit(line, |c| !code(c)).next().unwrap_or_default();
+    let lines = rest
+        .lines()
+        .skip(1)
+        .map(|line| end(line.trim_matches(around)));
+    // Not what stands in for one, nor a word of code.
+    let real = |line: &&str| line.len() >= 16 && line.bytes().any(|b| b != line.as_bytes()[0]);
+    lines.filter(real).map(str::len).sum::<usize>() >= 40
 }
 
 #[cfg(test)]
@@ -359,6 +360,12 @@ mod tests {
             "a private key",
             format!("{line}BEGIN PRIVATE KEY{line}\n{}\n", short.join("\n")),
         ));
+        // As a tool puts it out: a diff, `cat -n`, `grep -n`, a quote.
+        let key = pem("PRIVATE KEY", "");
+        for front in ["-", "     2\t", "2:", "a/key.pem-2-", "> ", "# "] {
+            let lines: Vec<_> = key.lines().map(|line| format!("{front}{line}")).collect();
+            all.push(("a private key", lines.join("\n")));
+        }
         for (what, secret) in all {
             let text = format!("a = \"{secret}\"");
             let inner = Value::from(format!("x\n{secret}")).to_string();
