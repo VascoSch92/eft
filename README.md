@@ -51,8 +51,8 @@ in with a browser don't work yet.
 
 Your secrets are below them, by name. A value is never shown, and is in no
 commit: it goes to `~/.eft/secrets.toml`, which only you can read, as with
-`eft secret`. Enter gives one a new value, `D` deletes it, and New secret adds
-one. An open chat has the change once you open it again.
+`eft secret`. Enter gives one a new value, `e` says what it is for, `D` deletes it,
+and New secret adds one. An open chat has the change once you open it again.
 
 Every new conversation starts with the permissions of the settings: `ask`,
 `edits` or `all`. `/permissions` in a chat, or `eft run --allow`, changes them

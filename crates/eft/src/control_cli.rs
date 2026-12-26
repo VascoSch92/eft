@@ -1932,10 +1932,21 @@ impl Control {
             _ if self.settings.as_ref().is_some_and(Settings::naming) => {
                 &[("enter", "its value"), ("esc", "cancel")]
             }
+            _ if self.settings.as_ref().is_some_and(Settings::describing) => {
+                &[("enter", "save what it is for"), ("esc", "leave it")]
+            }
             _ if typed => &[("enter", "save"), ("esc", "cancel")],
             _ if self.settings.as_ref().is_some_and(Settings::choosing) => {
                 &[("←→", "choose"), ("enter", "save"), ("esc", "cancel")]
             }
+            _ if self.settings.as_ref().is_some_and(Settings::on_a_secret) => &[
+                ("↑↓", "choose"),
+                ("enter", "change"),
+                ("e", "describe"),
+                ("D", "delete"),
+                ("esc", "back"),
+                ("q", "leave"),
+            ],
             _ if self.settings.as_ref().is_some_and(Settings::deletes) => &[
                 ("↑↓", "choose"),
                 ("enter", "change"),
@@ -3430,6 +3441,8 @@ mod tests {
         let key = [&url[..], &[Key::Enter, Key::Paste("sk-1234".into())]].concat();
         let mut name = vec![Key::End, Key::Enter, Key::Paste("github".into())];
         let naming = name.clone();
+        let describe = [Key::End, Key::Up, Key::Char('e'), Key::Char('!')];
+        let about = ["github To open pull requests", "openai For work"];
         name.extend([Key::Enter, Key::Paste("sk-1234".into())]);
         let all = [
             snapshot(&drawn(&mut open(&["openai"]), &[], 100, 23), true),
@@ -3442,6 +3455,8 @@ mod tests {
             after(&mut open(&["openai"]), &name, 80, 10),
             after(&mut open(&["openai"]), &url, 80, 10),
             after(&mut open(&["openai"]), &key, 80, 10),
+            after(&mut open(&about), &[Key::End, Key::Up], 80, 10),
+            after(&mut open(&about), &describe, 80, 10),
         ];
         insta::assert_snapshot!(all.join("\n"));
     }

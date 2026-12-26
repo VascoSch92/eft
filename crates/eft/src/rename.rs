@@ -1,5 +1,5 @@
 //! A conversation's new name, typed in its place in a list of `eft` alone,
-//! or the new value of a setting or a secret.
+//! or the new value of a setting or a secret, or what a secret is for.
 
 use tui::Style;
 use tui::buffer::spans;
@@ -15,7 +15,8 @@ pub struct Rename {
     name: Input,
     /// It is the value of a secret: it is drawn as dots.
     pub hidden: bool,
-    /// It may be left empty, which says that there is none.
+    /// It may be empty: Enter then takes that, and does not leave it as it
+    /// was.
     pub optional: bool,
 }
 
@@ -42,8 +43,12 @@ impl Rename {
     /// From what it was, to change a part of it.
     pub fn from(id: String, was: &str) -> Rename {
         let mut rename = Rename::new(id);
-        rename.name.set(was);
+        rename.set(was);
         rename
+    }
+
+    pub fn set(&mut self, to: &str) {
+        self.name.set(to);
     }
 
     pub fn key(&mut self, key: Key) -> Named {

@@ -205,3 +205,25 @@ expression: "all.join(\"\\n\")"
     │▌ Its key           •••••••                                           │    ┊
     ╰──────────────────────────────────────────────────────────────────────╯    ┊
           enter save, or leave it empty if it needs none   esc cancel           ┊
+
+     eft › Settings                                                             ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │                                                                      │    ┊
+    │  docs              https://a.example/mcp · with a key                │    ┊
+    │  New MCP server                                                      │    ┊
+    │                                                                      │    ┊
+    │  github            •••••••• · To open pull requests                  │    ┊
+    │▌ openai            •••••••• · the model's key · For work · the key … │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+     ↑↓ choose   enter change   e describe   D delete   esc back   q leave      ┊
+
+     eft › Settings                                                             ┊
+    ╭──────────────────────────────────────────────────────────────────────╮    ┊
+    │                                                                      │    ┊
+    │  docs              https://a.example/mcp · with a key                │    ┊
+    │  New MCP server                                                      │    ┊
+    │                                                                      │    ┊
+    │  github            •••••••• · To open pull requests                  │    ┊
+    │▌ openai            For work!                                         │    ┊
+    ╰──────────────────────────────────────────────────────────────────────╯    ┊
+                    enter save what it is for   esc leave it                    ┊
