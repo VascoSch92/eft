@@ -1,7 +1,9 @@
 //! Where an environment may run, whatever a resolver answers, when a check
 //! can be trusted, and how a run ended.
 
-use kernel::{Capabilities, Exclusion, Grade, Offer, admit, run_end, trusted, unmet};
+use kernel::{
+    Capabilities, Exclusion, Grade, Offer, RunBudget, admit, cut_short, run_end, trusted, unmet,
+};
 use types::{EndReason, RunEnd};
 
 const REAL: Capabilities = Capabilities {
@@ -160,4 +162,36 @@ fn a_check_is_trusted_if_it_tells_a_fix_from_all_else_each_time() {
     assert_eq!(kept, Err(Exclusion::NothingKept));
     let passes = trusted(&start, &fixed, &wrong(grade(true, true)));
     assert_eq!(passes, Err(Exclusion::WrongPasses("w".into())));
+}
+
+/// A run is paid for before it starts, and tokens that are over buy none.
+#[test]
+fn a_spent_budget_starts_no_run() {
+    let left = |runs, tokens| RunBudget { runs, tokens };
+    assert_eq!(left(2, 100).start(), Some(left(1, 100)));
+    assert_eq!(left(1, 100).after(40), left(1, 60));
+    assert_eq!(left(1, 100).after(140), left(1, 0));
+    for spent in [left(0, 100), left(2, 0), left(0, 0)] {
+        assert_eq!(spent.start(), None, "{spent:?}");
+    }
+}
+
+#[test]
+fn only_a_run_that_the_budget_stopped_was_cut_short() {
+    use RunEnd::*;
+    for (end, used, left, own, is) in [
+        (Limit, 100, 100, 500, CutShort),
+        (Limit, 120, 100, 500, CutShort),
+        // Its time was up, or its calls.
+        (Limit, 90, 100, 500, Limit),
+        // Its own limit was the lower one, or the same.
+        (Limit, 120, 100, 80, Limit),
+        (Limit, 100, 100, 100, Limit),
+        // It was done by then.
+        (Finished, 120, 100, 500, Finished),
+        (SetupFailed, 0, 0, 500, SetupFailed),
+    ] {
+        let said = cut_short(end, used, left, own);
+        assert_eq!(said, is, "{end:?} after {used} of {left}, own {own}");
+    }
 }

@@ -14,8 +14,8 @@ use crate::bindings::tool::harness::api::{
     log_read, plugin_types, settings, side_model, sub_agent, types as wit, wire_types,
 };
 use crate::{
-    Clock, Grant, HttpRequest, HttpResponse, Index, Making, Memory, SideModel, ToolSettings,
-    Training,
+    Clock, Examples, Grant, HttpRequest, HttpResponse, Index, Making, Memory, SideModel,
+    ToolSettings, Training,
 };
 
 /// The state of one call: what its `log-read` import may see, for `invoke`
@@ -39,6 +39,8 @@ pub struct Ctx {
     pub(crate) making: Option<Arc<dyn Making>>,
     /// The same for one that chooses among them.
     pub(crate) index: Option<Arc<dyn Index>>,
+    /// The same for a search that asks for examples.
+    pub(crate) examples: Option<Arc<dyn Examples>>,
     pub(crate) memory: Memory,
     pub(crate) clock: Clock,
     pub(crate) table: ResourceTable,

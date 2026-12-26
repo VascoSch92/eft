@@ -56,6 +56,17 @@ pub struct Story {
     area: Rect,
     rows: Vec<Option<(At, bool)>>,
     text: Vec<Line<'static>>,
+    /// How each part looked then, and how many of the rows are its.
+    laid: Vec<(Looks, usize)>,
+}
+
+/// What the rows of a part depend on, beside the width.
+#[derive(PartialEq)]
+struct Looks {
+    /// Whether it is open, and each of its calls.
+    open: Vec<bool>,
+    /// It is chosen, or this call of it.
+    chosen: Option<Option<usize>>,
 }
 
 struct Turn {
@@ -171,6 +182,7 @@ impl Story {
             area: Rect::ZERO,
             rows: Vec::new(),
             text: Vec::new(),
+            laid: Vec::new(),
         }
     }
 
@@ -316,9 +328,8 @@ impl Story {
 
     /// Draws it in `area`, with what is chosen marked if the keys go to it.
     pub fn draw(&mut self, area: Rect, buffer: &mut Buffer, active: bool) {
-        let drawn = self.lines(usize::from(area.width), active);
+        self.lay_out(area.width, active);
         self.area = area;
-        (self.text, self.rows) = drawn.into_iter().unzip();
         let height = usize::from(area.height);
         if std::mem::take(&mut self.follow) {
             let of = |r: &Option<(At, bool)>| r.is_some_and(|(at, _)| at == self.chosen);
@@ -334,13 +345,24 @@ impl Story {
         }
     }
 
-    /// All of it on `width` columns.
-    fn lines(&self, width: usize, active: bool) -> Vec<Drawn> {
+    /// Lays all of it out on `width` columns. The rows of a part that looks
+    /// as it did are kept: to read its Markdown again takes a while.
+    fn lay_out(&mut self, width: u16, active: bool) {
+        let mut laid = std::mem::take(&mut self.laid);
+        if width != self.area.width {
+            laid.clear();
+        }
+        let mut laid = laid.into_iter();
+        let text = std::mem::take(&mut self.text);
+        let mut old = text.into_iter().zip(std::mem::take(&mut self.rows));
+        let drop_old = |old: &mut dyn Iterator<Item = Drawn>, n| old.take(n).for_each(drop);
+        let width = usize::from(width);
         let mut out: Vec<Drawn> = Vec::new();
         for spans in &self.head {
             let spans = [vec![(Style::Plain, " ".into())], spans.clone()].concat();
             out.push((fit(&spans, width), None));
         }
+        drop_old(&mut old, self.head.len());
         for (n, turn) in self.turns.iter().enumerate() {
             let rule = "─".repeat(width.saturating_sub(turn.title.width() + 5));
             let title = vec![
@@ -350,11 +372,31 @@ impl Story {
             ];
             out.push((Line::default(), None));
             out.push((fit(&title, width), None));
+            drop_old(&mut old, 2);
             for (k, part) in turn.parts.iter().enumerate() {
-                self.part((n, k, None), part, width, active, &mut out);
+                let looks = self.looks((n, k), part, active);
+                let from = out.len();
+                match laid.next() {
+                    Some((was, rows)) if was == looks => out.extend(old.by_ref().take(rows)),
+                    was => {
+                        drop_old(&mut old, was.map_or(0, |(_, rows)| rows));
+                        self.part((n, k, None), part, width, active, &mut out);
+                    }
+                }
+                self.laid.push((looks, out.len() - from));
             }
         }
-        out
+        (self.text, self.rows) = out.into_iter().unzip();
+    }
+
+    /// How the `k`th part of turn `n` looks now.
+    fn looks(&self, (n, k): (usize, usize), part: &Part, active: bool) -> Looks {
+        let all = std::iter::once(None).chain((0..part.calls.len()).map(Some));
+        let chosen = active && (self.chosen.0, self.chosen.1) == (n, k);
+        Looks {
+            open: all.map(|c| self.open.contains(&(n, k, c))).collect(),
+            chosen: chosen.then_some(self.chosen.2),
+        }
     }
 
     /// A part: a line if it is closed, and a box if it is open.
@@ -1130,5 +1172,58 @@ mod tests {
             shown,
             ["0", "999", "1.0k", "262.9k", "999.9k", "1.0M", "4.6M"]
         );
+    }
+
+    /// All of `story` as it is drawn, with its looks.
+    fn drawn(story: &mut Story, width: u16, active: bool) -> String {
+        let area = Rect::new(0, 0, width, 400);
+        let mut buffer = Buffer::empty(area);
+        story.draw(area, &mut buffer, active);
+        snapshot(&buffer, true)
+    }
+
+    #[test]
+    fn what_is_kept_of_the_last_drawing_is_as_if_all_was_drawn_again() {
+        let mut story = log().story();
+        let steps: [fn(&mut Story); 9] = [
+            |_| {},
+            |s| s.step(true),
+            Story::toggle,
+            |s| s.step(true),
+            Story::toggle,
+            |s| s.turn(true),
+            Story::toggle_all,
+            |s| s.step(false),
+            Story::toggle_all,
+        ];
+        for (k, step) in steps.into_iter().enumerate() {
+            step(&mut story);
+            for (width, active) in [(80, true), (80, false), (40, true), (80, true)] {
+                let kept = drawn(&mut story, width, active);
+                story.laid.clear();
+                story.text.clear();
+                story.rows.clear();
+                assert_eq!(kept, drawn(&mut story, width, active), "step {k}, {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_that_looks_the_same_is_not_laid_out_again() {
+        let mut story = log().story();
+        story.toggle_all();
+        let before = drawn(&mut story, 80, true);
+        // Only a part that is laid out again shows its new text.
+        for part in story.turns.iter_mut().flat_map(|t| &mut t.parts) {
+            part.text = "again".into();
+        }
+        story.wheel(true);
+        assert_eq!(drawn(&mut story, 80, true), before);
+        // The one that was chosen and the one that is now.
+        story.step(true);
+        let after = drawn(&mut story, 80, true);
+        assert!(after.matches("again").count() <= 2, "{after}");
+        assert_ne!(after, before);
+        assert!(drawn(&mut story, 79, true).matches("again").count() > 2);
     }
 }

@@ -160,8 +160,8 @@ impl Runs {
 
     /// Runs `agent` on `case` once, as [`Runs::run`] does, and grades what
     /// it left. A check that gives no grade is no failed task: the report
-    /// says so. A run that left too much to copy is one: it could else hide
-    /// that it failed.
+    /// says so. One that was cut short gets none. A run that left too much to
+    /// copy is a failed one: it could else hide that it failed.
     pub fn measure(&self, agent: &Agent, case: &Case) -> Result<Run, Error> {
         if self.grader()?.1 != case.grader {
             let why = "the case was admitted with another build of the task verifier";
@@ -169,7 +169,7 @@ impl Runs {
         }
         self.readable(&[&case.verifier])?;
         let mut run = self.run(agent, &case.plan, &case.task, &case.environment)?;
-        if let Some(workspace) = &run.workspace {
+        if let (Some(workspace), true) = (&run.workspace, run.report.end != RunEnd::CutShort) {
             let left = left_in(Path::new(workspace.dir())).map_err(|e| e.to_string());
             match left.and_then(|left| Ok((left.is_some(), self.grade(case, left.as_deref())?))) {
                 Ok((all, grade)) => {
