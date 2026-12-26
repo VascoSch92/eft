@@ -29,7 +29,6 @@ use crate::axolotl::{self, Pose};
 use crate::copy;
 use crate::graph::{self, Node};
 use crate::list_cli::words;
-use crate::log_cli::clean;
 use crate::names;
 use crate::overview::{Agent, Candidate, Changes, Did, Overview, Plugin, Talk, manifest};
 use crate::recent::{self, Pins};
@@ -38,6 +37,7 @@ use crate::run_cli::LEAVE_ALL;
 use crate::settings::Settings;
 use crate::start::{Asked, Start, folders};
 use crate::story::{Story, thousands};
+use crate::text::clean_line;
 use crate::text::home_short;
 
 /// From this width on, what is chosen is shown beside the list.
@@ -76,7 +76,7 @@ pub fn run(store: Option<PathBuf>) -> ExitCode {
     match control(store) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("eft: {}", clean(&e));
+            eprintln!("eft: {}", clean_line(&e));
             ExitCode::FAILURE
         }
     }
@@ -500,18 +500,46 @@ impl Control {
         }
     }
 
-    /// Takes what was read again. The same one stays chosen, by its place.
+    /// Takes what was read again. The same one stays chosen in each page,
+    /// wherever it is now, or its place if it is gone.
     fn renew(&mut self, seen: Overview, now: u64) {
-        let archive = Page::Archive as usize;
-        let was = self.seen.conversations.get(self.chosen[archive]);
-        let is = |t: &Talk| was.is_some_and(|was| was.id == t.id);
-        if let Some(k) = seen.conversations.iter().position(is) {
-            self.chosen[archive] = k;
-        }
+        let was = PAGES.map(|(page, _)| {
+            let k = self.chosen[page as usize];
+            self.all(page).into_iter().nth(k)
+        });
         self.start.set_folders(folders(&seen.conversations, now));
         self.pins = Pins::read(&self.store);
         (self.seen, self.now) = (seen, now);
+        for ((page, _), was) in PAGES.into_iter().zip(was) {
+            let is = |id: &String| Some(id) == was.as_ref();
+            if let Some(k) = self.all(page).iter().position(is) {
+                self.chosen[page as usize] = k;
+            }
+        }
         self.open = None;
+    }
+
+    /// What tells apart each one of the list of `page`, in its order.
+    fn all(&self, page: Page) -> Vec<String> {
+        match page {
+            Page::Archive => self.ids().collect(),
+            Page::Data => {
+                let column = self.column(self.column).into_iter();
+                column.map(|t| t.id.clone()).collect()
+            }
+            Page::Versions => {
+                let shown = self.seen.agent.as_ref().map(shown).unwrap_or_default();
+                let id = |shown: &Shown| match shown {
+                    Shown::Commit(v) => v.commit.0.clone(),
+                    Shown::Changes(c) => c.id(),
+                };
+                shown.iter().map(id).collect()
+            }
+            Page::Plugins => {
+                let step = self.step(self.step).into_iter();
+                step.map(|p| p.name.clone()).collect()
+            }
+        }
     }
 
     /// Reads what other terminals did with the conversations.
@@ -1172,7 +1200,7 @@ impl Control {
             }
             whys.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
             for (n, why) in whys {
-                note.push_str(&format!("\n{n}: {}", clean(why)));
+                note.push_str(&format!("\n{n}: {}", clean_line(why)));
             }
         }
         let item = |t: &Talk| {
@@ -1197,7 +1225,10 @@ impl Control {
         let seen = &self.seen;
         let unread = seen.unread.first().map(|first| {
             let n = count(seen.unread.len(), "log");
-            (Style::Error, format!("{n} can't be read: {}", clean(first)))
+            (
+                Style::Error,
+                format!("{n} can't be read: {}", clean_line(first)),
+            )
         });
         let dim = |text: String| (Style::Dim, text);
         match self.page {
@@ -1236,7 +1267,7 @@ impl Control {
                 let agent = match &seen.agent {
                     Ok(agent) => agent,
                     Err(e) => {
-                        let why = format!("The agent's source can't be read: {}", clean(e));
+                        let why = format!("The agent's source can't be read: {}", clean_line(e));
                         return List {
                             title: "versions".into(),
                             note: Some((Style::Error, why)),
@@ -1264,14 +1295,14 @@ impl Control {
                     items: self
                         .step(self.step)
                         .iter()
-                        .map(|p| Item::new(clean(&p.name), Vec::new()))
+                        .map(|p| Item::new(clean_line(&p.name), Vec::new()))
                         .collect(),
                 },
                 Err(e) => List {
                     title: "plugins".into(),
                     note: Some((
                         Style::Error,
-                        format!("The plugins can't be read: {}", clean(e)),
+                        format!("The plugins can't be read: {}", clean_line(e)),
                     )),
                     items: Vec::new(),
                 },
@@ -1313,7 +1344,7 @@ impl Control {
                         Some(cand) => format!("cand/{}", cand.id),
                         None => "the source".into(),
                     };
-                    let name = format!("Not committed in {}", clean(&on));
+                    let name = format!("Not committed in {}", clean_line(&on));
                     Item::new(name, vec![(Style::Dim, about)])
                 }
             };
@@ -1341,13 +1372,13 @@ impl Control {
             let cand = agent.candidate(branch);
             match cand {
                 None if branch == "main" => say(LINES[0], "main".into()),
-                None => say(Style::Ask, clean(branch)),
+                None => say(Style::Ask, clean_line(branch)),
                 Some(c) => {
                     let style = match c.rejected {
                         Some(_) => Style::Error,
                         None => Style::Ask,
                     };
-                    say(style, format!("{} {}", clean(branch), c.state));
+                    say(style, format!("{} {}", clean_line(branch), c.state));
                 }
             }
         }
@@ -1361,7 +1392,7 @@ impl Control {
             n => rest.push_str(&format!(" · ran {}", count(n, "time"))),
         }
         about.push((Style::Dim, rest));
-        Item::new(clean(&v.subject), about)
+        Item::new(clean_line(&v.subject), about)
     }
 
     /// What a commit opens on.
@@ -1469,7 +1500,7 @@ impl Control {
                     lines.extend(about_plugin(plugin, &self.did(&plugin.name), source));
                 } else if self.step >= ROW {
                     lines.push(vec![match untrained {
-                        Some(e) => (Style::Error, clean(e)),
+                        Some(e) => (Style::Error, clean_line(e)),
                         None => (Style::Dim, "None yet: train.toml names them.".into()),
                     }]);
                 }
@@ -1634,7 +1665,8 @@ impl Control {
                     Some(_) => Style::Plain,
                     None => Style::Error,
                 };
-                let mut name = Line::from(spans(&one_row(&vec![(style, clean(&p.name))], room)));
+                let mut name =
+                    Line::from(spans(&one_row(&vec![(style, clean_line(&p.name))], room)));
                 if chosen == Some(top + n) {
                     buffer.set_string(y.x, y.y, "▌", look(Style::You));
                     name = name.style(Look::new().add_modifier(Modifier::BOLD));
@@ -1878,11 +1910,11 @@ impl Control {
             Page::Versions => {
                 let agent = match &seen.agent {
                     Ok(agent) => agent,
-                    Err(e) => return [error(clean(e)), Vec::new(), Vec::new()],
+                    Err(e) => return [error(clean_line(e)), Vec::new(), Vec::new()],
                 };
                 let is = agent.versions.iter().find(|v| v.commit == agent.live);
                 let tag = is.and_then(|v| v.tags.last());
-                let yours = tag.map_or_else(|| short(&agent.live), |tag| clean(tag));
+                let yours = tag.map_or_else(|| short(&agent.live), |tag| clean_line(tag));
                 let mut open = Vec::new();
                 let forks = agent.forks().count();
                 if forks > 0 {
@@ -1916,7 +1948,7 @@ impl Control {
                         },
                     ]
                 }
-                Err(e) => [error(clean(e)), Vec::new(), Vec::new()],
+                Err(e) => [error(clean_line(e)), Vec::new(), Vec::new()],
             },
         }
     }
@@ -2054,7 +2086,7 @@ impl Control {
             return in_the_middle(line(&ask), area, buffer);
         }
         if let Some(why) = &self.failed {
-            let why = vec![(Style::Error, clean(why))];
+            let why = vec![(Style::Error, clean_line(why))];
             let row = one_row(&why, usize::from(area.width));
             return in_the_middle(spans(&row), area, buffer);
         }
@@ -2309,7 +2341,7 @@ fn about_changes(c: &Changes) -> Vec<Spans> {
         title("Files that are not committed"),
     ];
     let files = c.files.iter().take(FILES);
-    out.extend(files.map(|file| vec![(Style::Plain, clean(file))]));
+    out.extend(files.map(|file| vec![(Style::Plain, clean_line(file))]));
     if c.files.len() > FILES {
         let more = format!("… {} more", c.files.len() - FILES);
         out.push(vec![(Style::Dim, more)]);
@@ -2333,9 +2365,9 @@ fn about_plugin(p: &Plugin, did: &str, source: &Path) -> Vec<Spans> {
     };
     let source = source.join(&is.path).display().to_string();
     let rows = [
-        (Style::Plain, clean(&is.description)),
+        (Style::Plain, clean_line(&is.description)),
         (Style::Plain, did.into()),
-        (Style::Dim, clean(&home_short(&source))),
+        (Style::Dim, clean_line(&home_short(&source))),
     ];
     let rows = rows.into_iter().filter(|(_, text)| !text.is_empty());
     rows.map(|row| vec![row]).collect()
@@ -2356,7 +2388,7 @@ fn env(t: &Talk, store: &Path) -> Vec<Spans> {
     out.push(Vec::new());
     out.push(title("Task"));
     let task = t.said.iter().take(1).flat_map(|said| said.lines());
-    out.extend(task.map(|l| vec![(Style::You, clean(l))]));
+    out.extend(task.map(|l| vec![(Style::You, clean_line(l))]));
     if let Ok(commit) = t.files() {
         let repo = home_short(&store.join("snapshots.git").display().to_string());
         out.push(Vec::new());
@@ -2372,7 +2404,7 @@ fn env(t: &Talk, store: &Path) -> Vec<Spans> {
 pub(crate) fn field(name: &str, value: &str) -> Spans {
     vec![
         (Style::Dim, format!("{name:<15} ")),
-        (Style::Plain, clean(value)),
+        (Style::Plain, clean_line(value)),
     ]
 }
 
@@ -2381,7 +2413,7 @@ pub(crate) fn title(text: &str) -> Spans {
 }
 
 pub(crate) fn command(text: &str) -> Spans {
-    vec![(Style::Code, clean(text))]
+    vec![(Style::Code, clean_line(text))]
 }
 
 /// `text` in rows as wide as there is room.
@@ -2419,19 +2451,19 @@ pub(crate) fn day(at: Timestamp) -> String {
 }
 
 fn place(t: &Talk) -> String {
-    clean(&home_short(t.workspace.as_deref().unwrap_or("-")))
+    clean_line(&home_short(t.workspace.as_deref().unwrap_or("-")))
 }
 
 /// What a conversation is called: its name, or the first line you sent.
 fn task(t: &Talk) -> String {
     if let Some(name) = &t.name {
-        return clean(name);
+        return clean_line(name);
     }
     let first = t
         .said
         .first()
         .and_then(|s| s.lines().find(|l| !l.trim().is_empty()));
-    clean(first.unwrap_or("(nothing sent)"))
+    clean_line(first.unwrap_or("(nothing sent)"))
 }
 
 #[cfg(test)]
@@ -2687,6 +2719,31 @@ mod tests {
         }
         all.push(after(&mut c, &[Key::Up, Key::Char('2')], 80, 16));
         insta::assert_snapshot!(all.join("\n"));
+    }
+
+    #[test]
+    fn what_is_read_again_keeps_what_is_chosen_on_each_page() {
+        for (page, name) in PAGES {
+            let mut c = control();
+            c.go(page as usize);
+            (c.step, c.chosen) = (3, [1, 1, 1, 0]);
+            let was = c.all(page)[c.chosen[page as usize]].clone();
+            let mut seen = opened().seen;
+            seen.conversations
+                .insert(0, talk("conv_new", 5, 'b', &["New"]));
+            let agent = seen.agent.as_mut().unwrap();
+            let new = Version {
+                commit: commit('d'),
+                ..agent.graph[0].clone()
+            };
+            agent.graph.insert(0, new);
+            let plugins = agent.plugins.as_mut().unwrap();
+            plugins.insert(0, plugin("tool-new", "", &["tool"]));
+            c.renew(seen, c.now);
+            let k = c.chosen[page as usize];
+            assert_eq!(c.all(page)[k], was, "{name}");
+            assert_ne!(k, 0, "{name}: it moved down");
+        }
     }
 
     #[test]

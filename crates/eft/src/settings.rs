@@ -22,9 +22,9 @@ use tui::{Style, draw::one_row};
 use types::Allow;
 use versions::{KeyEntry, Manifest, McpServer, Setting, Versions, check_server};
 
-use crate::log_cli::clean;
 use crate::rename::{Named, Rename};
 use crate::run_cli::allowed;
+use crate::text::clean_line;
 
 /// The room for the names, before the values.
 const NAMES: usize = 18;
@@ -595,8 +595,8 @@ impl Settings {
             let (what, value) = &self.rows[k];
             let on = k == self.chosen;
             let name = match (&self.typing, what) {
-                (Some(typing), _) if on => clean(&typing.id),
-                (_, What::Secret | What::Mcp) => clean(value),
+                (Some(typing), _) if on => clean_line(&typing.id),
+                (_, What::Secret | What::Mcp) => clean_line(value),
                 _ => what.name().into(),
             };
             let name = one_row(&vec![(Style::Dim, name)], NAMES - 1);
@@ -608,7 +608,7 @@ impl Settings {
             let value = match &self.typing {
                 Some(typing) if on => typing.row(width),
                 _ => {
-                    let mut shown = vec![(Style::Plain, clean(&with_unit(*what, value)))];
+                    let mut shown = vec![(Style::Plain, clean_line(&with_unit(*what, value)))];
                     if *what == What::Permissions {
                         shown = permissions(value, self.choosing.filter(|_| on));
                     }
@@ -619,16 +619,16 @@ impl Settings {
                         }
                         let about = self.about(value);
                         if !about.is_empty() {
-                            shown.push((Style::Dim, format!(" · {}", clean(about))));
+                            shown.push((Style::Dim, format!(" · {}", clean_line(about))));
                         }
                         let of = self.servers.iter().filter(|(_, s)| uses(s, value));
                         for (name, _) in of {
-                            shown.push((Style::Dim, format!(" · the key of {}", clean(name))));
+                            shown.push((Style::Dim, format!(" · the key of {}", clean_line(name))));
                         }
                     }
                     if *what == What::Mcp {
                         let server = &self.servers[value];
-                        shown = vec![(Style::Plain, clean(&server.url))];
+                        shown = vec![(Style::Plain, clean_line(&server.url))];
                         if let Some(key) = &server.key {
                             let missing = !self.keys.iter().any(|(k, _)| *k == key.secret);
                             shown.push(match missing {
