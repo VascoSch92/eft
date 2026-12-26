@@ -13,6 +13,7 @@ use std::time::SystemTime;
 const NAMES: [&str; 17] = [
     "context-agents-md",
     "context-basic",
+    "context-skills",
     "policy-base",
     "tool-fetch",
     "tool-fs",

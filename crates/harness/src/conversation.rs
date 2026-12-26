@@ -1,6 +1,7 @@
 //! A handle on one conversation, and the worker that runs its turns.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -75,8 +76,10 @@ impl Conversation {
     ) -> Result<Conversation, Error> {
         let running = Arc::new(Mutex::new(Running::default()));
         let tapped = running.clone();
-        let gateway = Gateway::new(sandbox, Box::new(shared.secrets.clone()))?.with_tap(Box::new(
-            move |call, pipe, bytes| {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let gateway = Gateway::new(sandbox, Box::new(shared.secrets.clone()))?
+            .with_home(home.as_deref())
+            .with_tap(Box::new(move |call, pipe, bytes| {
                 let chunk = Chunk {
                     pipe,
                     bytes: bytes.to_vec(),
@@ -87,8 +90,7 @@ impl Conversation {
                     Feed::Kept(kept) => kept.push(chunk),
                     Feed::Live(to) => to.retain(|s| s.send(chunk.clone()).is_ok()),
                 }
-            },
-        ));
+            }));
         let mut config = shared.config.clone();
         config.budget = budget;
         Ok(Conversation {

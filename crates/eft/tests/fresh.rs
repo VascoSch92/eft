@@ -2087,6 +2087,17 @@ fn what_is_left_of_a_conversation_can_be_deleted_without_it() {
     let log = JsonlStore::new(&w.store);
     log.delete(&ConversationId("c".into())).unwrap();
     assert!(w.hold("the secret") > 0);
+    // If git can't delete the files that it started from, it can be tried
+    // again.
+    let snapshots = w.store.join("snapshots.git");
+    fs::create_dir(&snapshots).unwrap();
+    fs::write(snapshots.join("HEAD"), "no repo").unwrap();
+    for _ in 0..2 {
+        let why = w.delete("c").unwrap_err();
+        assert!(matches!(why, Error::Snapshot(_)), "{why}");
+        assert!(w.runs().is_empty());
+    }
+    fs::remove_dir_all(&snapshots).unwrap();
     w.delete("c").unwrap();
     assert_eq!(w.hold("the secret"), 0);
     assert!(w.runs().is_empty());

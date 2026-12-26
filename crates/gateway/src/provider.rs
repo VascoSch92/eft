@@ -75,7 +75,7 @@ pub trait Workspace: SandboxBackend {
 
 /// Why what runs in a workspace was not stopped.
 pub(crate) enum Stuck {
-    /// The engine does not answer, so it will not for another either.
+    /// The engine does not answer, so another is not tried either.
     Engine(GatewayError),
     /// It answers, and did not do it for this one.
     This(GatewayError),
@@ -89,7 +89,9 @@ impl From<Stuck> for GatewayError {
 }
 
 pub(crate) type Reaped = std::result::Result<(), Stuck>;
-pub(crate) type Reap = Box<dyn Fn(&str) -> Reaped + Send + Sync>;
+/// Stops what runs in the workspace of a name. The flag is whether one of this
+/// round did not answer.
+pub(crate) type Reap = Box<dyn Fn(&str, &mut bool) -> Reaped + Send + Sync>;
 
 /// Takes the lock of all workspaces in `root`. While it is held, nobody takes
 /// a lock that is not locked yet for one whose eft is gone.
@@ -117,27 +119,28 @@ fn dead(root: &Path) -> io::Result<Vec<(String, PathBuf)>> {
 }
 
 /// Removes the workspaces in `root` whose eft was stopped before it could, and
-/// returns why for each whose files are still there. `reap` stops what runs in
-/// one. If it can't, the files go all the same, and the lock stays: the next
-/// one to open tries again. An engine that does not answer is not asked again
-/// here: one that hangs takes its time for each. The caller holds the lock of
-/// all.
-fn reclaim(root: &Path, reap: &dyn Fn(&str) -> Reaped) -> io::Result<Vec<String>> {
-    let (mut left, mut down) = (Vec::new(), false);
+/// returns why for each that is still there. `reap` stops what runs in one. If
+/// it can't, the files go all the same, and the lock stays: the next one to
+/// open tries again. An engine that does not answer is not asked again here:
+/// one that hangs takes its time for each. The caller holds the lock of all.
+fn reclaim(root: &Path, reap: &dyn Fn(&str, &mut bool) -> Reaped) -> io::Result<Vec<String>> {
+    let (mut left, mut hung, mut down) = (Vec::new(), false, None);
     for (name, lock) in dead(root)? {
         let dir = root.join(&name);
-        let reaped = !down
-            && match reap(&name) {
-                Ok(()) => true,
-                Err(Stuck::This(_)) => false,
-                Err(Stuck::Engine(_)) => {
-                    down = true;
-                    false
-                }
-            };
-        let removed = match reaped {
-            true => remove(&dir, &lock),
-            false => clear(&dir).map_err(|e| failed(format!("{}: {e}", dir.display()))),
+        let stays = match &down {
+            Some(why) => Some(format!("not tried after this: {why}")),
+            None => match reap(&name, &mut hung) {
+                Ok(()) => None,
+                Err(Stuck::This(e)) => Some(e.to_string()),
+                Err(Stuck::Engine(e)) => Some(down.insert(e.to_string()).clone()),
+            },
+        };
+        let removed = match stays {
+            None => remove(&dir, &lock),
+            Some(why) => {
+                left.push(format!("{}: {why}", dir.display()));
+                clear(&dir).map_err(|e| failed(format!("{}: {e}", dir.display())))
+            }
         };
         left.extend(removed.err().map(|e| e.to_string()));
     }
@@ -145,8 +148,8 @@ fn reclaim(root: &Path, reap: &dyn Fn(&str) -> Reaped) -> io::Result<Vec<String>
 }
 
 /// The same for what a provider keeps in `root`, if it opened any there. It
-/// fails if files are left.
-pub(crate) fn clean(root: &Path, reap: &dyn Fn(&str) -> Reaped) -> Result<()> {
+/// fails if one is left.
+pub(crate) fn clean(root: &Path, reap: &dyn Fn(&str, &mut bool) -> Reaped) -> Result<()> {
     if !root.exists() {
         return Ok(());
     }
@@ -165,7 +168,6 @@ pub(crate) struct Dir {
     pub path: String,
     pub name: String,
     lock: PathBuf,
-    /// Stops what runs in the workspace of a name.
     reap: Reap,
     /// Held as long as the workspace is open.
     _held: fs::File,
@@ -227,7 +229,7 @@ impl Dir {
     /// which is all that says what is left, and the next one to open tries
     /// again.
     pub fn remove(&self) -> Result<()> {
-        (self.reap)(&self.name)?;
+        (self.reap)(&self.name, &mut false)?;
         remove(Path::new(&self.path), &self.lock)
     }
 }
