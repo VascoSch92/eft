@@ -83,22 +83,6 @@ impl Tasks {
     fn left(&self) -> MutexGuard<'_, RunBudget> {
         self.left.lock().unwrap_or_else(PoisonError::into_inner)
     }
-
-    /// The conversation that the trajectory `r` is of, up to an event.
-    fn recorded(&self, r: &ArtifactRef) -> Result<Ready, ArtifactError> {
-        let refused = |why: &str| Err(ArtifactError::Refused(why.into()));
-        let manifest = self.registry.get(&self.access, r)?.manifest;
-        if manifest.kind != ArtifactKind::Trajectory {
-            return refused("it is no trajectory");
-        }
-        match manifest.recorded.filter(|span| !span.run) {
-            None => refused("you answered nothing in it: only a conversation can be replayed"),
-            Some(span) if span.first != 1 => {
-                refused("a replay starts at the first event of a conversation")
-            }
-            Some(span) => Ok(Ready::Replay(span.conversation, span.last)),
-        }
-    }
 }
 
 /// An example that may be evaluated.
@@ -130,12 +114,29 @@ impl Step {
         RequestError::Failed("it failed: eft tells the owner why".into())
     }
 
-    /// `e` of an artifact that the search named.
+    /// `e` of an artifact that the search named. Its text can name others, so
+    /// it is for you alone.
     fn unread(&self, e: ArtifactError) -> RequestError {
         match e {
             ArtifactError::Unavailable => RequestError::Unavailable,
-            ArtifactError::Refused(why) => RequestError::Refused(why),
             e => self.failed(e.into()),
+        }
+    }
+
+    /// The conversation that the trajectory `r` is of, up to an event.
+    fn recorded(&self, r: &ArtifactRef) -> Result<Ready, RequestError> {
+        let refused = |why: &str| Err(RequestError::Refused(why.into()));
+        let read = self.tasks.registry.get(&self.tasks.access, r);
+        let manifest = read.map_err(|e| self.unread(e))?.manifest;
+        if manifest.kind != ArtifactKind::Trajectory {
+            return refused("it is no trajectory");
+        }
+        match manifest.recorded.filter(|span| !span.run) {
+            None => refused("you answered nothing in it: only a conversation can be replayed"),
+            Some(span) if span.first != 1 => {
+                refused("a replay starts at the first event of a conversation")
+            }
+            Some(span) => Ok(Ready::Replay(span.conversation, span.last)),
         }
     }
 
@@ -153,10 +154,7 @@ impl Step {
     /// The same of one, as it is now.
     fn example(&self, example: &Example) -> Result<Ready, RequestError> {
         match example {
-            Example::Replay(r) => {
-                let recorded = self.tasks.recorded(&r.clone().into());
-                recorded.map_err(|e| self.unread(e))
-            }
+            Example::Replay(r) => self.recorded(&r.clone().into()),
             Example::Fresh(case) => {
                 let of = [&case.task, &case.environment, &case.verifier];
                 let of = of.map(|r| r.clone().into());
