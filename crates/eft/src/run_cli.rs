@@ -71,6 +71,10 @@ use commands::{MENU, command};
 /// leaves too. Any other end goes back to it.
 pub(crate) const LEAVE_ALL: u8 = 10;
 
+/// Shown after the text of a reply that broke off: what comes next is a new
+/// reply, and does not go on with it.
+const STARTS_ANEW: &str = "[the reply broke off here, and starts anew]";
+
 /// How often a running command's output is shown, in milliseconds.
 const REFRESH_MS: i32 = 50;
 
@@ -1075,7 +1079,13 @@ impl Chat {
                     }
                 }
                 Body::ModelRetry(r) => {
+                    let (_, said) = std::mem::take(&mut self.log.streamed);
+                    if said {
+                        // Where the text is, since that may be read alone.
+                        self.view.reply(STARTS_ANEW);
+                    }
                     let why = match r.status {
+                        _ if r.tokens.is_some() => "the reply broke off".to_string(),
                         Some(429) => "rate limited".to_string(),
                         Some(status) => format!("the model's server failed with status {status}"),
                         None => "the connection to the model failed".to_string(),

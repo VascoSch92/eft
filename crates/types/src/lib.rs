@@ -439,10 +439,11 @@ pub struct InputBody {
 
 impl Body {
     /// The tokens of a finished model call: a reply to the agent, or the
-    /// answer to a tool's question.
+    /// answer to a tool's question. Of a reply that broke off, about how many.
     pub fn tokens(&self) -> Option<&Tokens> {
         match self {
             Body::ModelResponse(r) | Body::ModelAnswer(r) => Some(&r.tokens),
+            Body::ModelRetry(r) => r.tokens.as_ref(),
             _ => None,
         }
     }
@@ -483,11 +484,16 @@ pub struct Tokens {
 /// state says, and the model is called again after a wait.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelRetry {
-    /// The HTTP status it failed with. `None` if the connection failed
-    /// before a response came.
+    /// The HTTP status it failed with, or the one that a stream gave with its
+    /// error. `None` if the connection failed, or the reply ended halfway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
     pub wait_ms: u64,
+    /// If a part of the reply came: about what it took, since the provider
+    /// counts only a whole one. One token for every four bytes of the request
+    /// and of the text that came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<Tokens>,
 }
 
 /// Body of `call.proposed`: the model emitted a call.

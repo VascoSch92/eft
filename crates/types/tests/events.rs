@@ -327,6 +327,7 @@ fn examples() -> Vec<Event> {
             Body::ModelRetry(ModelRetry {
                 status: Some(429),
                 wait_ms: 8000,
+                tokens: None,
             }),
         ),
         event(

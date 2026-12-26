@@ -2430,7 +2430,8 @@ fn a_streamed_reply_runs_its_calls_and_says_how_much_the_model_thought() {
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_streamed_reply_that_breaks_off_fails_the_turn() {
     let h = home();
-    let broke = json!({"error": {"code": 502, "message": "Provider disconnected"},
+    // It names no status, so whether another attempt helps is not known.
+    let broke = json!({"error": {"message": "Provider disconnected"},
         "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "error"}]});
     let (first, _) = streamed(&[chunk(json!({"content": "Half an ans"})), broke], &[]);
     let (port, _, _server) = serve(vec![first]);
@@ -2445,6 +2446,40 @@ fn a_streamed_reply_that_breaks_off_fails_the_turn() {
         "{stderr}"
     );
     assert!(stderr.contains("Provider disconnected"), "{stderr}");
+}
+
+/// The text that came is not a part of the answer, also for a script that
+/// reads only stdout.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_reply_that_broke_off_is_shown_apart_from_the_one_that_comes_after() {
+    let broke = json!({"error": {"code": 502, "message": "Provider disconnected"}});
+    let half = |delta| streamed(&[chunk(delta), broke.clone()], &[]).0;
+    let h = home();
+    let (port, _, server) = serve(vec![
+        half(json!({"content": "Half an ans"})),
+        now(reply("Whole.", &[])),
+        // Of thinking, nothing goes to stdout.
+        half(json!({"reasoning_content": "Hm"})),
+        now(reply("Hello.", &[])),
+    ]);
+    source(&h, port, 60_000);
+
+    for (stdout, said) in [
+        (
+            "Half an ans\n[the reply broke off here, and starts anew]\nWhole.\n",
+            "",
+        ),
+        ("Hello.\n", "thinking\n  Hm\n"),
+    ] {
+        let out = piped(eft(&h, &["-p", "Go."]), "");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), stdout, "{stderr}");
+        let again = format!("{said}the reply broke off, trying again in ");
+        assert!(stderr.contains(&again), "{stderr}");
+    }
+    assert_eq!(server.join().unwrap().len(), 4);
 }
 
 #[test]

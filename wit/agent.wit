@@ -340,6 +340,12 @@ world model-adapter {
   /// The model's reply in `resp`. If it came as an event stream
   /// (`content-type: text/event-stream`), the body is not what the
   /// provider sent: it is what `piece` kept of it, one line per call.
+  ///
+  /// An error says why there is no reply. If only a part of one came, it
+  /// starts with `the reply broke off halfway`, or with `the reply broke off
+  /// with status 502` if the provider named that status in the stream. The
+  /// loop then calls the model again, as for a connection that failed or for
+  /// that status. A reply that came whole must not say so.
   export decode: func(resp: http-response) -> result<model-response, string>;
   /// Some events of a reply that comes as an event stream: the `data` of
   /// each, in order. It is called as they arrive, and remembers nothing

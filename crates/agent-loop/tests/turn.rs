@@ -269,14 +269,15 @@ fn try_agent(root: &Path, port: u16, s: Setup) -> Result<Agent, Error> {
             host.messages(b).unwrap().with_limits(fuel(s.context_fuel))
         }),
         context: Vec::new(),
-        models: HashMap::from([(
-            "model-http".to_string(),
-            named("model-http", |b| {
-                host.model_adapter(b)
-                    .unwrap()
-                    .with_limits(fuel(s.adapter_fuel))
-            }),
-        )]),
+        models: ["model-http", "model-responses"]
+            .map(|name| {
+                let load = |b: &[u8]| {
+                    let adapter = host.model_adapter(b).unwrap();
+                    adapter.with_limits(fuel(s.adapter_fuel))
+                };
+                (name.to_string(), named(name, load))
+            })
+            .into(),
         tools: s
             .tools
             .iter()
@@ -1652,7 +1653,7 @@ fn a_reply_that_can_not_be_used_is_none() {
     let cut = "200 X\r\nTransfer-Encoding: chunked";
     for (first, body, status, outage) in [
         (&breaks[..], &half[..], None, true),
-        (stream, error, Some(200), true),
+        (stream, error, Some(502), true),
         ("200 X", "<html>Back soon</html>", Some(200), true),
         (cut, "ff\r\n{", None, true),
         ("401 X", "{}", Some(401), true),
@@ -1663,18 +1664,206 @@ fn a_reply_that_can_not_be_used_is_none() {
         let d = dirs();
         let replies = vec![(first.to_string(), body.to_string())];
         let server = serve_heads(replies, Box::new(|_, _| {}));
-        let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
+        let setup = Setup {
+            retry: RetrySettings {
+                attempts: 1,
+                first_ms: 1,
+            },
+            ..Setup::default()
+        };
+        let (mut agent, _, _) = agent(&d.root, server.port, setup);
         let inbox = Inbox::default();
         inbox.send(InboxItem::Message("Go.".into()));
         let end = agent.turn(&conv(), &inbox).unwrap();
         assert_eq!(end, Some(EndReason::Failed), "{first}: {body}");
         server.bodies.join().unwrap();
-        // As before, none of them is tried again.
-        assert_eq!(retries(&events(&*store)), []);
         let failure = agent.unanswered().unwrap();
         assert_eq!(failure.status, status, "{first}: {body}");
         assert_eq!(kernel::outage(&failure), outage, "{first}: {body}");
     }
+}
+
+const STREAM: &str = "200 X\r\nContent-Type: text/event-stream";
+
+/// A chunk of a streamed chat completion that adds `delta`.
+fn chunk(delta: Value) -> String {
+    format!("data: {}\n\n", json!({"choices": [{"delta": delta}]}))
+}
+
+/// A stream of `chunks` whose connection is cut after them.
+fn cut(chunks: &str) -> (String, String) {
+    let head = format!("{STREAM}\r\nTransfer-Encoding: chunked");
+    (head, format!("{:x}\r\n{chunks}\r\n", chunks.len()))
+}
+
+/// A call of `tool-fs` that would write a file, but only a part of it unless
+/// `whole`.
+fn write_call(whole: bool) -> Value {
+    let args = r#"{"op": "write_file", "path": "never.txt", "content": "x"}"#;
+    let args = if whole { args } else { &args[..20] };
+    json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+        "function": {"name": "fs", "arguments": args}}]})
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_reply_that_broke_off_is_asked_for_again_and_nothing_of_it_runs() {
+    let half = chunk(json!({"content": "Half"}));
+    let error = r#"{"error": {"code": 502, "message": "gone"}}"#;
+    let page = "200 X\r\nTransfer-Encoding: chunked";
+    // What breaks off, the status it is tried again for, and the bytes of its
+    // text that came.
+    for (adapter, broken, status, came) in [
+        ("model-http", cut(&half), None, 4),
+        ("model-http", cut(&chunk(write_call(false))), None, 0),
+        ("model-http", cut(&chunk(write_call(true))), None, 0),
+        (
+            "model-http",
+            (
+                STREAM.into(),
+                format!("{half}{}data: {error}\n\n", chunk(write_call(true))),
+            ),
+            Some(502),
+            4,
+        ),
+        ("model-http", (page.into(), "ff\r\n{".into()), None, 0),
+        // It ends in good order, but with no event that says how.
+        (
+            "model-responses",
+            (
+                STREAM.into(),
+                "data: {\"type\": \"response.output_text.delta\", \"delta\": \"Half\"}\n\n".into(),
+            ),
+            None,
+            4,
+        ),
+    ] {
+        let d = dirs();
+        let whole = match adapter {
+            "model-http" => reply("done", &[]),
+            _ => json!({"status": "completed", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "done"}]}]})
+            .to_string(),
+        };
+        let replies = vec![broken.clone(), broken, ("200 X".into(), whole)];
+        let server = serve_heads(replies, Box::new(|_, _| {}));
+        // Each attempt spends one model call.
+        let setup = Setup {
+            model_calls: 3,
+            adapter,
+            ..Setup::default()
+        };
+        let (mut agent, store, _) = agent(&d.root, server.port, setup);
+        let inbox = Inbox::default();
+        inbox.send(InboxItem::Message("Go.".into()));
+        let end = agent.turn(&conv(), &inbox).unwrap();
+        assert_eq!(end, Some(EndReason::Completed), "{adapter}");
+        assert_eq!(agent.unanswered(), None);
+        // The same request each time: the model is told of no half reply.
+        let bodies = server.bodies.join().unwrap();
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies.iter().all(|b| *b == bodies[0]));
+
+        let log = events(&*store);
+        let states = final_states(&log);
+        assert_eq!(states[&id("1.1.model")], CallState::Failed);
+        assert_eq!(states[&id("1.2.model")], CallState::Failed);
+        assert_eq!(states[&id("1.3.model")], CallState::Done);
+        // No other call was even proposed.
+        assert_eq!(states.len(), 3);
+        assert!(!d.work.join("never.txt").exists());
+        // The waits of any other failure.
+        let retried = retries(&log);
+        assert_eq!(retried, [(status, 1), (status, retried[1].1)]);
+        assert!((2..=3).contains(&retried[1].1), "{retried:?}");
+        let took: Vec<_> = log
+            .iter()
+            .filter(|e| matches!(e.body, Body::ModelRetry(_)))
+            .map(|e| e.body.tokens().map(|t| (t.input, t.output)))
+            .collect();
+        let sent = bodies[0].len().div_ceil(4) as u64;
+        assert_eq!(took, [Some((sent, u64::div_ceil(came, 4))); 2]);
+        verifies(&store);
+    }
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_reply_that_came_whole_or_has_an_error_that_stays_is_not_asked_for_again() {
+    let error = |error: Value| {
+        let half = chunk(json!({"content": "Half"}));
+        let error = json!({ "error": error });
+        (STREAM.to_string(), format!("{half}data: {error}\n\n"))
+    };
+    let cut_short = json!({"type": "response.incomplete", "response": {
+        "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}});
+    for (adapter, reply) in [
+        ("model-http", error(json!({"code": 400, "message": "no"}))),
+        // It names no status.
+        ("model-http", error(json!({"message": "no"}))),
+        // Whole, but it can't be used.
+        (
+            "model-http",
+            ("200 X".into(), "<html>Back soon</html>".into()),
+        ),
+        (
+            "model-http",
+            (
+                "200 X".into(),
+                r#"{"choices": [{"message": {"tool_calls": [{}]}}]}"#.into(),
+            ),
+        ),
+        (
+            "model-responses",
+            (STREAM.into(), format!("data: {cut_short}\n\n")),
+        ),
+    ] {
+        let d = dirs();
+        let server = serve_heads(vec![reply.clone()], Box::new(|_, _| {}));
+        let setup = Setup {
+            adapter,
+            ..Setup::default()
+        };
+        let (mut agent, store, _) = agent(&d.root, server.port, setup);
+        let inbox = Inbox::default();
+        inbox.send(InboxItem::Message("Go.".into()));
+        let end = agent.turn(&conv(), &inbox).unwrap();
+        assert_eq!(end, Some(EndReason::Failed), "{reply:?}");
+        server.bodies.join().unwrap();
+        assert_eq!(retries(&events(&*store)), [], "{reply:?}");
+    }
+}
+
+/// What a broken reply took counts before the model is called again.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_reply_that_broke_off_spends_the_turns_tokens() {
+    let run = |tokens, breaks| {
+        let d = dirs();
+        let half = cut(&chunk(json!({"content": "Half"})));
+        let mut replies = vec![half; breaks];
+        replies.push(("200 X".into(), reply("done", &[])));
+        let server = serve_heads(replies, Box::new(|_, _| {}));
+        let setup = Setup {
+            tokens,
+            ..Setup::default()
+        };
+        let (mut agent, store, _) = agent(&d.root, server.port, setup);
+        let inbox = Inbox::default();
+        inbox.send(InboxItem::Message("Go.".into()));
+        let end = agent.turn(&conv(), &inbox).unwrap().unwrap();
+        let log = events(&*store);
+        let took = log.iter().filter(|e| matches!(e.body, Body::ModelRetry(_)));
+        let took = took.filter_map(|e| e.body.tokens());
+        (end, took.map(|t| t.input + t.output).collect::<Vec<_>>())
+    };
+    let (end, took) = run(Budget::UNLIMITED, 1);
+    assert_eq!((end, took.len()), (EndReason::Completed, 1));
+    // Nothing would be left after the second.
+    let (end, tried) = run(2 * took[0], 2);
+    assert_eq!((end, tried), (EndReason::Failed, took.clone()));
+    let (end, tried) = run(2 * took[0] + 1, 2);
+    assert_eq!((end, tried.len()), (EndReason::Completed, 2));
 }
 
 /// A model that streams its reply when the turn is stopped did answer.
