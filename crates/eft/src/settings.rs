@@ -3,12 +3,14 @@
 //! saved as a commit. The plugins are not among them: one that is wrong
 //! can stop the agent, or let it do more than you want.
 //!
-//! Below them are your MCP servers, which are in `eft.toml` too, and then
-//! your secrets, by their names. A value is never shown, nor is it in a
+//! It opens on a list of windows, each with the settings of one kind. Those
+//! of your MCP servers are in `eft.toml` too. Your secrets are there by their
+//! names. A value is never shown, nor is it in a
 //! commit: it goes from what you type to `secrets.toml`, with what you say
 //! that it is for.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use harness::FileSecrets;
@@ -18,7 +20,7 @@ use tui::ratatui::buffer::Buffer;
 use tui::ratatui::layout::{Position, Rect};
 use tui::ratatui::style::{Modifier, Style as Look};
 use tui::ratatui::text::Line;
-use tui::{Style, draw::one_row};
+use tui::{Spans, Style, draw::one_row};
 use types::Allow;
 use versions::{KeyEntry, Manifest, McpServer, Setting, Versions, check_server};
 
@@ -34,6 +36,24 @@ const NO_LIMIT: &str = "no limit";
 
 /// What is shown for the value of a secret, however long it is.
 const HIDDEN: &str = "••••••••";
+
+/// The settings of one kind, which the list opens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Window {
+    Model,
+    Limits,
+    Permissions,
+    Servers,
+    Secrets,
+}
+
+const WINDOWS: [(Window, &str); 5] = [
+    (Window::Model, "Model"),
+    (Window::Limits, "Limits"),
+    (Window::Permissions, "Permissions"),
+    (Window::Servers, "MCP servers"),
+    (Window::Secrets, "Secrets"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum What {
@@ -102,14 +122,14 @@ impl What {
         }
     }
 
-    /// Which of the groups it is in: an empty row is between two.
-    fn group(self) -> u8 {
+    /// The window it is in.
+    fn window(self) -> Window {
         match self {
-            What::Model | What::Url | What::Key | What::Reply | What::Context => 0,
-            What::Calls | What::Tokens | What::Time => 1,
-            What::Permissions | What::Wait => 2,
-            What::Mcp | What::NewMcp => 3,
-            What::Secret | What::NewSecret => 4,
+            What::Model | What::Url | What::Key | What::Reply | What::Context => Window::Model,
+            What::Calls | What::Tokens | What::Time => Window::Limits,
+            What::Permissions | What::Wait => Window::Permissions,
+            What::Mcp | What::NewMcp => Window::Servers,
+            What::Secret | What::NewSecret => Window::Secrets,
         }
     }
 
@@ -123,7 +143,7 @@ impl What {
             What::Url => Err("The URL starts with https://, or http:// on this machine".into()),
             What::Key if keys.iter().any(|(k, _)| k == typed) => text(),
             // Not said again: it may be the key itself.
-            What::Key => Err("No secret has that name: New secret, below, adds one".into()),
+            What::Key => Err("No secret has that name: New secret, under Secrets, adds one".into()),
             What::Permissions => allowed(typed).and_then(|_| text()),
             What::Tokens | What::Time if typed.eq_ignore_ascii_case(NO_LIMIT) => Ok(Setting::Gone),
             What::Time | What::Wait => number(typed.trim_end_matches("min"), MINUTE),
@@ -222,8 +242,13 @@ pub enum Pressed {
 
 pub struct Settings {
     /// Each with its value as it is shown, but for the unit.
+    /// Those of a window are together, in the order of `WINDOWS`.
     rows: Vec<(What, String)>,
+    /// The chosen one, in the open window.
     chosen: usize,
+    /// The window that is open, or else chosen in the list.
+    window: usize,
+    open: bool,
     doing: Doing,
     /// Your MCP servers.
     servers: BTreeMap<String, McpServer>,
@@ -233,7 +258,8 @@ pub struct Settings {
     secrets: PathBuf,
     /// The last one was saved just now.
     pub saved: bool,
-    /// Where the rows are, as last drawn: each with its place in `rows`.
+    /// Where the rows are, as last drawn: each with its place in `rows`, or
+    /// that of the window in the list.
     drawn: Vec<(Rect, usize)>,
 }
 
@@ -279,6 +305,8 @@ impl Settings {
         Settings {
             rows,
             chosen: 0,
+            window: 0,
+            open: false,
             doing: Doing::default(),
             servers: m.mcp.clone(),
             keys,
@@ -291,6 +319,24 @@ impl Settings {
     /// Whether you are asked if the chosen one goes for good.
     pub fn deleting(&self) -> bool {
         matches!(self.doing, Doing::Deleting)
+    }
+
+    /// The name of the window that is open.
+    pub fn window(&self) -> Option<&'static str> {
+        self.open.then_some(WINDOWS[self.window].1)
+    }
+
+    /// The rows of a window. None is empty.
+    fn within(&self, window: Window) -> Range<usize> {
+        let is = |row: &(What, String)| row.0.window() == window;
+        let start = self.rows.iter().position(is).unwrap_or(0);
+        start..start + self.rows.iter().filter(|row| is(row)).count()
+    }
+
+    /// Opens the `k`th window, on its first row.
+    fn enter(&mut self, k: usize) {
+        (self.window, self.open) = (k, true);
+        self.chosen = self.shown().start;
     }
 
     /// The keys that do something now.
@@ -309,6 +355,12 @@ impl Settings {
             },
             Doing::Permitting(_) => &[("←→", "choose"), ("enter", "save"), ("esc", "cancel")],
             Doing::Deleting => &[("y", "delete"), ("esc", "keep")],
+            Doing::Rows if !self.open => &[
+                ("↑↓", "choose"),
+                ("enter", "open"),
+                ("esc", "back"),
+                ("q", "leave"),
+            ],
             Doing::Rows => match self.on() {
                 What::Secret => &[
                     ("↑↓", "choose"),
@@ -343,7 +395,8 @@ impl Settings {
     /// you typed or chose it.
     pub fn key(&mut self, key: &Key, source: &Path) -> Result<Pressed, String> {
         match &mut self.doing {
-            Doing::Rows => return Ok(self.row_key(key)),
+            Doing::Rows if self.open => return Ok(self.row_key(key)),
+            Doing::Rows => return Ok(self.list_key(key)),
             Doing::Typing(..) => return self.typed(key.clone(), source),
             Doing::Permitting(now) => match key {
                 Key::Left => *now = beside(*now).0,
@@ -369,13 +422,28 @@ impl Settings {
         Ok(Pressed::Here)
     }
 
-    /// A key to the rows.
-    fn row_key(&mut self, key: &Key) -> Pressed {
+    /// A key to the list of windows.
+    fn list_key(&mut self, key: &Key) -> Pressed {
         match key {
-            Key::Up => self.chosen = self.chosen.saturating_sub(1),
-            Key::Down => self.chosen = (self.chosen + 1).min(self.rows.len() - 1),
-            Key::Home => self.chosen = 0,
-            Key::End => self.chosen = self.rows.len() - 1,
+            Key::Up => self.window = self.window.saturating_sub(1),
+            Key::Down => self.window = (self.window + 1).min(WINDOWS.len() - 1),
+            Key::Home => self.window = 0,
+            Key::End => self.window = WINDOWS.len() - 1,
+            Key::Enter | Key::Right => self.enter(self.window),
+            _ => return Pressed::Other,
+        }
+        Pressed::Here
+    }
+
+    /// A key to the rows of a window.
+    fn row_key(&mut self, key: &Key) -> Pressed {
+        let rows = self.shown();
+        match key {
+            Key::Up => self.chosen = self.chosen.saturating_sub(1).max(rows.start),
+            Key::Down => self.chosen = (self.chosen + 1).min(rows.end - 1),
+            Key::Home => self.chosen = rows.start,
+            Key::End => self.chosen = rows.end - 1,
+            Key::Escape | Key::Backspace | Key::Left => self.open = false,
             Key::Enter => self.edit(),
             Key::Char('D') if matches!(self.on(), What::Mcp | What::Secret) => {
                 self.doing = Doing::Deleting;
@@ -555,7 +623,9 @@ impl Settings {
     fn read(&mut self, source: &Path) -> Result<(), String> {
         let now = Settings::open(source)?;
         (self.rows, self.keys, self.servers) = (now.rows, now.keys, now.servers);
-        self.chosen = self.chosen.min(self.rows.len() - 1);
+        // It may be gone, and it was in this window.
+        let rows = self.within(WINDOWS[self.window].0);
+        self.chosen = self.chosen.clamp(rows.start, rows.end - 1);
         Ok(())
     }
 
@@ -586,11 +656,17 @@ impl Settings {
         })
     }
 
-    /// A click: on a value it changes that one, and anywhere else it
+    /// A click: on a window it opens it, on a value it changes that one, and anywhere else it
     /// leaves the one that was typed as it is.
     pub fn click(&mut self, at: Position) {
         let on = self.drawn.iter().find(|(row, _)| row.contains(at));
         let on = on.map(|(_, k)| *k);
+        if !self.open {
+            if let Some(k) = on {
+                self.enter(k);
+            }
+            return;
+        }
         if !matches!(self.doing, Doing::Rows) && on == Some(self.chosen) {
             return;
         }
@@ -601,41 +677,47 @@ impl Settings {
         }
     }
 
-    /// How many rows it needs.
+    /// How many rows it needs: those of the largest window, so that opening
+    /// one moves nothing.
     pub fn height(&self) -> u16 {
-        let groups = self.rows.chunk_by(|a, b| a.0.group() == b.0.group());
-        (self.rows.len() + groups.count() - 1) as u16
+        let each = WINDOWS.map(|(window, _)| self.within(window).len());
+        each.into_iter().fold(WINDOWS.len(), usize::max) as u16
+    }
+
+    /// The rows that are shown: the windows, or what is in the open one.
+    fn shown(&self) -> Range<usize> {
+        match self.open {
+            true => self.within(WINDOWS[self.window].0),
+            false => 0..WINDOWS.len(),
+        }
     }
 
     pub fn draw(&mut self, area: Rect, buffer: &mut Buffer) {
         self.drawn.clear();
-        // `None` is an empty row.
-        let mut all: Vec<Option<usize>> = Vec::new();
-        for (k, (what, _)) in self.rows.iter().enumerate() {
-            if k > 0 && self.rows[k - 1].0.group() != what.group() {
-                all.push(None);
-            }
-            all.push(Some(k));
-        }
+        let rows = self.shown();
+        let chosen = if self.open { self.chosen } else { self.window };
         // The chosen one stays in sight.
-        let at = all.iter().position(|k| *k == Some(self.chosen));
-        let top = (at.unwrap_or(0) + 1).saturating_sub(area.height.into());
+        let top = (chosen - rows.start + 1).saturating_sub(area.height.into());
         let width = usize::from(area.width).saturating_sub(NAMES + 3);
-        let (typing, permitting) = match &self.doing {
-            Doing::Typing(_, typing) => (Some(typing), None),
-            Doing::Permitting(allow) => (None, Some(*allow)),
-            Doing::Rows | Doing::Deleting => (None, None),
-        };
-        for (k, y) in all.into_iter().skip(top).zip(area.top()..area.bottom()) {
-            let Some(k) = k else { continue };
+        for (k, y) in rows.skip(top).zip(area.top()..area.bottom()) {
             let row = Rect::new(area.x, y, area.width, 1);
             self.drawn.push((row, k));
-            let (what, value) = &self.rows[k];
-            let on = k == self.chosen;
-            let name = match (typing, what) {
-                (Some(typing), _) if on => clean_line(&typing.id),
-                (_, What::Secret | What::Mcp) => clean_line(value),
-                _ => what.name().into(),
+            let on = k == chosen;
+            let (name, value) = match (self.open, &self.doing) {
+                (true, Doing::Typing(_, typing)) if on => {
+                    (clean_line(&typing.id), typing.row(width))
+                }
+                (open, doing) => {
+                    let (name, value) = match (open, doing) {
+                        (false, _) => (WINDOWS[k].1.into(), self.sum(WINDOWS[k].0)),
+                        (true, Doing::Permitting(allow)) if on => self.row(k, Some(*allow)),
+                        (true, _) => self.row(k, None),
+                    };
+                    (
+                        name,
+                        Line::from(tui::buffer::spans(&one_row(&value, width))),
+                    )
+                }
             };
             let name = one_row(&vec![(Style::Dim, name)], NAMES - 1);
             let name = Line::from(tui::buffer::spans(&name));
@@ -643,50 +725,95 @@ impl Settings {
             if width == 0 {
                 continue;
             }
-            let value = match typing {
-                Some(typing) if on => typing.row(width),
-                _ => {
-                    let mut shown = vec![(Style::Plain, clean_line(&with_unit(*what, value)))];
-                    if *what == What::Permissions {
-                        shown = permissions(value, permitting.filter(|_| on));
-                    }
-                    if *what == What::Secret {
-                        shown = vec![(Style::Plain, HIDDEN.into())];
-                        if self.rows.contains(&(What::Key, value.clone())) {
-                            shown.push((Style::Dim, " · the model's key".into()));
-                        }
-                        let about = self.about(value);
-                        if !about.is_empty() {
-                            shown.push((Style::Dim, format!(" · {}", clean_line(about))));
-                        }
-                        let of = self.servers.iter().filter(|(_, s)| uses(s, value));
-                        for (name, _) in of {
-                            shown.push((Style::Dim, format!(" · the key of {}", clean_line(name))));
-                        }
-                    }
-                    if *what == What::Mcp {
-                        let server = &self.servers[value];
-                        shown = vec![(Style::Plain, clean_line(&server.url))];
-                        if let Some(key) = &server.key {
-                            let missing = !self.keys.iter().any(|(k, _)| *k == key.secret);
-                            shown.push(match missing {
-                                true => (Style::Error, " · its key is not set".into()),
-                                false => (Style::Dim, " · with a key".into()),
-                            });
-                        }
-                    }
-                    if *what == What::Key && !self.keys.iter().any(|(k, _)| k == value) {
-                        shown.push((Style::Error, " · not set".into()));
-                    }
-                    Line::from(tui::buffer::spans(&one_row(&shown, width)))
-                }
-            };
             buffer.set_line(area.x + 2 + NAMES as u16, y, &value, width as u16);
             if on {
                 buffer.set_string(area.x, y, "▌", look(Style::You));
                 buffer.set_style(row, Look::new().add_modifier(Modifier::BOLD));
             }
         }
+    }
+
+    /// What the list says of a window: the most that matters of what is in it.
+    fn sum(&self, window: Window) -> Spans {
+        let rows = &self.rows[self.within(window)];
+        let first = || clean_line(&rows[0].1);
+        let names = |what: What| {
+            let names: Vec<_> = rows.iter().filter(|(w, _)| *w == what).collect();
+            let names: Vec<_> = names.iter().map(|(_, name)| clean_line(name)).collect();
+            match names.is_empty() {
+                true => vec![(Style::Dim, "none".into())],
+                false => vec![(Style::Plain, names.join(", "))],
+            }
+        };
+        match window {
+            Window::Model => {
+                let mut said = vec![(Style::Plain, first())];
+                let key = rows.iter().find(|(what, _)| *what == What::Key);
+                if key.is_some_and(|(_, key)| !self.has(key)) {
+                    said.push((Style::Error, " · its key is not set".into()));
+                }
+                said
+            }
+            Window::Limits => vec![(Style::Plain, format!("{} calls per turn", first()))],
+            Window::Permissions => permissions(&rows[0].1, None),
+            Window::Servers => {
+                let mut said = names(What::Mcp);
+                let keys = self.servers.values().filter_map(|s| s.key.as_ref());
+                if keys.into_iter().any(|key| !self.has(&key.secret)) {
+                    said.push((Style::Error, " · a key is not set".into()));
+                }
+                said
+            }
+            Window::Secrets => names(What::Secret),
+        }
+    }
+
+    /// Whether there is a secret `name`.
+    fn has(&self, name: &str) -> bool {
+        self.keys.iter().any(|(key, _)| key == name)
+    }
+
+    /// The name and the value of the `k`th row, while `permitting` is chosen
+    /// for it.
+    fn row(&self, k: usize, permitting: Option<Allow>) -> (String, Spans) {
+        let (what, value) = &self.rows[k];
+        let name = match what {
+            What::Secret | What::Mcp => clean_line(value),
+            _ => what.name().into(),
+        };
+        let mut shown = vec![(Style::Plain, clean_line(&with_unit(*what, value)))];
+        if *what == What::Permissions {
+            shown = permissions(value, permitting);
+        }
+        if *what == What::Secret {
+            shown = vec![(Style::Plain, HIDDEN.into())];
+            if self.rows.contains(&(What::Key, value.clone())) {
+                shown.push((Style::Dim, " · the model's key".into()));
+            }
+            let about = self.about(value);
+            if !about.is_empty() {
+                shown.push((Style::Dim, format!(" · {}", clean_line(about))));
+            }
+            let of = self.servers.iter().filter(|(_, s)| uses(s, value));
+            for (name, _) in of {
+                shown.push((Style::Dim, format!(" · the key of {}", clean_line(name))));
+            }
+        }
+        if *what == What::Mcp {
+            let server = &self.servers[value];
+            shown = vec![(Style::Plain, clean_line(&server.url))];
+            if let Some(key) = &server.key {
+                let missing = !self.has(&key.secret);
+                shown.push(match missing {
+                    true => (Style::Error, " · its key is not set".into()),
+                    false => (Style::Dim, " · with a key".into()),
+                });
+            }
+        }
+        if *what == What::Key && !self.has(value) {
+            shown.push((Style::Error, " · not set".into()));
+        }
+        (name, shown)
     }
 }
 
@@ -840,8 +967,9 @@ pub(crate) mod tests {
     fn a_new_secret_has_a_name_and_then_a_value_that_is_not_shown() {
         let nowhere = Path::new("/nonexistent");
         let mut s = settings(&["openai"]);
-        s.key(&Key::End, nowhere).unwrap();
-        s.key(&Key::Enter, nowhere).unwrap();
+        for key in [Key::End, Key::Enter, Key::End, Key::Enter] {
+            s.key(&key, nowhere).unwrap();
+        }
         let typed = |s: &mut Settings, text: &str| {
             s.key(&Key::DeleteToStart, nowhere).unwrap();
             s.key(&Key::Paste(text.into()), nowhere)?;
@@ -867,7 +995,7 @@ pub(crate) mod tests {
     fn a_new_server_has_a_name_a_safe_url_and_a_key_that_is_not_shown() {
         let nowhere = Path::new("/nonexistent");
         let mut s = settings(&["openai"]);
-        for key in [Key::End, Key::Up, Key::Up, Key::Enter] {
+        for key in [Key::End, Key::Up, Key::Enter, Key::End, Key::Enter] {
             s.key(&key, nowhere).unwrap();
         }
         let typed = |s: &mut Settings, text: &str| {
@@ -903,7 +1031,7 @@ pub(crate) mod tests {
     fn the_permissions_are_chosen_and_not_typed() {
         let mut s = settings(&[]);
         let nowhere = Path::new("/nonexistent");
-        s.chosen = s.rows.len() - 5;
+        s.enter(2);
         s.key(&Key::Enter, nowhere).unwrap();
         assert!(!s.typing());
         for (key, now) in [
@@ -927,8 +1055,8 @@ pub(crate) mod tests {
     fn what_is_shown_is_read_as_the_same_value() {
         let s = settings(&["openai"]);
         let m: Manifest = toml::from_str(TOML).unwrap();
-        let typed = |what: What| what.group() < 3;
-        for (what, value) in s.rows.iter().filter(|(what, _)| typed(*what)) {
+        let typed = |of: Window| !matches!(of, Window::Servers | Window::Secrets);
+        for (what, value) in s.rows.iter().filter(|(what, _)| typed(what.window())) {
             let to = what.read(value, &s.keys).unwrap();
             let n = |n: u64| Setting::Number(n as u32);
             let is = match what {
