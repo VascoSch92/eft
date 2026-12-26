@@ -40,7 +40,7 @@ Model, Limits, Permissions, Skills, MCP servers and Secrets. Enter or a click op
 one, and Escape goes back. Model has its URL too, the name of its key, and how
 long a reply and the context may be; Limits is what a turn may spend; and
 Permissions also says how long a question waits for you. Skills lists yours,
-and turns them on or off. Each is changed in
+and turns them on or off; Enter or a click on one shows its text. Each is changed in
 its place, and saved in `eft.toml` as a commit, so Versions has it
 and `eft rollback` takes it back. An open chat has it from its next turn. The
 other plugins are changed in the file.

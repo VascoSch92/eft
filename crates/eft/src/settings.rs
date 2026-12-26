@@ -28,6 +28,7 @@ use versions::{KeyEntry, Manifest, McpServer, SKILLS, Setting, Versions, check_s
 
 use crate::rename::{Named, Rename};
 use crate::run_cli::allowed;
+use crate::skill::Reading;
 use crate::text::clean_line;
 
 /// The room for the names, before the values.
@@ -215,6 +216,8 @@ enum Doing {
     Permitting(Allow),
     /// Whether the agent is told of your skills, between arrows.
     Switching(bool),
+    /// The chosen skill is shown, in place of the list.
+    Reading(Box<Reading>),
     /// You are asked if the chosen secret or MCP server goes for good.
     Deleting,
 }
@@ -346,6 +349,21 @@ impl Settings {
         self.open.then_some(WINDOWS[self.window].1)
     }
 
+    /// The skill that is shown.
+    pub fn reading(&self) -> Option<&str> {
+        match &self.doing {
+            Doing::Reading(skill) => Some(&skill.name),
+            _ => None,
+        }
+    }
+
+    /// The wheel scrolls a skill, and nothing else here.
+    pub fn wheel(&mut self, down: bool) {
+        if let Doing::Reading(skill) = &mut self.doing {
+            skill.wheel(down);
+        }
+    }
+
     /// The rows of a window. None is empty.
     fn within(&self, window: Window) -> Range<usize> {
         let is = |row: &(What, String)| row.0.window() == window;
@@ -413,6 +431,7 @@ impl Settings {
                 &[("←→", "choose"), ("enter", "save"), ("esc", "cancel")]
             }
             Doing::Deleting => &[("y", "delete"), ("esc", "keep")],
+            Doing::Reading(_) => &[("↑↓", "scroll"), ("esc", "back"), ("q", "leave")],
             Doing::Rows if !self.open => &[
                 ("↑↓", "choose"),
                 ("enter", "open"),
@@ -420,7 +439,12 @@ impl Settings {
                 ("q", "leave"),
             ],
             Doing::Rows => match self.on() {
-                What::Skill => &[("↑↓", "choose"), ("esc", "back"), ("q", "leave")],
+                What::Skill => &[
+                    ("↑↓", "choose"),
+                    ("enter", "read"),
+                    ("esc", "back"),
+                    ("q", "leave"),
+                ],
                 What::Secret => &[
                     ("↑↓", "choose"),
                     ("enter", "change"),
@@ -481,6 +505,16 @@ impl Settings {
                 Key::Escape | Key::CtrlD => self.doing = Doing::Rows,
                 _ => {}
             },
+            Doing::Reading(skill) => match key {
+                Key::Up => skill.scroll(|top| top.saturating_sub(1)),
+                Key::Down => skill.scroll(|top| top.saturating_add(1)),
+                Key::PageUp => skill.page(false),
+                Key::PageDown => skill.page(true),
+                Key::Home => skill.scroll(|_| 0),
+                Key::End => skill.scroll(|_| usize::MAX),
+                Key::Escape | Key::Backspace | Key::Left => self.doing = Doing::Rows,
+                _ => return Ok(Pressed::Other),
+            },
             // The wheel does nothing; all but a yes keeps it.
             Doing::Deleting if matches!(key, Key::Mouse(m) if m.what != MouseDid::Press) => {}
             Doing::Deleting => {
@@ -533,7 +567,10 @@ impl Settings {
         self.doing = match what {
             What::Permissions => allowed(value).map_or(Doing::Rows, Doing::Permitting),
             What::Skills => Doing::Switching(value == on_off(true)),
-            What::Skill => Doing::Rows,
+            What::Skill => match self.skill(self.chosen) {
+                Some(skill) => Doing::Reading(Box::new(Reading::new(skill))),
+                None => Doing::Rows,
+            },
             What::Secret => Doing::typing(Typed::Secret, hidden(value.clone())),
             What::NewSecret => Doing::typing(Typed::NewSecret, Rename::new(name())),
             What::NewMcp => Doing::typing(Typed::NewServer, Rename::new(name())),
@@ -738,6 +775,9 @@ impl Settings {
     /// A click: on a window it opens it, on a value it changes that one, and anywhere else it
     /// leaves the one that was typed as it is.
     pub fn click(&mut self, at: Position) {
+        if self.reading().is_some() {
+            return;
+        }
         let on = self.drawn.iter().find(|(row, _)| row.contains(at));
         let on = on.map(|(_, k)| *k);
         if !self.open {
@@ -776,6 +816,9 @@ impl Settings {
 
     pub fn draw(&mut self, area: Rect, buffer: &mut Buffer) {
         self.drawn.clear();
+        if let Doing::Reading(skill) = &mut self.doing {
+            return skill.draw(area, buffer);
+        }
         let rows = self.shown();
         let chosen = if self.open { self.chosen } else { self.window };
         // The chosen one stays in sight.
@@ -1029,10 +1072,16 @@ pub(crate) mod tests {
     pub(crate) fn with_skills(s: &mut Settings, n: usize) {
         let skill = |k: usize| Skill {
             name: format!("skill-{k}"),
+            path: format!("~/.agents/skills/skill-{k}/SKILL.md"),
             about: match k {
                 2 => Err("it has no description".into()),
                 _ => Ok(format!("Use it for the task {k}")),
             },
+            text: format!(
+                "# Task {k}\n\nDo it in **two** steps:\n\n1. Read `a.txt`.\n2. Say what is \
+                 in it, all of it, and in as many words as it takes to fill more than a row.\n"
+            ),
+            left_out: if k == 3 { 1234 } else { 0 },
         };
         s.found(Ok((1..=n).map(skill).collect()));
     }
@@ -1187,9 +1236,11 @@ pub(crate) mod tests {
         assert!(s.wants_skills());
         with_skills(&mut s, 3);
         assert!(!s.wants_skills() && s.shown().len() == 4);
-        // A skill has nothing to change.
+        // A skill has nothing to change: it is shown.
         s.key(&Key::Down, nowhere).unwrap();
         s.key(&Key::Enter, nowhere).unwrap();
+        assert_eq!(s.reading(), Some("skill-1"));
+        s.key(&Key::Escape, nowhere).unwrap();
         assert!(s.on() == What::Skill && matches!(s.doing, Doing::Rows));
         s.key(&Key::Home, nowhere).unwrap();
         s.key(&Key::Enter, nowhere).unwrap();
