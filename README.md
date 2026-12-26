@@ -75,6 +75,23 @@ and close: what you sent, what the agent thought or said before it acted,
 its tool calls, each with what it did, who allowed it and what it gave, and
 its answer.
 
+## Skills
+
+A skill is a folder with a `SKILL.md`: instructions for one kind of task, which
+begin with a `name` and a `description`. The plugin `context-skills` lists
+those in `.agents/skills` of the workspace and of your home folder in the
+system prompt, and the agent reads one when it fits the task. It is off until
+you name it in `eft.toml`, and commit that:
+
+```toml
+context = ["context-agents-md", "context-skills"]
+```
+
+A repo's skills can steer the agent, as its `AGENTS.md` can, but the
+permissions still decide what it may do. By default eft asks you before the
+agent reads a skill in your home folder. To load skills from elsewhere, such as
+`.claude/skills`, change `DIRS` in the plugin.
+
 ## Build
 
 The toolchain is pinned in `rust-toolchain.toml`; rustup installs it on first use.

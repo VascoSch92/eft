@@ -223,17 +223,27 @@ fn examples() -> Vec<Event> {
                 files: vec![
                     ContextFile {
                         path: "AGENTS.md".into(),
+                        real: None,
                         content: Some(blob('e', 65_536)),
                         left_out: 12,
                         error: None,
                     },
                     ContextFile {
                         path: ".env".into(),
+                        real: None,
                         content: None,
                         left_out: 0,
                         error: Some("it often holds secrets".into()),
                     },
+                    ContextFile {
+                        path: "~/.agents/skills/pdf/SKILL.md".into(),
+                        real: Some("/home/me/.agents/skills/pdf/SKILL.md".into()),
+                        content: Some(blob('f', 300)),
+                        left_out: 0,
+                        error: None,
+                    },
                 ],
+                patterns: vec!["~/.agents/skills/*/SKILL.md".into()],
             }),
         ),
         event(

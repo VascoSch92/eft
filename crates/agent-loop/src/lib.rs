@@ -219,6 +219,13 @@ impl Open {
 /// plugins.
 const CONTEXT_FILE_BYTES: u64 = 64 << 10;
 
+/// The same for a file that a pattern matches: of a skill, the log needs
+/// only what it says of itself at its start.
+const MATCHING_FILE_BYTES: u64 = 8 << 10;
+
+/// The most files that one pattern matches.
+const MATCHING_FILES: usize = 100;
+
 const NOTHING: Budget = Budget {
     tokens: 0,
     cost_micro_usd: 0,
@@ -535,6 +542,7 @@ impl AgentLoop {
                     Body::InputAllow(a) => allowed.0 = a.allow,
                     Body::ContextFiles(f) => {
                         files.extend(f.files.iter().map(|f| f.path.clone()));
+                        files.extend(f.patterns.iter().cloned());
                     }
                     _ => {}
                 }
@@ -654,8 +662,8 @@ impl AgentLoop {
         self.log(run.c, &mut run.open, None, By::Kernel, body)
     }
 
-    /// Reads the files of the workspace that the context plugins ask for and
-    /// the log does not have, and logs them: a view is a function of the log
+    /// Reads the files that the context plugins ask for and the log does not
+    /// have, and logs them: a view is a function of the log
     /// (I2), so what the model saw of a file stays when the file changes.
     fn load_files(&self, run: &mut Run) -> Result<(), Error> {
         let mut paths: Vec<String> = Vec::new();
@@ -675,9 +683,14 @@ impl AgentLoop {
             .get(run.c)
             .map_or_else(String::new, |(_, workspace)| workspace.clone());
         let mut files = Vec::new();
-        for path in &paths {
+        let (patterns, exact): (Vec<String>, Vec<String>) = paths
+            .iter()
+            .cloned()
+            .partition(|p| p.starts_with("~/") || p.split('/').any(|part| part == "*"));
+        for path in &exact {
             let mut file = types::ContextFile {
                 path: path.clone(),
+                real: None,
                 content: None,
                 left_out: 0,
                 error: None,
@@ -698,12 +711,62 @@ impl AgentLoop {
             }
             files.push(file);
         }
-        let body = Body::ContextFiles(types::ContextFiles { files });
+        for pattern in &patterns {
+            self.load_matching(&workspace, pattern, &mut files)?;
+        }
+        let body = Body::ContextFiles(types::ContextFiles { files, patterns });
         self.log(run.c, &mut run.open, None, By::Kernel, body)?;
         lock(&self.files)
             .entry(run.c.clone())
             .or_default()
             .extend(paths);
+        Ok(())
+    }
+
+    /// Adds to `files` those that `pattern` matches.
+    fn load_matching(
+        &self,
+        workspace: &str,
+        pattern: &str,
+        files: &mut Vec<types::ContextFile>,
+    ) -> Result<(), Error> {
+        let failed = |path: &str, error: String| types::ContextFile {
+            path: path.into(),
+            real: None,
+            content: None,
+            left_out: 0,
+            error: Some(error),
+        };
+        let (limit, most) = (MATCHING_FILE_BYTES, MATCHING_FILES);
+        let found = match self.gateway.matching_files(workspace, pattern, limit, most) {
+            Ok(found) => found,
+            Err(e) => {
+                files.push(failed(pattern, e.to_string()));
+                return Ok(());
+            }
+        };
+        for file in found.files {
+            let path = file.path;
+            files.push(match file.read {
+                Ok(start) if !is_text(&start.data, start.left_out > 0) => {
+                    failed(&path, format!("{path} is not UTF-8 text"))
+                }
+                Ok(start) => types::ContextFile {
+                    path,
+                    real: Some(start.real),
+                    content: Some(self.blobs.put(&start.data)?),
+                    left_out: start.left_out,
+                    error: None,
+                },
+                Err(e) => failed(&path, e.to_string()),
+            });
+        }
+        if found.more {
+            files.push(failed(
+                pattern,
+                format!("only the first {most} files that match {pattern} are read"),
+            ));
+        }
         Ok(())
     }
 

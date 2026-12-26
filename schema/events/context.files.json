@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "context.files",
-  "description": "The files of the workspace that the context plugins asked for and that the log did not have yet, as they were then. path is the file's path in the workspace, content its start or all of it, left_out how many bytes come after that, and error why eft did not read it. With neither content nor error, the file was not there.",
+  "description": "The files that the context plugins asked for and that the log did not have yet, as they were then. path is the file's path in the workspace, or in your home folder if it starts with ~/, real its absolute path if a pattern matched it, content its start or all of it, left_out how many bytes come after that, and error why eft did not read it. With neither content nor error, the file was not there. patterns are the patterns asked for: the files that match are in files, and an error about a whole pattern has the pattern as its path.",
   "$ref": "envelope.json",
   "required": ["kind", "body"],
   "properties": {
@@ -17,12 +17,14 @@
             "required": ["path"],
             "properties": {
               "path": { "type": "string" },
+              "real": { "type": "string" },
               "content": { "$ref": "envelope.json#/$defs/blob" },
               "left_out": { "type": "integer", "minimum": 0 },
               "error": { "type": "string" }
             }
           }
-        }
+        },
+        "patterns": { "type": "array", "items": { "type": "string" } }
       }
     }
   }

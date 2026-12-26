@@ -322,10 +322,11 @@ fn a_store_elsewhere_is_written_in_the_manifest() {
 }
 
 /// The default plugins.
-const DEFAULTS: [&str; 16] = [
+const DEFAULTS: [&str; 17] = [
     "attrib-trace",
     "context-agents-md",
     "context-basic",
+    "context-skills",
     "env-snapshot",
     "grade-tests",
     "model-http",
@@ -421,7 +422,7 @@ fn a_default_plugin_is_built_only_once_it_is_changed() {
 fn the_source_that_init_writes_builds_into_what_eft_ships() {
     let (_tmp, home) = home();
     init(&home, &[]);
-    // Both model adapters and the MCP tool, so that every plugin is loaded
+    // Both model adapters, the skills and the MCP tool, so that every plugin is loaded
     // but those that train the agent.
     let source = home.join(".eft/source");
     let manifest = fs::read_to_string(source.join("eft.toml")).unwrap();
@@ -430,6 +431,10 @@ fn the_source_that_init_writes_builds_into_what_eft_ships() {
         (
             "\nmodels = [\"model-responses\"]",
             "\nmodels = [\"model-responses\", \"model-http\"]",
+        ),
+        (
+            "[\"context-agents-md\"]",
+            "[\"context-agents-md\", \"context-skills\"]",
         ),
         ("\"tool-fetch\"]", "\"tool-fetch\", \"tool-mcp\"]"),
     ] {

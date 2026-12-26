@@ -331,6 +331,8 @@ struct Setup {
     views: Vec<&'static str>,
     /// With context-agents-md after them.
     agents_md: bool,
+    /// With context-skills last, and this home folder.
+    skills: Option<PathBuf>,
     /// What the messages plugin builds, in place of context-basic.
     built: Option<String>,
     /// Bytes the loop's blob store refuses to keep, as a full disk would.
@@ -346,6 +348,7 @@ impl Default for Setup {
             ask_ms: 10_000,
             views: vec![],
             agents_md: false,
+            skills: None,
             built: None,
             refused_blob: None,
         }
@@ -423,6 +426,11 @@ fn start(d: &Dirs, port: u16, s: Setup) -> (AgentLoop, Arc<JsonlStore>) {
                 s.agents_md
                     .then(|| named("context-agents-md", |b| host.projection(b).unwrap())),
             )
+            .chain(
+                s.skills
+                    .iter()
+                    .map(|_| named("context-skills", |b| host.projection(b).unwrap())),
+            )
             .collect(),
         models: HashMap::from([(
             "model-http".to_string(),
@@ -434,7 +442,8 @@ fn start(d: &Dirs, port: u16, s: Setup) -> (AgentLoop, Arc<JsonlStore>) {
             .collect(),
         policies: vec![named("policy-base", |b| host.policy(b).unwrap())],
     };
-    let gateway = Arc::new(Gateway::new(Box::new(UnconfinedBackend), Box::new(NoSecrets)).unwrap());
+    let gateway = Gateway::new(Box::new(UnconfinedBackend), Box::new(NoSecrets)).unwrap();
+    let gateway = Arc::new(gateway.with_home(s.skills.as_deref()));
     let config = Config {
         gate: kernel::GateSettings {
             base: types::Decision::Allow,
@@ -926,6 +935,67 @@ fn a_workspace_with_no_agents_md_adds_nothing_and_a_long_one_is_cut() {
         let found = ("AGENTS.md".to_string(), text.is_some());
         assert_eq!(context_files(&store), [[found]]);
     }
+}
+
+/// The prompt lists the skills that the conversation began with, also in a
+/// loop that starts later from the log, and the model reads one at the path
+/// that the list has.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn the_model_sees_the_skills_that_the_conversation_began_with_and_reads_one() {
+    let d = dirs();
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let skill = |root: &Path, name: &str, about: &str| {
+        let at = root.join(".agents/skills").join(name);
+        std::fs::create_dir_all(&at).unwrap();
+        let text = format!("---\nname: {name}\ndescription: {about}\n---\nThe steps.\n");
+        std::fs::write(at.join("SKILL.md"), text).unwrap();
+        at.join("SKILL.md")
+    };
+    let release = skill(&d.work, "release", "Make a release.");
+    let pdf = skill(&home, "pdf", "Fill in a PDF.");
+    let read = (
+        "fs",
+        json!({"op": "read_file", "path": pdf.to_str().unwrap()}),
+    );
+    let replies = vec![reply("", &[read]), reply("ok", &[]), reply("ok", &[])];
+    let server = serve(replies, Strict { reasoning: false });
+    let setup = || Setup {
+        skills: Some(home.clone()),
+        ..Setup::default()
+    };
+    let inbox = Inbox::default();
+    let (mut agent, store) = start(&d, server.port, setup());
+    inbox.send(InboxItem::Allow(types::Allow::All));
+    inbox.send(InboxItem::Message("Hello.".into()));
+    assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
+    drop(agent);
+    skill(&home, "late", "Come late.");
+    let (mut agent, _) = start(&d, server.port, setup());
+    inbox.send(InboxItem::Message("Hello.".into()));
+    assert_eq!(turn(&mut agent, &inbox), Some(EndReason::Completed));
+
+    let bodies = server.bodies();
+    assert_eq!(bodies.len(), 3);
+    for body in &bodies {
+        let ms = messages(body);
+        let system = ms[0]["content"].as_str().unwrap();
+        let end = format!(
+            "the directory of its file.\n- release: Make a release. ({})\n- pdf: Fill in a PDF. ({})",
+            release.display(),
+            pdf.display()
+        );
+        assert!(system.ends_with(&end), "{system}");
+    }
+    let last = messages(&bodies[1]);
+    let result = last.last().unwrap()["content"].as_str().unwrap();
+    assert!(result.contains("The steps."), "{result}");
+    let logged = [
+        (".agents/skills/release/SKILL.md".to_string(), true),
+        ("~/.agents/skills/pdf/SKILL.md".to_string(), true),
+    ];
+    assert_eq!(context_files(&store), [logged]);
 }
 
 #[test]

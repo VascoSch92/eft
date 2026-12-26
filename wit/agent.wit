@@ -272,6 +272,12 @@ world projection {
   /// plugin, and there is no log to read then. It reads each file once in a
   /// conversation, before the next model call, and logs them in a
   /// `context.files` event, where `view` finds them.
+  ///
+  /// One part of a path may be `*`, for any name that doesn't start with a
+  /// dot, as in `.agents/skills/*/SKILL.md`: the log then has the first 8 KB
+  /// of the first 100 files that match, each with its absolute path as
+  /// `real`. A path that starts with `~/` is in your home folder, and must
+  /// end with `/SKILL.md`. A fresh run reads none of those.
   export files: func() -> list<string>;
   export view: func(at: seqno, budget-tokens: u32) -> string;
 }
