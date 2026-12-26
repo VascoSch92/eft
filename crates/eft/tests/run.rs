@@ -2391,21 +2391,25 @@ fn a_streamed_reply_runs_its_calls_and_says_how_much_the_model_thought() {
     let args = read(&h.work.join("a.txt")).1.to_string();
     let (half, rest) = args.split_at(args.len() / 2);
     let call = |f: Value| chunk(json!({"tool_calls": [{"index": 0, "function": f}]}));
-    let (first, _) = streamed(
-        &[
-            chunk(json!({"content": "Reading "})),
-            chunk(json!({"content": "it."})),
-            chunk(
-                json!({"tool_calls": [{"index": 0, "id": "x0", "type": "function",
+    let first = || {
+        streamed(
+            &[
+                chunk(json!({"content": "Reading "})),
+                chunk(json!({"content": "it."})),
+                chunk(
+                    json!({"tool_calls": [{"index": 0, "id": "x0", "type": "function",
                 "function": {"name": "fs", "arguments": ""}}]}),
-            ),
-            call(json!({"arguments": half})),
-            call(json!({"arguments": rest})),
-        ],
-        // The provider keeps this reasoning to itself.
-        &[usage(1024)],
-    );
-    let (port, _, server) = serve(vec![first, now(reply("It says hi.", &[]))]);
+                ),
+                call(json!({"arguments": half})),
+                call(json!({"arguments": rest})),
+            ],
+            // The provider keeps this reasoning to itself.
+            &[usage(1024)],
+        )
+        .0
+    };
+    let last = || now(reply("It says hi.", &[]));
+    let (port, _, server) = serve(vec![first(), last(), first(), last()]);
     source(&h, port, 60_000);
 
     // The count comes after the text, which was shown by then.
@@ -2415,6 +2419,9 @@ fn a_streamed_reply_runs_its_calls_and_says_how_much_the_model_thought() {
     assert!(screen.contains(text), "{screen}");
     assert!(screen.contains("It says hi.\n"), "{screen}");
     assert!(!screen.contains("thinking"), "{screen}");
+    // A pipe gets each text once, in order.
+    let out = piped(eft(&h, &["-p", "What does a.txt say?"]), "");
+    assert_eq!(out.stdout, b"Reading it.\nIt says hi.\n");
     let bodies = server.join().unwrap();
     let next: Value = serde_json::from_str(&bodies[1]).unwrap();
     let id = &next["messages"][2]["tool_calls"][0]["id"];
