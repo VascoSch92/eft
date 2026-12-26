@@ -1254,23 +1254,33 @@ fn model_http_translates_chat_completions() {
 
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
-fn tool_mcp_names_its_servers_and_claims_the_host_of_the_one_it_asks() {
+fn tool_mcp_has_the_servers_that_you_set_and_claims_the_host_of_the_one_it_asks() {
     let (_d, _store, host) = host();
-    let t = host.tool(&wasm("tool_mcp")).unwrap();
+    let set = json!({
+        "docs": {"url": "https://a.example/mcp", "about": "the docs", "key": null},
+        "issues": {"url": "https://b.example/mcp", "about": null,
+                   "key": {"secret": "k", "header": "x-key", "prefix": ""}},
+    });
+    let set = [("mcp".to_string(), set.to_string())].into();
+    let t = host.tool_with(&wasm("tool_mcp"), Arc::new(set)).unwrap();
     assert_eq!(t.spec().name, "mcp");
-    assert!(t.spec().description.contains("\n- deepwiki: "));
-    let args = json!({"server": "deepwiki", "action": "list"});
+    let says = &t.spec().description;
+    assert!(says.ends_with("\n- docs: the docs\n- issues"), "{says}");
+    let declared = |t: &Tool, args: Value| t.declare(&conv(), &args.to_string()).unwrap();
     assert_eq!(
-        t.declare(&conv(), &args.to_string()).unwrap(),
-        claims(&["host:mcp.deepwiki.com"], &[], Risk::ReadOnly)
+        declared(&t, json!({"server": "issues", "action": "list"})),
+        claims(&["host:b.example", "secret:k"], &[], Risk::ReadOnly)
     );
-    let args = json!({"server": "deepwiki", "action": "call", "tool": "x"});
+    let call = json!({"server": "docs", "action": "call", "tool": "x"});
     assert_eq!(
-        t.declare(&conv(), &args.to_string()).unwrap(),
-        claims(
-            &["host:mcp.deepwiki.com"],
-            &["host:mcp.deepwiki.com"],
-            Risk::Destructive
-        )
+        declared(&t, call.clone()),
+        claims(&["host:a.example"], &["host:a.example"], Risk::Destructive)
+    );
+    // With no server set, there is none to ask.
+    let none = host.tool(&wasm("tool_mcp")).unwrap();
+    assert!(none.spec().description.contains("The servers: none."));
+    assert_eq!(
+        declared(&none, call),
+        claims(&[], &["*"], Risk::Destructive)
     );
 }

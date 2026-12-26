@@ -7,6 +7,7 @@ wit_bindgen::generate!({ path: "../../wit", world: "harness:api/generator" });
 
 use harness::api::artifact_read::{events, files, get, read_file};
 use harness::api::proposer_model::{Request, complete};
+use harness::api::settings;
 use harness::api::task_types::NewFile;
 use serde_json::{Value, json};
 
@@ -62,6 +63,7 @@ fn call(step: &Value, drafts: &mut Vec<ArtifactDraft>) -> Value {
             Some(bytes) => json!(String::from_utf8_lossy(&bytes)),
             None => Value::Null,
         },
+        "settings" => json!(settings::get()),
         "ask" => {
             let reply = complete(&Request {
                 messages: json!([{"role": "user", "content": "x"}]).to_string(),

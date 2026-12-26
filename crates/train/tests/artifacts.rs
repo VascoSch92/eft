@@ -10,8 +10,8 @@ use event_log::{BlobStore, EventDraft, JsonlStore, LocalBlobStore, LogStore, REG
 use kernel::Window;
 use serde_json::{Value, json};
 use train::{
-    Access, ArtifactError, Draft, Maker, Making, NewFile, Origin, Placed, Recipe, Record, Registry,
-    windows,
+    Access, ArtifactError, Draft, Files, Maker, Making, NewFile, Origin, Placed, Recipe, Record,
+    Registry, windows,
 };
 use types::{
     ArtifactKind, ArtifactRef, Body, By, Commit, ConversationId, ConversationStarted, Digest,
@@ -232,6 +232,22 @@ fn refusals(r: &Arc<Registry>, access: &Access, it: &ArtifactRef) -> Vec<String>
 fn unknown(kind: ArtifactKind) -> ArtifactRef {
     let digest = Digest(format!("sha256:{}", "0".repeat(64)));
     ArtifactRef { kind, digest }
+}
+
+/// eft keeps the files of the start alone. The agent may have changed them
+/// before a later event.
+#[test]
+fn a_later_part_of_a_conversation_does_not_say_that_it_has_the_files_of_the_start() {
+    let s = Store::new();
+    s.conversation("c", 100, '1', &["fix it", "no, that way"]);
+    let access = s.host(&[("c", 100, Train)]);
+    let r = s.registry();
+    let files = |first| {
+        let part = r.record(&id("c"), first, 3).unwrap();
+        r.files(&access, &part).unwrap()
+    };
+    assert_eq!(files(1), Files::Snapshot(Commit("1".repeat(40))));
+    assert_eq!(files(2), Files::Unknown);
 }
 
 #[test]

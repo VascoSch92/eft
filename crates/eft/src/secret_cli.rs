@@ -66,7 +66,8 @@ pub fn run(args: SecretArgs) -> ExitCode {
     }
 }
 
-fn set(path: &Path, name: &str) -> Result<(), String> {
+/// Sets the secret `name` to what is typed at a hidden prompt, or to stdin.
+pub fn set(path: &Path, name: &str) -> Result<(), String> {
     let stdin = io::stdin();
     let mut value = String::new();
     let read = if stdin.is_terminal() {
