@@ -43,6 +43,8 @@ struct World {
     tmp: tempfile::TempDir,
     /// What the agent asked its model in fresh runs.
     runs: Arc<Mutex<Vec<String>>>,
+    /// The conversations to delete, one while each fresh run goes on.
+    gone: Arc<Mutex<Vec<&'static str>>>,
 }
 
 fn git(source: &Path, args: &[&str]) -> String {
@@ -89,6 +91,7 @@ impl World {
         let w = World {
             tmp: tempfile::tempdir().unwrap(),
             runs: Arc::default(),
+            gone: Arc::default(),
         };
         let out = Command::new(env!("CARGO_BIN_EXE_eft"))
             .args([
@@ -224,7 +227,7 @@ impl World {
         fs::write(source.join("eft.toml"), manifest).unwrap();
         git(&source, &["commit", "-q", "-a", "-m", "url"]);
 
-        let runs = self.runs.clone();
+        let (runs, gone, store) = (self.runs.clone(), self.gone.clone(), self.store());
         let model = thread::spawn(move || {
             let mut n = 0;
             loop {
@@ -260,7 +263,14 @@ impl World {
                     }
                     Err(_) => {
                         runs.lock().unwrap().push(body.to_string());
-                        (fixes(&body), 5)
+                        let message = fixes(&body);
+                        if message["content"] == "done" {
+                            let gone = gone.lock().unwrap().pop();
+                            gone.iter().for_each(|c| {
+                                harness::delete(&store, &ConversationId((*c).into())).unwrap();
+                            });
+                        }
+                        (message, 5)
                     }
                 };
                 let reply = json!({
@@ -941,6 +951,24 @@ fn what_a_search_may_not_run_is_unavailable_and_nothing_starts() {
     assert_eq!(told[hidden], json!([three(&old)]));
     assert_eq!(told[hidden + 1], json!([three(&dev)]));
     assert!(w.ran().is_empty());
+}
+
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn what_is_deleted_while_a_run_goes_on_is_not_evaluated_after_it() {
+    let w = World::tasks(9, 1_000);
+    let (old, dev) = (w.case("old", true), w.case("dev", true));
+    w.denied("gone", 10);
+    let replay = w.recorded("gone");
+    *w.gone.lock().unwrap() = vec!["gone", "dev"];
+    let (trained, told) = w.does(vec![
+        evaluate(json!([three(&old), three(&dev)])),
+        evaluate(json!([three(&old), [named(&replay)]])),
+    ]);
+    no_crash(trained, &told);
+    assert_eq!(told, [json!("unavailable"), json!("unavailable")]);
+    // Those of `old`.
+    assert_eq!(w.ran().len(), 2);
 }
 
 #[test]

@@ -46,6 +46,12 @@
 //! model_calls = 50
 //! tokens = 200000                # optional, unlimited if left out
 //! wall_ms = 600000               # optional, unlimited if left out
+//!
+//! [mcp.github]                   # optional: a remote MCP server, for the plugin tool-mcp
+//! url = "https://api.githubcopilot.com/mcp/readonly"
+//! about = "issues and pull requests"  # optional: when the agent should use it
+//! key = "github"                 # optional: a secret, sent as "authorization: Bearer …",
+//!                                # or { secret, header, prefix } as the model's
 //! ```
 //!
 //! The model's key names a secret, never its value: the gateway resolves it
@@ -64,6 +70,7 @@ mod harness;
 #[cfg(unix)]
 mod index;
 mod makers;
+mod mcp;
 #[cfg(unix)]
 mod secrets;
 pub mod shipped;
@@ -91,6 +98,7 @@ pub use harness::{
 pub use index::{Index, Sampler};
 pub use kernel::{Exclusion, Grade};
 pub use makers::Makers;
+pub use mcp::mcp_tools;
 #[cfg(unix)]
 pub use secrets::{FileSecrets, default_secrets};
 pub use trainer::{Trained, Tried, train};

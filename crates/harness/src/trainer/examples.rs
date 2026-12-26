@@ -147,7 +147,12 @@ impl Step {
         if fresh && self.tasks.left().start().is_none() {
             return Err(RequestError::BudgetSpent);
         }
-        let ready = |example: &Example| match example {
+        on.iter().map(|example| self.example(example)).collect()
+    }
+
+    /// The same of one, as it is now.
+    fn example(&self, example: &Example) -> Result<Ready, RequestError> {
+        match example {
             Example::Replay(r) => {
                 let recorded = self.tasks.recorded(&r.clone().into());
                 recorded.map_err(|e| self.unread(e))
@@ -161,8 +166,7 @@ impl Step {
                     Err(e) => Err(self.failed(e)),
                 }
             }
-        };
-        on.iter().map(ready).collect()
+        }
     }
 
     /// One fresh run of `agent`, if the budget has one more. What it did is a
@@ -286,8 +290,13 @@ impl host::Examples for Examples {
             None => None,
         };
         let mut all = Vec::new();
-        for example in &ready {
-            let evaluated = match (example, &runs) {
+        for example in on {
+            // Those before it take time, and it may be revoked by now.
+            let ready = match step.example(example) {
+                Ok(ready) => ready,
+                Err(e) => return Ok(Err(e)),
+            };
+            let evaluated = match (&ready, &runs) {
                 (Ready::Replay(c, head), _) => {
                     let outcome = step.scored((c, *head), policies)?;
                     Ok(Evaluation::Replayed(outcome))

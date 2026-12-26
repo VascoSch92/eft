@@ -3,10 +3,12 @@
 //! saved as a commit. The plugins are not among them: one that is wrong
 //! can stop the agent, or let it do more than you want.
 //!
-//! Below them are your secrets, by their names. A value is never shown,
-//! nor is it in a commit: it goes from what you type to `secrets.toml`,
-//! with what you say that it is for.
+//! Below them are your MCP servers, which are in `eft.toml` too, and then
+//! your secrets, by their names. A value is never shown, nor is it in a
+//! commit: it goes from what you type to `secrets.toml`, with what you say
+//! that it is for.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use harness::FileSecrets;
@@ -18,7 +20,7 @@ use tui::ratatui::style::{Modifier, Style as Look};
 use tui::ratatui::text::Line;
 use tui::{Style, draw::one_row};
 use types::Allow;
-use versions::{Manifest, Setting, Versions};
+use versions::{KeyEntry, Manifest, McpServer, Setting, Versions, check_server};
 
 use crate::log_cli::clean;
 use crate::rename::{Named, Rename};
@@ -45,6 +47,9 @@ enum What {
     Time,
     Permissions,
     Wait,
+    /// One of your MCP servers: its name is in place of the value.
+    Mcp,
+    NewMcp,
     /// One of your secrets: its name is in place of the value.
     Secret,
     NewSecret,
@@ -63,6 +68,8 @@ impl What {
             What::Time => "Time per turn",
             What::Permissions => "Permissions",
             What::Wait => "Wait for you",
+            What::Mcp => "MCP server",
+            What::NewMcp => "New MCP server",
             What::Secret => "Secret",
             What::NewSecret => "New secret",
         }
@@ -81,7 +88,7 @@ impl What {
             What::Time => &["budget", "wall_ms"],
             What::Permissions => &["allow"],
             What::Wait => &["ask_ms"],
-            What::Secret | What::NewSecret => &[],
+            What::Mcp | What::NewMcp | What::Secret | What::NewSecret => &[],
         }
     }
 
@@ -89,7 +96,7 @@ impl What {
         match self {
             What::Model | What::Url | What::Key => "",
             What::Calls | What::Tokens | What::Permissions => "",
-            What::Secret | What::NewSecret => "",
+            What::Mcp | What::NewMcp | What::Secret | What::NewSecret => "",
             What::Reply | What::Context => " tokens",
             What::Time | What::Wait => " min",
         }
@@ -101,7 +108,8 @@ impl What {
             What::Model | What::Url | What::Key | What::Reply | What::Context => 0,
             What::Calls | What::Tokens | What::Time => 1,
             What::Permissions | What::Wait => 2,
-            What::Secret | What::NewSecret => 3,
+            What::Mcp | What::NewMcp => 3,
+            What::Secret | What::NewSecret => 4,
         }
     }
 
@@ -173,6 +181,10 @@ pub struct Settings {
     choosing: Option<Allow>,
     /// Whether you are asked if the chosen secret goes for good.
     pub deleting: bool,
+    /// Your MCP servers.
+    servers: BTreeMap<String, McpServer>,
+    /// The name of the new server, and then its URL, once each is typed.
+    adding: Vec<String>,
     /// The names of your secrets, each with what it is for.
     keys: Vec<(String, String)>,
     /// The file they are in.
@@ -218,6 +230,8 @@ impl Settings {
             (What::Permissions, m.allow.name().into()),
             (What::Wait, minutes(m.ask_ms.unwrap_or(harness::ASK_MS))),
         ]);
+        rows.extend(m.mcp.keys().map(|name| (What::Mcp, name.clone())));
+        rows.push((What::NewMcp, String::new()));
         rows.extend(keys.iter().map(|(name, _)| (What::Secret, name.clone())));
         rows.push((What::NewSecret, String::new()));
         Settings {
@@ -226,6 +240,8 @@ impl Settings {
             typing: None,
             choosing: None,
             deleting: false,
+            servers: m.mcp.clone(),
+            adding: Vec::new(),
             keys,
             secrets,
             saved: false,
@@ -246,9 +262,26 @@ impl Settings {
         self.typing.as_ref().is_some_and(|t| !t.hidden) && self.on() == What::NewSecret
     }
 
+    /// What Enter does with what is typed for a new MCP server.
+    pub fn adding(&self) -> Option<&'static str> {
+        let typed = self.typing() && self.on() == What::NewMcp;
+        typed.then_some(match self.adding.len() {
+            0 => "its URL",
+            1 => "its key",
+            _ => "save, or leave it empty if it needs none",
+        })
+    }
+
+    /// Whether the chosen one is something that `D` deletes.
+    pub fn deletes(&self) -> bool {
+        matches!(self.on(), What::Mcp | What::Secret)
+    }
+
     /// Whether what a secret is for is typed.
     pub fn describing(&self) -> bool {
-        self.typing.as_ref().is_some_and(|t| t.optional)
+        self.typing
+            .as_ref()
+            .is_some_and(|t| t.optional && !t.hidden)
     }
 
     pub fn on_a_secret(&self) -> bool {
@@ -267,7 +300,7 @@ impl Settings {
             Key::Home => self.chosen = 0,
             Key::End => self.chosen = self.rows.len() - 1,
             Key::Enter => self.edit(),
-            Key::Char('D') if self.on_a_secret() => self.deleting = true,
+            Key::Char('D') if self.deletes() => self.deleting = true,
             Key::Char('e') if self.on_a_secret() => self.describe(),
             _ => return false,
         }
@@ -277,10 +310,15 @@ impl Settings {
     /// The chosen value is typed now, from what it is. The permissions are
     /// one of three, and the value of a secret starts empty.
     fn edit(&mut self) {
+        self.adding.clear();
         let (what, value) = &self.rows[self.chosen];
         match what {
             What::Permissions => self.choosing = allowed(value).ok(),
             What::Secret => self.typing = Some(hidden(value.clone())),
+            What::Mcp => {
+                let url = &self.servers[value].url;
+                self.typing = Some(Rename::from(value.clone(), url));
+            }
             _ => self.typing = Some(Rename::from(what.name().into(), value)),
         }
     }
@@ -337,14 +375,20 @@ impl Settings {
             }
             Named::As(typed) => typed,
         };
+        if self.on() == What::NewMcp {
+            return self.server(typed.trim(), source);
+        }
         if matches!(self.on(), What::Secret | What::NewSecret) {
             return self.secret(typed.trim(), source).map(|()| false);
         }
         self.typing = None;
         let saved = self.save(&typed, source);
         if saved.is_err() {
-            let name = self.rows[self.chosen].0.name();
-            self.typing = Some(Rename::from(name.into(), &typed));
+            let name = match &self.rows[self.chosen] {
+                (What::Mcp, name) => name.clone(),
+                (what, _) => what.name().into(),
+            };
+            self.typing = Some(Rename::from(name, &typed));
         }
         saved
     }
@@ -398,22 +442,88 @@ impl Settings {
         Ok(())
     }
 
-    /// Your answer to whether the chosen secret goes: only a yes deletes it.
-    pub fn delete(&mut self, key: Key, source: &Path) -> Result<(), String> {
+    /// Takes what was typed for a new MCP server: its name, its URL, and
+    /// then its key, which saves it. The key goes to your secrets, as
+    /// `mcp-<name>`, and only that name to `eft.toml`. Returns whether it
+    /// was saved. If it can't be, what was typed stays.
+    fn server(&mut self, typed: &str, source: &Path) -> Result<bool, String> {
+        let result = self.server_step(typed, source);
+        if result.is_err() {
+            self.typing = Some(match self.adding.len() {
+                0 => Rename::from(What::NewMcp.name().into(), typed),
+                1 => Rename::from("Its URL".into(), typed),
+                _ => {
+                    let mut key = its_key();
+                    key.key(Key::Paste(typed.into()));
+                    key
+                }
+            });
+        }
+        result
+    }
+
+    fn server_step(&mut self, typed: &str, source: &Path) -> Result<bool, String> {
+        let [name, rest @ ..] = &self.adding[..] else {
+            // Any safe URL: only the name is there to check.
+            check_server(typed, "https://localhost").map_err(|e| sentence(&e))?;
+            if self.servers.contains_key(typed) {
+                return Err("A server has that name: choose it to change it".into());
+            }
+            self.adding.push(typed.into());
+            self.typing = Some(Rename::new("Its URL".into()));
+            return Ok(false);
+        };
+        let [url, ..] = rest else {
+            check_server(name, typed).map_err(|e| sentence(&e))?;
+            self.adding.push(typed.into());
+            self.typing = Some(its_key());
+            return Ok(false);
+        };
+        let secret = (!typed.is_empty()).then(|| format!("mcp-{name}"));
+        if let Some(secret) = &secret {
+            FileSecrets::set(&self.secrets, secret, typed).map_err(|e| e.to_string())?;
+        }
+        let server = McpServer {
+            url: url.clone(),
+            about: None,
+            key: secret.map(KeyEntry::bearer),
+        };
+        let name = name.clone();
+        let added = Versions::open(source).and_then(|v| v.add_mcp(&name, &server));
+        added.map_err(|e| e.to_string())?;
+        self.adding.clear();
+        self.typing = None;
+        self.read(source)?;
+        let on = |row: &(What, String)| *row == (What::Mcp, name.clone());
+        self.chosen = self.rows.iter().position(on).unwrap_or(self.chosen);
+        self.saved = true;
+        Ok(true)
+    }
+
+    /// Your answer to whether the chosen secret or MCP server goes: only a
+    /// yes deletes it. Returns whether `eft.toml` changed.
+    pub fn delete(&mut self, key: Key, source: &Path) -> Result<bool, String> {
         self.deleting = false;
         if key != Key::Char('y') {
-            return Ok(());
+            return Ok(false);
         }
-        let name = &self.rows[self.chosen].1;
-        FileSecrets::remove(&self.secrets, name).map_err(|e| e.to_string())?;
-        self.read(source)
+        let (what, name) = &self.rows[self.chosen];
+        let server = *what == What::Mcp;
+        if server {
+            let removed = Versions::open(source).and_then(|v| v.remove_mcp(name));
+            removed.map_err(|e| e.to_string())?;
+        } else {
+            FileSecrets::remove(&self.secrets, name).map_err(|e| e.to_string())?;
+        }
+        self.read(source)?;
+        Ok(server)
     }
 
     /// The settings and the secrets as they are now, whatever else changed
     /// there.
     fn read(&mut self, source: &Path) -> Result<(), String> {
         let now = Settings::open(source)?;
-        (self.rows, self.keys) = (now.rows, now.keys);
+        (self.rows, self.keys, self.servers) = (now.rows, now.keys, now.servers);
         self.chosen = self.chosen.min(self.rows.len() - 1);
         Ok(())
     }
@@ -422,12 +532,20 @@ impl Settings {
     /// another value than it had.
     fn save(&mut self, typed: &str, source: &Path) -> Result<bool, String> {
         let (what, was) = &self.rows[self.chosen];
+        let server = (*what == What::Mcp).then_some(was);
+        let was = server.map_or(was, |name| &self.servers[name].url);
         if typed.trim() == was {
             return Ok(false);
         }
-        let to = what.read(typed, &self.keys)?;
-        let message = format!("Set {} to {}", what.path().join("."), said(*what, &to));
-        let set = Versions::open(source).and_then(|v| v.set(what.path(), &to, &message));
+        let (path, to) = match server {
+            Some(name) => {
+                check_server(name, typed.trim()).map_err(|e| sentence(&e))?;
+                (vec!["mcp", name, "url"], Setting::Text(typed.trim().into()))
+            }
+            None => (what.path().to_vec(), what.read(typed, &self.keys)?),
+        };
+        let message = format!("Set {} to {}", path.join("."), said(*what, &to));
+        let set = Versions::open(source).and_then(|v| v.set(&path, &to, &message));
         let set = set.map_err(|e| e.to_string())?;
         self.read(source)?;
         self.saved = set.is_some();
@@ -443,6 +561,7 @@ impl Settings {
             return;
         }
         (self.typing, self.choosing) = (None, None);
+        self.adding.clear();
         if let Some(k) = on {
             self.chosen = k;
             self.edit();
@@ -477,7 +596,7 @@ impl Settings {
             let on = k == self.chosen;
             let name = match (&self.typing, what) {
                 (Some(typing), _) if on => clean(&typing.id),
-                (_, What::Secret) => clean(value),
+                (_, What::Secret | What::Mcp) => clean(value),
                 _ => what.name().into(),
             };
             let name = one_row(&vec![(Style::Dim, name)], NAMES - 1);
@@ -502,6 +621,21 @@ impl Settings {
                         if !about.is_empty() {
                             shown.push((Style::Dim, format!(" · {}", clean(about))));
                         }
+                        let of = self.servers.iter().filter(|(_, s)| uses(s, value));
+                        for (name, _) in of {
+                            shown.push((Style::Dim, format!(" · the key of {}", clean(name))));
+                        }
+                    }
+                    if *what == What::Mcp {
+                        let server = &self.servers[value];
+                        shown = vec![(Style::Plain, clean(&server.url))];
+                        if let Some(key) = &server.key {
+                            let missing = !self.keys.iter().any(|(k, _)| *k == key.secret);
+                            shown.push(match missing {
+                                true => (Style::Error, " · its key is not set".into()),
+                                false => (Style::Dim, " · with a key".into()),
+                            });
+                        }
                     }
                     if *what == What::Key && !self.keys.iter().any(|(k, _)| k == value) {
                         shown.push((Style::Error, " · not set".into()));
@@ -523,6 +657,25 @@ fn hidden(name: String) -> Rename {
     let mut typing = Rename::new(name);
     typing.hidden = true;
     typing
+}
+
+/// The key of a new MCP server, which is not shown and may be left empty.
+fn its_key() -> Rename {
+    let mut typing = hidden("Its key".into());
+    typing.optional = true;
+    typing
+}
+
+/// Whether `server` gets the secret `name`.
+fn uses(server: &McpServer, name: &str) -> bool {
+    server.key.as_ref().is_some_and(|k| k.secret == name)
+}
+
+/// `why` as the last row says it.
+fn sentence(why: &str) -> String {
+    let mut chars = why.chars();
+    let first = chars.next().map(|c| c.to_ascii_uppercase());
+    first.into_iter().chain(chars).collect()
 }
 
 /// What is before `allow` and after it, of the three.
@@ -579,7 +732,8 @@ pub(crate) mod tests {
         adapter = \"a\"\nname = \"small-model\"\nurl = \"https://example.com/v1\"\n\
         max_tokens = 16000\ncontext_tokens = 64000\n\
         key = { secret = \"openai\", header = \"authorization\", prefix = \"Bearer \" }\n\n\
-        [budget]\nmodel_calls = 50\ntokens = 4000000\nwall_ms = 90000\n";
+        [budget]\nmodel_calls = 50\ntokens = 4000000\nwall_ms = 90000\n\n\
+        [mcp.docs]\nurl = \"https://a.example/mcp\"\nkey = \"openai\"\n";
 
     /// The settings of an agent, with these secrets.
     pub(crate) fn settings(keys: &[&str]) -> Settings {
@@ -656,10 +810,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_new_server_has_a_name_a_safe_url_and_a_key_that_is_not_shown() {
+        let nowhere = Path::new("/nonexistent");
+        let mut s = settings(&["openai"]);
+        for key in [Key::End, Key::Up, Key::Up, Key::Enter] {
+            s.key(&key);
+        }
+        let typed = |s: &mut Settings, text: &str| {
+            s.typed(Key::DeleteToStart, nowhere).unwrap();
+            s.typed(Key::Paste(text.into()), nowhere)?;
+            s.typed(Key::Enter, nowhere)
+        };
+        for name in ["docs", "a b", "a.b"] {
+            assert!(typed(&mut s, name).is_err(), "{name}");
+            assert_eq!(s.adding(), Some("its URL"));
+        }
+        assert_eq!(typed(&mut s, "issues"), Ok(false));
+        for url in ["b.example", "http://b.example/mcp"] {
+            assert!(typed(&mut s, url).is_err(), "{url}");
+            assert_eq!(s.adding(), Some("its key"));
+        }
+        assert_eq!(typed(&mut s, "https://b.example/mcp"), Ok(false));
+        // Neither the screen nor an error has the key, and it stays typed.
+        let e = typed(&mut s, "sk-12345").unwrap_err();
+        assert!(!e.contains("sk-1"), "{e}");
+        assert_eq!(s.typing.as_ref().unwrap().row(40).to_string(), "•••••••• ");
+        // Without a key there is no secret to write: it gets to the source.
+        s.typed(Key::DeleteToStart, nowhere).unwrap();
+        let e = s.typed(Key::Enter, nowhere).unwrap_err();
+        assert!(e.contains("/nonexistent") && s.adding().is_some(), "{e}");
+        // Another one starts from its name.
+        s.typed(Key::Escape, nowhere).unwrap();
+        s.key(&Key::Enter);
+        assert_eq!(s.adding(), Some("its URL"));
+    }
+
+    #[test]
     fn the_permissions_are_chosen_and_not_typed() {
         let mut s = settings(&[]);
         let nowhere = Path::new("/nonexistent");
-        s.chosen = s.rows.len() - 3;
+        s.chosen = s.rows.len() - 5;
         s.key(&Key::Enter);
         assert!(!s.typing());
         for (key, now) in [
@@ -683,8 +873,8 @@ pub(crate) mod tests {
     fn what_is_shown_is_read_as_the_same_value() {
         let s = settings(&["openai"]);
         let m: Manifest = toml::from_str(TOML).unwrap();
-        let secret = |what: What| matches!(what, What::Secret | What::NewSecret);
-        for (what, value) in s.rows.iter().filter(|(what, _)| !secret(*what)) {
+        let typed = |what: What| what.group() < 3;
+        for (what, value) in s.rows.iter().filter(|(what, _)| typed(*what)) {
             let to = what.read(value, &s.keys).unwrap();
             let n = |n: u64| Setting::Number(n as u32);
             let is = match what {

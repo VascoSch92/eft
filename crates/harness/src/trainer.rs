@@ -22,7 +22,7 @@ use host::{
     Attempt, BuildReport, Host, ModelAdapter, ModelRequest, Outcome, ParamInfo, Policy, Rejection,
     Request, Training,
 };
-use kernel::{Action, Budget, GateSettings, Param, Proposal, Turn, TurnInput};
+use kernel::{Action, Budget, GateSettings, Grant, Param, Proposal, Turn, TurnInput};
 use types::{
     BlobRef, Body, CallId, CandId, CandState, Claims, Commit, ConversationId, Event, PluginKind,
     Risk, Seq, Tier,
@@ -506,34 +506,7 @@ impl Asks {
             },
             claims: Some(claims),
         };
-        let on = |input| {
-            let mut turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
-            turn.on(input).map_err(|e| format!("{e:?}"))
-        };
-        let mut actions = on(TurnInput::Propose(vec![proposal]))?;
-        let mut seq = 0;
-        let grant = loop {
-            let mut next = Vec::new();
-            let mut grant = None;
-            for action in actions {
-                match action {
-                    Action::Append { .. } => {
-                        seq += 1;
-                        next.extend(on(TurnInput::Durable(seq))?);
-                    }
-                    Action::CollectVotes(call) => {
-                        next.extend(on(TurnInput::Voted(call, vec![]))?);
-                    }
-                    Action::Run(granted) => grant = Some(granted),
-                    Action::AskUser(_) => {}
-                }
-            }
-            match grant {
-                Some(grant) => break grant,
-                None if next.is_empty() => return Err("the kernel grants no model call".into()),
-                None => actions = next,
-            }
-        };
+        let grant = grant(&turn, proposal)?;
         let key = m.key.as_ref().map(|k| SecretHeader {
             secret: k.secret.clone(),
             header: k.header.clone(),
@@ -552,6 +525,39 @@ impl Asks {
             .map_err(text)?;
         let reply = self.adapter.decode(&reply.into()).map_err(text)??;
         Ok(reply.content)
+    }
+}
+
+/// The grant for `proposal` in `turn`, which the kernel makes as it does for
+/// the loop. No policy votes: it is for a call that eft itself makes.
+pub(crate) fn grant(turn: &Mutex<Turn>, proposal: Proposal) -> Result<Grant, String> {
+    let on = |input| {
+        let mut turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+        turn.on(input).map_err(|e| format!("{e:?}"))
+    };
+    let mut actions = on(TurnInput::Propose(vec![proposal]))?;
+    let mut seq = 0;
+    loop {
+        let mut next = Vec::new();
+        let mut grant = None;
+        for action in actions {
+            match action {
+                Action::Append { .. } => {
+                    seq += 1;
+                    next.extend(on(TurnInput::Durable(seq))?);
+                }
+                Action::CollectVotes(call) => {
+                    next.extend(on(TurnInput::Voted(call, vec![]))?);
+                }
+                Action::Run(granted) => grant = Some(granted),
+                Action::AskUser(_) => {}
+            }
+        }
+        match grant {
+            Some(grant) => return Ok(grant),
+            None if next.is_empty() => return Err("the kernel grants no call".into()),
+            None => actions = next,
+        }
     }
 }
 
