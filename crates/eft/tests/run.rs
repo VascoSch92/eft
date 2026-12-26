@@ -1191,8 +1191,7 @@ model_calls = 3
     git(&source, &["add", "-A"]);
     git(&source, &["commit", "-q", "-m", "train"]);
 
-    // CI has no sandbox for a build.
-    let train = ["train", "--once", "--unconfined"];
+    let train = ["train", "--once"];
     let said = says(&train);
     assert!(said.contains("has 0 of the 1 conversations"), "{said}");
     let denies = || {

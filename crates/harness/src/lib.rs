@@ -140,6 +140,9 @@ pub enum Error {
     Unanswered(String),
     /// This system has no sandbox for the build of what a search writes.
     Unconfined,
+    /// The sandbox that eft has for this system can't hold a build here:
+    /// why.
+    Sandbox(String),
     /// A fresh run may not start: which requirement is not met, or what
     /// does not fit. Nothing was opened.
     Refused(String),
@@ -217,6 +220,7 @@ impl fmt::Display for Error {
                 "training builds code that no one looked at, and eft has no sandbox for a \
                  build on this system yet",
             ),
+            Error::Sandbox(why) => write!(f, "nothing can be built here: {why}"),
             Error::Refused(why) => write!(f, "the run was refused: {why}"),
             Error::Running => {
                 f.write_str("a fresh run of it still goes on; try again when it has ended")

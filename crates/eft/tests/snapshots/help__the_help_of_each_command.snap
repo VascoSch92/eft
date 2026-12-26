@@ -509,5 +509,5 @@ Usage: eft train [OPTIONS] --once
 
 Options:
       --once        Train one step, and end
-      --unconfined  Build what the agent wrote without a sandbox, where eft has none for a build: on every system but macOS
+      --unconfined  Build what the agent wrote without a sandbox, where eft has none for a build. It has one on macOS and Linux, and does nothing there
   -h, --help        Print help
