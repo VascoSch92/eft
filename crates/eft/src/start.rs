@@ -39,8 +39,6 @@ pub struct Start {
     folders: Vec<Folder>,
     /// The folders in the home directory.
     home: Vec<PathBuf>,
-    /// What you type goes in the box.
-    pub typing: bool,
     picker: Option<Picker>,
     /// Where it is, as last drawn, and the list of folders with its first
     /// row.
@@ -60,6 +58,8 @@ pub enum Asked {
     Nothing,
     /// To send this in a new conversation.
     Start(String),
+    /// To go to the cards above it.
+    Up,
     /// To go to the conversations under it.
     Down,
     /// To leave: with `/exit`, or Ctrl-D in the empty box.
@@ -76,7 +76,6 @@ impl Start {
             folder,
             folders,
             home: Vec::new(),
-            typing: true,
             picker: None,
             area: Rect::ZERO,
             list: Rect::ZERO,
@@ -99,7 +98,7 @@ impl Start {
         }
         match key {
             // The cards are above.
-            Key::Escape | Key::Up => self.typing = false,
+            Key::Escape | Key::Up => return Asked::Up,
             Key::Down => return Asked::Down,
             Key::Tab => self.open_picker(),
             Key::Enter => {
@@ -215,10 +214,8 @@ impl Start {
             return true;
         }
         if !self.area.contains(at) {
-            self.typing = false;
             return false;
         }
-        self.typing = true;
         // The folder is in the box's last row.
         if at.y + 1 == self.area.bottom() {
             self.open_picker();
@@ -227,7 +224,7 @@ impl Start {
     }
 
     /// The rows of the message on `width` columns, those around the cursor.
-    fn rows(&self, width: usize) -> Vec<Line<'static>> {
+    fn rows(&self, width: usize, typing: bool) -> Vec<Line<'static>> {
         let view = View {
             prompt: "❯ ",
             prompt_style: Style::You,
@@ -236,9 +233,8 @@ impl Start {
             status: "",
         };
         let mut rows = text_rows(&view, width);
-        let typing = self.typing && self.picker.is_none();
         let at = rows.iter().position(|r| r.iter().any(|c| c.cursor));
-        if !typing {
+        if !typing || self.picker.is_some() {
             // At the end the cursor is a cell of its own.
             for row in &mut rows {
                 row.retain(|cell| !cell.cursor || cell.text != " ");
@@ -259,23 +255,20 @@ impl Start {
 
     /// How high it is on `width` columns.
     pub fn height(&self, width: u16) -> u16 {
-        self.rows(usize::from(width).saturating_sub(4)).len() as u16 + 2
+        self.rows(usize::from(width).saturating_sub(4), true).len() as u16 + 2
     }
 
-    pub fn draw(&mut self, area: Rect, buffer: &mut Buffer) {
+    /// Draws it, with the cursor if what you type goes in it.
+    pub fn draw(&mut self, area: Rect, typing: bool, buffer: &mut Buffer) {
         self.area = area;
-        let edge = if self.typing {
-            Style::You
-        } else {
-            Style::Border
-        };
+        let edge = if typing { Style::You } else { Style::Border };
         let room = usize::from(area.width).saturating_sub(20);
         let folder = home_short(&self.folder.display().to_string());
         let folder = one_row(&vec![(Style::Plain, clean_line(&folder))], room);
         let mut place = vec![Span::raw(" ")];
         place.extend(spans(&folder));
         place.push(Span::raw(" "));
-        let name = match self.typing {
+        let name = match typing {
             true => look(Style::Bold),
             false => look(Style::Dim),
         };
@@ -284,7 +277,7 @@ impl Start {
             .border_style(look(edge))
             .title(Span::styled(" New conversation ", name))
             .title_bottom(Line::from(place));
-        if self.typing {
+        if typing {
             let keys = vec![
                 Span::styled(" tab", look(Style::Bold)),
                 Span::styled(" folder ", look(Style::Dim)),
@@ -294,7 +287,11 @@ impl Start {
         let inner = block.inner(area);
         block.render(area, buffer);
         let width = usize::from(inner.width).saturating_sub(2);
-        for (row, y) in self.rows(width).iter().zip(inner.top()..inner.bottom()) {
+        for (row, y) in self
+            .rows(width, typing)
+            .iter()
+            .zip(inner.top()..inner.bottom())
+        {
             buffer.set_line(inner.x + 1, y, row, width as u16);
         }
     }
@@ -500,7 +497,6 @@ mod tests {
     #[test]
     fn enter_starts_with_the_message_and_not_with_nothing() {
         let mut s = Start::new("/w".into(), Vec::new());
-        s.typing = true;
         assert_eq!(s.key(Key::Enter), Asked::Nothing);
         typed(&mut s, " q1 ");
         s.key(Key::Newline);
@@ -508,11 +504,10 @@ mod tests {
         let asked = s.key(Key::Enter);
         assert_eq!(asked, Asked::Start("q1 \ntwo".into()));
         // It is there until it was sent, and Escape keeps it too.
-        s.key(Key::Escape);
-        assert!(!s.typing && s.message.text() == " q1 \ntwo");
+        assert_eq!(s.key(Key::Escape), Asked::Up);
+        assert_eq!(s.message.text(), " q1 \ntwo");
         s.sent();
         assert_eq!(s.message.text(), "");
-        s.typing = true;
         // The commands of a chat: one works here too, and none is sent.
         typed(&mut s, "/clear now");
         assert_eq!(s.key(Key::Enter), Asked::NoCommand("/clear".into()));
@@ -532,7 +527,6 @@ mod tests {
         }
         std::fs::write(root.join("apps.txt"), "").unwrap();
         let mut s = Start::new(root.clone(), vec![used("/x/Parser"), used("/x/web app")]);
-        s.typing = true;
         s.key(Key::Tab);
         // Those you used, then the one you are in.
         let here = root.display().to_string();
@@ -561,21 +555,20 @@ mod tests {
         s.key(Key::Down);
         s.key(Key::Enter);
         assert_eq!(s.folder, root.join("app/src"));
-        assert!(!s.picking() && s.typing);
+        assert!(!s.picking());
     }
 
     #[test]
     fn the_folder_chosen_is_in_sight_and_a_click_takes_the_one_under_it() {
         let used = (0..20).map(|n| used(&format!("/w/f{n}"))).collect();
         let mut s = Start::new("/w".into(), used);
-        s.typing = true;
         s.key(Key::Tab);
         for _ in 0..12 {
             s.key(Key::Down);
         }
         for height in [6, 30] {
             let mut buffer = Buffer::empty(Rect::new(0, 0, 60, height));
-            s.draw(Rect::new(0, 0, 60, 3), &mut buffer);
+            s.draw(Rect::new(0, 0, 60, 3), true, &mut buffer);
             s.draw_picker(buffer.area, 1, &mut buffer);
             let shown = tui::buffer::snapshot(&buffer, false);
             assert!(shown.contains("▌ /w/f12"), "{shown}");

@@ -34,7 +34,7 @@ use crate::overview::{Agent, Candidate, Changes, Did, Overview, Plugin, Talk, ma
 use crate::recent::{self, Pins};
 use crate::rename::{Named, Rename};
 use crate::run_cli::LEAVE_ALL;
-use crate::settings::Settings;
+use crate::settings::{Pressed, Settings};
 use crate::start::{Asked, Start, folders};
 use crate::story::{Story, thousands};
 use crate::text::clean_line;
@@ -114,9 +114,9 @@ fn control(store: Option<PathBuf>) -> Result<(), String> {
         // Another terminal may go on with a conversation meanwhile.
         let left = left.min(FOLLOW_MS.saturating_sub(ms(followed)));
         let keys = panel
-            .wait(control.home.then_some(left as i32))
+            .wait(control.home().then_some(left as i32))
             .map_err(|e| format!("the terminal: {e}"))?;
-        if keys.is_empty() && control.home && ms(followed) >= FOLLOW_MS {
+        if keys.is_empty() && control.home() && ms(followed) >= FOLLOW_MS {
             control.follow(now_ms());
             followed = Instant::now();
         }
@@ -345,13 +345,38 @@ enum Then {
     Leave,
 }
 
+/// What the keys go to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Focus {
+    /// The box on the home page that starts a conversation.
+    Start,
+    /// This conversation, in the lists under the box.
+    Listed(String),
+    /// The cards on the home page, one for each page.
+    Cards,
+    /// The list of the page, or its columns or steps.
+    Page,
+    /// What is chosen in it.
+    Inside,
+}
+
+/// What is open over that, and has the keys until it is closed.
+enum Over {
+    Settings(Settings),
+    /// The new name of a conversation, while you type it in its place.
+    Rename(Rename),
+    /// Whether to delete this conversation, which you are asked.
+    Delete(String),
+}
+
 struct Control {
+    focus: Focus,
+    over: Option<Over>,
     seen: Overview,
     store: PathBuf,
     source: Option<PathBuf>,
+    /// The one that is open, or whose card is chosen.
     page: Page,
-    /// The cards are shown, one for each page, and not the page itself.
-    home: bool,
     /// The one chosen in each page.
     chosen: [usize; 4],
     /// The column of the page of data that the keys go to; and where each is,
@@ -363,8 +388,6 @@ struct Control {
     /// plugins of each are, as last drawn, and the first one it shows.
     step: usize,
     steps: [(Rect, usize); 8],
-    /// The keys go to what is chosen, not to the list.
-    inside: bool,
     /// What is chosen, once it was read: of which page and place in it.
     open: Option<(Page, usize, Open)>,
     /// Where things are, as last drawn.
@@ -386,20 +409,12 @@ struct Control {
     /// The box that starts a conversation.
     start: Start,
     pins: Pins,
-    /// The new name of a conversation, while you type it in its place.
-    rename: Option<Rename>,
-    /// The conversation chosen in the lists under the box, if the keys go
-    /// there; and where the lists are, as last drawn, each with the first
+    /// Where the lists under the box are, as last drawn, each with the first
     /// one it shows.
-    listed: Option<String>,
     lists: [(Rect, usize); 3],
     /// What the axolotl beside the cards does.
     pose: Pose,
-    /// The conversation that you are asked about, whether to delete it.
-    deleting: Option<String>,
-    /// The page of settings, if it is open over the others, and where what
-    /// opens it is, as last drawn.
-    settings: Option<Settings>,
+    /// Where what opens the settings is, as last drawn.
     gear: Rect,
     /// What it does now, while it takes no keys.
     busy: Option<&'static str>,
@@ -462,18 +477,18 @@ impl Control {
         let pins = Pins::read(&store);
         let start = Start::new(here, folders(&seen.conversations, now));
         Control {
+            focus: Focus::Start,
+            over: None,
             seen,
             store,
             source,
             page: Page::Archive,
-            home: true,
             chosen: [0; 4],
             column: 0,
             frames: [Rect::ZERO; 3],
             columns: [(Rect::ZERO, 0); 3],
             step: 0,
             steps: [(Rect::ZERO, 0); 8],
-            inside: false,
             open: None,
             name: Rect::ZERO,
             cards: [Rect::ZERO; 4],
@@ -486,13 +501,9 @@ impl Control {
             selection: None,
             copied: false,
             pins,
-            listed: None,
             lists: [(Rect::ZERO, 0); 3],
             start,
-            rename: None,
             pose: Pose::default(),
-            deleting: None,
-            settings: None,
             gear: Rect::ZERO,
             busy: None,
             failed: None,
@@ -554,6 +565,31 @@ impl Control {
         self.renew(seen, now);
     }
 
+    /// Whether the home page is shown, and not one of the others.
+    fn home(&self) -> bool {
+        matches!(self.focus, Focus::Start | Focus::Listed(_) | Focus::Cards)
+    }
+
+    fn inside(&self) -> bool {
+        self.focus == Focus::Inside
+    }
+
+    fn settings(&self) -> Option<&Settings> {
+        match &self.over {
+            Some(Over::Settings(settings)) => Some(settings),
+            _ => None,
+        }
+    }
+
+    /// The new name of the conversation `id`, on `width` columns, while you
+    /// type it.
+    fn renaming(&self, id: &str, width: usize) -> Option<Line<'static>> {
+        match &self.over {
+            Some(Over::Rename(rename)) if rename.id == id => Some(rename.row(width)),
+            _ => None,
+        }
+    }
+
     /// The conversations under the box.
     fn sections(&self) -> [Vec<&Talk>; 3] {
         recent::sections(&self.seen.conversations, &self.pins, self.now)
@@ -561,7 +597,9 @@ impl Control {
 
     /// In which list the chosen one is, and where in it.
     fn place(&self) -> Option<(usize, usize)> {
-        let id = self.listed.as_ref()?;
+        let Focus::Listed(id) = &self.focus else {
+            return None;
+        };
         let all = self.sections();
         let at = |list: &Vec<&Talk>| list.iter().position(|t| t.id == *id);
         (0..all.len()).find_map(|k| Some((k, at(&all[k])?)))
@@ -575,6 +613,7 @@ impl Control {
             return Some(Then::Stay);
         };
         let all = self.sections();
+        let here = all[list][row].id.clone();
         let near = |list: usize| {
             all[list]
                 .get(row)
@@ -585,34 +624,31 @@ impl Control {
             Key::Escape => None,
             Key::Up if row == 0 => None,
             Key::Up => Some(all[list][row - 1].id.clone()),
-            Key::Down => all[list]
-                .get(row + 1)
-                .map(|t| t.id.clone())
-                .or(self.listed.clone()),
-            Key::Left => (0..list).rev().find_map(near).or(self.listed.clone()),
-            Key::Right => (list + 1..all.len()).find_map(near).or(self.listed.clone()),
-            Key::Enter => return Some(self.open_listed()),
+            Key::Down => all[list].get(row + 1).map(|t| t.id.clone()).or(Some(here)),
+            Key::Left => (0..list).rev().find_map(near).or(Some(here)),
+            Key::Right => (list + 1..all.len()).find_map(near).or(Some(here)),
+            Key::Enter => return Some(self.open_listed(&here)),
             Key::Char('p') => {
-                self.pin(self.listed.clone());
+                self.pin(&here);
                 return Some(Then::Stay);
             }
             Key::Char('R') => {
-                self.rename = self.listed.clone().map(Rename::new);
+                self.over = Some(Over::Rename(Rename::new(here)));
                 return Some(Then::Stay);
             }
             _ => return None,
         };
         match to {
-            Some(id) => self.listed = Some(id),
+            Some(id) => self.focus = Focus::Listed(id),
             None => self.go_home(),
         }
         Some(Then::Stay)
     }
 
-    /// Opens the chat of the conversation chosen under the box. While
-    /// another eft runs it, only its page: one at a time writes to it.
-    fn open_listed(&mut self) -> Then {
-        let is = |t: &Talk| Some(&t.id) == self.listed.as_ref();
+    /// Opens the chat of the conversation `id`. While another eft runs it,
+    /// only its page: one at a time writes to it.
+    fn open_listed(&mut self, id: &str) -> Then {
+        let is = |t: &Talk| t.id == id;
         match self.seen.conversations.iter().position(is) {
             Some(k) => self.go_on(k),
             None => Then::Stay,
@@ -635,17 +671,15 @@ impl Control {
     }
 
     /// Pins the conversation `id`, or takes the pin off.
-    fn pin(&mut self, id: Option<String>) {
-        if let Some(id) = id
-            && let Err(e) = self.pins.toggle(&id)
-        {
+    fn pin(&mut self, id: &str) {
+        if let Err(e) = self.pins.toggle(id) {
             self.failed = Some(format!("the pins can't be written: {e}"));
         }
     }
 
     /// A key to the new name of a conversation.
     fn rename_key(&mut self, key: Key) {
-        let Some(rename) = &mut self.rename else {
+        let Some(Over::Rename(rename)) = &mut self.over else {
             return;
         };
         match rename.key(key) {
@@ -661,7 +695,7 @@ impl Control {
                 Err(e) => self.failed = Some(format!("the names can't be written: {e}")),
             },
         }
-        self.rename = None;
+        self.over = None;
     }
 
     /// `chat` was left, or could not run. `seen` is what there is now.
@@ -681,7 +715,7 @@ impl Control {
             Chat::Resume(_) if ran.is_ok() => self.chosen[Page::Archive as usize] = 0,
             Chat::Resume(_) => {}
         }
-        if self.home {
+        if self.home() {
             self.go_home();
         }
         self.failed = ran.err();
@@ -695,62 +729,43 @@ impl Control {
         self.page as usize
     }
 
-    /// Opens the settings, or closes them.
-    fn toggle_settings(&mut self) {
-        if self.settings.take().is_some() {
-            return;
-        }
+    fn open_settings(&mut self) {
         let source = self.source.as_deref().ok_or("HOME is not set".to_string());
         match source.and_then(Settings::open) {
-            Ok(settings) => self.settings = Some(settings),
+            Ok(settings) => self.over = Some(Over::Settings(settings)),
             Err(e) => self.failed = Some(e),
         }
     }
 
     /// A key while the settings are open.
     fn settings_key(&mut self, key: Key) -> Then {
-        let (Some(settings), Some(source)) = (&mut self.settings, &self.source) else {
+        let (Some(Over::Settings(settings)), Some(source)) = (&mut self.over, &self.source) else {
             return Then::Stay;
         };
         settings.saved = false;
-        if settings.deleting {
-            // The wheel does nothing; all but a yes keeps it.
-            if !matches!(&key, Key::Mouse(m) if m.what != MouseDid::Press) {
-                match settings.delete(key, source) {
-                    // There is a version more.
-                    Ok(true) => return Then::Read,
-                    Ok(false) => {}
-                    Err(e) => self.failed = Some(e),
-                }
+        if let Key::Mouse(m) = key
+            && !settings.deleting()
+        {
+            let at = Position::new(m.col, m.row);
+            if m.what != MouseDid::Press {
+                // The wheel and a drag do nothing.
+            } else if self.name.contains(at) {
+                self.over = None;
+                self.go_home();
+            } else {
+                settings.click(at);
             }
             return Then::Stay;
         }
-        match key {
-            Key::Mouse(m) if m.what == MouseDid::Press => {
-                let at = Position::new(m.col, m.row);
-                if self.name.contains(at) {
-                    self.settings = None;
-                    self.go_home();
-                } else {
-                    settings.click(at);
-                }
-            }
-            Key::Mouse(_) => {}
-            key if settings.choosing() => match settings.choose(key, source) {
-                Ok(true) => return Then::Read,
-                Ok(false) => {}
-                Err(e) => self.failed = Some(e),
+        match settings.key(&key, source) {
+            Ok(Pressed::Here) => {}
+            Ok(Pressed::Saved) => return Then::Read,
+            Ok(Pressed::Other) => match key {
+                Key::Char('q') | Key::CtrlD => return Then::Leave,
+                Key::Escape | Key::Backspace | Key::Left | Key::Char('s') => self.over = None,
+                _ => {}
             },
-            key if settings.typing() => match settings.typed(key, source) {
-                // There is a version more.
-                Ok(true) => return Then::Read,
-                Ok(false) => {}
-                Err(e) => self.failed = Some(e),
-            },
-            key if settings.key(&key) => {}
-            Key::Char('q') | Key::CtrlD => return Then::Leave,
-            Key::Escape | Key::Backspace | Key::Left | Key::Char('s') => self.settings = None,
-            _ => {}
+            Err(e) => self.failed = Some(e),
         }
         Then::Stay
     }
@@ -760,97 +775,140 @@ impl Control {
             self.unselect();
         }
         self.failed = None;
-        if self.settings.is_some() {
-            return self.settings_key(key);
-        }
-        if self.rename.is_some() {
-            match key {
-                // A click leaves the name as it was; the wheel does nothing.
-                Key::Mouse(m) if m.what == MouseDid::Press => self.rename = None,
-                Key::Mouse(_) => {}
-                key => self.rename_key(key),
-            }
-            return Then::Stay;
-        }
-        if self.deleting.is_some() {
-            // The wheel does nothing; all but a yes leaves it there.
-            if matches!(&key, Key::Mouse(m) if m.what != MouseDid::Press) {
+        // A click closes a question or a name; the wheel does nothing there.
+        let moved = matches!(&key, Key::Mouse(m) if m.what != MouseDid::Press);
+        match &self.over {
+            Some(Over::Settings(_)) => return self.settings_key(key),
+            Some(_) if moved => return Then::Stay,
+            Some(Over::Rename(_)) => {
+                match key {
+                    Key::Mouse(_) => self.over = None,
+                    key => self.rename_key(key),
+                }
                 return Then::Stay;
             }
-            let id = self.deleting.take();
-            return match (key, id) {
-                (Key::Char('y'), Some(id)) => Then::Delete(id),
-                _ => Then::Stay,
-            };
+            Some(Over::Delete(id)) => {
+                // All but a yes leaves it there.
+                let then = match key {
+                    Key::Char('y') => Then::Delete(id.clone()),
+                    _ => Then::Stay,
+                };
+                self.over = None;
+                return then;
+            }
+            None => {}
         }
-        if self.home && self.start.typing && !matches!(key, Key::Mouse(_)) {
-            return match self.start.key(key) {
-                Asked::Nothing => Then::Stay,
-                Asked::Start(message) => Then::Chat(Chat::New {
-                    folder: self.start.folder.clone(),
-                    message,
-                }),
-                Asked::Down => {
-                    let first = self.sections().into_iter().flatten().next();
-                    let first = first.map(|t| t.id.clone());
-                    if first.is_some() {
-                        (self.listed, self.start.typing) = (first, false);
-                    }
-                    Then::Stay
+        match self.focus {
+            Focus::Start if !matches!(key, Key::Mouse(_)) => return self.start_key(key),
+            Focus::Listed(_) => {
+                if let Some(then) = self.list_key(&key) {
+                    return then;
                 }
-                Asked::Leave => Then::Leave,
-                Asked::NoCommand(name) => {
-                    let why = "is not a command here, so it was not sent";
-                    self.failed = Some(format!("{name} {why}"));
-                    Then::Stay
-                }
-            };
-        }
-        if self.home
-            && self.listed.is_some()
-            && let Some(then) = self.list_key(&key)
-        {
-            return then;
+            }
+            _ => {}
         }
         match key {
-            Key::Char('p') if !self.home && !self.inside && self.page == Page::Archive => {
-                let talk = self.seen.conversations.get(self.chosen[self.at()]);
-                self.pin(talk.map(|t| t.id.clone()));
-            }
-            Key::Char('R') if !self.home && self.page == Page::Archive => {
-                let talk = self.seen.conversations.get(self.chosen[self.at()]);
-                self.rename = talk.map(|t| Rename::new(t.id.clone()));
-                // Where its name is.
-                self.inside = false;
-            }
-            Key::Char('D') if !self.home && !self.inside && self.page == Page::Archive => {
-                let talk = self.seen.conversations.get(self.chosen[self.at()]);
-                self.deleting = talk.map(|t| t.id.clone());
-            }
-            Key::Enter if !self.home && self.page == Page::Archive => {
-                return self.go_on(self.chosen[self.at()]);
-            }
-            Key::Char('n') if !self.inside => self.go_home(),
+            Key::Mouse(m) => return self.mouse(m),
             Key::Char('q') | Key::CtrlD => return Then::Leave,
             Key::Char('r') => return Then::Read,
-            Key::Char('s') => self.toggle_settings(),
+            Key::Char('s') => self.open_settings(),
+            Key::Char('n') if !self.inside() => self.go_home(),
             Key::Char(c @ '1'..='4') => self.go(c as usize - '1' as usize),
-            Key::Tab if self.home => self.go(self.at()),
+            Key::Tab if self.home() => self.go(self.at()),
             Key::Tab => self.go((self.at() + 1) % PAGES.len()),
-            Key::Mouse(m) => return self.mouse(m),
-            key if self.home => self.card(key),
-            Key::Escape | Key::Backspace | Key::Left if self.inside => self.inside = false,
-            Key::Left if self.page == Page::Data && self.column > 0 => {
-                self.go_to_column(self.column - 1);
+            key if self.home() => self.card(key),
+            key => {
+                let then = match self.page {
+                    Page::Archive => self.archive_key(&key),
+                    Page::Data => self.data_key(&key),
+                    Page::Plugins => self.plugins_key(&key),
+                    Page::Versions => None,
+                };
+                if let Some(then) = then {
+                    return then;
+                }
+                self.page_key(key);
             }
-            Key::Right if self.page == Page::Data && !self.inside => {
-                self.go_to_column((self.column + 1).min(DATA.len() - 1));
+        }
+        Then::Stay
+    }
+
+    /// A key to the box that starts a conversation.
+    fn start_key(&mut self, key: Key) -> Then {
+        match self.start.key(key) {
+            Asked::Nothing => {}
+            Asked::Start(message) => {
+                return Then::Chat(Chat::New {
+                    folder: self.start.folder.clone(),
+                    message,
+                });
             }
-            Key::Left | Key::Right | Key::Up | Key::Down if self.page == Page::Plugins => {
-                self.go_step(&key);
+            Asked::Up => self.focus = Focus::Cards,
+            Asked::Down => {
+                let first = self.sections().into_iter().flatten().next();
+                if let Some(id) = first.map(|t| t.id.clone()) {
+                    self.focus = Focus::Listed(id);
+                }
             }
+            Asked::Leave => return Then::Leave,
+            Asked::NoCommand(name) => {
+                let why = "is not a command here, so it was not sent";
+                self.failed = Some(format!("{name} {why}"));
+            }
+        }
+        Then::Stay
+    }
+
+    /// A key that only the archive takes.
+    fn archive_key(&mut self, key: &Key) -> Option<Then> {
+        let k = self.chosen[Page::Archive as usize];
+        let id = self.seen.conversations.get(k).map(|t| t.id.clone());
+        match key {
+            Key::Enter => return Some(self.go_on(k)),
+            Key::Char('p') if !self.inside() => {
+                if let Some(id) = id {
+                    self.pin(&id);
+                }
+            }
+            Key::Char('R') => {
+                self.over = id.map(Rename::new).map(Over::Rename);
+                // Where its name is.
+                self.focus = Focus::Page;
+            }
+            Key::Char('D') if !self.inside() => self.over = id.map(Over::Delete),
+            _ => return None,
+        }
+        Some(Then::Stay)
+    }
+
+    /// A key that only the page of data takes: to go to another column.
+    fn data_key(&mut self, key: &Key) -> Option<Then> {
+        if self.inside() {
+            return None;
+        }
+        match key {
+            Key::Left if self.column > 0 => self.go_to_column(self.column - 1),
+            Key::Right => self.go_to_column((self.column + 1).min(DATA.len() - 1)),
+            _ => return None,
+        }
+        Some(Then::Stay)
+    }
+
+    /// A key that only the page of plugins takes.
+    fn plugins_key(&mut self, key: &Key) -> Option<Then> {
+        let arrow = matches!(key, Key::Left | Key::Right | Key::Up | Key::Down);
+        arrow.then(|| {
+            self.go_step(key);
+            Then::Stay
+        })
+    }
+
+    /// A key to a page that is as in the others.
+    fn page_key(&mut self, key: Key) {
+        match key {
+            Key::Escape | Key::Backspace | Key::Left if self.inside() => self.focus = Focus::Page,
             Key::Escape | Key::Backspace | Key::Left => self.go_home(),
-            key if self.inside => self.inside(key),
+            key if self.inside() => self.inside_key(key),
             Key::Enter | Key::Right => self.enter(),
             Key::Up => self.choose(|n| n.saturating_sub(1)),
             Key::Down => self.choose(|n| n + 1),
@@ -860,7 +918,6 @@ impl Control {
             Key::End => self.choose(|_| usize::MAX),
             _ => {}
         }
-        Then::Stay
     }
 
     /// A key to the cards.
@@ -874,13 +931,13 @@ impl Control {
             Key::Up if at >= row => self.page = PAGES[at - row].0,
             Key::Down if at + row < PAGES.len() => self.page = PAGES[at + row].0,
             // Under the last row is the box.
-            Key::Down => self.start.typing = true,
+            Key::Down => self.focus = Focus::Start,
             _ => {}
         }
     }
 
     /// A key to what is chosen.
-    fn inside(&mut self, key: Key) {
+    fn inside_key(&mut self, key: Key) {
         match &mut self.open {
             Some((.., Open::Story(story))) => match key {
                 Key::Up => story.step(false),
@@ -959,14 +1016,24 @@ impl Control {
                 self.unselect();
                 // The list of folders may be over it.
                 if self.gear.contains(at) && !self.start.picking() {
-                    self.toggle_settings();
-                } else if self.home && self.start.click(at) {
-                    // It was for the box.
-                    self.listed = None;
-                } else if let Some(id) = self.listed_at(at) {
-                    self.listed = Some(id);
-                    return self.open_listed();
-                } else if let Some(page) = self.cards.iter().position(|c| c.contains(at)) {
+                    self.open_settings();
+                    return Then::Stay;
+                }
+                if self.home() {
+                    if self.start.click(at) {
+                        self.focus = Focus::Start;
+                        return Then::Stay;
+                    }
+                    // What you typed stays in the box, without the keys.
+                    if self.focus == Focus::Start {
+                        self.focus = Focus::Cards;
+                    }
+                }
+                if let Some(id) = self.listed_at(at) {
+                    self.focus = Focus::Listed(id.clone());
+                    return self.open_listed(&id);
+                }
+                if let Some(page) = self.cards.iter().position(|c| c.contains(at)) {
                     self.go(page);
                 } else if self.name.contains(at) {
                     self.go_home();
@@ -995,7 +1062,7 @@ impl Control {
                     }
                 }
             }
-            MouseDid::WheelUp | MouseDid::WheelDown if self.home => {}
+            MouseDid::WheelUp | MouseDid::WheelDown if self.home() => {}
             MouseDid::WheelUp | MouseDid::WheelDown => {
                 if self.pane.contains(at) {
                     self.wheel(down);
@@ -1053,25 +1120,23 @@ impl Control {
 
     /// Goes to the home page, in the box.
     fn go_home(&mut self) {
-        self.home = true;
-        self.inside = false;
-        self.start.typing = true;
-        self.listed = None;
+        self.focus = Focus::Start;
     }
 
     /// Goes to a page, on its list.
     fn go(&mut self, page: usize) {
         self.page = PAGES[page].0;
-        self.home = false;
-        self.listed = None;
-        self.inside = false;
+        self.focus = Focus::Page;
     }
 
     /// The keys go to what is chosen, if anything is. That of a plugin is
     /// all in sight.
     fn enter(&mut self) {
         self.load();
-        self.inside = self.open.is_some() && self.page != Page::Plugins;
+        self.focus = match self.open {
+            Some(_) if self.page != Page::Plugins => Focus::Inside,
+            _ => Focus::Page,
+        };
     }
 
     fn choose(&mut self, to: impl Fn(usize) -> usize) {
@@ -1530,10 +1595,10 @@ impl Control {
         self.frames = [Rect::ZERO; 3];
         self.steps = [(Rect::ZERO, 0); 8];
         self.gear = Rect::ZERO;
-        if self.settings.is_some() {
+        if self.settings().is_some() {
             return self.draw_settings(buffer);
         }
-        if self.home {
+        if self.home() {
             return self.draw_home(buffer);
         }
         if self.page == Page::Plugins && self.plugins().is_ok() {
@@ -1541,12 +1606,14 @@ impl Control {
         }
         self.bar(bar, buffer);
         self.choose(|n| n);
-        if self.page == Page::Data && !self.inside {
+        if self.page == Page::Data && !self.inside() {
             self.draw_columns(body, buffer);
             return self.keys(keys, buffer);
         }
         self.load();
-        self.inside &= self.open.is_some();
+        if self.open.is_none() {
+            self.focus = Focus::Page;
+        }
         let [list, pane] = if self.page == Page::Data {
             [Rect::ZERO, body]
         } else if body.width >= WIDE {
@@ -1556,14 +1623,14 @@ impl Control {
                 _ => (body.width / 3).clamp(34, 56),
             };
             Layout::horizontal([Constraint::Length(list), Constraint::Min(0)]).areas(body)
-        } else if self.inside {
+        } else if self.inside() {
             [Rect::ZERO, body]
         } else {
             [body, Rect::ZERO]
         };
         let (items, chosen) = (self.items(), self.chosen[self.at()]);
         (self.list, self.top) =
-            self.draw_list(items, Some(chosen), !self.inside, self.top, list, buffer);
+            self.draw_list(items, Some(chosen), !self.inside(), self.top, list, buffer);
         self.draw_pane(pane, buffer);
         self.keys(keys, buffer);
     }
@@ -1695,7 +1762,7 @@ impl Control {
     /// row.
     fn draw_settings(&mut self, buffer: &mut Buffer) {
         let all = buffer.area;
-        let high = self.settings.as_ref().map_or(0, Settings::height) + 2;
+        let high = self.settings().map_or(0, Settings::height) + 2;
         let width = all.width.min(SETTINGS);
         let x = all.x + (all.width - width) / 2;
         let [body, keys] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
@@ -1713,7 +1780,7 @@ impl Control {
         .areas(body);
         self.bar(name, buffer);
         let inner = framed("", true, frame, buffer);
-        if let Some(settings) = &mut self.settings {
+        if let Some(Over::Settings(settings)) = &mut self.over {
             settings.draw(inner, buffer);
         }
         self.keys(Rect::new(all.x, keys.y, all.width, keys.height), buffer);
@@ -1725,9 +1792,9 @@ impl Control {
         for (style, c) in tui::draw::gradient("eft") {
             line.push(Span::styled(c, look(style).add_modifier(Modifier::BOLD)));
         }
-        let page = match &self.settings {
+        let page = match self.settings() {
             Some(_) => Some("Settings"),
-            None if self.home => None,
+            None if self.home() => None,
             None => Some(PAGES[self.at()].1),
         };
         if let Some(page) = page {
@@ -1788,7 +1855,7 @@ impl Control {
             *card = at;
         }
         for (k, (page, name)) in PAGES.into_iter().enumerate() {
-            let lit = page == self.page && !self.start.typing && self.listed.is_none();
+            let lit = page == self.page && self.focus == Focus::Cards;
             let inner = framed(name, lit, self.cards[k], buffer);
             let width = usize::from(inner.width).saturating_sub(2);
             let mut about = self.about(page);
@@ -1806,7 +1873,7 @@ impl Control {
         // Under the cards, with an empty row if there is one.
         let cards = (CARD * count as u16 + 1).min(area.height);
         let place = Rect::new(area.x, area.y + cards, area.width, high);
-        self.start.draw(place, buffer);
+        self.start.draw(place, self.focus == Focus::Start, buffer);
         let under = (self.start.bottom() + 1).min(whole.bottom());
         let lists = Rect::new(area.x, under, area.width, whole.bottom() - under);
         self.draw_lists(lists, buffer);
@@ -1857,8 +1924,8 @@ impl Control {
                     buffer.set_string(rows.x, y, "▌", look(Style::You));
                     name = name.style(Look::new().add_modifier(Modifier::BOLD));
                 }
-                if let Some(rename) = self.rename.as_ref().filter(|r| r.id == t.id) {
-                    name = rename.row(room);
+                if let Some(renaming) = self.renaming(&t.id, room) {
+                    name = renaming;
                 }
                 buffer.set_line(rows.x + 2, y, &name, room as u16);
                 let x = rows.right().saturating_sub(when.len() as u16);
@@ -1953,59 +2020,30 @@ impl Control {
         }
     }
 
-    /// The keys that do something now.
-    fn keys(&self, area: Rect, buffer: &mut Buffer) {
+    /// The keys that do something now, each with what it does.
+    fn does(&self) -> &'static [(&'static str, &'static str)] {
+        match &self.over {
+            Some(Over::Settings(settings)) => return settings.keys(),
+            Some(Over::Rename(_)) => return &[("enter", "save"), ("esc", "cancel")],
+            Some(Over::Delete(_)) => return &[("y", "delete"), ("esc", "keep")],
+            None => {}
+        }
         let story = matches!(self.open, Some((.., Open::Story(_))));
-        let typed = self.rename.is_some() || self.settings.as_ref().is_some_and(Settings::typing);
-        let adding = self.settings.as_ref().and_then(Settings::adding);
-        let next = adding.map(|does| [("enter", does), ("esc", "cancel")]);
-        let keys: &[(&str, &str)] = match (self.inside, story) {
-            _ if next.is_some() => next.as_ref().map_or(&[], |keys| &keys[..]),
-            _ if self.settings.as_ref().is_some_and(Settings::naming) => {
-                &[("enter", "its value"), ("esc", "cancel")]
-            }
-            _ if self.settings.as_ref().is_some_and(Settings::describing) => {
-                &[("enter", "save what it is for"), ("esc", "leave it")]
-            }
-            _ if typed => &[("enter", "save"), ("esc", "cancel")],
-            _ if self.settings.as_ref().is_some_and(Settings::choosing) => {
-                &[("←→", "choose"), ("enter", "save"), ("esc", "cancel")]
-            }
-            _ if self.settings.as_ref().is_some_and(Settings::on_a_secret) => &[
-                ("↑↓", "choose"),
-                ("enter", "change"),
-                ("e", "describe"),
-                ("D", "delete"),
-                ("esc", "back"),
-                ("q", "leave"),
-            ],
-            _ if self.settings.as_ref().is_some_and(Settings::deletes) => &[
-                ("↑↓", "choose"),
-                ("enter", "change"),
-                ("D", "delete"),
-                ("esc", "back"),
-                ("q", "leave"),
-            ],
-            _ if self.settings.is_some() => &[
-                ("↑↓", "choose"),
-                ("enter", "change"),
-                ("esc", "back"),
-                ("q", "leave"),
-            ],
-            _ if self.home && self.start.picking() => &[
+        match &self.focus {
+            Focus::Start if self.start.picking() => &[
                 ("↑↓", "choose"),
                 ("enter", "take"),
                 ("tab", "go in"),
                 ("esc", "back"),
             ],
-            _ if self.home && self.start.typing => &[
+            Focus::Start => &[
                 ("enter", "start"),
                 ("tab", "folder"),
                 ("↑", "cards"),
                 ("↓", "conversations"),
                 ("/exit", "leave"),
             ],
-            _ if self.home && self.listed.is_some() => &[
+            Focus::Listed(_) => &[
                 ("←→↑↓", "choose"),
                 ("enter", "open"),
                 ("p", "pin"),
@@ -2013,7 +2051,7 @@ impl Control {
                 ("n", "new chat"),
                 ("q", "leave"),
             ],
-            _ if self.home => &[
+            Focus::Cards => &[
                 ("n", "new chat"),
                 ("←→↑↓", "choose"),
                 ("enter", "open"),
@@ -2021,21 +2059,41 @@ impl Control {
                 ("r", "read again"),
                 ("q", "leave"),
             ],
-            (false, _) if self.page == Page::Data => &[
-                ("←→", "column"),
-                ("↑↓", "choose"),
-                ("enter", "open"),
-                ("esc", "home"),
-                ("r", "read again"),
-                ("q", "leave"),
-            ],
-            _ if self.page == Page::Plugins => &[
-                ("←→↑↓", "choose"),
-                ("esc", "home"),
-                ("r", "read again"),
-                ("q", "leave"),
-            ],
-            (true, true) if self.page == Page::Data => &[
+            Focus::Page => match self.page {
+                Page::Data => &[
+                    ("←→", "column"),
+                    ("↑↓", "choose"),
+                    ("enter", "open"),
+                    ("esc", "home"),
+                    ("r", "read again"),
+                    ("q", "leave"),
+                ],
+                Page::Plugins => &[
+                    ("←→↑↓", "choose"),
+                    ("esc", "home"),
+                    ("r", "read again"),
+                    ("q", "leave"),
+                ],
+                Page::Archive if story => &[
+                    ("↑↓", "choose"),
+                    ("enter", "continue"),
+                    ("→", "read"),
+                    ("p", "pin"),
+                    ("R", "rename"),
+                    ("D", "delete"),
+                    ("esc", "home"),
+                    ("q", "leave"),
+                ],
+                Page::Archive | Page::Versions => &[
+                    ("↑↓", "choose"),
+                    ("enter", "open"),
+                    ("esc", "home"),
+                    ("r", "read again"),
+                    ("q", "leave"),
+                ],
+            },
+            Focus::Inside if !story => &[("↑↓", "scroll"), ("esc", "list"), ("q", "leave")],
+            Focus::Inside if self.page == Page::Data => &[
                 ("↑↓", "part"),
                 ("space", "open or close"),
                 ("a", "all"),
@@ -2043,7 +2101,7 @@ impl Control {
                 ("esc", "data"),
                 ("q", "leave"),
             ],
-            (true, true) => &[
+            Focus::Inside => &[
                 ("↑↓", "part"),
                 ("space", "open or close"),
                 ("a", "all"),
@@ -2052,38 +2110,20 @@ impl Control {
                 ("esc", "list"),
                 ("q", "leave"),
             ],
-            (false, true) => &[
-                ("↑↓", "choose"),
-                ("enter", "continue"),
-                ("→", "read"),
-                ("p", "pin"),
-                ("R", "rename"),
-                ("D", "delete"),
-                ("esc", "home"),
-                ("q", "leave"),
-            ],
-            (true, false) => &[("↑↓", "scroll"), ("esc", "list"), ("q", "leave")],
-            _ => &[
-                ("↑↓", "choose"),
-                ("enter", "open"),
-                ("esc", "home"),
-                ("r", "read again"),
-                ("q", "leave"),
-            ],
-        };
+        }
+    }
+
+    /// The last row: what it does now or why it could not, or else the keys.
+    fn keys(&self, area: Rect, buffer: &mut Buffer) {
         if let Some(does) = self.busy {
             let line = Span::styled(does, look(Style::Ask));
             return in_the_middle(vec![line], area, buffer);
         }
-        if self.deleting.is_some() || self.settings.as_ref().is_some_and(|s| s.deleting) {
-            let ask = vec![
-                (Style::Error, "Delete it for good?".into()),
-                (Style::Bold, "   y".into()),
-                (Style::Dim, " delete".into()),
-                (Style::Bold, "   esc".into()),
-                (Style::Dim, " keep".into()),
-            ];
-            return in_the_middle(line(&ask), area, buffer);
+        if matches!(self.over, Some(Over::Delete(_)))
+            || self.settings().is_some_and(Settings::deleting)
+        {
+            let ask = Span::styled("Delete it for good?", look(Style::Error));
+            return in_the_middle(self.said(vec![ask]), area, buffer);
         }
         if let Some(why) = &self.failed {
             let why = vec![(Style::Error, clean_line(why))];
@@ -2094,17 +2134,22 @@ impl Control {
         if self.copied {
             line.push(Span::styled("Copied", look(Style::Math)));
         }
-        if self.settings.as_ref().is_some_and(|s| s.saved) {
+        if self.settings().is_some_and(|s| s.saved) {
             line.push(Span::styled("Saved", look(Style::Math)));
         }
-        for (key, does) in keys {
+        in_the_middle(self.said(line), area, buffer);
+    }
+
+    /// `line`, and after it the keys.
+    fn said(&self, mut line: Vec<Span<'static>>) -> Vec<Span<'static>> {
+        for (key, does) in self.does() {
             if !line.is_empty() {
                 line.push(Span::raw("   "));
             }
             line.push(Span::styled(*key, look(Style::Bold)));
             line.push(Span::styled(format!(" {does}"), look(Style::Dim)));
         }
-        in_the_middle(line, area, buffer);
+        line
     }
 
     /// A list, with the chosen one in sight. The keys go to it if it is
@@ -2151,10 +2196,9 @@ impl Control {
             let mut name = Line::from(spans(&name));
             let talk = self.seen.conversations.get(k);
             if self.page == Page::Archive
-                && let Some(rename) = &self.rename
-                && talk.is_some_and(|t| t.id == rename.id)
+                && let Some(renaming) = talk.and_then(|t| self.renaming(&t.id, width))
             {
-                name = rename.row(width);
+                name = renaming;
             }
             let about = Line::from(spans(&one_row(&item.about, width)));
             let bar = if lit { Style::You } else { Style::Border };
@@ -2183,7 +2227,7 @@ impl Control {
             let k = self.chosen[self.at()];
             self.items().items.into_iter().nth(k).map(|i| i.name)
         };
-        let inside = self.inside;
+        let inside = self.inside();
         let mut inner = framed(&name.unwrap_or_default(), inside, area, buffer);
         // A column between it and the scrollbar.
         inner.width = inner.width.saturating_sub(1);
@@ -2704,15 +2748,15 @@ mod tests {
             c.key(Key::Right);
         }
         c.key(Key::Enter);
-        assert_eq!((c.column, c.inside), (2, false));
+        assert_eq!((c.column, c.inside()), (2, false));
         // From the first, left goes home, and Escape does from any.
         c.key(Key::Escape);
-        assert!(c.home);
+        assert!(c.home());
         c.go(1);
         for _ in 0..3 {
             c.key(Key::Left);
         }
-        assert!(c.home);
+        assert!(c.home());
         // With no files kept, it says why.
         for t in &mut c.seen.conversations {
             t.snapshot = None;
@@ -2754,18 +2798,18 @@ mod tests {
         let row = row.unwrap() as u16;
         // In the empty column nothing opens, but the keys go there.
         after(&mut c, &[press(80, row)], 110, 16);
-        assert_eq!((c.column, c.inside), (2, false));
+        assert_eq!((c.column, c.inside()), (2, false));
         // The env is the first of its column.
         let env = shown.lines().position(|l| {
             let cells: Vec<char> = l.chars().collect();
             cells[40..].iter().collect::<String>().contains("Write")
         });
         let shown = after(&mut c, &[press(45, env.unwrap() as u16)], 110, 16);
-        assert!(c.inside && c.column == 1);
+        assert!(c.inside() && c.column == 1);
         assert!(shown.contains(&"5".repeat(40)), "{shown}");
         // Left goes back to the column, and then to the one before.
         c.key(Key::Left);
-        assert_eq!((c.column, c.inside), (1, false));
+        assert_eq!((c.column, c.inside()), (1, false));
         c.key(Key::Left);
         assert_eq!(c.column, 0);
     }
@@ -2818,7 +2862,7 @@ mod tests {
         let shown = after(&mut c, &[], 80, 24);
         let row = shown.lines().position(|l| l.contains("search-policy"));
         c.key(press(26, row.unwrap() as u16));
-        assert_eq!((c.step, c.inside), (5, false));
+        assert_eq!((c.step, c.inside()), (5, false));
         // With none off any more, the keys leave that step.
         c.choose_in(OFF, 0);
         let agent = c.seen.agent.as_mut().ok().unwrap();
@@ -2831,7 +2875,7 @@ mod tests {
             c.go(3);
             c.choose_in(0, 0);
             c.key(key);
-            assert!(c.home);
+            assert!(c.home());
         }
         insta::assert_snapshot!(all.join("\n"));
     }
@@ -2845,7 +2889,7 @@ mod tests {
         insta::assert_snapshot!(all.join("\n"));
         // There is nothing to open.
         c.key(Key::Right);
-        assert!(!c.inside && c.open.is_none());
+        assert!(!c.inside() && c.open.is_none());
     }
 
     #[test]
@@ -2861,9 +2905,9 @@ mod tests {
         for key in [Key::Char('2'), Key::Char('1'), Key::Right] {
             c.key(key);
         }
-        assert!(c.inside);
+        assert!(c.inside());
         c.key(Key::Escape);
-        assert_eq!((c.chosen, c.inside), ([1, 0, 0, 0], false));
+        assert_eq!((c.chosen, c.inside()), ([1, 0, 0, 0], false));
         // A list that got shorter, and one that is empty.
         c.seen.conversations.truncate(1);
         assert!(after(&mut c, &[], 60, 6).contains("Sort the photos"));
@@ -2871,7 +2915,7 @@ mod tests {
         c.open = None;
         assert_eq!(c.key(Key::Enter), Then::Stay);
         after(&mut c, &[Key::Down, Key::Right], 60, 6);
-        assert!(!c.inside && c.open.is_none());
+        assert!(!c.inside() && c.open.is_none());
     }
 
     #[test]
@@ -2881,13 +2925,13 @@ mod tests {
         after(&mut c, &[Key::Char('3')], 110, 16);
         for row in [1, 14, 15] {
             c.key(press(3, row));
-            assert_eq!((c.chosen[2], c.inside), (0, false), "{row}");
+            assert_eq!((c.chosen[2], c.inside()), (0, false), "{row}");
         }
         // The first row of the second, then its second.
         for row in [5, 6] {
             let shown = after(&mut c, &[press(3, row)], 110, 16);
             assert!(shown.contains(&"c".repeat(40)), "{shown}");
-            assert!(c.inside);
+            assert!(c.inside());
             c.key(Key::Escape);
         }
         c.key(mouse(MouseDid::WheelUp, 3, 6));
@@ -2896,7 +2940,7 @@ mod tests {
         after(&mut c, &[Key::Down], 110, 8);
         let shown = after(&mut c, &[mouse(MouseDid::WheelDown, 60, 4)], 110, 8);
         assert!(!shown.contains(&"c".repeat(40)), "{shown}");
-        assert_eq!((c.chosen[2], c.inside), (1, false));
+        assert_eq!((c.chosen[2], c.inside()), (1, false));
     }
 
     #[test]
@@ -2930,7 +2974,7 @@ mod tests {
             let col = row[..row.find(name).unwrap()].chars().count() as u16;
             let page = after(&mut c, &[press(col, y as u16 + 1)], 88, 18);
             assert!(page.contains(&format!(" eft › {name}")), "{page}");
-            assert!(!c.home && c.at() == k);
+            assert!(!c.home() && c.at() == k);
             // Escape goes to the list, then to the cards, on the same one.
             // In the data, right goes to the next column; and a plugin is all
             // in sight, with nothing to go back from.
@@ -2941,13 +2985,13 @@ mod tests {
             if PAGES[k].0 != Page::Plugins {
                 c.key(Key::Escape);
             }
-            assert!(!c.home && !c.inside);
+            assert!(!c.home() && !c.inside());
             assert_eq!(
                 after(&mut c, &[Key::Escape], 88, 18).lines().nth(1),
                 shown.lines().nth(1)
             );
             // In the box, with the cards above it.
-            assert!(c.home && c.at() == k && c.start.typing);
+            assert!(c.home() && c.at() == k && c.focus == Focus::Start);
             c.key(Key::Up);
         }
         // With the keys, which stop at the ends.
@@ -2961,7 +3005,7 @@ mod tests {
         ] {
             c.key(key);
         }
-        assert!(!c.home && c.at() == 1);
+        assert!(!c.home() && c.at() == 1);
         // Two by two, up and down go a row, and to the box and back.
         c.key(Key::Escape);
         c.key(Key::Up);
@@ -2978,28 +3022,31 @@ mod tests {
             after(&mut c, &[], width, height);
             for _ in 1..downs {
                 c.key(Key::Down);
-                assert!(!c.start.typing, "{width}");
+                assert!(c.focus != Focus::Start, "{width}");
             }
             let last = c.at();
             c.key(Key::Down);
-            assert!(c.start.typing, "{width}");
+            assert!(c.focus == Focus::Start, "{width}");
             c.key(Key::Char('q'));
             c.key(Key::Up);
-            assert!(c.home && !c.start.typing && c.at() == last, "{width}");
+            assert!(
+                c.home() && c.focus != Focus::Start && c.at() == last,
+                "{width}"
+            );
         }
         c.key(Key::Char('2'));
         // The name goes back, from inside too; elsewhere there is nothing.
         after(&mut c, &[Key::Enter], 88, 18);
-        assert!(c.inside);
+        assert!(c.inside());
         after(&mut c, &[press(3, 0)], 88, 18);
-        assert!(c.home && !c.inside);
+        assert!(c.home() && !c.inside());
         after(
             &mut c,
             &[press(3, 0), mouse(MouseDid::WheelDown, 3, 4)],
             88,
             18,
         );
-        assert!(c.home && c.chosen == [0; 4]);
+        assert!(c.home() && c.chosen == [0; 4]);
     }
 
     #[test]
@@ -3115,7 +3162,7 @@ mod tests {
         all.push(after(&mut c, &[], 90, 18));
         insta::assert_snapshot!(all.join("\n"));
         assert!(!after(&mut c, &[Key::Left], 90, 18).contains("[2J key"));
-        assert!(c.start.typing);
+        assert!(c.focus == Focus::Start);
         // A Ctrl-C before it was sent: it is there too, though a
         // conversation started.
         let with = |id: &str, said: &[&str]| {
@@ -3131,7 +3178,7 @@ mod tests {
         let shown = after(&mut c, &[], 90, 18);
         assert!(shown.contains("What should eft do?") && shown.contains("disk full"));
         // And ready for the next one.
-        assert!(c.home && c.start.typing);
+        assert!(c.focus == Focus::Start);
         let slash: Vec<Key> = "/clear".chars().map(Key::Char).collect();
         let said = after(&mut c, &[&slash[..], &[Key::Enter]].concat(), 90, 18);
         assert!(said.contains("/clear is not a command here"), "{said}");
@@ -3145,7 +3192,7 @@ mod tests {
         let on = || Then::Chat(Chat::Resume("conv_full".into()));
         assert_eq!(c.key(Key::Enter), on());
         after(&mut c, &[Key::Right], 90, 18);
-        assert!(c.inside);
+        assert!(c.inside());
         assert_eq!(c.key(Key::Enter), on());
         let chat = Chat::Resume("conv_full".into());
         c.came_back(&chat, Ok(()), home().seen, now);
@@ -3155,7 +3202,7 @@ mod tests {
         c.key(Key::Escape);
         // From a list, n goes to the box.
         c.key(Key::Char('n'));
-        assert!(c.home && c.start.typing);
+        assert!(c.focus == Focus::Start);
     }
 
     #[test]
@@ -3170,7 +3217,7 @@ mod tests {
             |shown: &str, text: &str| shown.lines().position(|l| l.contains(text)).unwrap() as u16;
         let (ask, place) = (row(&shown, "What should"), row(&shown, "What should") + 1);
         after(&mut c, &[press(30, ask)], 120, 24);
-        assert!(c.start.typing && !c.start.picking());
+        assert!(c.focus == Focus::Start && !c.start.picking());
         let list = after(&mut c, &[press(30, place)], 120, 24);
         assert!(c.start.picking());
         after(&mut c, &[press(30, row(&list, "/w/web"))], 120, 24);
@@ -3182,9 +3229,9 @@ mod tests {
             120,
             24,
         );
-        assert!(c.home && !c.start.picking());
+        assert!(c.home() && !c.start.picking());
         c.key(press(20, row(&shown, "Archive") + 1));
-        assert!(!c.home && !c.start.typing);
+        assert!(!c.home() && c.focus != Focus::Start);
     }
 
     #[test]
@@ -3248,7 +3295,7 @@ mod tests {
     fn a_conversation_is_renamed_under_the_box_and_in_the_archive() {
         let (_tmp, mut c) = with_pins();
         c.key(Key::Down);
-        c.listed = Some("conv_full".into());
+        c.focus = Focus::Listed("conv_full".into());
         let typed = |c: &mut Control, text: &str| {
             text.chars().for_each(|x| {
                 c.key(Key::Char(x));
@@ -3259,7 +3306,7 @@ mod tests {
         typed(&mut c, "Date parser q");
         all.push(after(&mut c, &[], 90, 26));
         assert_eq!(c.key(Key::Enter), Then::Stay);
-        assert!(c.rename.is_none());
+        assert!(c.over.is_none());
         all.push(after(&mut c, &[], 90, 26));
         let name = |c: &Control| {
             let mut talks = c.seen.conversations.iter();
@@ -3313,7 +3360,10 @@ mod tests {
         let asks = ConversationState::AwaitingAnswer;
         (c.seen.conversations[1].state, c.seen.conversations[1].live) = (asks, true);
         let mut all = vec![snapshot(&drawn(&mut c, &[Key::Down], 90, 26), true)];
-        let on = |c: &Control| c.listed.clone().unwrap_or_default();
+        let on = |c: &Control| match &c.focus {
+            Focus::Listed(id) => id.clone(),
+            _ => String::new(),
+        };
         // The first there is, and it stays at the ends.
         assert_eq!(on(&c), "conv_full");
         let mut seen = Vec::new();
@@ -3345,7 +3395,7 @@ mod tests {
         // Its page opens, as another terminal has the chat.
         let shown = after(&mut c, &[Key::Enter], 90, 26);
         assert!(shown.contains("eft › Archive") && shown.contains("another terminal"));
-        assert!(!c.home && c.inside && c.chosen[0] == 1);
+        assert!(!c.home() && c.inside() && c.chosen[0] == 1);
         all.push(after(&mut c, &[Key::Escape], 90, 26));
         insta::assert_snapshot!(all.join("\n"));
         // Up from the first is the box, and so is Escape.
@@ -3355,7 +3405,7 @@ mod tests {
         ] {
             c.go_home();
             after(&mut c, keys, 90, 26);
-            assert!(c.home && c.start.typing && c.listed.is_none());
+            assert!(c.focus == Focus::Start);
         }
     }
 
@@ -3420,33 +3470,33 @@ mod tests {
             body: Body::InputUser(InputBody { message }),
         };
         log.append(&id, draft, fence).unwrap();
-        c.pin(Some(id.0.clone()));
+        c.pin(&id.0);
         names::set(store, &id.0, "Dates").unwrap();
 
         // Under the box there is no such key.
         c.key(Key::Down);
-        c.listed = Some(id.0.clone());
+        c.focus = Focus::Listed(id.0.clone());
         c.key(Key::Char('D'));
-        assert!(c.home && c.deleting.is_none());
+        assert!(c.home() && c.over.is_none());
         // In the archive it asks, and only a yes is one.
         c.go(0);
         let list = after(&mut c, &[Key::Down], 90, 9);
         let asks = after(&mut c, &[Key::Char('D')], 90, 9);
         insta::assert_snapshot!([list, asks].join("\n"));
         for no in [Key::Escape, Key::Enter, Key::Char('D'), press(3, 3)] {
-            c.deleting = Some(id.0.clone());
+            c.over = Some(Over::Delete(id.0.clone()));
             assert_eq!(c.key(no), Then::Stay);
-            assert!(c.deleting.is_none() && !c.home && !c.inside && c.chosen[0] == 1);
+            assert!(c.over.is_none() && !c.home() && !c.inside() && c.chosen[0] == 1);
         }
         c.key(Key::Char('D'));
         c.key(mouse(MouseDid::WheelDown, 3, 3));
         assert_eq!(c.key(Key::Char('y')), Then::Delete(id.0.clone()));
-        assert!(c.deleting.is_none());
+        assert!(c.over.is_none());
         // Nor from inside of one, or on another page.
         after(&mut c, &[Key::Right, Key::Char('D')], 90, 9);
-        assert!(c.inside && c.deleting.is_none());
+        assert!(c.inside() && c.over.is_none());
         after(&mut c, &[Key::Char('2'), Key::Char('D')], 90, 9);
-        assert!(c.deleting.is_none());
+        assert!(c.over.is_none());
 
         // Not while it runs. Then all of it is gone.
         let why = delete(store, &id.0).unwrap_err();
@@ -3467,7 +3517,7 @@ mod tests {
         c.seen.conversations[0].live = true;
         for keys in [&[Key::Enter][..], &[Key::Enter]] {
             let shown = after(&mut c, keys, 90, 12);
-            assert!(c.inside && shown.contains("another terminal"), "{shown}");
+            assert!(c.inside() && shown.contains("another terminal"), "{shown}");
         }
     }
 
@@ -3475,7 +3525,7 @@ mod tests {
     fn the_settings_are_in_the_middle_of_the_screen() {
         let open = |keys: &[&str]| {
             let mut c = home();
-            c.settings = Some(settings(keys));
+            c.over = Some(Over::Settings(settings(keys)));
             c
         };
         let down = [Key::Down, Key::Down, Key::Down];
@@ -3523,7 +3573,7 @@ mod tests {
         let mut c = control();
         c.key(Key::Char('3'));
         for leave in [Key::Escape, Key::Char('s')] {
-            c.settings = Some(settings(&[]));
+            c.over = Some(Over::Settings(settings(&[])));
             assert!(after(&mut c, &[], 100, 20).contains("eft › Settings"));
             assert_eq!(c.key(leave), Then::Stay);
             assert!(after(&mut c, &[], 100, 20).contains("eft › Versions"));
@@ -3536,7 +3586,7 @@ mod tests {
         let mut rows = shown.lines().enumerate();
         let (row, col) = rows.find_map(|(y, l)| Some((y as u16, on(l)?))).unwrap();
         c.key(press(col + 1, row));
-        assert!(c.home && c.failed.take().is_some());
+        assert!(c.home() && c.failed.take().is_some());
         c.key(Key::Char('n'));
         c.key(Key::Up);
         c.key(Key::Char('s'));
@@ -3544,16 +3594,16 @@ mod tests {
         c.key(Key::Char('n'));
         // In the box it is a letter.
         c.key(Key::Char('s'));
-        assert!(c.settings.is_none() && c.failed.is_none());
+        assert!(c.over.is_none() && c.failed.is_none());
     }
 
     #[test]
     fn a_click_on_a_setting_changes_it_and_a_click_beside_it_does_not() {
         let mut c = control();
-        c.settings = Some(settings(&["openai"]));
+        c.over = Some(Over::Settings(settings(&["openai"])));
         let shown = after(&mut c, &[], 100, 20);
         let row = |of: &str| shown.lines().position(|l| l.contains(of)).unwrap() as u16;
-        let typing = |c: &Control| c.settings.as_ref().unwrap().typing();
+        let typing = |c: &Control| c.settings().is_some_and(Settings::typing);
         click(&mut c, 40, row("Context"));
         assert!(typing(&c));
         click(&mut c, 40, row("Context"));
@@ -3568,9 +3618,9 @@ mod tests {
             let mut c = home();
             after(&mut c, &[], width, height);
             after(&mut c, &[Key::Char('n')], width, height);
-            c.settings = Some(settings(&[]));
+            c.over = Some(Over::Settings(settings(&[])));
             after(&mut c, &[Key::End, Key::Enter], width, height);
-            c.settings = None;
+            c.over = None;
             c.key(Key::Paste("long ".repeat(200)));
             after(&mut c, &[], width, height);
             after(&mut c, &[Key::Tab], width, height);
