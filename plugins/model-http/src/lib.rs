@@ -44,6 +44,10 @@ const REASONING: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_detai
 /// The event that ends a stream. It is no chunk: of it `join` keeps `done`.
 const DONE: &str = "[DONE]";
 
+/// The loop reads the start of it, and then asks the model again.
+const NOT_WHOLE: &str = "the reply broke off halfway: its stream ended before it was whole. If this \
+    server never marks the end of a stream, set `stream = false` in [model]";
+
 fn parse(what: &str, s: &str) -> Result<Value, String> {
     serde_json::from_str(s).map_err(|e| format!("{what}: {e}"))
 }
@@ -266,9 +270,7 @@ impl Guest for ModelHttp {
                 return Err(format!("the reply broke off{status}: {}", sum["error"]));
             }
             if sum["done"] != true {
-                return Err(
-                    "the reply broke off halfway: its stream ended before it was whole".into(),
-                );
+                return Err(NOT_WHOLE.into());
             }
             json!({"choices": [{"message": sum["choices"][0]["delta"].take()}],
                    "usage": sum["usage"].take()})
@@ -568,7 +570,8 @@ mod tests {
                     true => assert!(reply.is_ok(), "{events:?}: {:?}", reply.err()),
                     false => assert_eq!(
                         reply.unwrap_err(),
-                        "the reply broke off halfway: its stream ended before it was whole",
+                        "the reply broke off halfway: its stream ended before it was whole. If this \
+                         server never marks the end of a stream, set `stream = false` in [model]",
                         "{events:?}"
                     ),
                 }
