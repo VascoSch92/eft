@@ -46,8 +46,9 @@ type Admitted = HashMap<([Digest; 3], Digest), Result<Arc<Case>, LeftOut>>;
 #[derive(Clone, Debug)]
 pub(crate) struct LeftOut {
     pub(crate) why: String,
-    /// Whether no workspace could be set up for its check. Nothing was found
-    /// out then, and it may be there the next time.
+    /// Whether no workspace could be set up for its check, or the files for one
+    /// could not be read. Nothing was found out then, and it may be there the
+    /// next time.
     pub(crate) not_set_up: bool,
 }
 
@@ -192,6 +193,13 @@ impl Index {
             }
             // They don't fit, or the recipe names nothing that grades.
             Err(Error::Refused(why) | Error::Recipe(why)) => Err(why.into()),
+            // It may be read the next time.
+            Err(Error::Snapshot(why)) => {
+                return Ok(Err(LeftOut {
+                    why,
+                    not_set_up: true,
+                }));
+            }
             Err(e) => return Err(e),
         };
         admitted().insert(key, case.clone());

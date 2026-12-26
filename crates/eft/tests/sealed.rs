@@ -595,6 +595,30 @@ fn a_case_with_a_file_that_was_redacted_is_gone_and_holds_up_nothing() {
     let next = Some(window(&[("c4", 1), ("c5", 1)]));
     assert_eq!(w.window(FRESH).unwrap(), next);
 
+    // Snapshots that can't be read say nothing of a case: neither of one in a
+    // window, nor of one that was made and not admitted yet.
+    let w = World::new((9, 0));
+    w.conversation(1, "snapshot", false);
+    w.conversation(2, "good", false);
+    let (repo, away) = (w.store.join("snapshots.git"), w.store.join("away"));
+    fs::rename(&repo, &away).unwrap();
+    w.conversation(3, "sealed", true);
+    assert_eq!(w.window(FRESH).unwrap(), None);
+    assert_eq!(
+        (w.record(), w.tried().not_set_up.len()),
+        (lines(&["c2 1", "c1 0"]), 1)
+    );
+    fs::rename(&away, &repo).unwrap();
+    let full = Some(window(&[("c1", 1), ("c2", 1)]));
+    assert_eq!(w.window(FRESH).unwrap(), full);
+    fs::rename(&repo, &away).unwrap();
+    let e = w.window(FRESH).unwrap_err();
+    assert!(matches!(e, Error::Snapshot(_)), "{e}");
+    fs::rename(&away, &repo).unwrap();
+    assert_eq!(w.window(FRESH).unwrap(), full);
+    let all = ["c2 1", "c1 0", "c1 1", "opened c1,c2"];
+    assert_eq!(w.record(), all);
+
     // In one that is not full yet.
     let w = World::new((9, 0));
     w.conversation(1, "snapshot", false);
@@ -620,8 +644,21 @@ fn a_conversation_is_tried_again_with_another_plugin() {
     fs::copy(built("fixture-first"), built("fixture-case")).unwrap();
     git(&w.source, &["commit", "-qam", "another"]);
     assert_eq!(w.window(FRESH).unwrap(), None);
-    assert_ne!(w.tried().with, before.with);
+    let makers = w.tried().with;
+    assert_ne!(makers, before.with);
     assert_eq!(w.record(), ["c1 1", "c1 0"]);
+    // So may another resolver, and another recipe.
+    let mut build = fs::read(built("resolve-first")).unwrap();
+    build.extend([0, 2, 1, b'x']);
+    fs::write(built("resolve-first"), build).unwrap();
+    git(&w.source, &["commit", "-qam", "another resolver"]);
+    assert_eq!(w.window(FRESH).unwrap(), None);
+    let resolver = w.tried().with;
+    w.change("train.toml", "cap = 1", "cap = 2");
+    assert_eq!(w.window(FRESH).unwrap(), None);
+    let recipe = w.tried().with;
+    assert_eq!(w.record().len(), 4);
+    assert!(resolver != makers && recipe != resolver && recipe != makers);
 }
 
 #[test]

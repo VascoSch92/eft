@@ -119,16 +119,29 @@ pub(crate) struct Kept {
     object: String,
 }
 
+/// Why the files of a snapshot are not there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Lost {
+    /// What is asked for is not in the store any more, or can't be used.
+    Gone(String),
+    /// git can't read the store's snapshots now. That says nothing of this one.
+    Unread(String),
+}
+
+impl From<Lost> for String {
+    fn from(lost: Lost) -> String {
+        let (Lost::Gone(why) | Lost::Unread(why)) = lost;
+        why
+    }
+}
+
 /// The files of the snapshot `commit` in the store at `root`.
-pub(crate) fn list(root: &Path, commit: &Commit) -> Result<Vec<Kept>, String> {
+pub(crate) fn list(root: &Path, commit: &Commit) -> Result<Vec<Kept>, Lost> {
     let gone = |why: String| {
-        if why == late() {
-            return slow();
-        }
-        format!(
+        Lost::Gone(format!(
             "the files that the conversation started from are not in the store any more ({why}): \
              nothing can be made again from this conversation"
-        )
+        ))
     };
     // It is an argument of git.
     if commit.0.is_empty() || !commit.0.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -136,7 +149,15 @@ pub(crate) fn list(root: &Path, commit: &Commit) -> Result<Vec<Kept>, String> {
     }
     let mut ls = of(root);
     ls.args(["ls-tree", "-r", "-z", "--long", &commit.0]);
-    let all = output(ls, Instant::now() + GIVES).map_err(gone)?;
+    let all = output(ls, Instant::now() + GIVES).map_err(|why| {
+        // Is it this commit, or all of them?
+        let mut there = of(root);
+        there.args(["rev-parse", "--git-dir"]);
+        match output(there, Instant::now() + GIVES) {
+            Ok(_) if why != late() => gone(why),
+            _ => unread(why),
+        }
+    })?;
     let file = |line: &[u8]| {
         let line = std::str::from_utf8(line).map_err(|_| {
             let path = line.split(|&b| b == b'\t').next_back().unwrap_or_default();
@@ -162,19 +183,20 @@ pub(crate) fn list(root: &Path, commit: &Commit) -> Result<Vec<Kept>, String> {
         })
     };
     let lines = all.split(|&b| b == 0).filter(|line| !line.is_empty());
-    lines.map(file).collect()
+    let all: Result<_, String> = lines.map(file).collect();
+    all.map_err(Lost::Gone)
 }
 
 /// The bytes of each of `files`.
-pub(crate) fn read(root: &Path, files: &[&Kept]) -> Result<Vec<Vec<u8>>, String> {
-    let (stdin, mut to) = io::pipe().map_err(|e| format!("git: {e}"))?;
+pub(crate) fn read(root: &Path, files: &[&Kept]) -> Result<Vec<Vec<u8>>, Lost> {
+    let (stdin, mut to) = io::pipe().map_err(|e| unread(format!("git: {e}")))?;
     let mut cat = of(root);
     cat.args(["cat-file", "--batch"]).stdin(stdin);
     let ask: String = files.iter().map(|f| format!("{}\n", f.object)).collect();
     // It ends when git does, which may not read all of it.
     thread::spawn(move || to.write_all(ask.as_bytes()));
-    let all = output(cat, Instant::now() + GIVES);
-    let all = all.map_err(|why| if why == late() { slow() } else { why })?;
+    // Of an object that is not there it says so, and does not fail.
+    let all = output(cat, Instant::now() + GIVES).map_err(unread)?;
     let mut rest = &all[..];
     let mut next = |file: &&Kept| {
         let head = format!("{} blob {}\n", file.object, file.size);
@@ -185,19 +207,23 @@ pub(crate) fn read(root: &Path, files: &[&Kept]) -> Result<Vec<Vec<u8>>, String>
         Some(data.to_vec())
     };
     let gone = |path: &str| {
-        format!(
+        Lost::Gone(format!(
             "`{path}`, which the conversation started from, is not in the store any more: leave \
              it out, or use another conversation"
-        )
+        ))
     };
     let read = files.iter().map(|f| next(f).ok_or_else(|| gone(&f.path)));
     read.collect()
 }
 
-/// Not that anything is gone.
-fn slow() -> String {
+/// `why` is what git, or the start of it, failed with.
+fn unread(why: String) -> Lost {
     let most = GIVES.as_secs();
-    format!("git took more than {most} s to give the files that the conversation started from")
+    Lost::Unread(if why == late() {
+        format!("git took more than {most} s to give the files that the conversation started from")
+    } else {
+        format!("`snapshots.git` in the store can't be read ({why})")
+    })
 }
 
 /// A git on the snapshots of the store at `root`.
@@ -691,6 +717,27 @@ mod tests {
         }
     }
 
+    /// A repo that can't be read says nothing of what is in it.
+    #[test]
+    fn a_commit_that_is_gone_is_not_taken_for_a_repo_that_is() {
+        let (_tmp, root, work) = dirs();
+        write(&work, &[("a", "a")]);
+        let commit = snap(&root, "conv_1", &work).commit.unwrap();
+        let files = list(&root, &commit).unwrap();
+        let other = Commit("1".repeat(40));
+        assert!(matches!(list(&root, &other), Err(Lost::Gone(_))));
+        let mut lost = files[0].clone();
+        lost.object = "1".repeat(40);
+        assert!(matches!(read(&root, &[&lost]), Err(Lost::Gone(_))));
+
+        let (repo, away) = (root.join("snapshots.git"), root.join("away"));
+        fs::rename(&repo, &away).unwrap();
+        assert!(matches!(list(&root, &commit), Err(Lost::Unread(_))));
+        assert!(matches!(read(&root, &[&files[0]]), Err(Lost::Unread(_))));
+        fs::rename(&away, &repo).unwrap();
+        assert_eq!(list(&root, &commit), Ok(files));
+    }
+
     #[test]
     fn a_name_that_is_not_utf_8_is_said() {
         let (_tmp, root, work) = dirs();
@@ -709,7 +756,9 @@ mod tests {
             .output()
             .unwrap();
         let tree = String::from_utf8(made.stdout).unwrap().trim().to_string();
-        let e = list(&root, &Commit(tree)).unwrap_err();
+        let Err(Lost::Gone(e)) = list(&root, &Commit(tree)) else {
+            panic!("it is not told")
+        };
         assert!(
             e.contains("`a\u{fffd}.txt`") && e.contains("not UTF-8"),
             "{e}"
