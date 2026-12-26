@@ -156,8 +156,10 @@ impl Story {
                 if !models.contains(&model) {
                     models.push(model);
                 }
-                read += r.tokens.input;
-                wrote += r.tokens.output;
+            }
+            if let Some(tokens) = e.body.tokens() {
+                read += tokens.input;
+                wrote += tokens.output;
             }
         }
         let mut head = vec![("Workspace", clean(&home_short(workspace)))];
