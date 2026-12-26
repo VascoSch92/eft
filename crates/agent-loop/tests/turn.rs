@@ -21,7 +21,7 @@ use agent_loop::{
     AgentLoop, Config, Error, Inbox, InboxItem, LoadedPlugin, Model, Plugins, UserAnswer,
 };
 use event_log::{BlobStore, Content, Fence, Integrity, JsonlStore, LocalBlobStore, LogStore};
-use gateway::{Gateway, Secret, SecretHeader, Secrets, UnconfinedBackend};
+use gateway::{Gateway, Secret, SecretHeader, Secrets, Tap, UnconfinedBackend};
 use host::{Host, Limits};
 use kernel::{Budget, RetrySettings};
 use serde_json::{Value, json};
@@ -184,6 +184,8 @@ struct Setup {
     tools: Vec<&'static str>,
     /// Bytes the loop's blob store refuses to keep.
     refused_blob: Option<&'static str>,
+    /// What sees a reply as it is streamed.
+    tap: Option<Tap>,
 }
 
 impl Default for Setup {
@@ -205,6 +207,7 @@ impl Default for Setup {
             adapter: "model-http",
             tools: vec!["tool-fs", "tool-shell"],
             refused_blob: None,
+            tap: None,
         }
     }
 }
@@ -283,7 +286,11 @@ fn try_agent(root: &Path, port: u16, s: Setup) -> Result<Agent, Error> {
             host.policy(b).unwrap().with_limits(fuel(s.policy_fuel))
         })],
     };
-    let gateway = Arc::new(Gateway::new(Box::new(UnconfinedBackend), Box::new(Vault)).unwrap());
+    let gateway = Gateway::new(Box::new(UnconfinedBackend), Box::new(Vault)).unwrap();
+    let gateway = Arc::new(match s.tap {
+        Some(tap) => gateway.with_tap(tap),
+        None => gateway,
+    });
     let config = Config {
         gate: kernel::GateSettings {
             base: s.base,
@@ -1589,7 +1596,7 @@ fn the_turn_fails_at_once_when_another_attempt_is_no_use_or_too_late() {
             "{first}"
         );
         assert_eq!(server.bodies.join().unwrap().len(), 1);
-        let status = agent.unanswered().unwrap().0.status;
+        let status = agent.unanswered().unwrap().status;
         assert_eq!(status, Some(first[..3].parse().unwrap()));
         let log = events(&*store);
         assert_eq!(retries(&log), []);
@@ -1622,13 +1629,89 @@ fn a_provider_that_always_fails_ends_the_turn_when_the_attempts_are_used_up() {
         agent.turn(&conv(), &inbox).unwrap(),
         Some(EndReason::Failed)
     );
-    assert_eq!(agent.unanswered().unwrap().0.status, Some(500));
+    assert_eq!(agent.unanswered().unwrap().status, Some(500));
     let log = events(&*store);
     assert_eq!(retries(&log).len(), 3);
     assert_eq!(server.bodies.join().unwrap().len(), 5);
     assert_eq!(ended(&log), [EndReason::Failed]);
     final_states(&log);
     verifies(&store);
+}
+
+/// Whatever its status, a reply that can't be used is none, and only what the
+/// request can cause is no outage.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_reply_that_can_not_be_used_is_none() {
+    let stream = "200 X\r\nContent-Type: text/event-stream";
+    let error = "data: {\"error\": {\"code\": 502, \"message\": \"gone\"}}\n\n";
+    // The connection is closed after one piece, or in the middle of a page.
+    let breaks = format!("{stream}\r\nTransfer-Encoding: chunked");
+    let half = "data: {\"choices\": [{\"delta\": {\"content\": \"Hal\"}}]}\n\n";
+    let half = format!("{:x}\r\n{half}\r\n", half.len());
+    let cut = "200 X\r\nTransfer-Encoding: chunked";
+    for (first, body, status, outage) in [
+        (&breaks[..], &half[..], None, true),
+        (stream, error, Some(200), true),
+        ("200 X", "<html>Back soon</html>", Some(200), true),
+        (cut, "ff\r\n{", None, true),
+        ("401 X", "{}", Some(401), true),
+        ("402 X", "{}", Some(402), true),
+        ("400 X", "{}", Some(400), false),
+        ("413 X", "{}", Some(413), false),
+    ] {
+        let d = dirs();
+        let replies = vec![(first.to_string(), body.to_string())];
+        let server = serve_heads(replies, Box::new(|_, _| {}));
+        let (mut agent, store, _) = agent(&d.root, server.port, Setup::default());
+        let inbox = Inbox::default();
+        inbox.send(InboxItem::Message("Go.".into()));
+        let end = agent.turn(&conv(), &inbox).unwrap();
+        assert_eq!(end, Some(EndReason::Failed), "{first}: {body}");
+        server.bodies.join().unwrap();
+        // As before, none of them is tried again.
+        assert_eq!(retries(&events(&*store)), []);
+        let failure = agent.unanswered().unwrap();
+        assert_eq!(failure.status, status, "{first}: {body}");
+        assert_eq!(kernel::outage(&failure), outage, "{first}: {body}");
+    }
+}
+
+/// A model that streams its reply when the turn is stopped did answer.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_stop_in_the_middle_of_a_reply_is_no_silence() {
+    let d = dirs();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let inbox = Inbox::default();
+    let sender = inbox.clone();
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let out = "HTTP/1.1 200 X\r\ncontent-type: text/event-stream\r\n\r\n\
+                   data: {\"choices\": [{\"delta\": {\"content\": \"Hal\"}}]}\n\n";
+        stream.write_all(out.as_bytes()).unwrap();
+        // Until the turn has ended.
+        let _ = hold.recv_timeout(Duration::from_secs(60));
+    });
+    let setup = Setup {
+        tap: Some(Box::new(move |_, _, _| sender.send(InboxItem::Stop))),
+        ..Setup::default()
+    };
+    let (mut agent, _, _) = agent(&d.root, port, setup);
+    inbox.send(InboxItem::Message("Go.".into()));
+    let end = agent.turn(&conv(), &inbox).unwrap();
+    assert_eq!(end, Some(EndReason::StoppedByYou));
+    assert!(agent.unanswered().is_none());
+    drop(release);
+    server.join().unwrap();
 }
 
 #[test]
@@ -1657,9 +1740,7 @@ fn a_stop_during_a_wait_ends_the_turn_at_once() {
     let took = start.elapsed();
     assert!(took < Duration::from_millis(MINUTE_MS), "{took:?}");
     // Nor had the model answered by then.
-    let (failure, since) = agent.unanswered().unwrap();
-    assert_eq!(failure.status, Some(429));
-    assert!(since >= start && since <= start + took);
+    assert_eq!(agent.unanswered().unwrap().status, Some(429));
     sender.join().unwrap();
     assert_eq!(server.bodies.join().unwrap().len(), 1);
     let log = events(&*store);
@@ -1700,6 +1781,8 @@ fn a_stop_ends_a_request_the_model_has_not_answered() {
     server.bodies.join().unwrap();
     let log = events(&*store);
     assert_eq!(final_states(&log)[&id("1.1.model")], CallState::Cancelled);
+    // It had said nothing.
+    assert_eq!(agent.unanswered().unwrap().status, None);
     // It ran, so it counts as a model call.
     assert!(
         log.iter()

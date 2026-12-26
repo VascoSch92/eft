@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 
 use kernel::{
     Compared, Comparison, CostCap, Failure, FamilyCases, Measured, Missing, Paired, Rule,
-    RunLimits, Shown, Side, Spent, TooMany, Verdict, WindowBudget, broken, family_broken,
+    RunLimits, Shown, Side, Spent, Unfit, Verdict, WindowBudget, broken, family_broken,
     family_fixed, fixed, gate, outage, shown,
 };
 use proptest::prelude::*;
@@ -74,7 +74,9 @@ type Table = Vec<Vec<[(bool, u64); 2]>>;
 
 /// The cases of each family, and a table for them.
 fn any_table() -> impl Strategy<Value = (Vec<usize>, u32, Table)> {
-    (prop::collection::vec(0..4usize, 1..5), 1..4u32).prop_flat_map(|(fresh, repeats)| {
+    let fresh = prop::collection::vec(0..4usize, 1..5);
+    let fresh = fresh.prop_filter("it has a case", |fresh| fresh.iter().sum::<usize>() > 0);
+    (fresh, 1..4u32).prop_flat_map(|(fresh, repeats)| {
         let one = || (any::<bool>(), 0..50u64);
         let runs = prop::collection::vec([one(), one()], repeats as usize);
         let table = prop::collection::vec(runs, fresh.iter().sum::<usize>());
@@ -96,6 +98,7 @@ proptest! {
         tokens in prop_oneof![Just(u64::MAX), 0..400u64],
         shows in prop::collection::vec(any_showed(), 0..60),
     ) {
+        prop_assume!(fresh.iter().sum::<usize>() > 0);
         let limits = RunLimits { tokens, ..ANY };
         let mut c = Comparison::new(families(&fresh), n(repeats), limits).unwrap();
         let (mut results, mut setups) = (Vec::new(), 0);
@@ -148,7 +151,6 @@ proptest! {
     ) {
         let mut c = Comparison::new(families(&fresh), n(repeats), ANY).unwrap();
         let runs = table.len() * repeats as usize * 2;
-        prop_assume!(runs > 0);
         let bad = at_run.index(runs);
         let mut done = 0;
         go(&mut c, |run| {
@@ -259,7 +261,7 @@ fn a_decision_with_too_many_runs_does_not_begin() {
     let limit = |runs| RunLimits { runs, ..ANY };
     let new = |max| Comparison::new(families(&[2, 3]), n(2), limit(max));
     assert!(new(20).is_ok());
-    let too_many = TooMany { runs: 20, max: 19 };
+    let too_many = Unfit::TooMany { runs: 20, max: 19 };
     assert_eq!(new(19).unwrap_err(), too_many);
 }
 
@@ -281,6 +283,28 @@ fn no_run_starts_once_the_tokens_are_spent() {
     assert_eq!(c.compared(), Compared::Incomplete(Missing::Tokens));
     // One that was not over yet is not complete either.
     assert_eq!(new().compared(), Compared::Incomplete(Missing::NotRun));
+}
+
+/// A comparison of nothing would hold of every rule that asks for no gain.
+#[test]
+fn a_comparison_has_a_case_and_as_many_replays_as_runs() {
+    let new = |families| Comparison::new(families, n(2), ANY).map(drop);
+    assert_eq!(new(vec![]), Err(Unfit::NoCase));
+    assert_eq!(new(families(&[0, 0])), Err(Unfit::NoCase));
+    let same = Measured {
+        before: true,
+        after: true,
+    };
+    let replays = |fresh, n| FamilyCases {
+        fresh,
+        replayed: vec![same; n],
+    };
+    assert_eq!(new(vec![replays(0, 2)]), Ok(()));
+    assert_eq!(new(vec![replays(1, 0), replays(1, 2)]), Ok(()));
+    for n in [1, 3] {
+        let bad = vec![replays(1, 2), replays(1, n)];
+        assert_eq!(new(bad), Err(Unfit::Replayed), "{n}");
+    }
 }
 
 /// Two set-ups may fail for each run, and the third ends it.
@@ -331,8 +355,6 @@ fn the_replay_is_one_more_case_of_its_family() {
     assert_eq!(with(&[fix, fix]), (1, 0));
     assert_eq!(with(&[same, worse]), (0, 1));
     assert_eq!(with(&[same, bad]), (0, 0));
-    // One that was not measured as often shows no fix.
-    assert_eq!(with(&[same]), (0, 0));
 }
 
 #[test]
@@ -355,21 +377,39 @@ fn a_run_shows_something_only_if_it_was_graded_and_the_provider_answered() {
         assert_eq!(showed(end, false, None), Err(why));
         assert_eq!(showed(end, false, Some(true)), Err(why));
     }
+    // The first that went wrong.
+    assert_eq!(showed(Ungraded, true, None), Err(Missing::Outage));
 }
 
 /// What a candidate can cause by what it sends is no outage.
 #[test]
 fn an_outage_is_the_providers() {
+    // In a run that then failed its task, of either version.
     let is = |status| {
-        outage(&Failure {
+        let failure = Failure {
             status,
             retry_after_ms: None,
-        })
+        };
+        let outage = outage(&failure);
+        for side in [Side::Main, Side::Candidate] {
+            let mut c = Comparison::new(families(&[1]), n(1), ANY).unwrap();
+            go(&mut c, |run| match run.side == side {
+                true => shown(RunEnd::Finished, outage, Some(false), 1),
+                false => ok(true, 1),
+            });
+            let incomplete = c.compared() == Compared::Incomplete(Missing::Outage);
+            assert_eq!(incomplete, outage, "{status:?}");
+        }
+        outage
     };
-    for status in [None, Some(408), Some(429), Some(500), Some(503), Some(599)] {
+    // None at all, and one whose reply could not be used.
+    for status in [None, Some(200)] {
         assert!(is(status), "{status:?}");
     }
-    for status in [200, 400, 401, 403, 404, 413, 422, 600] {
+    for status in [401, 402, 403, 408, 409, 429, 500, 502, 503, 529, 599] {
+        assert!(is(Some(status)), "{status}");
+    }
+    for status in [400, 404, 413, 422] {
         assert!(!is(Some(status)), "{status}");
     }
 }

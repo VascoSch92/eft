@@ -724,7 +724,7 @@ fn a_report_says_how_a_run_ended() {
     let began = Instant::now();
     let (run, ..) = go(silent.local_addr().unwrap().port());
     assert!(began.elapsed() < Duration::from_secs(60));
-    assert_eq!((run.report.end, run.report.outage), (RunEnd::Limit, false));
+    assert_eq!((run.report.end, run.report.outage), (RunEnd::Limit, true));
     assert_eq!(started(&run).len(), initial);
     drop(run);
 
@@ -734,6 +734,16 @@ fn a_report_says_how_a_run_ended() {
     assert_eq!((run.report.end, run.report.outage), (RunEnd::Limit, true));
     drop(run);
     drop(model);
+
+    // So is one whose page is no reply. Nothing is tried again.
+    let (port, model) = serve("200 OK", vec!["<html>Back soon</html>".into()]);
+    let (run, ..) = go(port);
+    model.join().unwrap();
+    assert_eq!(
+        (run.report.end, run.report.outage),
+        (RunEnd::Finished, true)
+    );
+    drop(run);
 
     // A turn that failed is a result.
     let (port, model) = serve("400 Bad Request", vec!["{}".into()]);

@@ -1,7 +1,8 @@
 //! Meet, scheduler, budget, continue rule, when a model call is tried
 //! again, the state machines of a call and of a candidate, the score of a
 //! replayed policy, the windows and the gate of training, the comparison of
-//! two versions in fresh runs, who may read what is made for training, and what a candidate may change, as pure functions.
+//! two versions in fresh runs, who may read what is made for training, and
+//! what a candidate may change, as pure functions.
 
 mod allow;
 mod artifact;
@@ -25,7 +26,7 @@ pub use budget::{Budget, Next, Vetoes, keep_going};
 pub use call::State;
 pub use cand::{CandStep, cand_next, tells_why};
 pub use compare::{
-    Compared, Comparison, CostCap, FamilyCases, Missing, Paired, RunLimits, Shown, Side, TooMany,
+    Compared, Comparison, CostCap, FamilyCases, Missing, Paired, RunLimits, Shown, Side, Unfit,
     family_broken, family_fixed, outage, shown,
 };
 pub use decide::{admits, counts_as, decide, meet};

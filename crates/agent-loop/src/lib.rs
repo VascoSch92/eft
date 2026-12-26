@@ -32,6 +32,7 @@ mod check;
 mod error;
 mod inbox;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
@@ -316,7 +317,7 @@ pub struct AgentLoop {
     tool_list: String,
     tool_index: HashMap<String, usize>,
     /// See [`unanswered`](Self::unanswered).
-    unanswered: Mutex<Option<(Failure, Instant)>>,
+    unanswered: Mutex<Option<Failure>>,
 }
 
 impl Drop for AgentLoop {
@@ -450,9 +451,10 @@ impl AgentLoop {
         Ok(Some(reason))
     }
 
-    /// How the last model call of the last turn failed, if the model gave no
-    /// answer after that, and when the first of those in a row did.
-    pub fn unanswered(&self) -> Option<(Failure, Instant)> {
+    /// How the last model call of the last turn failed, if it did: it gave no
+    /// reply that could be used, whatever its status. One that you stopped
+    /// failed too, unless the model had begun to stream its reply.
+    pub fn unanswered(&self) -> Option<Failure> {
         *lock(&self.unanswered)
     }
 
@@ -801,7 +803,6 @@ impl AgentLoop {
         }
         // The model call's final state says why it did not end Done.
         let failure = run.failure.take();
-        self.answered(run, failure);
         let Some((response, calls)) = run.reply.take() else {
             return match failure {
                 Some(failure) => self.retry(run, failure),
@@ -812,18 +813,6 @@ impl AgentLoop {
         let body = Body::ModelResponse(response);
         self.log(run.c, &mut run.open, None, by, body)?;
         Ok(StepStart::Calls(self.propose(run, calls)?))
-    }
-
-    /// Notes whether the model answered the call that ended now, which failed
-    /// with `failure` if it did not. One that the turn's time cut off is no
-    /// failure of the provider.
-    fn answered(&self, run: &Run, failure: Option<Failure>) {
-        let failure = failure.filter(|_| run.reply.is_none());
-        let mut unanswered = lock(&self.unanswered);
-        let since = unanswered.map(|(_, since)| since);
-        *unanswered = failure
-            .filter(|_| since.is_some() || self.left(run).wall_ms > 0)
-            .map(|failure| (failure, since.unwrap_or_else(Instant::now)));
     }
 
     /// Asks the kernel whether the model is called again after `failure`,
@@ -1164,24 +1153,34 @@ impl AgentLoop {
                 left.model_calls = left.model_calls.saturating_add(1);
                 let key = self.config.model.key.as_ref();
                 let adapter = &self.adapter().plugin;
-                let read = |events| piece(adapter, events);
+                let began = Cell::new(false);
+                let read = |events| {
+                    began.set(true);
+                    piece(adapter, events)
+                };
+                // Until there is a reply that can be used.
+                let mut failure = Failure {
+                    status: None,
+                    retry_after_ms: None,
+                };
+                *lock(&self.unanswered) = Some(failure);
                 let resp = match self.gateway.model(&*live, &grant, &left, req, key, &read) {
                     Ok(resp) => resp,
                     Err(e) => {
                         if matches!(e, GatewayError::NoResponse(_)) {
-                            run.failure = Some(Failure {
-                                status: None,
-                                retry_after_ms: None,
-                            });
+                            run.failure = Some(failure);
+                        }
+                        if began.get() && run.inbox.stopping() {
+                            *lock(&self.unanswered) = None;
                         }
                         return Ok(Err(e.to_string()));
                     }
                 };
+                failure.status = Some(resp.status);
+                *lock(&self.unanswered) = Some(failure);
                 if !(200..300).contains(&resp.status) {
-                    run.failure = Some(Failure {
-                        status: Some(resp.status),
-                        retry_after_ms: retry_after_ms(&resp.headers, SystemTime::now()),
-                    });
+                    failure.retry_after_ms = retry_after_ms(&resp.headers, SystemTime::now());
+                    run.failure = Some(failure);
                 }
                 let reply = match adapter.decode(&resp.into()) {
                     Ok(Ok(reply)) => reply,
@@ -1207,6 +1206,7 @@ impl AgentLoop {
                 let model = &self.config.model.name;
                 let response = response(&*self.blobs, model, output.clone(), &reply)?;
                 run.reply = Some((response, parsed));
+                *lock(&self.unanswered) = None;
                 Ok(Ok(ToolOutput {
                     output,
                     retention: Retention::Summarizable,

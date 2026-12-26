@@ -10,7 +10,6 @@ use std::num::NonZeroU32;
 
 use types::RunEnd;
 
-use crate::retry::passes;
 use crate::{Failure, Measured, Rule, broken};
 
 /// How often a run is set up, if the workspace can't be. The agent did
@@ -48,7 +47,7 @@ pub enum Missing {
     NotRun,
     /// Its workspace could not be set up. The agent did nothing.
     Setup,
-    /// The model's provider did not answer.
+    /// The model's provider gave no reply that could be used.
     Outage,
     /// What checks the task gave no answer.
     Ungraded,
@@ -56,14 +55,15 @@ pub enum Missing {
     Tokens,
 }
 
-/// Whether this failure of a model call is one of the provider, and not of
-/// what it was sent.
+/// Whether a model call that gave no reply failed for the provider's sake: so
+/// it is, unless the status says that what it was sent is to blame. A version
+/// can cause that one, and it is its own failure.
 pub fn outage(failure: &Failure) -> bool {
-    passes(failure)
+    !matches!(failure.status, Some(400 | 404 | 413 | 422))
 }
 
 /// What a run showed that ended with `end` and took `tokens`: `outage` is
-/// whether the provider did not answer by then, and `passed` is its grade.
+/// whether the provider gave no reply to its last call, and `passed` is its grade.
 pub fn shown(
     end: RunEnd,
     outage: bool,
@@ -101,11 +101,15 @@ pub struct FamilyCases {
     pub replayed: Vec<Measured>,
 }
 
-/// A decision takes more runs than it may.
+/// Why a comparison does not begin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TooMany {
-    pub runs: u64,
-    pub max: u64,
+pub enum Unfit {
+    /// It has no case, and would show nothing.
+    NoCase,
+    /// A replay was not measured as often as each case is run.
+    Replayed,
+    /// It takes more runs than one decision may.
+    TooMany { runs: u64, max: u64 },
 }
 
 /// The runs of one decision. It says which is next, and takes what that one
@@ -145,13 +149,20 @@ impl Comparison {
         families: Vec<FamilyCases>,
         repeats: NonZeroU32,
         limits: RunLimits,
-    ) -> Result<Comparison, TooMany> {
+    ) -> Result<Comparison, Unfit> {
         let repeats = repeats.get();
+        let mut replays = families.iter().map(|f| f.replayed.len());
+        if !replays.all(|n| n == 0 || n == repeats as usize) {
+            return Err(Unfit::Replayed);
+        }
+        if families.iter().all(|f| *f == FamilyCases::default()) {
+            return Err(Unfit::NoCase);
+        }
         let cases: usize = families.iter().map(|f| f.fresh).sum();
         let runs = (cases as u64).saturating_mul(2 * u64::from(repeats));
         if runs > limits.runs {
             let max = limits.runs;
-            return Err(TooMany { runs, max });
+            return Err(Unfit::TooMany { runs, max });
         }
         Ok(Comparison {
             families,

@@ -278,8 +278,8 @@ impl ExecutionPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
     pub end: RunEnd,
-    /// Whether the model's provider did not answer when it ended, and not
-    /// because its time was up. A search takes that for a failed task.
+    /// Whether the model's provider gave no reply to the last call, also
+    /// where the time was up first. A search takes that for a failed task.
     pub outage: bool,
     /// Why the workspace could not be set up, why there is no grade, or why
     /// what the run left was not even tried.
@@ -812,8 +812,7 @@ impl Runs {
         });
         let took = began.elapsed();
         let reason = ended?.expect("a message opens a turn");
-        let failed = agent.unanswered();
-        let outage = failed.is_some_and(|(f, since)| kernel::outage(&f) && since < began + time);
+        let outage = agent.unanswered().is_some_and(|f| kernel::outage(&f));
         // It gives up the lease.
         drop(agent);
 
