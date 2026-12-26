@@ -652,7 +652,9 @@ impl Registry {
         start: u64,
         max: usize,
     ) -> Result<Vec<u8>> {
-        self.now()?.read_file(access, r, path, start, max)
+        let manifest = self.readable(access, r, &mut Known::default())?;
+        self.file(&manifest, path, start, max)
+            .map_err(|e| access.hide(e))
     }
 
     fn file(&self, manifest: &Manifest, path: &str, start: u64, max: usize) -> Result<Vec<u8>> {
@@ -1055,21 +1057,6 @@ impl Now<'_> {
         let (registry, mut known) = (self.registry, self.known.borrow_mut());
         let manifest = registry.readable_in(&self.state, access, r, &mut known)?;
         registry.artifact(manifest).map_err(|e| access.hide(e))
-    }
-
-    /// As [`Registry::read_file`].
-    pub fn read_file(
-        &self,
-        access: &Access,
-        r: &ArtifactRef,
-        path: &str,
-        start: u64,
-        max: usize,
-    ) -> Result<Vec<u8>> {
-        let (registry, mut known) = (self.registry, self.known.borrow_mut());
-        let manifest = registry.readable_in(&self.state, access, r, &mut known)?;
-        let file = registry.file(&manifest, path, start, max);
-        file.map_err(|e| access.hide(e))
     }
 
     /// As [`Registry::find`].

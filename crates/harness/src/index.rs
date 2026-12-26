@@ -107,7 +107,7 @@ impl Index {
         if let Some(known) = admitted().get(&key) {
             return Ok(known.clone().map(|case| (window, case)));
         }
-        let read = |r| Input::stored_in(now, &self.host, r);
+        let read = |r| Input::stored(&self.registry, &self.host, r);
         let admit = || {
             let (task, environment) = (read(task)?, read(environment)?);
             runs.admit(&planned, &task, &environment, &read(verifier)?)
@@ -221,9 +221,9 @@ impl host::Index for Index {
         use ArtifactKind::*;
         let mut cases = Vec::new();
         // What is revoked while the checks run may still be read by this look:
-        // what the environment says, for the resolver, and the inputs of a
-        // check. No check of it starts, since `Runs::admit` looks again. If it
-        // was admitted before, it is gone at the next call.
+        // what the environment says, for the resolver, and which task a
+        // verifier says it checks. No check of it starts, since that looks
+        // again. If it was admitted before, it is gone at the next call.
         let now = self.registry.now().map_err(text)?;
         for family in now.families(&self.search, window(w)) {
             let of = |kind| family.iter().filter(move |r| r.kind == kind);
