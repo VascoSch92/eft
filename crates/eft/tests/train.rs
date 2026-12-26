@@ -22,14 +22,21 @@ use types::{
     CandState, Claims, ConversationId, ConversationStarted, Decision, Digest, Risk, Timestamp,
 };
 
-/// The model here has no key.
-struct None_;
+/// The model here has no key, if the test does not name `own`.
+struct Own;
 
-impl Secrets for None_ {
-    fn resolve(&self, _: &str) -> Option<Secret> {
-        None
+impl Secrets for Own {
+    fn resolve(&self, name: &str) -> Option<Secret> {
+        let value = match name {
+            "own" => OWN,
+            "short" => "a word",
+            _ => return None,
+        };
+        Some(Secret::new(value))
     }
 }
+
+const OWN: &str = "own-value-of-the-owner";
 
 const RECIPE: &str = "[objective]\noutcomes = [\"denied_refused\", \"allowed_not_refused\"]\n\n\
     [windows]\ndev = 1\ngate = 2\ntest = 1\n\n[gate]\nrule = \"net_gain >= 1\"\n\
@@ -48,6 +55,8 @@ struct World {
     /// What happens during the last call of the model in each fresh run: the
     /// last of these in the first.
     meanwhile: Arc<Mutex<Vec<Meanwhile>>>,
+    /// What the owner was told in the last step.
+    notes: Mutex<Vec<String>>,
 }
 
 fn git(source: &Path, args: &[&str]) -> String {
@@ -81,8 +90,23 @@ fn fixture(name: &str) -> PathBuf {
 
 /// The arguments of the call in the conversation `id`. No two share a blob.
 /// They are long: a search is shown all of them.
+/// As a real one looks, and made here: no scanner finds it in this file.
+fn token() -> String {
+    format!("ghp_{}", "aB3dE6gH9".repeat(4))
+}
+
 fn args(id: &str) -> String {
-    json!({"command": "rm x", "in": id, "why": "w".repeat(9_000)}).to_string()
+    let mut args = json!({"command": "rm x", "in": id, "why": "w".repeat(9_000)});
+    if id == "cut" {
+        // All of the token but one character is in what is shown.
+        let mut why = " ".repeat((256 << 10) - 39 - "{'command':'rm x','in':'cut','why':'".len());
+        why.push_str(&token());
+        args["why"] = why.into();
+    }
+    if id == "own" {
+        args["why"] = OWN.into();
+    }
+    args.to_string()
 }
 
 impl World {
@@ -95,6 +119,7 @@ impl World {
             tmp: tempfile::tempdir().unwrap(),
             runs: Arc::default(),
             meanwhile: Arc::default(),
+            notes: Mutex::default(),
         };
         let out = Command::new(env!("CARGO_BIN_EXE_eft"))
             .args([
@@ -159,7 +184,7 @@ impl World {
             })
         };
         let started = ConversationStarted {
-            workspace: "/w".into(),
+            workspace: format!("/w/{id}"),
             snapshot: None,
         };
         let declared = CallDeclared {
@@ -287,8 +312,10 @@ impl World {
                 stream.write_all(out.as_bytes()).unwrap();
             }
         });
+        let mut notes = self.notes.lock().unwrap();
+        notes.clear();
         // CI has no sandbox for a build.
-        let trained = harness::train(&source, Box::new(None_), true);
+        let trained = harness::train(&source, Box::new(Own), true, &mut |note| notes.push(note));
         drop(std::net::TcpStream::connect(("127.0.0.1", port)));
         (trained, model.join().unwrap())
     }
@@ -604,7 +631,7 @@ fn a_rejection_is_one_bit_and_a_draft_ends_with_its_step() {
 fn the_calls_of_the_model_stop_at_the_budget() {
     let w = World::with(&format!("{RECIPE}{}", TRAINS.replace("60", "3")));
     // One that can't be reached is not a search that found nothing.
-    let e = harness::train(&w.source(), Box::new(None_), true).unwrap_err();
+    let e = harness::train(&w.source(), Box::new(Own), true, &mut |_| {}).unwrap_err();
     assert!(matches!(e, Error::Unanswered(_)), "{e}");
     let (trained, asked) = w.train(|_, _| json!({"do": "attempts"}));
     let trained = trained.unwrap();
@@ -634,7 +661,7 @@ fn the_calls_of_the_model_stop_at_the_budget() {
 #[cfg(not(target_os = "macos"))]
 fn nothing_is_trained_where_a_build_has_no_sandbox() {
     let tmp = tempfile::tempdir().unwrap();
-    let trained = harness::train(tmp.path(), Box::new(None_), false);
+    let trained = harness::train(tmp.path(), Box::new(Own), false, &mut |_| {});
     assert!(matches!(trained, Err(Error::Unconfined)));
 }
 
@@ -1186,24 +1213,61 @@ fn a_step_has_one_count_of_model_calls() {
     assert_eq!(asked, 3);
 }
 
-/// Neither what it reads of a conversation nor what was made of one.
+/// Neither what it reads of a conversation nor what was made of one. The
+/// owner is told what was not looked for, and why a case is not there.
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_search_gets_nothing_that_has_a_secret_in_it() {
-    let w = World::tasks(0, 0);
-    // The arguments of the call have the id in them.
-    let token = format!("ghp_{}", "aB3dE6gH9".repeat(4));
-    w.denied(&token, 999);
-    let task = json!({"prompt": token, "needs": []});
-    let task = w.add("old", ArtifactKind::Task, task, &[]);
-    let (_, told) = w.does(vec![
-        json!({"do": "trace", "c": token}),
-        json!({"do": "get", "of": named(&task)}),
-    ]);
-    assert_eq!(told[0].as_array().unwrap().len(), 5);
-    let args = told[0][1]["body"].as_str().unwrap();
-    let args: Value = serde_json::from_str(args).unwrap();
-    assert_eq!(args["args"]["text"], Value::Null, "{args}");
-    assert_eq!(told[1], r#"{"needs":[],"prompt":null}"#);
-    assert!(!json!(told).to_string().contains(&token));
+    let w = World::tasks(1, 1_000);
+    let file = w.source().join("eft.toml");
+    let manifest = fs::read_to_string(&file).unwrap();
+    let key = "[model]\nkey = { secret = \"own\", header = \"x-key\", prefix = \"\" }\n";
+    let mut manifest = manifest.replace("[model]\n", key);
+    for name in ["short", "gone"] {
+        let url = "https://a.example/mcp";
+        manifest += &format!("\n[mcp.{name}]\nurl = \"{url}\"\nkey = \"{name}\"\n");
+    }
+    fs::write(&file, manifest).unwrap();
+    git(&w.source(), &["commit", "-q", "-a", "-m", "keys"]);
+
+    // See `args`: it has the id in it too.
+    let secrets = [token(), OWN.to_string()];
+    let ids = [&*secrets[0], "own", "cut"];
+    for (n, id) in ids.iter().enumerate() {
+        w.denied(id, 900 + n as u64);
+    }
+    let mut ops: Vec<_> = ids.map(|c| json!({"do": "trace", "c": c})).into();
+    let mut case = w.case("old", true);
+    for secret in &secrets {
+        let task = json!({"prompt": secret, "needs": []});
+        let task = w.add("old", ArtifactKind::Task, task, &[]);
+        ops.push(json!({"do": "get", "of": named(&task)}));
+    }
+    let limits = json!({"seconds": 60, "memory_mb": 64});
+    let of = json!({"requires": ["scripted"], "limits": limits});
+    let files = [("total.py", BUG), ("notes", OWN)];
+    case[1] = w.add("old", ArtifactKind::Environment, of, &files);
+    ops.push(evaluate(json!([three(&case)])));
+    let (trained, told) = w.does(ops);
+    no_crash(trained, &told);
+    for told in &told[..3] {
+        assert_eq!(told.as_array().unwrap().len(), 5);
+        let args = told[1]["body"].as_str().unwrap();
+        let args: Value = serde_json::from_str(args).unwrap();
+        assert_eq!(args["args"]["text"], Value::Null);
+    }
+    for told in &told[3..5] {
+        assert_eq!(*told, r#"{"needs":[],"prompt":null}"#);
+    }
+    assert_eq!(told[5], "unavailable");
+    let told = json!(told).to_string();
+    assert!(!secrets.iter().any(|secret| told.contains(secret)));
+
+    let notes = w.notes.lock().unwrap();
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    assert!(notes[0].contains("`gone`, which eft.toml names, is not set"));
+    assert!(notes[1].contains("`short`, which eft.toml names, is shorter"));
+    assert!(notes[2].contains("`notes` has your secret `own` in it"));
+    assert!(!notes.concat().contains("a word"));
+    assert!(!secrets.iter().any(|s| notes.concat().contains(s)));
 }

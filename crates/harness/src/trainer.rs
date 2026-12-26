@@ -79,7 +79,15 @@ pub struct Tried {
 ///
 /// It builds what the search wrote, with nobody watching. Where eft has no
 /// sandbox for a build that is refused, unless `unconfined`.
-pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Result<Trained, Error> {
+///
+/// `tell` gets what the owner has to know of the step, however it ends, and
+/// no plugin does.
+pub fn train(
+    source: &Path,
+    secrets: Box<dyn Secrets>,
+    unconfined: bool,
+    tell: &mut dyn FnMut(String),
+) -> Result<Trained, Error> {
     if !unconfined && !gateway::confine::AVAILABLE {
         return Err(Error::Unconfined);
     }
@@ -143,7 +151,12 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
         kernel::Window::Gate | kernel::Window::Test => None,
     });
     let allowed = recipe.fresh.as_ref().map_or(&[][..], |f| &f.secret_files);
-    let contents = Arc::new(Contents::of(&manifest, &*secrets, allowed));
+    let contents = Arc::new(Contents::of(&manifest, secrets.clone(), allowed));
+    for secret in contents.unknown() {
+        tell(format!(
+            "{secret}: nothing that the plugins read is searched for it."
+        ));
+    }
     let asks = Arc::new(Asks::open(source, Box::new(secrets.clone()))?);
     let step = Arc::new(Step {
         tasks: Tasks::open(
@@ -192,6 +205,9 @@ pub fn train(source: &Path, secrets: Box<dyn Secrets>, unconfined: bool) -> Resu
             searched.map(drop)
         }
     };
+    if let Some(why) = step.tasks.index.left_out() {
+        tell(format!("A case was left out: {why}."));
+    }
     let crash = searched.err().map(|e| crashed(&trainers.search, e));
     let (unanswered, failed) = {
         let mut state = step.state();
@@ -592,7 +608,8 @@ impl Training for Step {
                 Ok(_) => Ok(None),
                 Err(e) => Err(text(e)),
             };
-            train::show(&mut body, most, &read)?;
+            let keep_back = |text: &str| self.contents.text(text).is_some();
+            train::show(&mut body, most, &read, &keep_back)?;
             Ok((e, self.contents.body(body.to_string()).0))
         };
         events.into_iter().map(shown).collect()

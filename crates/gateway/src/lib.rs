@@ -163,6 +163,31 @@ impl Secret {
     pub fn expose(&self) -> &str {
         &self.0
     }
+
+    /// Whether it is in `data`, as it is or as a JSON text has it, which can
+    /// be in another one. One that is shorter than [`Secret::SHORTEST`] is
+    /// never found: it could be a word.
+    pub fn is_in(&self, data: &[u8]) -> bool {
+        let mut form = self.0.clone();
+        if form.len() < Secret::SHORTEST {
+            return false;
+        }
+        for _ in 0..3 {
+            if data.windows(form.len()).any(|part| part == form.as_bytes()) {
+                return true;
+            }
+            let quoted = serde_json::Value::from(&*form).to_string();
+            let inner = &quoted[1..quoted.len() - 1];
+            if inner == form {
+                break;
+            }
+            form = inner.into();
+        }
+        false
+    }
+
+    /// In bytes, see [`Secret::is_in`].
+    pub const SHORTEST: usize = 8;
 }
 
 impl fmt::Debug for Secret {
@@ -174,12 +199,22 @@ impl fmt::Debug for Secret {
 /// Where the gateway finds secrets, by name.
 pub trait Secrets: Send + Sync {
     fn resolve(&self, name: &str) -> Option<Secret>;
+
+    /// Whether any of them is in `data`. It gives no name and no value. A
+    /// source that can't tell says no.
+    fn any_in(&self, _data: &[u8]) -> bool {
+        false
+    }
 }
 
 /// One source shared by several gateways.
 impl<S: Secrets + ?Sized> Secrets for std::sync::Arc<S> {
     fn resolve(&self, name: &str) -> Option<Secret> {
         (**self).resolve(name)
+    }
+
+    fn any_in(&self, data: &[u8]) -> bool {
+        (**self).any_in(data)
     }
 }
 

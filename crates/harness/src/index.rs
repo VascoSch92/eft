@@ -20,7 +20,7 @@ use types::{ArtifactKind, ArtifactRef, Digest, Event};
 use versions::Versions;
 
 use crate::contents::Contents;
-use crate::fresh::{Case, Input, Runs, no_secrets_in};
+use crate::fresh::{Case, Input, Runs, secret_in};
 use crate::harness::loader;
 use crate::makers::{PAGE, listed, part, seen, started_from};
 use crate::{Error, shipped};
@@ -33,6 +33,8 @@ pub struct Index {
     host: Access,
     runs: Option<Arc<Runs>>,
     contents: Arc<Contents>,
+    /// Why the first case was left out that has a secret in it.
+    left_out: Mutex<Option<String>>,
     admitted: Mutex<Admitted>,
 }
 
@@ -57,8 +59,28 @@ impl Index {
             host,
             runs,
             contents,
+            left_out: Mutex::default(),
             admitted: Mutex::default(),
         }
+    }
+
+    /// Why a case is not there, if that is since it has a secret in it: of the
+    /// first one, and for the owner alone.
+    pub fn left_out(&self) -> Option<String> {
+        let why = self.left_out.lock();
+        why.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Whether one of a case has a secret in it. The reason is kept.
+    fn leaves_out(&self, all: &[(&str, &Input)]) -> bool {
+        let Some(why) = secret_in(&self.contents, all) else {
+            return false;
+        };
+        let first = self.left_out.lock();
+        first
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(why);
+        true
     }
 
     /// The case of this task, environment and verifier, if a search may name
@@ -99,6 +121,10 @@ impl Index {
             body: says.body,
             files: Vec::new(),
         };
+        // The resolver reads it too.
+        if self.leaves_out(&[("environment", &says)]) {
+            return Ok(None);
+        }
         let plan = || match runs.plan(&says) {
             Ok(plan) => Ok(Some(plan)),
             Err(Error::Refused(_)) => Ok(None),
@@ -121,11 +147,21 @@ impl Index {
         let read = |r| Input::stored(&self.registry, &self.host, r);
         let admit = || {
             let (task, environment) = (read(task)?, read(environment)?);
-            no_secrets_in(&self.contents, &task, &environment)?;
-            runs.admit(&planned, &task, &environment, &read(verifier)?)
+            let verifier = read(verifier)?;
+            let all = [
+                ("task", &task),
+                ("environment", &environment),
+                ("verifier", &verifier),
+            ];
+            if self.leaves_out(&all) {
+                return Ok(None);
+            }
+            runs.admit(&planned, &task, &environment, &verifier)
+                .map(Some)
         };
         let case = match admit() {
-            Ok(admission) => {
+            Ok(None) => None,
+            Ok(Some(admission)) => {
                 // It may be the provider that failed, and not the check.
                 if let Err(Exclusion::NoGrade(_)) = admission.case {
                     plan()?;
@@ -203,7 +239,9 @@ impl host::Reading for Index {
         limit: u32,
     ) -> Result<Option<Vec<(Event, String)>>, String> {
         let registry = &self.registry;
-        let shown = answer(registry.events_shown(&self.search, r, start, limit, PAGE))?;
+        let keep_back = |_: &Event, text: &str| self.contents.text(text).is_some();
+        let shown = registry.events_shown(&self.search, r, start, limit, PAGE, &keep_back);
+        let shown = answer(shown)?;
         let look = |(event, body)| (event, self.contents.body(body).0);
         Ok(shown.map(|all| all.into_iter().map(look).collect()))
     }

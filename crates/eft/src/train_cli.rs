@@ -30,7 +30,8 @@ fn train(args: TrainArgs) -> Result<(), String> {
     let source = harness::default_source().ok_or("HOME is not set")?;
     let path = harness::default_secrets().ok_or("HOME is not set")?;
     let secrets = FileSecrets::open(&path).map_err(|e| e.to_string())?;
-    let trained = harness::train(&source, Box::new(secrets), args.unconfined);
+    let mut tell = |note: String| eprintln!("{}", clean(&note));
+    let trained = harness::train(&source, Box::new(secrets), args.unconfined, &mut tell);
     let trained = trained.map_err(|e| match e {
         Error::Unconfined => format!("{e}; --unconfined builds it without one"),
         e => e.to_string(),

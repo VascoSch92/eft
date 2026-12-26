@@ -700,17 +700,26 @@ fn what_was_revoked_is_shown_to_no_plugin() {
         };
         let inputs = std::slice::from_ref(&input);
         let began = makers.registry().making(host.clone(), by, inputs).unwrap();
-        let shown = began.shown(&input, 1, 9, 1 << 20).unwrap();
+        let shown = began.shown(&input, 1, 9, 1 << 20, &|_, _| false).unwrap();
         assert!(shown[2].1.contains("a secret"));
         // One event at least, and then as many as fit.
-        assert_eq!(began.shown(&input, 1, 9, 0).unwrap().len(), 0);
-        assert_eq!(began.shown(&input, 1, 9, 1).unwrap().len(), 1);
+        assert_eq!(
+            began.shown(&input, 1, 9, 0, &|_, _| false).unwrap().len(),
+            0
+        );
+        assert_eq!(
+            began.shown(&input, 1, 9, 1, &|_, _| false).unwrap().len(),
+            1
+        );
 
         match deletes {
             true => harness::delete(&w.store, &ConversationId("c".into())).unwrap(),
             false => w.redact("c", "a secret"),
         }
-        let none = began.shown(&input, 1, 9, 1 << 20).unwrap_err().to_string();
+        let none = began
+            .shown(&input, 1, 9, 1 << 20, &|_, _| false)
+            .unwrap_err()
+            .to_string();
         assert_eq!(none, "there is no such artifact to read");
         assert!(began.finish(vec![]).is_err());
         made.push(input);
@@ -793,7 +802,7 @@ fn the_files_that_a_conversation_started_from_can_be_read() {
     // A search and a sampler read them by the same rules.
     let index = |window, runs| {
         let of = |host| w.access(host, &[("c", window)]);
-        let contents = Arc::new(Contents::open(&w.source, &NoKey).unwrap());
+        let contents = Arc::new(Contents::open(&w.source, Arc::new(NoKey)).unwrap());
         Index::open(
             makers.registry().clone(),
             of(false),
@@ -942,7 +951,14 @@ fn what_has_a_secret_in_it_is_kept_back() {
     );
     let messages: Vec<_> = secrets.iter().map(|s| format!("use {s}")).collect();
     let mut messages: Vec<_> = messages.iter().map(String::as_str).collect();
-    messages.push("fix it");
+    // All of it but one character is in what is shown.
+    let cut = "w ".repeat(128 << 10);
+    let cut = format!(
+        "{}{}",
+        &cut[..cut.len() - 39],
+        token().replace("ghp_", " ghp_")
+    );
+    messages.extend(["fix it", &cut]);
     let c = w.started_with("c", &messages, Some(commit));
     // The registry took these from another version of eft.
     let task = w.add(&c, Task, json!({"prompt": messages[0], "needs": []}), "");
@@ -967,7 +983,7 @@ fn what_has_a_secret_in_it_is_kept_back() {
     });
     git(&w.source, &["commit", "-q", "-a", "-m", "keys"]);
     let makers = Makers::open(&w.source, Box::new(Own)).unwrap();
-    let contents = Arc::new(Contents::open(&w.source, &Own).unwrap());
+    let contents = Arc::new(Contents::open(&w.source, Arc::new(Own)).unwrap());
     let of = |host| w.access(host, &[("c", Window::Train)]);
     let registry = makers.registry().clone();
     let search = Index::open(registry, of(false), of(true), None, contents);
@@ -1008,6 +1024,14 @@ fn what_has_a_secret_in_it_is_kept_back() {
         "{why}"
     );
     assert!(!texts.iter().any(|s| why.contains(s)), "{why}");
+    let last = json!([step("events", &c, json!({"start": 7})), fails]);
+    let why = w.tells(&makers, &[&c], last).unwrap_err();
+    assert!(
+        why.contains("event 7 has what looks like a GitHub token"),
+        "{}",
+        why.len()
+    );
+    assert!(!why.contains(&token()[..30]));
     let seen = search.events(&c, 1, 99).unwrap().unwrap();
     let said: Vec<Value> = seen[1..]
         .iter()
@@ -1016,7 +1040,7 @@ fn what_has_a_secret_in_it_is_kept_back() {
     let null = Value::Null;
     assert_eq!(
         said,
-        [&null, &null, &null, &null, &"fix it".into()].map(Clone::clone)
+        [&null, &null, &null, &null, &"fix it".into(), &null].map(Clone::clone)
     );
     let body = search.get(&task).unwrap().unwrap().body;
     assert_eq!(body, r#"{"needs":[],"prompt":null}"#);

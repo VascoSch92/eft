@@ -671,7 +671,7 @@ fn what_a_draft_leaves_out_of_an_event_is_of_the_conversation_that_it_names() {
     let inputs = [x, y];
     let call = r.making(host.clone(), maker(1), &inputs).unwrap();
     for input in &inputs {
-        assert_eq!(call.shown(input, 1, 9, 99).unwrap().len(), 1);
+        assert_eq!(call.shown(input, 1, 9, 99, &|_, _| false).unwrap().len(), 1);
     }
     let event = json!({"seq": 1, "conversation": "y"});
     let body = json!({"source": "derived", "events": [event]});
@@ -1530,7 +1530,7 @@ fn a_fresh_run_is_a_trajectory_of_the_family_of_its_case() {
     // A plugin is shown what the run said, and of the plan the hash alone.
     let call = r.making(search.clone(), maker(1), std::slice::from_ref(&one));
     let call = call.unwrap();
-    let shown = call.shown(&one, 1, 9, 1 << 20).unwrap();
+    let shown = call.shown(&one, 1, 9, 1 << 20, &|_, _| false).unwrap();
     let shown: String = shown.into_iter().map(|(_, body)| body).collect();
     assert!(shown.contains("the run says this"), "{shown}");
     assert!(!shown.contains("the plan is private"), "{shown}");
@@ -1600,7 +1600,12 @@ fn a_family_of_many_generations_is_read_in_no_time() {
     let root = s.root().to_path_buf();
     std::thread::spawn(move || {
         assert_eq!(r.events(&host, &cut, 1, 9).unwrap().len(), 1);
-        assert_eq!(r.events_shown(&host, &cut, 1, 9, 99).unwrap().len(), 1);
+        assert_eq!(
+            r.events_shown(&host, &cut, 1, 9, 99, &|_, _| false)
+                .unwrap()
+                .len(),
+            1
+        );
         r.verify(&cut).unwrap();
         // What a deletion could not finish keeps all that it was made from.
         let left = |_: &mut dyn FnMut(&Digest) -> bool| Ok(vec![cut.digest.clone()]);

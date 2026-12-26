@@ -90,8 +90,9 @@ impl Makers {
     /// `secrets`, and `[budget] model_calls` times at most. Without that key
     /// it may ask none.
     pub fn open(source: &Path, secrets: Box<dyn Secrets>) -> Result<Makers, Error> {
-        let contents = Contents::open(source, &*secrets)?;
-        let asks = Asks::open(source, secrets)?;
+        let secrets: Arc<dyn Secrets> = secrets.into();
+        let contents = Contents::open(source, secrets.clone())?;
+        let asks = Asks::open(source, Box::new(secrets))?;
         Makers::asking(source, Arc::new(asks), Arc::new(contents))
     }
 
@@ -498,7 +499,12 @@ impl host::Reading for Call {
         start: u64,
         limit: u32,
     ) -> Result<Option<Vec<(Event, String)>>, String> {
-        let shown = self.making.shown(r, start, limit, PAGE);
+        let keep_back = |event: &Event, text: &str| {
+            let what = self.contents.text(text);
+            let why = |what| self.keeps_back(format!("event {} has {what} in it", event.seq));
+            what.map(why).is_some()
+        };
+        let shown = self.making.shown(r, start, limit, PAGE, &keep_back);
         let shown = self.answer(shown, |all| all.iter().map(|(_, body)| body.len()).sum())?;
         let look = |(event, body): (Event, String)| {
             let body = self.body(body, &format!("event {}", event.seq));

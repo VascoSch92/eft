@@ -1554,6 +1554,67 @@ fn a_file_with_a_secret_gets_into_no_run() {
     model.join().unwrap();
 }
 
+/// The error of what can't be read, or can't be had, quotes it. So it is
+/// looked at before.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn no_error_quotes_a_secret_and_no_check_has_one() {
+    let w = World::new();
+    w.commit(1, &w.scripted("all", "scripted", &answers()));
+    let runs = Runs::open(&w.source).unwrap();
+    let refused = |e: Error, what: &str| {
+        let Error::Refused(why) = e else {
+            panic!("{e}")
+        };
+        assert!(why.starts_with(&format!("the {what} ")), "{why}");
+        assert!(why.contains("what looks like a GitHub token"), "{why}");
+        assert!(!why.contains(&token()), "{why}");
+    };
+    let limits = json!({"seconds": 60, "memory_mb": 64});
+    for body in [
+        json!({"requires": [token()], "limits": limits}),
+        json!({"requires": ["scripted"], "limits": token()}),
+        json!({"requires": ["scripted"], "limits": {(token()): 1}}),
+    ] {
+        refused(runs.plan(&input(body, vec![])).unwrap_err(), "environment");
+    }
+
+    let (environment, task) = (environment(&["scripted"], 60), task(&["scripted"]));
+    let plan = runs.plan(&environment).unwrap();
+    let verifier = check(selected(&task, "scripted"));
+    let admit = |task: &Input, environment: &Input, verifier: &Input| {
+        runs.admit(&plan, task, environment, verifier)
+    };
+    let with = |of: &Input, text: &str| {
+        let mut files = of.files.clone();
+        files.push(file("notes", text));
+        input(serde_json::from_str(&of.body).unwrap(), files)
+    };
+    let odd = input(json!({"prompt": "x", "needs": token()}), vec![]);
+    refused(admit(&odd, &environment, &verifier).err().unwrap(), "task");
+    let e = admit(&task, &with(&environment, &token()), &verifier);
+    refused(e.err().unwrap(), "environment");
+    let e = admit(&task, &environment, &with(&verifier, &token()));
+    refused(e.err().unwrap(), "verifier");
+    let odd = input(json!({"task": token()}), vec![]);
+    refused(admit(&task, &environment, &odd).err().unwrap(), "verifier");
+    let agent = runs.agent(None, Arc::new(Vault)).unwrap();
+    let odd = input(json!({"prompt": "x", "needs": token()}), vec![]);
+    let e = runs.run(&agent, &plan, &odd, &environment);
+    refused(e.err().unwrap(), "task");
+
+    // An admission is of no agent, whose key this is.
+    let case = admit(&task, &environment, &with(&verifier, KEY)).unwrap();
+    let Err(Error::Refused(why)) = runs.measure(&agent, &case.case.unwrap()) else {
+        panic!("it ran")
+    };
+    assert!(
+        why.contains("`notes` has your secret `model` in it"),
+        "{why}"
+    );
+    assert_eq!(w.runs(), BTreeSet::new());
+}
+
 /// From the conversation to a run of what the default plugins made of it, and
 /// back to nothing.
 #[test]

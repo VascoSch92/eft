@@ -5,10 +5,11 @@
 //! starts with, is looked at here, so no plugin can leave it out. What has a
 //! secret in it is kept back whole: with the secret alone replaced it would no
 //! longer be what happened. It is a net, and no guarantee: it finds the
-//! secrets that `eft.toml` names, as they are, and a few formats that nothing
+//! secrets of the owner, as they are, and a few formats that nothing
 //! else looks like. It guesses at nothing, since a false alarm costs a task.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use gateway::{Secret, Secrets};
 use serde_json::Value;
@@ -16,29 +17,31 @@ use versions::{Manifest, Versions};
 
 use crate::Error;
 
-/// A value that is shorter is not looked for: it could be a word.
-const SHORTEST: usize = 8;
-
 /// The tokens that start with something that nothing else does: what each is,
 /// its start, and how many characters follow at least.
-const TOKENS: [(&str, &str, usize); 17] = [
+const TOKENS: [(&str, &str, usize); 22] = [
     ("a GitHub token", "ghp_", 36),
     ("a GitHub token", "gho_", 36),
     ("a GitHub token", "ghu_", 36),
     ("a GitHub token", "ghs_", 36),
     ("a GitHub token", "ghr_", 36),
-    ("a GitHub token", "github_pat_", 60),
+    ("a GitHub token", "github_pat_", 22),
     ("a GitLab token", "glpat-", 20),
     ("a Slack token", "xoxb-", 40),
     ("a Slack token", "xoxp-", 40),
     ("a Slack token", "xoxa-", 40),
     ("a Slack token", "xoxs-", 40),
+    ("a Slack token", "xapp-", 40),
     ("a Stripe key", "sk_live_", 24),
     ("a Stripe key", "rk_live_", 24),
     ("an npm token", "npm_", 36),
     ("a PyPI token", "pypi-AgEIcHlwaS5vcmc", 40),
+    ("a Google API key", "AIza", 35),
+    ("a Hugging Face token", "hf_", 34),
     ("the key of a model provider", "sk-ant-", 40),
+    ("the key of a model provider", "sk-or-v1-", 40),
     ("the key of a model provider", "sk-proj-", 40),
+    ("the key of a model provider", "sk-svcacct-", 40),
 ];
 
 /// What a private key in PEM starts with, whatever its kind.
@@ -48,14 +51,18 @@ const PEM: &[u8] = b"-----BEGIN ";
 pub struct Contents {
     /// The secrets that `eft.toml` names, by name.
     known: Vec<(String, Secret)>,
+    /// Those of them that are not looked for, and why, for the owner.
+    unknown: Vec<String>,
+    /// All that the owner has: it says only whether one is there.
+    all: Option<Arc<dyn Secrets>>,
     /// `fresh.secret_files` of the recipe.
     allowed: Vec<String>,
 }
 
 impl Contents {
     /// What to look for in what the agent at `source` trains on, as its
-    /// `main` says. `secrets` are asked for those that its `eft.toml` names.
-    pub fn open(source: &Path, secrets: &dyn Secrets) -> Result<Contents, Error> {
+    /// `main` says, with the owner's `secrets`.
+    pub fn open(source: &Path, secrets: Arc<dyn Secrets>) -> Result<Contents, Error> {
         let versions = Versions::open(source)?;
         let main = versions.resolve("refs/heads/main")?;
         let recipe = train::Recipe::parse(&versions.recipe_file(&main)?.text)?;
@@ -67,23 +74,44 @@ impl Contents {
     pub(crate) fn formats(allowed: &[String]) -> Contents {
         Contents {
             known: Vec::new(),
+            unknown: Vec::new(),
+            all: None,
             allowed: allowed.to_vec(),
         }
     }
 
-    /// The same, and the secrets that `manifest` names. They stay in here: a
-    /// reason has the name of one alone.
-    pub(crate) fn of(manifest: &Manifest, secrets: &dyn Secrets, allowed: &[String]) -> Contents {
+    /// The same, and the owner's `secrets`. They stay in here: a reason has
+    /// the name of one alone, if `manifest` names it.
+    pub(crate) fn of(
+        manifest: &Manifest,
+        secrets: Arc<dyn Secrets>,
+        allowed: &[String],
+    ) -> Contents {
         let servers = manifest.mcp.values().map(|server| &server.key);
         let keys = [&manifest.model.key].into_iter().chain(servers).flatten();
-        let known = keys.filter_map(|key| {
-            let secret = secrets.resolve(&key.secret)?;
-            (secret.expose().len() >= SHORTEST).then(|| (key.secret.clone(), secret))
-        });
-        Contents {
-            known: known.collect(),
-            ..Contents::formats(allowed)
+        let mut contents = Contents::formats(allowed);
+        for name in keys.map(|key| &key.secret) {
+            let why = match secrets.resolve(name) {
+                Some(secret) if secret.expose().len() >= Secret::SHORTEST => {
+                    contents.known.push((name.clone(), secret));
+                    continue;
+                }
+                Some(_) => format!("is shorter than {} bytes", Secret::SHORTEST),
+                None => "is not set".into(),
+            };
+            let why = format!("your secret `{name}`, which eft.toml names, {why}");
+            if !contents.unknown.contains(&why) {
+                contents.unknown.push(why);
+            }
         }
+        contents.all = Some(secrets);
+        contents
+    }
+
+    /// The secrets that `eft.toml` names and that are not looked for, each
+    /// with why.
+    pub(crate) fn unknown(&self) -> &[String] {
+        &self.unknown
     }
 
     /// The files that may be read although their names often hold secrets.
@@ -94,10 +122,8 @@ impl Contents {
     /// Why nobody may read the file at `path`, if it has a secret in it. One
     /// of the owner's own is never allowed.
     pub(crate) fn file(&self, path: &str, data: &[u8]) -> Option<String> {
-        if let Some(name) = self.own(data) {
-            return Some(format!(
-                "`{path}` has your secret `{name}` in it: leave it out"
-            ));
+        if let Some(what) = self.own(data) {
+            return Some(format!("`{path}` has {what} in it: leave it out"));
         }
         let what = format(data).filter(|_| !self.allowed.iter().any(|a| a == path))?;
         Some(format!(
@@ -108,8 +134,7 @@ impl Contents {
 
     /// What secret is in `text`, if there is one.
     pub(crate) fn text(&self, text: &str) -> Option<String> {
-        let own = self.own(text.as_bytes());
-        own.map(|name| format!("your secret `{name}`"))
+        self.own(text.as_bytes())
             .or_else(|| format(text.as_bytes()).map(|what| format!("what looks like {what}")))
     }
 
@@ -147,13 +172,14 @@ impl Contents {
         }
     }
 
-    /// The name of the owner's secret that is in `data`.
-    fn own(&self, data: &[u8]) -> Option<&str> {
-        let is_in = |(_, secret): &&(String, Secret)| {
-            let value = secret.expose().as_bytes();
-            data.windows(value.len()).any(|part| part == value)
-        };
-        self.known.iter().find(is_in).map(|(name, _)| &**name)
+    /// Which secret of the owner is in `data`.
+    fn own(&self, data: &[u8]) -> Option<String> {
+        let known = self.known.iter().find(|(_, secret)| secret.is_in(data));
+        if let Some((name, _)) = known {
+            return Some(format!("your secret `{name}`"));
+        }
+        let other = self.all.as_ref().is_some_and(|all| all.any_in(data));
+        other.then(|| "one of your secrets".into())
     }
 }
 
@@ -163,26 +189,45 @@ fn format(data: &[u8]) -> Option<&'static str> {
         let rest = &data[i..];
         match rest[0] {
             b'-' => private_key(rest).then_some("a private key"),
-            b'g' | b'n' | b'p' | b'r' | b's' | b'x' if starts(&data[..i]) => token(rest),
+            b'A' | b'g' | b'h' | b'n' | b'p' | b'r' | b's' | b'x' if starts(&data[..i]) => {
+                token(rest)
+            }
             _ => None,
         }
     })
 }
 
-/// Whether a word may start after `before`. Where a text has a JSON text in
-/// it, the end of a line is `\n` there.
+/// Whether a word may start after `before`: also after a character that is
+/// written as `\n`, `\u0022` or `%3D`, and after a colour of a terminal.
 fn starts(before: &[u8]) -> bool {
+    let coded = |lead: &[u8], digits: usize| {
+        let (rest, code) = before.split_at(before.len().saturating_sub(digits));
+        rest.ends_with(lead) && code.iter().all(u8::is_ascii_hexdigit)
+    };
     match before {
-        [.., b'\\', b'n' | b'r' | b't'] => true,
-        [.., last] => !last.is_ascii_alphanumeric() && *last != b'_',
-        [] => true,
+        [.., b'\\', b'n' | b'r' | b't'] | [] => true,
+        [.., last] if !last.is_ascii_alphanumeric() && *last != b'_' => true,
+        _ => coded(b"%", 2) || coded(b"\\u", 4) || coloured(before),
     }
+}
+
+/// Whether it ends with `ESC[…m`, raw or as JSON has it.
+fn coloured(before: &[u8]) -> bool {
+    let Some(codes) = before.strip_suffix(b"m") else {
+        return false;
+    };
+    let code = |b: &u8| b.is_ascii_digit() || *b == b';';
+    let start = codes.iter().rposition(|b| !code(b)).map_or(0, |i| i + 1);
+    let escapes: [&[u8]; 3] = [b"\x1b[", b"\\u001b[", b"\\u001B["];
+    escapes.iter().any(|esc| codes[..start].ends_with(esc))
 }
 
 fn token(rest: &[u8]) -> Option<&'static str> {
     TOKENS.iter().find_map(|(what, start, least)| {
         let tail = rest.strip_prefix(start.as_bytes())?;
-        let ends = |b: &u8| !b.is_ascii_alphanumeric() && !b"-_".contains(b);
+        // One that starts with a `_` has none later: a name in code has.
+        let more: &[u8] = if start.ends_with('_') { b"" } else { b"-_" };
+        let ends = |b: &u8| !b.is_ascii_alphanumeric() && !more.contains(b);
         let tail = &tail[..tail.iter().position(ends).unwrap_or(tail.len())];
         // In a manual it is `ghp_xxxx…`.
         let real = tail.iter().any(|b| *b != tail[0]);
@@ -206,7 +251,9 @@ fn private_key(rest: &[u8]) -> bool {
     // An old one has its cipher first.
     let rest = &rest[..rest.len().min(256)];
     let base64 = |b: &u8| b.is_ascii_alphanumeric() || b"+/=".contains(b);
-    rest.split(|b| !base64(b)).any(|line| line.len() >= 40)
+    let lines = rest.split(|b| !base64(b)).map(<[u8]>::len);
+    // Not the words of a placeholder.
+    lines.filter(|len| *len >= 16).sum::<usize>() >= 40
 }
 
 #[cfg(test)]
@@ -244,10 +291,24 @@ mod tests {
         all.push(("a private key", pem("PGP PRIVATE KEY BLOCK", "\n")));
         let cipher = "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n";
         all.push(("a private key", pem("RSA PRIVATE KEY", cipher)));
+        let key = random(64);
+        let short = [&key[..20], &key[20..40], &key[40..60], &key[60..]];
+        let line = "-".repeat(5);
+        all.push((
+            "a private key",
+            format!("{line}BEGIN PRIVATE KEY{line}\n{}\n", short.join("\n")),
+        ));
         for (what, secret) in all {
             let text = format!("a = \"{secret}\"");
             let inner = Value::from(format!("x\n{secret}")).to_string();
-            for text in [&secret, &text, &inner] {
+            let coloured = format!("\x1b[1;32m{secret}\x1b[0m");
+            let in_json = Value::from(&*coloured).to_string();
+            let empty = format!("\x1b[m{secret}");
+            let coded = [format!("k%3D{secret}"), format!("\\u0022{secret}")];
+            for text in [&secret, &text, &inner, &coloured, &in_json, &empty]
+                .into_iter()
+                .chain(&coded)
+            {
                 let found = none().text(text).unwrap();
                 assert_eq!(found, format!("what looks like {what}"));
             }
@@ -264,6 +325,9 @@ mod tests {
             format!("ghp_{}", random(35)),
             format!("ghp_{}", "x".repeat(36)),
             format!("aghp_{}", random(36)),
+            format!("[32mghp_{}", random(36)),
+            "hf_a_function_with_a_name_that_goes_on_and_on".into(),
+            format!("{line}BEGIN PRIVATE KEY{line}\nput the text of your own key here, all of it"),
             "the task-proj-of-a-name-that-goes-on-and-on-and-on-for-long".into(),
             format!("if text.starts_with(\"{line}BEGIN PRIVATE KEY{line}\") {{"),
             format!("{line}BEGIN PRIVATE KEY{line}\n...\n{line}END PRIVATE KEY{line}"),
@@ -281,7 +345,7 @@ mod tests {
         let value = format!("own-{}", random(20));
         let contents = Contents {
             known: vec![("model".into(), Secret::new(value.clone()))],
-            allowed: vec!["ok".into()],
+            ..Contents::formats(&["ok".into()])
         };
         let found = contents.text(&format!("use {value} here")).unwrap();
         assert!(found.contains("`model`") && !found.contains(&value));
@@ -299,5 +363,27 @@ mod tests {
         assert_eq!(contents.body(named).0, "[null]");
         assert_eq!(contents.body("[1, 2]".into()), ("[1, 2]".into(), None));
         assert_eq!(contents.body(value.clone()).0, "null");
+    }
+
+    /// Those that `eft.toml` does not name have no name here either.
+    #[test]
+    fn all_that_the_secret_file_has_is_looked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("own/secrets.toml");
+        let value = format!("a \"b\"\n{}", random(20));
+        crate::FileSecrets::set(&path, "other", &value).unwrap();
+        crate::FileSecrets::set(&path, "short", "a word").unwrap();
+        let all = crate::FileSecrets::open(&path).unwrap();
+        let contents = Contents {
+            all: Some(Arc::new(Arc::new(all))),
+            ..none()
+        };
+        let once = Value::from(&*value).to_string();
+        let twice = Value::from(&*once).to_string();
+        for text in [&value, &once, &twice] {
+            let found = contents.text(&format!("x{text}"));
+            assert_eq!(found.unwrap(), "one of your secrets");
+        }
+        assert_eq!(contents.text("a word"), None);
     }
 }

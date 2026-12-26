@@ -206,27 +206,42 @@ pub(crate) fn sizes_in(
     }
 }
 
+/// How many bytes are looked at after those that are shown: a secret that
+/// starts in what is shown would else be cut, and not be found.
+const MORE: usize = 4 << 10;
+
 /// Puts the text of each blob that `value` refers to next to its hash: up to
-/// `most` bytes of what `read` gives of it. Next to it is the size of the
-/// whole.
+/// `most` bytes of what `read` gives of it, or null if `keep_back` says so of
+/// what there is before it is cut. Next to it is the size of the whole.
 pub fn show<E>(
     value: &mut Value,
     most: usize,
     read: &impl Fn(&Digest, usize) -> Result<Option<Vec<u8>>, E>,
+    keep_back: &impl Fn(&str) -> bool,
 ) -> Result<(), E> {
     match value {
         Value::Object(fields) => {
             if let Some(Value::String(blob)) = fields.get("blob")
                 && is_digest(blob)
-                && let Some(mut bytes) = read(&Digest(blob.clone()), most)?
+                && let Some(mut bytes) = read(&Digest(blob.clone()), most + MORE)?
             {
-                bytes.truncate(most);
-                let shown = String::from_utf8_lossy(&bytes).into_owned();
-                fields.insert("text".into(), shown.into());
+                bytes.truncate(most + MORE);
+                let text = match keep_back(&String::from_utf8_lossy(&bytes)) {
+                    true => Value::Null,
+                    false => {
+                        bytes.truncate(most);
+                        String::from_utf8_lossy(&bytes).into()
+                    }
+                };
+                fields.insert("text".into(), text);
             }
-            fields.values_mut().try_for_each(|v| show(v, most, read))
+            fields
+                .values_mut()
+                .try_for_each(|v| show(v, most, read, keep_back))
         }
-        Value::Array(all) => all.iter_mut().try_for_each(|v| show(v, most, read)),
+        Value::Array(all) => all
+            .iter_mut()
+            .try_for_each(|v| show(v, most, read, keep_back)),
         _ => Ok(()),
     }
 }
@@ -402,4 +417,27 @@ pub(crate) fn content(
 fn inside(path: &str) -> bool {
     let plain = |name: &str| !matches!(name, "" | "." | "..") && !name.eq_ignore_ascii_case(".git");
     path.len() <= PATH && !path.contains(['\\', '\0']) && path.split('/').all(plain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_is_looked_at_before_it_is_cut() {
+        let blob = format!("sha256:{}", "0".repeat(64));
+        let shown = |text: &str| {
+            let read = |_: &Digest, most: usize| {
+                let bytes = text.as_bytes();
+                Ok::<_, ()>(Some(bytes[..most.min(bytes.len())].to_vec()))
+            };
+            let mut value = serde_json::json!({"blob": blob});
+            let secret = |text: &str| text.contains("secret");
+            show(&mut value, 10, &read, &secret).unwrap();
+            value["text"].clone()
+        };
+        assert_eq!(shown("nothing is in here"), "nothing is");
+        assert_eq!(shown("it is a secret"), Value::Null);
+        assert_eq!(shown("a secret"), Value::Null);
+    }
 }
