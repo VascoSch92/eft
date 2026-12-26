@@ -8,9 +8,9 @@ use event_log::{BlobStore, EventDraft, Fence, JsonlStore, LocalBlobStore, LogSto
 use kernel::{DENIED_BY_YOU, Effect, Said};
 use train::{Decided, Error, Outcome, decided, measure, replay, votes};
 use types::{
-    Body, By, CallDeclared, CallId, CallState, CallStateChange, CallVote, Claims, Commit,
-    ConversationId, ConversationState, Decision, Digest, EndReason, ModelResponse, Risk, Timestamp,
-    Tokens, TurnEnded, Vote,
+    AgentEnded, AgentStarted, Body, By, CallDeclared, CallId, CallState, CallStateChange, CallVote,
+    Claims, Commit, ConversationId, ConversationState, Decision, Digest, EndReason, ModelResponse,
+    Risk, Timestamp, Tokens, TurnEnded, Vote,
 };
 
 /// A log that a test writes, as the loop would.
@@ -319,6 +319,45 @@ fn a_replay_is_scored_against_what_you_answered() {
         ("allowed_not_refused", false),
     ]);
     assert_eq!(r.outcome().checks, want);
+}
+
+/// A replay has no model and no gateway, so it starts no sub-agent: its call
+/// is one as any other, and what it spent is what the log says.
+#[test]
+fn a_call_that_started_a_sub_agent_is_decided_again_as_any_other() {
+    let log = Log::new();
+    let declared = log.declare("1.1.1", "agent", "one");
+    log.decide("1.1.1", policy(), &[Vote::Allow]);
+    log.state("1.1.1", CallState::Granted, Some(Decision::Allow), None);
+    let id = event_log::agent_id(&log.c, &CallId("1.1.1".into()), 1);
+    let started = AgentStarted {
+        conversation: id.clone(),
+    };
+    log.push(Some("1.1.1"), By::Kernel, Body::AgentStarted(started));
+    let ended = AgentEnded {
+        conversation: id.clone(),
+        reason: EndReason::Completed,
+        model_calls: 2,
+        tokens: Tokens {
+            input: 20,
+            output: 10,
+            reasoning: 0,
+        },
+    };
+    log.push(Some("1.1.1"), By::Kernel, Body::AgentEnded(ended));
+    log.state("1.1.1", CallState::Done, None, None);
+    log.end(commit(1));
+
+    let head = log.store.head(&log.c).unwrap();
+    let (store, base) = (&*log.store, Decision::Deny);
+    let r = replay(store, &*log.blobs, &log.c, u64::MAX, base, &[]).unwrap();
+    assert_eq!(r.calls.len(), 1);
+    assert_eq!(r.calls[0].decided.args, declared.args);
+    assert_eq!(r.calls[0].verdict, Decision::Deny);
+    assert_eq!(r.tokens, 30);
+    // It wrote nothing.
+    assert_eq!(store.head(&log.c).unwrap(), head);
+    assert!(store.agents(&log.c).unwrap().is_empty());
 }
 
 #[test]

@@ -161,6 +161,10 @@ pub(crate) fn summary(tool: &str, args: &str) -> String {
                 question.unwrap_or_default()
             )
         }
+        ("agent", ..) if v["task"].is_string() => {
+            let task = line("task").unwrap_or_default();
+            format!("agent {}", cut(&task, SUMMARY_CHARS))
+        }
         ("shell", _, _, Some(command), Some(cwd)) => {
             let first = command.lines().next().unwrap_or("");
             let more = if first.len() < command.len() {
@@ -397,6 +401,16 @@ mod tests {
                     Some("no such file"),
                 ),
                 None,
+            ),
+            (
+                "a sub-agent and its answer",
+                call(
+                    "agent",
+                    json!({"task": "Find where the budget is checked."}),
+                    Some(CallState::Done),
+                    None,
+                ),
+                Some("In budget.rs, line 48.".to_string()),
             ),
             (
                 "a shell call and its exit code",

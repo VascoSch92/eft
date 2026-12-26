@@ -35,6 +35,22 @@ pub const GATE: &str = "gate";
 /// [`JsonlStore::registry`].
 pub const REGISTRY: &str = "registry";
 
+/// What is between the id of a conversation and the rest of the id of a
+/// sub-agent that it started. No id that eft makes has it otherwise.
+const AGENT: &str = ".agent-";
+
+/// The id of the `k`th sub-agent, from 1, that `call` of `parent` starts. It
+/// says whose it is, so a list of conversations can leave it out, and who
+/// deletes `parent` finds it.
+pub fn agent_id(parent: &ConversationId, call: &CallId, k: u32) -> ConversationId {
+    ConversationId(format!("{}{AGENT}{}-{k}", parent.0, call.0))
+}
+
+/// Whether `id` is of a sub-agent.
+fn is_agent(id: &ConversationId) -> bool {
+    id.0.contains(AGENT)
+}
+
 /// Storage for conversation logs: append-only, durable, read by seq.
 ///
 /// Sequence numbers start at 1 and have no gaps (O2). `head` is 0 for a
