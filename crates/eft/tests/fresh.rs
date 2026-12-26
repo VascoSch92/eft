@@ -1250,8 +1250,10 @@ impl World {
                     ConversationState::Ended { .. } if over => break,
                     ConversationState::AwaitingAnswer => {
                         let asks = |e: &&Event| matches!(&e.body, Body::CallState(s) if s.state == CallState::Asking);
-                        let asked = events.iter().rfind(asks).unwrap();
-                        let _ = c.answer(asked.call.as_ref().unwrap(), UserAnswer::Allow);
+                        // It may have asked after the events were read.
+                        if let Some(asked) = events.iter().rfind(asks) {
+                            let _ = c.answer(asked.call.as_ref().unwrap(), UserAnswer::Allow);
+                        }
                     }
                     _ => {}
                 }
