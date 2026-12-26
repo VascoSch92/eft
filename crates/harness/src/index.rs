@@ -220,7 +220,10 @@ impl host::Index for Index {
     fn cases(&self, w: host::Window) -> Result<Vec<RunCase>, String> {
         use ArtifactKind::*;
         let mut cases = Vec::new();
-        // What is revoked while the checks run is not there at the next call.
+        // What is revoked while the checks run may still be read by this look:
+        // what the environment says, for the resolver, and the inputs of a
+        // check. No check of it starts, since `Runs::admit` looks again. If it
+        // was admitted before, it is gone at the next call.
         let now = self.registry.now().map_err(text)?;
         for family in now.families(&self.search, window(w)) {
             let of = |kind| family.iter().filter(move |r| r.kind == kind);

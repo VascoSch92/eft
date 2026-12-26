@@ -1042,7 +1042,7 @@ impl Registry {
 
 /// The registry as it was when this was made: its log and each conversation
 /// are read once. It does not see what is revoked after that, so keep it for
-/// one call and no longer.
+/// one call and no longer, and look again before you run what it gave you.
 pub struct Now<'a> {
     registry: &'a Registry,
     state: State,
