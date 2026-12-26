@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gate.cases",
+  "description": "eft tried to make cases from a conversation that is held back, for the gate window, in the gate's record. The last one of a conversation holds. It was read up to the event head, and with is the hash of all else that decides what is made and admitted: with another of the two, it is tried again. Each of the cases has the digests of its task, environment and verifier, and the execution plan that it was admitted on. not_set_up has the digests of what no workspace could be set up for: only that is tried again the next time. left_out says why there is no other case, and plugin which one made nothing. No words of a plugin are in it, since they can have some of the conversation.",
+  "$ref": "envelope.json",
+  "required": ["kind", "body"],
+  "properties": {
+    "kind": { "const": "gate.cases" },
+    "body": {
+      "type": "object",
+      "required": ["conversation", "head", "with", "cases"],
+      "properties": {
+        "conversation": { "type": "string", "minLength": 1 },
+        "head": { "type": "integer", "minimum": 0 },
+        "with": { "$ref": "envelope.json#/$defs/digest" },
+        "cases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["task", "environment", "verifier", "plan"],
+            "properties": {
+              "task": { "$ref": "envelope.json#/$defs/digest" },
+              "environment": { "$ref": "envelope.json#/$defs/digest" },
+              "verifier": { "$ref": "envelope.json#/$defs/digest" },
+              "plan": { "type": "object" }
+            }
+          }
+        },
+        "not_set_up": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["task", "environment", "verifier"],
+            "properties": {
+              "task": { "$ref": "envelope.json#/$defs/digest" },
+              "environment": { "$ref": "envelope.json#/$defs/digest" },
+              "verifier": { "$ref": "envelope.json#/$defs/digest" }
+            }
+          }
+        },
+        "left_out": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["why"],
+            "properties": {
+              "why": { "enum": ["gone", "failed", "budget", "nothing", "not_admitted"] },
+              "plugin": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

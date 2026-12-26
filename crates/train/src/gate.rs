@@ -4,22 +4,24 @@
 //! record of it.
 //!
 //! The record is a stream of the log store of its own, `<store>/gate`. It
-//! has the gate windows that were read, what was measured of each
-//! candidate, and what was shown when a window closed. It is for you. It
+//! has the cases that were made for a gate window, the windows that were read,
+//! what was measured of each candidate, and what was shown when a window
+//! closed. It is for you. It
 //! is not in the ledger, which a search may read: there is only whether
 //! the candidate was accepted.
 
+use std::collections::HashMap;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use event_log::{EventDraft, Fence, GATE, JsonlStore, LogStore};
 use kernel::{Judged, Measured, Spent, Verdict, Window, broken, fixed};
 use types::{
-    Body, By, CandId, Commit, ConversationId, GateClosed, GateClosing, GateHead, GateOpened,
-    GateQuery, GateShown, Seq, Timestamp,
+    Body, By, CandId, Commit, ConversationId, Digest, GateCase, GateCases, GateClosed, GateClosing,
+    GateHead, GateInputs, GateOpened, GateQuery, GateShown, Seq, Timestamp,
 };
 
-use crate::{Error, Placed, Recipe, windows};
+use crate::{Conversations, Error, Placed, Recipe};
 
 /// How long the gate waits for another eft that is at it.
 const WAIT: Duration = Duration::from_secs(10);
@@ -39,20 +41,39 @@ pub struct Recorded {
     pub(crate) read: Option<(Timestamp, ConversationId)>,
     /// The gate window that it reads.
     pub(crate) open: Option<Open>,
+    /// What was tried of each conversation that was held back.
+    cases: HashMap<ConversationId, GateCases>,
     /// A window that is closed, and whose line is not there yet.
     unsaid: Option<GateClosed>,
 }
 
 #[derive(Debug)]
 pub(crate) struct Open {
-    recipe: Commit,
-    pub(crate) conversations: Vec<GateHead>,
+    pub(crate) window: GateOpened,
     spent: Spent,
+}
+
+impl Recorded {
+    /// The cases that were made from this conversation when it was held back.
+    pub(crate) fn cases(&self, id: &ConversationId) -> &[GateCase] {
+        self.cases.get(id).map_or(&[], |tried| &tried.cases)
+    }
+
+    /// What was tried of the conversation up to `head`, and with this. `None`
+    /// if it is to be tried.
+    pub fn tried(&self, id: &ConversationId, head: Seq, with: &Digest) -> Option<&GateCases> {
+        let tried = self.cases.get(id)?;
+        (tried.head == head && tried.with == *with).then_some(tried)
+    }
 }
 
 impl Open {
     fn closed(self, reason: GateClosing) -> GateClosed {
-        let shown = self.conversations.into_iter().map(|c| c.conversation);
+        let shown = self
+            .window
+            .conversations
+            .into_iter()
+            .map(|c| c.conversation);
         GateClosed {
             reason,
             shown: shown.collect(),
@@ -76,10 +97,12 @@ impl Record {
         let mut now = Recorded::default();
         for event in self.store.read(&self.stream, 1, u32::MAX)? {
             match event.body {
-                Body::GateOpened(o) => {
+                Body::GateCases(c) => {
+                    now.cases.insert(c.conversation.clone(), c);
+                }
+                Body::GateOpened(window) => {
                     now.open = Some(Open {
-                        recipe: o.recipe,
-                        conversations: o.conversations,
+                        window,
                         spent: Spent::default(),
                     });
                 }
@@ -101,7 +124,7 @@ impl Record {
             }
         }
         let reason = now.open.as_ref().and_then(|open| {
-            if open.recipe != *at {
+            if open.window.recipe != *at {
                 return Some(GateClosing::Recipe);
             }
             spent(recipe, open.spent)
@@ -225,6 +248,11 @@ impl Held<'_> {
         Ok(events.into_iter().filter_map(shown).max())
     }
 
+    /// Writes what was tried of one conversation, before the next is.
+    pub fn tried(&self, cases: GateCases) -> Result<(), Error> {
+        self.write(None, Body::GateCases(cases))
+    }
+
     fn write(&self, cand: Option<&CandId>, body: Body) -> Result<(), Error> {
         let draft = EventDraft {
             ts: now(),
@@ -291,27 +319,26 @@ impl Gate<'_> {
         if held.accepted(&cand)? {
             return Ok(judged(Verdict::Accept));
         }
-        let mut now = held.record.now(self.recipe, self.at)?;
-        if let Some(closed) = now.unsaid.take() {
-            held.write(None, Body::GateClosed(closed))?;
-        }
+        let mut now = self.now()?;
         let mut open = match now.open.take() {
             Some(open) => open,
-            None => match self.next(&now).map_err(unread)? {
-                Some(open) => {
-                    let opened = GateOpened {
-                        recipe: open.recipe.clone(),
-                        conversations: open.conversations.clone(),
-                    };
-                    held.write(None, Body::GateOpened(opened))?;
-                    open
+            None => {
+                let all = Conversations::read(self.log, self.ids, self.recipe);
+                let placed = all.map_err(unread)?;
+                let placed = placed.placed(self.recipe, self.closed, &now);
+                match self.open(&placed, &now, None)? {
+                    Some(window) => Open {
+                        window,
+                        spent: Spent::default(),
+                    },
+                    None => return Ok(judged(Verdict::Defer)),
                 }
-                None => return Ok(judged(Verdict::Defer)),
-            },
+            }
         };
 
         let (mut fixes, mut breaks) = (Vec::new(), Vec::new());
-        for GateHead { conversation, head } in &open.conversations {
+        let heads = &open.window.conversations;
+        for (conversation, head) in heads.iter().map(|h| (&h.conversation, &h.head)) {
             let again = 0..self.recipe.gate.reproduce.get();
             let measured = again.map(|_| measure(conversation, *head).map_err(unread));
             // One that is not scored is neither.
@@ -347,25 +374,68 @@ impl Gate<'_> {
         Ok(judged(verdict))
     }
 
-    /// The next gate window, if it is full. Each conversation is read up
-    /// to where it is now.
-    fn next(&self, now: &Recorded) -> Result<Option<Open>, Error> {
-        let mut placed = windows(self.log, self.ids, self.recipe, self.closed, now)?;
-        placed.retain(|p| p.window == Window::Gate);
-        let count = placed.iter().filter(|p| p.counts).count();
+    /// Where the gate is now. A window that is closed has its line then.
+    pub fn now(&self) -> Result<Recorded, Error> {
+        let mut now = self.record.record.now(self.recipe, self.at)?;
+        if let Some(closed) = now.unsaid.take() {
+            self.record.write(None, Body::GateClosed(closed))?;
+        }
+        Ok(now)
+    }
+
+    /// The window that is open, if it was opened with `inputs` and `still` says
+    /// of what it holds that it can be measured as it was. Else it is closed,
+    /// and what it held is shown. An error leaves it as it is.
+    pub fn window<T, E: From<Error>>(
+        &self,
+        inputs: &GateInputs,
+        still: impl FnOnce(&[GateHead]) -> Result<Option<T>, E>,
+    ) -> Result<Option<T>, E> {
+        let Some(open) = self.now()?.open else {
+            return Ok(None);
+        };
+        if open.window.inputs.as_ref() == Some(inputs)
+            && let Some(still) = still(&open.window.conversations)?
+        {
+            return Ok(Some(still));
+        }
+        let closed = open.closed(GateClosing::Changed);
+        self.record.write(None, Body::GateClosed(closed))?;
+        Ok(None)
+    }
+
+    /// Opens the gate window of `placed`, if it is full: where the gate is
+    /// `now`, with none open. Each conversation is read up to where it is now,
+    /// or up to where its cases were made from.
+    pub fn open(
+        &self,
+        placed: &[Placed],
+        now: &Recorded,
+        inputs: Option<GateInputs>,
+    ) -> Result<Option<GateOpened>, Error> {
+        let gate: Vec<_> = placed.iter().filter(|p| p.window == Window::Gate).collect();
+        let count = gate.iter().filter(|p| p.counts).count();
         if count < self.recipe.windows.gate.get() as usize {
             return Ok(None);
         }
-        let head = |p: crate::Placed| {
+        let fresh = self.recipe.gate.evidence.fresh;
+        let head = |p: &Placed| {
+            let tried = now.cases.get(&p.id).filter(|_| fresh);
             Ok(GateHead {
-                head: self.log.head(&p.id)?,
-                conversation: p.id,
+                head: match tried {
+                    Some(tried) => tried.head,
+                    None => self.log.head(&p.id).map_err(|_| Error::Unread)?,
+                },
+                conversation: p.id.clone(),
+                cases: tried.map_or_else(Vec::new, |tried| tried.cases.clone()),
             })
         };
-        Ok(Some(Open {
+        let window = GateOpened {
             recipe: self.at.clone(),
-            conversations: placed.into_iter().map(head).collect::<Result<_, Error>>()?,
-            spent: Spent::default(),
-        }))
+            conversations: gate.into_iter().map(head).collect::<Result<_, Error>>()?,
+            inputs,
+        };
+        self.record.write(None, Body::GateOpened(window.clone()))?;
+        Ok(Some(window))
     }
 }

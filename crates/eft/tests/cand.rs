@@ -714,6 +714,7 @@ fn a_submit_that_is_not_the_first_any_more_spends_nothing() {
     let opened = GateOpened {
         recipe: recipe.clone(),
         conversations: vec![],
+        inputs: None,
     };
     let draft = EventDraft {
         ts: Timestamp::from_ms(2_000),

@@ -143,6 +143,12 @@ impl Makers {
         })
     }
 
+    /// The build of each, by its name.
+    pub(crate) fn builds(&self) -> Vec<(&str, &Digest)> {
+        let all = self.transformers.iter().chain(&self.generators);
+        all.map(|maker| (&*maker.name, &maker.build)).collect()
+    }
+
     /// Where all that they make is kept.
     pub fn registry(&self) -> &Arc<Registry> {
         &self.registry
@@ -199,6 +205,17 @@ impl Makers {
         from: &[ArtifactRef],
         seed: u64,
     ) -> Result<Vec<ArtifactRef>, Error> {
+        let made = self.family(access, from, seed);
+        made.map_err(|(_, name, why)| Error::Makes(name, why))
+    }
+
+    /// The same, with which kind of failure it is and whose.
+    pub(crate) fn family(
+        &self,
+        access: &Access,
+        from: &[ArtifactRef],
+        seed: u64,
+    ) -> Result<Vec<ArtifactRef>, (Unmade, String, String)> {
         let (mut family, mut made) = (from.to_vec(), Vec::new());
         for maker in self.transformers.iter().chain(&self.generators) {
             let mut takes = family.clone();
@@ -211,7 +228,7 @@ impl Makers {
             for inputs in calls {
                 let most = MAKES.drafts.min(FAMILY - made.len());
                 let new = self.call(access, maker, &inputs, seed, most);
-                for new in new.map_err(|(_, why)| Error::Makes(maker.name.clone(), why))? {
+                for new in new.map_err(|(kind, why)| (kind, maker.name.clone(), why))? {
                     if !family.contains(&new) {
                         family.push(new.clone());
                         made.push(new);
@@ -269,6 +286,7 @@ impl Makers {
             forbidden: AtomicBool::new(false),
             asked: AtomicBool::new(false),
             spent: AtomicBool::new(false),
+            unanswered: AtomicBool::new(false),
         });
         let proposed = match &maker.plugin {
             Kind::Transformer(t) => t.transform(call.clone(), &inputs[0], seed),
@@ -281,10 +299,14 @@ impl Makers {
                 Some(kept_back) => format!("{why}. eft kept something back: {kept_back}"),
                 None => why,
             };
-            match call.spent.load(Relaxed) {
-                true => (Unmade::Spent, why),
-                false => (Unmade::Failed, why),
-            }
+            let kind = if call.spent.load(Relaxed) {
+                Unmade::Spent
+            } else if call.unanswered.load(Relaxed) {
+                Unmade::Unanswered
+            } else {
+                Unmade::Failed
+            };
+            (kind, why)
         };
         let proposed = proposed.map_err(|e| made_none(e.to_string()))?;
         let proposed = proposed.map_err(made_none)?;
@@ -318,6 +340,8 @@ pub(crate) enum Unmade {
     Refused,
     /// No call of the model was left.
     Spent,
+    /// The model's provider gave no reply.
+    Unanswered,
     /// All else. The reason can have what the plugin read in it.
     Failed,
 }
@@ -361,6 +385,8 @@ struct Call {
     asked: AtomicBool,
     /// Whether it did when no call of it was left.
     spent: AtomicBool,
+    /// Whether it did, and the provider gave no reply.
+    unanswered: AtomicBool,
 }
 
 impl Call {
@@ -558,6 +584,10 @@ impl host::Making for Call {
             self.spent.store(true, Relaxed);
             "the budget of model calls is spent".to_string()
         };
-        self.asks.complete(request).ok_or_else(spent)?
+        let reply = self.asks.complete(request).ok_or_else(spent)?;
+        reply.map_err(|none| {
+            self.unanswered.fetch_or(none.outage, Relaxed);
+            none.why
+        })
     }
 }

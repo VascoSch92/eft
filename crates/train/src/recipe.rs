@@ -74,6 +74,41 @@ pub struct GateLimits {
     pub cap: NonZeroU32,
     /// How many candidates it may be asked about.
     pub queries: NonZeroU32,
+    /// What it measures. Without the key that is the replay.
+    #[serde(default)]
+    pub evidence: Evidence,
+}
+
+/// `evidence = ["replay", "fresh"]`: the replay of a conversation, runs of the
+/// cases that were made from it, or both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "Vec<String>")]
+pub struct Evidence {
+    pub replay: bool,
+    pub fresh: bool,
+}
+
+impl Default for Evidence {
+    fn default() -> Evidence {
+        Evidence {
+            replay: true,
+            fresh: false,
+        }
+    }
+}
+
+impl TryFrom<Vec<String>> for Evidence {
+    type Error = String;
+
+    fn try_from(all: Vec<String>) -> Result<Evidence, String> {
+        match all.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["replay"] => Ok(Evidence::default()),
+            _ if all.iter().any(|e| e == "fresh") => {
+                Err("the gate can't measure `fresh` yet".into())
+            }
+            _ => Err("there is `[\"replay\"]`, and no other yet".into()),
+        }
+    }
 }
 
 /// The `N` of a rule `net_gain >= N`, the one rule there is so far.

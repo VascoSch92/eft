@@ -144,7 +144,10 @@ pub struct Grade {
 /// result from a bad one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Exclusion {
-    /// It gave no grade: why, such as an engine that can't be reached.
+    /// No workspace could be set up for it: why, such as an image that is not
+    /// there. It says nothing of the check.
+    NotSetUp(String),
+    /// It gave no grade: why.
     NoGrade(String),
     /// It did not say the same each time, of this result.
     Flaky(String),
@@ -162,6 +165,9 @@ pub enum Exclusion {
 impl fmt::Display for Exclusion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Exclusion::NotSetUp(why) => {
+                write!(f, "a workspace for the check could not be set up: {why}")
+            }
             Exclusion::NoGrade(why) => write!(f, "the check gave no grade: {why}"),
             Exclusion::Flaky(of) => {
                 write!(f, "the check is flaky: its grades of {of} are not the same")
