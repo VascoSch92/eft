@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "agent.started",
+  "description": "This call starts a sub-agent, whose conversation has a log of its own.",
+  "$ref": "envelope.json",
+  "required": [
+    "kind",
+    "body"
+  ],
+  "properties": {
+    "kind": {
+      "const": "agent.started"
+    },
+    "body": {
+      "type": "object",
+      "required": [
+        "conversation"
+      ],
+      "properties": {
+        "conversation": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

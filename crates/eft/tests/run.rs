@@ -4627,6 +4627,8 @@ fn a_setting_changed_in_control_is_a_commit() {
     s.send("\x1b[<0;88;2M\x1b[<0;88;2m");
     s.shows("› Settings");
     s.send("\r");
+    s.shows("Settings › Model");
+    s.send("\r");
     s.shows("enter save");
     s.send("er\r");
     s.shows("Saved");
@@ -4641,7 +4643,11 @@ fn a_setting_changed_in_control_is_a_commit() {
     s.shows("2,000 tokens");
     s.shows("Saved");
     // The permissions are one of three.
-    s.send("\x1b[F\x1b[A\x1b[A\x1b[A\r");
+    s.send("\x1b[D");
+    s.shows("enter open");
+    s.send("\x1b[B\x1b[B\r");
+    s.shows("Settings › Permissions");
+    s.send("\r");
     s.shows("‹ ask ›");
     s.send("\x1b[C");
     s.shows("‹ edits ›");
@@ -4651,6 +4657,8 @@ fn a_setting_changed_in_control_is_a_commit() {
     let now = fs::read_to_string(&file).unwrap();
     assert!(now.starts_with("allow = \"edits\"\n"), "{now}");
     // Each is a version.
+    s.send("\x1b[D");
+    s.shows("enter open");
     s.send("\x1b");
     s.shows("What should eft do?");
     s.send("\x1b[A");
@@ -4690,7 +4698,9 @@ fn a_secret_is_set_and_deleted_in_the_settings() {
     let mut s = Session::spawn(cmd, Some((30, 90)), false);
     s.shows("enter start");
     s.send("\x1b[As");
-    s.shows("openai · not set");
+    s.shows("its key is not set");
+    s.send("\x1b[F\r");
+    s.shows("Settings › Secrets");
     s.send("\x1b[F\ropenai\r");
     s.shows("enter save");
     // Pasted with the end of its line.
@@ -4728,8 +4738,10 @@ fn a_secret_is_set_and_deleted_in_the_settings() {
     s.shows("Delete it for good?");
     assert_eq!(kept(), "openai = \"sk-second\"\n");
     s.send("y");
-    s.shows("openai · not set");
+    s.shows("enter change   esc back");
     assert_eq!(kept(), "");
+    s.send("\x1b[D");
+    s.shows("its key is not set");
     s.send("q");
     let (code, _) = s.end();
     assert_eq!(code, 0);
