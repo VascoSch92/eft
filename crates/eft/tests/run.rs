@@ -2496,6 +2496,37 @@ fn a_reply_that_broke_off_is_shown_apart_from_the_one_that_comes_after() {
     assert_eq!(server.join().unwrap().len(), 6);
 }
 
+/// A stream that ends as it should, but before the model was done: in its
+/// text, or in a call. No tool runs, and the model is asked again.
+#[test]
+#[ignore = "needs the components from plugins/build.sh"]
+fn a_stream_that_ends_halfway_is_asked_for_again() {
+    let call = json!({"tool_calls": [{"index": 0, "id": "x0", "type": "function",
+        "function": {"name": "fs", "arguments": "{\"op\": \"read_"}}]});
+    for more in [None, Some(chunk(call))] {
+        let h = home();
+        let chunks = [Some(chunk(json!({"content": "Half an ans"}))), more];
+        let chunks = chunks.iter().flatten();
+        let step = Step {
+            rest: Some(chunks.map(|c| format!("data: {c}\n\n")).collect()),
+            ..now(String::new())
+        };
+        let (port, _, server) = serve(vec![step, now(reply("Whole.", &[]))]);
+        source(&h, port, 60_000);
+
+        let out = piped(eft(&h, &["-p", "Go."]), "");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        assert_eq!(out.stdout, b"Whole.\n", "{stderr}");
+        let again = stderr
+            .matches("the reply broke off, trying again in ")
+            .count();
+        assert_eq!(again, 1, "{stderr}");
+        let sent = server.join().unwrap();
+        assert_eq!(sent[0], sent[1]);
+    }
+}
+
 #[test]
 #[ignore = "needs the components from plugins/build.sh"]
 fn a_source_can_turn_streaming_off() {
@@ -4662,7 +4693,8 @@ fn the_skills_are_listed_and_turned_on_in_the_settings() {
         fs::write(dir.join("SKILL.md"), text).unwrap();
     };
     let of = |about: &str| format!("---\ndescription: {about}\n---\n");
-    skill(&h.home, "pdf", &of("Fill in forms"));
+    let pdf = of("Fill in forms") + "\nAsk for the form first.\n";
+    skill(&h.home, "pdf", &pdf);
     skill(&h.home, "both", &of("The one at home"));
     skill(&h.work, "both", &of("The one at work"));
     skill(&h.work, "bad", "No front matter");
@@ -4684,7 +4716,14 @@ fn the_skills_are_listed_and_turned_on_in_the_settings() {
     s.shows("bad               it does not begin with a name and a description");
     s.shows("both              The one at work");
     s.shows("pdf               Fill in forms");
-    s.send("\r");
+    // One of them is read, and closed.
+    s.send("\x1b[F\r");
+    s.shows("Settings › Skills › pdf");
+    s.shows("~/.agents/skills/pdf/SKILL.md");
+    s.shows("Ask for the form first.");
+    s.send("\x1b[D");
+    s.shows("enter read");
+    s.send("\x1b[H\r");
     s.shows("‹ off ›");
     s.send("\x1b[C\r");
     s.shows("Saved");

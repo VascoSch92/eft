@@ -1040,6 +1040,7 @@ fn the_settings_are_in_the_middle_of_the_screen() {
     let down = [Key::Down, Key::Down, Key::Down];
     let typed = [Key::Enter, Key::DeleteToStart, Key::Char('9')];
     let choose = [Key::Enter, Key::Right];
+    let read = |k: usize| [&vec![Key::Down; k][..], &[Key::Enter]].concat();
     let delete = [Key::End, Key::Up, Key::Char('D')];
     let new = [Key::End, Key::Enter];
     let paste = |text: &str| [Key::Paste(text.into()), Key::Enter];
@@ -1067,6 +1068,15 @@ fn the_settings_are_in_the_middle_of_the_screen() {
         after(&mut found(open(skills, &[]), 3), &choose, 80, 12),
         after(&mut found(open(skills, &[]), 9), &[Key::End], 80, 12),
         after(&mut found(open(skills, &[]), 9), &[Key::Escape], 80, 12),
+        // One of them, a bad one, and one longer than the screen at its end.
+        after(&mut found(open(skills, &[]), 3), &read(1), 80, 20),
+        after(&mut found(open(skills, &[]), 3), &read(2), 80, 20),
+        after(
+            &mut found(open(skills, &[]), 3),
+            &[&read(3)[..], &[Key::End]].concat(),
+            80,
+            10,
+        ),
         after(&mut open(secrets, &["openai"]), &delete, 80, 10),
         after(&mut open(secrets, &["openai"]), &naming, 80, 10),
         after(&mut open(secrets, &["openai"]), &name, 80, 10),
@@ -1170,6 +1180,17 @@ fn no_screen_is_too_small() {
         c.over = Some(Over::Settings(settings(&[])));
         after(&mut c, &[Key::End, Key::Enter, Key::End], width, height);
         after(&mut c, &[Key::Enter], width, height);
+        let mut skills = settings(&[]);
+        with_skills(&mut skills, 3);
+        c.over = Some(Over::Settings(skills));
+        let window = [Key::Down, Key::Down, Key::Down, Key::Enter];
+        for keys in [
+            &window[..],
+            &[Key::End, Key::Enter],
+            &[Key::End, Key::PageUp],
+        ] {
+            after(&mut c, keys, width, height);
+        }
         c.over = None;
         c.key(Key::Paste("long ".repeat(200)));
         after(&mut c, &[], width, height);

@@ -113,8 +113,10 @@ impl Control {
             && !settings.deleting()
         {
             let at = Position::new(m.col, m.row);
-            if m.what != MouseDid::Press {
-                // The wheel and a drag do nothing.
+            if matches!(m.what, MouseDid::WheelUp | MouseDid::WheelDown) {
+                settings.wheel(m.what == MouseDid::WheelDown);
+            } else if m.what != MouseDid::Press {
+                // A drag does nothing.
             } else if self.name.contains(at) {
                 self.over = None;
                 self.go_home();

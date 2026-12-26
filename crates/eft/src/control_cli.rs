@@ -697,11 +697,15 @@ impl Control {
     /// row.
     fn draw_settings(&mut self, buffer: &mut Buffer) {
         let all = buffer.area;
-        let high = self.settings().map_or(0, Settings::height) + 2;
         let width = all.width.min(SETTINGS);
         let x = all.x + (all.width - width) / 2;
         let [body, keys] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
             .areas(Rect::new(x, all.y, width, all.height));
+        let high = match self.settings() {
+            // A skill gets all the room there is.
+            Some(settings) if settings.reading().is_some() => body.height.saturating_sub(2),
+            settings => settings.map_or(0, Settings::height) + 2,
+        };
         // The name, an empty row and the frame.
         let above = body.height.saturating_sub(high + 2) / 2;
         let gap = u16::from(body.height >= high + 2);
@@ -729,7 +733,10 @@ impl Control {
         }
         let page = match self.settings() {
             Some(settings) => match settings.window() {
-                Some(window) => Some(format!("Settings › {window}")),
+                Some(window) => Some(match settings.reading() {
+                    Some(skill) => format!("Settings › {window} › {skill}"),
+                    None => format!("Settings › {window}"),
+                }),
                 None => Some("Settings".into()),
             },
             None if self.home() => None,
