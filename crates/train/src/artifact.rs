@@ -73,7 +73,8 @@ pub struct Span {
     pub run: bool,
     /// The hash of these lines of its log, as they are on disk.
     pub lines: Digest,
-    /// The files that the conversation started from, if they were kept.
+    /// The files that the first of these events started from, if they are
+    /// known: eft keeps those that the conversation started from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Commit>,
 }

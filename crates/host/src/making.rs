@@ -7,7 +7,7 @@ use std::sync::Arc;
 use types::{ArtifactKind, ArtifactRef, Digest};
 use wasmtime::component::HasSelf;
 
-use crate::bindings::generator::harness::api::artifact_read;
+use crate::bindings::generator::harness::api::{artifact_read, generator_settings};
 use crate::bindings::generator::{Generator as GeneratorWorld, GeneratorPre};
 use crate::bindings::resolver::harness::api::task_types as wit;
 use crate::bindings::tool::harness::api::types::Event;
@@ -15,8 +15,8 @@ use crate::bindings::transformer::{Transformer as TransformerWorld, TransformerP
 use crate::imports::Ctx;
 use crate::training::event;
 use crate::{
-    ARTIFACT_READ, Artifact, Crash, Host, LoadError, PROPOSER_MODEL, Plugin, Request, TASK_TYPES,
-    TYPES,
+    ARTIFACT_READ, Artifact, Crash, GENERATOR_SETTINGS, Host, LoadError, PROPOSER_MODEL, Plugin,
+    Request, TASK_TYPES, TYPES,
 };
 
 pub use wit::{ArtifactDraft, FileEntry, NewFile};
@@ -43,10 +43,12 @@ pub trait Reading: Send + Sync {
     ) -> Result<Option<Vec<u8>>, String>;
 }
 
-/// What such a plugin imports: also `proposer-model`, which a transformer
-/// has not.
+/// What such a plugin imports: also `proposer-model` and `generator-settings`,
+/// which a transformer has not.
 pub trait Making: Reading {
     fn complete(&self, request: &Request) -> Result<String, String>;
+    /// A JSON object.
+    fn settings(&self) -> String;
 }
 
 impl From<wit::ArtifactKind> for ArtifactKind {
@@ -103,7 +105,13 @@ impl Host {
             pre,
         } = self.load(
             wasm,
-            &[TYPES, TASK_TYPES, ARTIFACT_READ, PROPOSER_MODEL],
+            &[
+                TYPES,
+                TASK_TYPES,
+                ARTIFACT_READ,
+                PROPOSER_MODEL,
+                GENERATOR_SETTINGS,
+            ],
             &["kinds", "generate"],
             |l| GeneratorWorld::add_to_linker::<_, HasSelf<_>>(l, |c| c),
             GeneratorPre::new,
@@ -194,6 +202,15 @@ impl Ctx {
             (None, None) => wasmtime::bail!("this call reads no artifact"),
         };
         read.map_err(wasmtime::Error::msg)
+    }
+}
+
+impl generator_settings::Host for Ctx {
+    fn get(&mut self) -> wasmtime::Result<String> {
+        match &self.making {
+            Some(making) => Ok(making.settings()),
+            None => wasmtime::bail!("this call has no settings"),
+        }
     }
 }
 

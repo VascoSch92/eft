@@ -209,6 +209,17 @@ impl World {
         self.registry().record(&id, 1, 2).unwrap()
     }
 
+    /// Redacts the message of the conversation `c`.
+    fn redact(&self, c: &str) {
+        let (id, log) = (ConversationId(c.into()), JsonlStore::new(&self.store));
+        let fence = log.acquire(&id).unwrap();
+        let blob = line_digest(format!("said in {c}").as_bytes());
+        LocalBlobStore::new(&self.store)
+            .redact(&log, &id, fence, Timestamp::from_ms(200), &blob, "test")
+            .unwrap();
+        log.release(&id, fence).unwrap();
+    }
+
     /// Adds an artifact to the family of `of`.
     fn add(
         &self,
@@ -565,7 +576,8 @@ fn only_a_case_whose_check_can_be_trusted_is_listed_and_it_is_tried_once() {
 }
 
 /// A stand-in for Docker. With a file `fails` next to it, it goes away when
-/// it is to make a container. With `wrong` no program prints what it should.
+/// it is to make a container, and with `waits` it waits there. With `wrong` no
+/// program prints what it should. It writes down each container in `made`.
 const ENGINE: &str = r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
 if [ -e down ]; then echo "no daemon" >&2; exit 1; fi
@@ -574,6 +586,8 @@ case "$1" in
   image) echo ;;
   create)
     if [ -e fails ]; then touch down; echo "no daemon" >&2; exit 1; fi
+    echo >> made
+    while [ -e waits ]; do sleep 0.05; done
     for arg; do case "$arg" in --workdir=*) dir="${arg#--workdir=}" ;; esac; done
     case "$*" in
       *memory.max*) echo 67108864 > "said.$$" ;;
@@ -622,11 +636,14 @@ fn a_case_is_left_out_for_its_check_and_not_for_the_engine() {
     fs::write(w.source.join("train.toml"), recipe).unwrap();
     git(&w.source, &["commit", "-qam", "containers"]);
     fs::write(bin.join("version"), "1").unwrap();
-    let from = w.conversation("a", Window::Train);
-    let body = json!({"prompt": "a task", "needs": []});
-    let task = w.add(Task, &from, body, &[]);
-    let (environment, verifier) = (w.environment(&task, "python-3.13"), w.check(&task, "1\n"));
-    let cases = vec![run(&[task, environment, verifier])];
+    let made = |w: &mut World, c: &str| {
+        let from = w.conversation(c, Window::Train);
+        let body = json!({"prompt": format!("the task of {c}"), "needs": []});
+        let task = w.add(Task, &from, body, &[]);
+        let (environment, verifier) = (w.environment(&task, "python-3.13"), w.check(&task, "1\n"));
+        run(&[task, environment, verifier])
+    };
+    let cases = vec![made(&mut w, "a")];
 
     let index = w.index(true);
     fs::write(bin.join("fails"), "").unwrap();
@@ -644,4 +661,30 @@ fn a_case_is_left_out_for_its_check_and_not_for_the_engine() {
     assert_eq!(index.cases(TRAIN).unwrap(), []);
     fs::write(bin.join("version"), "1").unwrap();
     assert_eq!(index.cases(TRAIN).unwrap(), cases);
+
+    // What is redacted while another case is tried is not tried any more,
+    // though the call goes on.
+    fs::remove_file(bin.join("wrong")).unwrap();
+    made(&mut w, "b");
+    let containers = || fs::read(bin.join("made")).map_or(0, |made| made.len());
+    let count = |call: &dyn Fn()| {
+        fs::remove_file(bin.join("made")).unwrap();
+        call();
+        containers()
+    };
+    let both = w.index(true);
+    let during = count(&|| {
+        fs::write(bin.join("waits"), "").unwrap();
+        std::thread::scope(|s| {
+            let listed = s.spawn(|| both.cases(TRAIN).unwrap());
+            while containers() == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            w.redact("b");
+            fs::remove_file(bin.join("waits")).unwrap();
+            assert_eq!(listed.join().unwrap(), cases);
+        });
+    });
+    let alone = count(&|| assert_eq!(w.index(true).cases(TRAIN).unwrap(), cases));
+    assert_eq!(during, alone);
 }

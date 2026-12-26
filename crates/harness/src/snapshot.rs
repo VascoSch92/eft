@@ -12,9 +12,9 @@
 //! holds secrets, is left out. So is a repo inside the workspace.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -23,6 +23,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, readlinkat, statat};
+use rustix::io::Errno;
 use types::{Commit, ConversationId, Snapshot};
 
 /// What a snapshot may hold and take. A workspace past this has none.
@@ -103,6 +105,108 @@ fn keep(root: &Path, id: &ConversationId, workspace: &Path) -> Result<(Commit, u
     Ok((Commit(hash), left_out))
 }
 
+/// How long git may take to give files back.
+const GIVES: Duration = Duration::from_secs(60);
+
+/// A file of a snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Kept {
+    pub path: String,
+    pub size: u64,
+    pub executable: bool,
+    /// A symbolic link: what it holds is where it leads.
+    pub link: bool,
+    object: String,
+}
+
+/// The files of the snapshot `commit` in the store at `root`.
+pub(crate) fn list(root: &Path, commit: &Commit) -> Result<Vec<Kept>, String> {
+    let gone = |why: String| {
+        if why == late() {
+            return slow();
+        }
+        format!(
+            "the files that the conversation started from are not in the store any more ({why}): \
+             nothing can be made again from this conversation"
+        )
+    };
+    // It is an argument of git.
+    if commit.0.is_empty() || !commit.0.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(gone(format!("`{}` is no commit", commit.0)));
+    }
+    let mut ls = of(root);
+    ls.args(["ls-tree", "-r", "-z", "--long", &commit.0]);
+    let all = output(ls, Instant::now() + GIVES).map_err(gone)?;
+    let file = |line: &[u8]| {
+        let line = std::str::from_utf8(line).map_err(|_| {
+            let path = line.split(|&b| b == b'\t').next_back().unwrap_or_default();
+            let path = String::from_utf8_lossy(path);
+            format!(
+                "the name of `{path}`, which the conversation started from, is not UTF-8, so \
+                     eft can't give its files to a run: use another conversation"
+            )
+        })?;
+        let odd = || format!("git: `{line}` is no file");
+        let (about, path) = line.split_once('\t').ok_or_else(odd)?;
+        let about: Vec<_> = about.split_whitespace().collect();
+        let [mode, "blob", object, size] = about[..] else {
+            return Err(odd());
+        };
+        Ok(Kept {
+            path: path.into(),
+            // git says `BAD` for one that is gone. `read` tells.
+            size: size.parse().unwrap_or(0),
+            executable: mode == "100755",
+            link: mode == "120000",
+            object: object.into(),
+        })
+    };
+    let lines = all.split(|&b| b == 0).filter(|line| !line.is_empty());
+    lines.map(file).collect()
+}
+
+/// The bytes of each of `files`.
+pub(crate) fn read(root: &Path, files: &[&Kept]) -> Result<Vec<Vec<u8>>, String> {
+    let (stdin, mut to) = io::pipe().map_err(|e| format!("git: {e}"))?;
+    let mut cat = of(root);
+    cat.args(["cat-file", "--batch"]).stdin(stdin);
+    let ask: String = files.iter().map(|f| format!("{}\n", f.object)).collect();
+    // It ends when git does, which may not read all of it.
+    thread::spawn(move || to.write_all(ask.as_bytes()));
+    let all = output(cat, Instant::now() + GIVES);
+    let all = all.map_err(|why| if why == late() { slow() } else { why })?;
+    let mut rest = &all[..];
+    let mut next = |file: &&Kept| {
+        let head = format!("{} blob {}\n", file.object, file.size);
+        let (data, after) = rest
+            .strip_prefix(head.as_bytes())
+            .and_then(|rest| rest.split_at_checked(usize::try_from(file.size).ok()?))?;
+        rest = after.strip_prefix(b"\n")?;
+        Some(data.to_vec())
+    };
+    let gone = |path: &str| {
+        format!(
+            "`{path}`, which the conversation started from, is not in the store any more: leave \
+             it out, or use another conversation"
+        )
+    };
+    let read = files.iter().map(|f| next(f).ok_or_else(|| gone(&f.path)));
+    read.collect()
+}
+
+/// Not that anything is gone.
+fn slow() -> String {
+    let most = GIVES.as_secs();
+    format!("git took more than {most} s to give the files that the conversation started from")
+}
+
+/// A git on the snapshots of the store at `root`.
+fn of(root: &Path) -> Command {
+    let mut git = git();
+    git.arg("--git-dir").arg(root.join("snapshots.git"));
+    git
+}
+
 /// Deletes the files kept for the conversation `id` in the store at `root`,
 /// if it has any: those that no other conversation started from.
 pub(crate) fn forget(root: &Path, id: &ConversationId) -> Result<(), String> {
@@ -162,37 +266,25 @@ fn send(
         "commit refs/snapshots/{}\nmark :1\ncommitter eft <eft@localhost> 0 +0000\ndata 0\n",
         id.0
     )?;
-    let mut total = 0;
+    let top = open(CWD, workspace.as_os_str().as_bytes(), OFlags::DIRECTORY)?;
+    let (mut total, mut held) = (0, Vec::new());
     for path in paths {
         if Instant::now() > deadline {
             return Err(Failed::Limit(late()));
         }
-        let at = workspace.join(OsStr::from_bytes(path));
-        // A tracked file that was deleted is not among the files.
-        let Ok(meta) = fs::symlink_metadata(&at) else {
-            continue;
-        };
-        if total + meta.len() > MAX_BYTES && !meta.is_dir() {
-            let most = MAX_BYTES >> 20;
-            return Err(Failed::Limit(format!(
-                "the workspace has more than {most} MB of files"
-            )));
-        }
-        let (mode, bytes) = if meta.is_symlink() {
-            let to = fs::read_link(&at).map(|to| to.as_os_str().as_bytes().to_vec());
-            ("120000", to)
-        } else if meta.is_file() {
-            let runs = meta.permissions().mode() & 0o111 != 0;
-            let mode = if runs { "100755" } else { "100644" };
-            (mode, fs::read(&at))
-        } else {
-            // A submodule, or something that is no file.
-            *left_out += 1;
-            continue;
-        };
-        let Ok(bytes) = bytes else {
-            *left_out += 1;
-            continue;
+        let (mode, bytes) = match file(&top, &mut held, path, MAX_BYTES - total) {
+            Ok(Some(file)) => file,
+            Ok(None) => continue,
+            Err(e) if e.kind() == io::ErrorKind::FileTooLarge => {
+                let most = MAX_BYTES >> 20;
+                return Err(Failed::Limit(format!(
+                    "the workspace has more than {most} MB of files"
+                )));
+            }
+            Err(_) => {
+                *left_out += 1;
+                continue;
+            }
         };
         total += bytes.len() as u64;
         write!(to, "M {mode} inline \"")?;
@@ -210,6 +302,83 @@ fn send(
     to.write_all(b"\nget-mark :1\ndone\n")?;
     to.flush()?;
     Ok(())
+}
+
+/// Opens what `name` is in `dir`, and follows no link there. It does not wait,
+/// as the open of a FIFO would for a writer.
+fn open(dir: impl AsFd, name: &[u8], also: OFlags) -> io::Result<fs::File> {
+    let how = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | also;
+    Ok(openat(dir, name, how, Mode::empty())?.into())
+}
+
+/// How many directories stay open from one file to the next. Each holds a
+/// descriptor, and a tree can be deeper than eft may have of them.
+const HELD: usize = 32;
+
+/// The mode that git has for the file `path` below the open directory `top`,
+/// and its bytes, `most` of them. `None` if it is not there. That is so too
+/// for one whose directory is a link now: git still lists what it tracked
+/// there, and the link leads elsewhere. It is a file of its own.
+///
+/// `held` has the directories of the path before, each with its name. Those
+/// that this one shares are not opened again.
+fn file(
+    top: &fs::File,
+    held: &mut Vec<(Vec<u8>, fs::File)>,
+    path: &[u8],
+    most: u64,
+) -> io::Result<Option<(&'static str, Vec<u8>)>> {
+    let mut above: Vec<_> = path.split(|&b| b == b'/').collect();
+    // Not through a name such as `..`, whatever git says.
+    if above.iter().any(|name| matches!(*name, b"" | b"." | b"..")) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let name = above.pop().unwrap_or_default();
+    let kind = |at: &fs::File, name: &[u8]| match statat(at, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(FileType::from_raw_mode(stat.st_mode))),
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(io::Error::from(e)),
+    };
+    let same = held.iter().zip(&above);
+    let same = same.take_while(|((had, _), name)| had == *name).count();
+    held.truncate(same);
+    let mut deeper = None;
+    for name in &above[same..] {
+        let at = deeper.as_ref().or(held.last().map(|(_, dir)| dir));
+        let at = at.unwrap_or(top);
+        if kind(at, name)? != Some(FileType::Directory) {
+            return Ok(None);
+        }
+        let dir = open(at, name, OFlags::DIRECTORY)?;
+        match held.len() < HELD {
+            true => held.push((name.to_vec(), dir)),
+            false => deeper = Some(dir),
+        }
+    }
+    let at = deeper.as_ref().or(held.last().map(|(_, dir)| dir));
+    let at = at.unwrap_or(top);
+    match kind(at, name)? {
+        None => return Ok(None),
+        Some(FileType::Symlink) => {
+            let to = readlinkat(at, name, Vec::new())?;
+            return Ok(Some(("120000", to.into_bytes())));
+        }
+        Some(FileType::RegularFile) => {}
+        // A submodule, or something that is no file.
+        Some(_) => return Err(io::ErrorKind::InvalidInput.into()),
+    }
+    let file = open(at, name, OFlags::empty())?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(most + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > most {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let runs = meta.permissions().mode() & 0o111 != 0;
+    Ok(Some((if runs { "100755" } else { "100644" }, bytes)))
 }
 
 /// The paths of the files to keep, from the workspace, and how many are
@@ -457,6 +626,94 @@ mod tests {
         }
         assert_eq!(fs::read(work.join(".git/index")).unwrap(), index);
         assert_eq!(run(&work, &["count-objects"]), objects);
+    }
+
+    /// git still lists what it tracked there. The link leads out.
+    #[test]
+    fn a_link_in_place_of_a_directory_brings_nothing_in() {
+        let (_tmp, root, work) = dirs();
+        run(&work, &["init", "-q"]);
+        write(
+            &work,
+            &[("conf/a.toml", "mine"), ("x/y/b", "mine"), ("z", "z")],
+        );
+        run(&work, &["add", "."]);
+        let out = work.with_file_name("outside");
+        write(&out, &[("a.toml", "not mine"), ("b", "not mine")]);
+        fs::remove_dir_all(work.join("conf")).unwrap();
+        fs::remove_dir_all(work.join("x/y")).unwrap();
+        symlink(&out, work.join("conf")).unwrap();
+        symlink(&out, work.join("x/y")).unwrap();
+        let s = snap(&root, "conv_1", &work);
+        assert_eq!(held(&root, &s), ["120000 conf", "120000 x/y", "100644 z"]);
+        assert_eq!((s.left_out, &s.error), (0, &None));
+    }
+
+    /// Each directory is opened once for all its files, and what comes after a
+    /// link is not read by way of it.
+    #[test]
+    fn a_link_between_two_files_brings_nothing_in() {
+        let (_tmp, root, work) = dirs();
+        run(&work, &["init", "-q"]);
+        // Deeper than what stays open.
+        let deep = "d/".repeat(HELD + 3);
+        let mut files = Vec::new();
+        for dir in ["p/q/", "p/r/", &deep] {
+            let names = ["a", "m/b", "m/n/b", "z/b"];
+            files.extend(names.map(|name| format!("{dir}{name}")));
+        }
+        for name in &files {
+            write(&work, &[(name, name)]);
+        }
+        run(&work, &["add", "."]);
+        let out = work.with_file_name("outside");
+        write(&out, &[("b", "not mine"), ("n/b", "not mine")]);
+        for dir in ["p/q/", &deep] {
+            fs::remove_dir_all(work.join(dir).join("m")).unwrap();
+            symlink(&out, work.join(dir).join("m")).unwrap();
+        }
+        let s = snap(&root, "conv_1", &work);
+        let mut all = held(&root, &s);
+        let mut there = vec![format!("120000 {deep}m"), "120000 p/q/m".into()];
+        for name in &files {
+            if !name.contains("m/") || name.starts_with("p/r/") {
+                there.push(format!("100644 {name}"));
+            }
+        }
+        all.sort();
+        there.sort();
+        assert_eq!(all, there);
+        // Each has its own bytes.
+        let commit = s.commit.unwrap();
+        for f in list(&root, &commit).unwrap().iter().filter(|f| !f.link) {
+            let bytes = read(&root, &[f]).unwrap().remove(0);
+            assert_eq!(bytes, f.path.as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf_8_is_said() {
+        let (_tmp, root, work) = dirs();
+        write(&work, &[("a", "a")]);
+        snap(&root, "conv_1", &work);
+        // Not every file system has such a name, but git does.
+        let repo = root.join("snapshots.git");
+        let blob = run(&repo, &["rev-parse", "refs/snapshots/conv_1:a"]);
+        let mut tree = format!("100644 blob {}\ta", blob.trim()).into_bytes();
+        tree.extend(b"\xff.txt\0");
+        let at = root.join("tree");
+        fs::write(&at, tree).unwrap();
+        let made = git()
+            .args(["-C", repo.to_str().unwrap(), "mktree", "-z"])
+            .stdin(fs::File::open(&at).unwrap())
+            .output()
+            .unwrap();
+        let tree = String::from_utf8(made.stdout).unwrap().trim().to_string();
+        let e = list(&root, &Commit(tree)).unwrap_err();
+        assert!(
+            e.contains("`a\u{fffd}.txt`") && e.contains("not UTF-8"),
+            "{e}"
+        );
     }
 
     #[test]

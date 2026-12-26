@@ -15,13 +15,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use host::{Example, FileEntry, RunCase, Training};
 use kernel::{Exclusion, Window};
 use serde_json::Value;
-use train::{Access, ArtifactError, Now, Registry};
+use train::{Access, ArtifactError, Files, Now, Registry};
 use types::{ArtifactKind, ArtifactRef, Digest, Event};
 use versions::Versions;
 
 use crate::fresh::{Case, Input, Runs};
 use crate::harness::loader;
-use crate::makers::{PAGE, listed, seen};
+use crate::makers::{PAGE, listed, seen, started_from};
 use crate::{Error, shipped};
 
 /// What a search may find, and the cases that were admitted so far.
@@ -107,7 +107,7 @@ impl Index {
         if let Some(known) = admitted().get(&key) {
             return Ok(known.clone().map(|case| (window, case)));
         }
-        let read = |r| Input::stored_in(now, &self.host, r);
+        let read = |r| Input::stored(&self.registry, &self.host, r);
         let admit = || {
             let (task, environment) = (read(task)?, read(environment)?);
             runs.admit(&planned, &task, &environment, &read(verifier)?)
@@ -193,8 +193,10 @@ impl host::Reading for Index {
     }
 
     fn files(&self, r: &ArtifactRef) -> Result<Option<Vec<FileEntry>>, String> {
-        let artifact = answer(self.registry.get(&self.search, r))?;
-        Ok(artifact.and_then(|a| listed(r, a.manifest.files)))
+        match answer(self.registry.files(&self.search, r))? {
+            Some(files) => listed(self.registry.root(), files),
+            None => Ok(None),
+        }
     }
 
     fn read_file(
@@ -204,9 +206,18 @@ impl host::Reading for Index {
         start: u64,
         max: u32,
     ) -> Result<Option<Vec<u8>>, String> {
-        let read = self
-            .registry
-            .read_file(&self.search, r, path, start, max as usize);
+        let (registry, max) = (&self.registry, max as usize);
+        let read = match registry.files(&self.search, r) {
+            Ok(Files::Snapshot(commit)) => {
+                let secret = self
+                    .runs
+                    .as_ref()
+                    .map_or(&[][..], |runs| runs.secret_files());
+                started_from(registry, &commit, secret, path, start, max)?
+            }
+            Ok(_) => registry.read_file(&self.search, r, path, start, max),
+            Err(e) => Err(e),
+        };
         answer(read)
     }
 }
@@ -220,7 +231,10 @@ impl host::Index for Index {
     fn cases(&self, w: host::Window) -> Result<Vec<RunCase>, String> {
         use ArtifactKind::*;
         let mut cases = Vec::new();
-        // What is revoked while the checks run is not there at the next call.
+        // What is revoked while the checks run may still be read by this look:
+        // what the environment says, for the resolver, and which task a
+        // verifier says it checks. No check of it starts, since that looks
+        // again. If it was admitted before, it is gone at the next call.
         let now = self.registry.now().map_err(text)?;
         for family in now.families(&self.search, window(w)) {
             let of = |kind| family.iter().filter(move |r| r.kind == kind);

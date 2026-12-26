@@ -47,7 +47,7 @@ pub use recipe::{
     Validators, WindowSizes,
 };
 pub use registry::{
-    Access, Artifact, ArtifactError, Making, Now, Origin, Registry, run_store, run_stores,
+    Access, Artifact, ArtifactError, Files, Making, Now, Origin, Registry, run_store, run_stores,
 };
 pub use windows::{Placed, windows};
 
