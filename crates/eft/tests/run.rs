@@ -4693,7 +4693,8 @@ fn the_skills_are_listed_and_turned_on_in_the_settings() {
         fs::write(dir.join("SKILL.md"), text).unwrap();
     };
     let of = |about: &str| format!("---\ndescription: {about}\n---\n");
-    skill(&h.home, "pdf", &of("Fill in forms"));
+    let pdf = of("Fill in forms") + "\nAsk for the form first.\n";
+    skill(&h.home, "pdf", &pdf);
     skill(&h.home, "both", &of("The one at home"));
     skill(&h.work, "both", &of("The one at work"));
     skill(&h.work, "bad", "No front matter");
@@ -4715,7 +4716,14 @@ fn the_skills_are_listed_and_turned_on_in_the_settings() {
     s.shows("bad               it does not begin with a name and a description");
     s.shows("both              The one at work");
     s.shows("pdf               Fill in forms");
-    s.send("\r");
+    // One of them is read, and closed.
+    s.send("\x1b[F\r");
+    s.shows("Settings › Skills › pdf");
+    s.shows("~/.agents/skills/pdf/SKILL.md");
+    s.shows("Ask for the form first.");
+    s.send("\x1b[D");
+    s.shows("enter read");
+    s.send("\x1b[H\r");
     s.shows("‹ off ›");
     s.send("\x1b[C\r");
     s.shows("Saved");

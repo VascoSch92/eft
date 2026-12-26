@@ -723,7 +723,7 @@ fn turn(
 }
 
 /// The model's text, as the Markdown it is, and a line's end.
-fn say(out: &mut Printed, text: &str) {
+pub(crate) fn say(out: &mut Printed, text: &str) {
     let mut markdown = Markdown::default();
     let mut pieces = markdown.push(text);
     pieces.extend(markdown.end());
