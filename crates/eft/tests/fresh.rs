@@ -2095,6 +2095,7 @@ fn what_is_left_of_a_conversation_can_be_deleted_without_it() {
     for _ in 0..2 {
         let why = w.delete("c").unwrap_err();
         assert!(matches!(why, Error::Snapshot(_)), "{why}");
+        assert!(w.runs().is_empty());
     }
     fs::remove_dir_all(&snapshots).unwrap();
     w.delete("c").unwrap();

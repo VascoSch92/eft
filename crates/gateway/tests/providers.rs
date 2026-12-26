@@ -445,9 +445,9 @@ fn a_workspace_that_can_not_be_removed_is_in_nobodys_way() {
 
 /// The part of Docker that a workspace needs, with one container that is
 /// there until `rm` is asked for it. Both `ps` and `rm` fail while the file
-/// `down` is there. The workspace that the file `stuck` names has one that
-/// can't be removed, and `rm` hangs on it while `hangs` is there. An image that
-/// has `volume` in its name declares one.
+/// `down` is there. Each workspace that is a line of the file `stuck` has one
+/// that can't be removed, and `rm` hangs on it while `hangs` is there. An image
+/// that has `volume` in its name declares one.
 const STAND_IN: &str = r#"#!/bin/sh
 cd "${0%/*}" && echo "$*" >> asked || exit 1
 case "$1" in
@@ -456,7 +456,7 @@ image) case "$*" in *volume*) echo "/data " ;; esac ;;
 create) echo c1 > made; echo c1 ;;
 start) echo 67108864 ;;
 ps) [ -e down ] && exit 1
-    if [ -e stuck ]; then case "$*" in *"$(cat stuck)") echo c2 ;; esac; fi
+    if [ -e stuck ] && grep -qx "${*##*=}" stuck; then echo c2; fi
     cat made 2>/dev/null; exit 0 ;;
 rm) [ ! -e down ] && case "$*" in *c2) [ ! -e hangs ] || sleep 600; false ;; *) rm -f made ;; esac ;;
 esac
@@ -496,7 +496,9 @@ fn a_container_that_was_not_removed_is_not_forgotten() {
             asked.lines().filter(|line| line.starts_with("ps ")).count()
         };
         let before = asks();
-        provider.clean().unwrap();
+        // Both are named.
+        let why = provider.clean().unwrap_err().to_string();
+        assert_eq!(why.matches("/run-").count(), 2, "{why}");
         assert_eq!((left(), asks()), (3, before + 1));
         fs::remove_file(bin.join("down")).unwrap();
         drop(open(&plain).unwrap());
@@ -515,11 +517,15 @@ fn a_container_that_was_not_removed_is_not_forgotten() {
                 fs::create_dir(root.join(name)).unwrap();
                 fs::write(root.join(format!("{name}.lock")), "").unwrap();
             }
-            let first = first_dead(&root);
+            let first = dead(&root).remove(0);
             fs::write(bin.join("stuck"), &first).unwrap();
             match opens {
                 true => drop(open(&plain).unwrap()),
-                false => provider.clean().unwrap(),
+                false => {
+                    let why = provider.clean().unwrap_err().to_string();
+                    assert!(why.contains(&format!("/{first}: ")), "{why}");
+                    assert_eq!(why.matches("/run-").count(), 1, "{why}");
+                }
             }
             assert_eq!(left(), 2);
             assert!(root.join(format!("{first}.lock")).exists());
@@ -565,25 +571,33 @@ fn a_container_that_was_not_removed_is_not_forgotten() {
     with_stand_in("a_container_that_was_not_removed_is_not_forgotten", &[]);
 }
 
-/// The engine is there, and one `rm` never ends.
+/// The engine is there, and `rm` never ends for the first and the third. The
+/// second goes, and the fourth is not tried.
 #[test]
-#[ignore = "waits a minute for an answer"]
+#[ignore = "waits two minutes for answers"]
 fn a_container_that_hangs_keeps_no_other_workspace() {
     if let Some(bin) = std::env::var_os("STAND_IN") {
         let (_tmp, root) = root();
         fs::create_dir(&root).unwrap();
-        for name in ["run-a", "run-b", "run-c"] {
+        for name in ["run-a", "run-b", "run-c", "run-d"] {
             fs::create_dir(root.join(name)).unwrap();
             fs::write(root.join(format!("{name}.lock")), "").unwrap();
         }
-        let first = first_dead(&root);
+        let mut names = dead(&root);
         let bin = Path::new(&bin);
-        fs::write(bin.join("stuck"), &first).unwrap();
+        fs::write(bin.join("stuck"), format!("{}\n{}", names[0], names[2])).unwrap();
         fs::write(bin.join("hangs"), "").unwrap();
-        Container::new(Engine::Docker, &root).clean().unwrap();
-        // Its lock, and that of all.
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
-        assert!(root.join(format!("{first}.lock")).exists());
+        let why = Container::new(Engine::Docker, &root).clean().unwrap_err();
+        let why = why.to_string();
+        let gone = names.remove(1);
+        assert!(!why.contains(&gone), "{why}");
+        assert!(names.iter().all(|name| why.contains(name)), "{why}");
+        names.sort();
+        let mut left = dead(&root);
+        left.sort();
+        assert_eq!(left, names);
+        let asked = fs::read_to_string(bin.join("asked")).unwrap();
+        assert_eq!(asked.matches("rm ").count(), 2, "{asked}");
         return;
     }
     with_stand_in(
@@ -592,12 +606,13 @@ fn a_container_that_hangs_keeps_no_other_workspace() {
     );
 }
 
-/// The workspace in `root` that is asked for first when all are cleaned up.
-fn first_dead(root: &Path) -> String {
+/// The workspaces in `root` that have a lock, in the order in which they are
+/// cleaned up.
+fn dead(root: &Path) -> Vec<String> {
     let names = fs::read_dir(root).unwrap().map(|e| e.unwrap().file_name());
-    let mut names = names.map(|name| name.into_string().unwrap());
-    let first = names.find_map(|n| n.strip_suffix(".lock").map(str::to_string));
-    first.unwrap()
+    let names = names.map(|name| name.into_string().unwrap());
+    let dead = names.filter_map(|n| n.strip_suffix(".lock").map(str::to_string));
+    dead.collect()
 }
 
 /// Runs the test `name` in a process that finds the stand-in first.

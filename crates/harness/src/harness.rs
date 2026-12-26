@@ -274,11 +274,16 @@ pub fn delete(root: &Path, id: &ConversationId) -> Result<(), Error> {
     // that is read, also if this is cut short.
     fresh::idle(root, &registry, id)?;
     let forget = || snapshot::forget(root, id).map_err(Error::Snapshot);
-    // Without a log only what was made says that something is left.
-    if !there {
-        forget()?;
-    }
-    let revoke = || registry.revoke_after(id, |gone| fresh::sweep(root, &registry, id, gone));
+    let revoke = || {
+        registry.revoke_after(id, |gone| {
+            let left = fresh::sweep(root, &registry, id, gone)?;
+            // Without a log only what was made says that something is left.
+            if !there {
+                forget()?;
+            }
+            Ok::<_, Error>(left)
+        })
+    };
     let revoked = revoke()?;
     let cleaned = fresh::clean(root);
     if there {

@@ -97,16 +97,21 @@ impl Engine {
         self.ask(args, ANSWERS).map(drop)
     }
 
-    /// Kills and removes every container of a workspace. Only the question
-    /// which there are says whether the engine is there: one container can
-    /// also hang.
-    fn reap(self, workspace: &str) -> Reaped {
+    /// Kills and removes every container of a workspace. One can hang though
+    /// the engine is there. If a second one does, which `hung` says, the
+    /// engine counts as gone: each takes its time, and nobody can open a
+    /// workspace meanwhile.
+    fn reap(self, workspace: &str, hung: &mut bool) -> Reaped {
         let of = format!("label={LABEL}={workspace}");
         let ps = ["ps", "--all", "--quiet", "--no-trunc", "--filter", &of];
         let found = self.ask(&ps, ANSWERS).map_err(Stuck::Engine)?;
         let mut reaped = Ok(());
         for id in found.lines() {
+            let asked = Instant::now();
             if let Err(e) = self.remove(id) {
+                if asked.elapsed() >= ANSWERS && std::mem::replace(hung, true) {
+                    return Err(Stuck::Engine(e));
+                }
                 reaped = Err(Stuck::This(e));
             }
         }
@@ -185,14 +190,18 @@ impl Provider for Container {
             image: image.into(),
             platform,
             memory_mb: spec.memory_mb,
-            dir: Dir::new(&self.root, spec, Box::new(move |name| engine.reap(name)))?,
+            dir: Dir::new(
+                &self.root,
+                spec,
+                Box::new(move |name, hung| engine.reap(name, hung)),
+            )?,
         });
         opened.check()?;
         Ok(opened)
     }
 
     fn clean(&self) -> Result<()> {
-        clean(&self.root, &|name| self.engine.reap(name))
+        clean(&self.root, &|name, hung| self.engine.reap(name, hung))
     }
 }
 
