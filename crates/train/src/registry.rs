@@ -18,6 +18,7 @@
 //! was made from it. That is worked out from the conversation at each read:
 //! there is no moment between the two.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -492,12 +493,21 @@ impl Registry {
 
     /// The same if it may also see what is in it.
     fn readable(&self, access: &Access, r: &ArtifactRef, known: &mut Known) -> Result<Manifest> {
-        let state = self.state()?;
+        self.readable_in(&self.state()?, access, r, known)
+    }
+
+    fn readable_in(
+        &self,
+        state: &State,
+        access: &Access,
+        r: &ArtifactRef,
+        known: &mut Known,
+    ) -> Result<Manifest> {
         let window = state.find(&r.digest).and_then(|m| access.window(&m.1));
         if !kernel::may_read(access.reader, window, r.kind == ArtifactKind::Verifier) {
             return Err(Unavailable);
         }
-        self.named(&state, access, r, known)
+        self.named(state, access, r, known)
     }
 
     /// The artifacts of `kind` that are in `window` now, in the order they
@@ -509,27 +519,20 @@ impl Registry {
         window: Window,
         kind: ArtifactKind,
     ) -> Result<Vec<ArtifactRef>> {
-        let state = self.state()?;
-        let mut known = Known::default();
-        let mut found = Vec::new();
-        for (made, family) in &state.made {
-            let now = access.window(family);
-            if made.artifact.kind != kind
-                || now != Some(window)
-                || !kernel::may_name(access.reader, now)
-            {
-                continue;
-            }
-            if let Ok(true) = self.alive(&state, &made.artifact.digest, &mut known) {
-                found.push(made.artifact.clone());
-            }
-        }
-        Ok(found)
+        Ok(self.now()?.find(access, window, kind))
     }
 
     pub fn get(&self, access: &Access, r: &ArtifactRef) -> Result<Artifact> {
-        let manifest = self.readable(access, r, &mut Known::default())?;
-        self.artifact(manifest).map_err(|e| access.hide(e))
+        self.now()?.get(access, r)
+    }
+
+    /// What it says at this moment, for a call that looks up many things.
+    pub fn now(&self) -> Result<Now<'_>> {
+        Ok(Now {
+            registry: self,
+            state: self.state()?,
+            known: RefCell::default(),
+        })
     }
 
     fn artifact(&self, manifest: Manifest) -> Result<Artifact> {
@@ -601,6 +604,44 @@ impl Registry {
         Ok(events)
     }
 
+    /// The same for a plugin: each event with its body as JSON, and next to
+    /// the hash of each blob its text. They end after `bytes` of these, but
+    /// with one event at least if there is one.
+    pub fn events_shown(
+        &self,
+        access: &Access,
+        r: &ArtifactRef,
+        start: Seq,
+        limit: u32,
+        bytes: usize,
+    ) -> Result<Vec<(Event, String)>> {
+        let mut known = Known::default();
+        let manifest = self.readable(access, r, &mut known)?;
+        self.shown_of(manifest, start, limit, bytes, &mut known)
+            .map_err(|e| access.hide(e))
+    }
+
+    fn shown_of(
+        &self,
+        manifest: Manifest,
+        start: Seq,
+        limit: u32,
+        bytes: usize,
+        known: &mut Known,
+    ) -> Result<Vec<(Event, String)>> {
+        let events = self.events_of(manifest, start, limit, known)?;
+        let (mut all, mut size) = (Vec::new(), 0);
+        for event in events {
+            if size >= bytes {
+                break;
+            }
+            let body = self.shown(&event)?;
+            size += body.len();
+            all.push((event, body));
+        }
+        Ok(all)
+    }
+
     /// The body of an event of an artifact that may be read, with the text of
     /// what it refers to. The bytes are checked as a whole, and read now: one
     /// that was redacted since is not there.
@@ -624,7 +665,7 @@ impl Registry {
     /// its `files_from` names.
     pub fn files(&self, access: &Access, r: &ArtifactRef) -> Result<Files> {
         let manifest = self.readable(access, r, &mut Known::default())?;
-        self.files_of(manifest)
+        self.files_of(manifest).map_err(|e| access.hide(e))
     }
 
     fn files_of(&self, manifest: Manifest) -> Result<Files> {
@@ -705,41 +746,9 @@ impl Registry {
         Ok(bytes.into_iter().skip(start).take(max).collect())
     }
 
-    /// The window that a case, a task with an environment and a verifier, is
-    /// in now. It is there only if the three are of one family. Where it is
-    /// held back, it is not there either once a search has seen the same
-    /// three in another family.
+    /// As [`Now::case`].
     pub fn case(&self, access: &Access, case: [&ArtifactRef; 3]) -> Result<Window> {
-        use ArtifactKind::*;
-        if case.map(|r| r.kind) != [Task, Environment, Verifier] {
-            let why = "a case is a task, an environment and a verifier";
-            return Err(Refused(why.into()));
-        }
-        let state = self.state()?;
-        let mut known = Known::default();
-        for r in case {
-            self.named(&state, access, r, &mut known)?;
-        }
-        let all: Vec<_> = case.iter().filter_map(|r| state.find(&r.digest)).collect();
-        let family = &all[0].1;
-        if all.iter().any(|m| m.1 != *family) {
-            return Err(Refused(TWO_SOURCES.into()));
-        }
-        let window = access.window(family).ok_or(Unavailable)?;
-        // Which of the three each family has that a search has seen.
-        let mut others: HashMap<&Family, [bool; 3]> = HashMap::new();
-        for (made, family) in &state.made {
-            for (i, own) in all.iter().enumerate() {
-                if made.content == own.0.content && access.seen(family) {
-                    others.entry(family).or_default()[i] = true;
-                }
-            }
-        }
-        let seen = others.values().any(|has| *has == [true; 3]);
-        match kernel::may_enter(window, seen) {
-            true => Ok(window),
-            false => Err(Unavailable),
-        }
+        self.now()?.case(access, case)
     }
 
     /// Checks every byte of `r` and of all that it was made from, and that
@@ -1110,6 +1119,108 @@ impl Registry {
     }
 }
 
+/// The registry as it was when this was made: its log and each conversation
+/// are read once. It does not see what is revoked after that, so keep it for
+/// one call and no longer, and look again before you run what it gave you.
+pub struct Now<'a> {
+    registry: &'a Registry,
+    state: State,
+    known: RefCell<Known>,
+}
+
+impl Now<'_> {
+    /// As [`Registry::get`].
+    pub fn get(&self, access: &Access, r: &ArtifactRef) -> Result<Artifact> {
+        let (registry, mut known) = (self.registry, self.known.borrow_mut());
+        let manifest = registry.readable_in(&self.state, access, r, &mut known)?;
+        registry.artifact(manifest).map_err(|e| access.hide(e))
+    }
+
+    /// As [`Registry::find`].
+    pub fn find(&self, access: &Access, window: Window, kind: ArtifactKind) -> Vec<ArtifactRef> {
+        let found = self.found(access, window, |k| k == kind);
+        found.into_iter().map(|(r, _)| r).collect()
+    }
+
+    /// The tasks, environments and verifiers that are in `window`, as
+    /// [`Registry::find`] has them, but those of each family together.
+    pub fn families(&self, access: &Access, window: Window) -> Vec<Vec<ArtifactRef>> {
+        let mut families: Vec<Vec<ArtifactRef>> = Vec::new();
+        let mut at = HashMap::new();
+        for (r, family) in self.found(access, window, |k| k != ArtifactKind::Trajectory) {
+            let i = *at.entry(family).or_insert(families.len());
+            if i == families.len() {
+                families.push(Vec::new());
+            }
+            families[i].push(r);
+        }
+        families
+    }
+
+    fn found(
+        &self,
+        access: &Access,
+        window: Window,
+        of: impl Fn(ArtifactKind) -> bool,
+    ) -> Vec<(ArtifactRef, Family)> {
+        let (state, mut known) = (&self.state, self.known.borrow_mut());
+        let mut found = Vec::new();
+        for (made, family) in &state.made {
+            let now = access.window(family);
+            if !of(made.artifact.kind)
+                || now != Some(window)
+                || !kernel::may_name(access.reader, now)
+            {
+                continue;
+            }
+            if let Ok(true) = self
+                .registry
+                .alive(state, &made.artifact.digest, &mut known)
+            {
+                found.push((made.artifact.clone(), family.clone()));
+            }
+        }
+        found
+    }
+
+    /// The window that a case, a task with an environment and a verifier, is
+    /// in now. It is there only if the three are of one family. Where it is
+    /// held back, it is not there either once a search has seen the same
+    /// three in another family.
+    pub fn case(&self, access: &Access, case: [&ArtifactRef; 3]) -> Result<Window> {
+        use ArtifactKind::*;
+        if case.map(|r| r.kind) != [Task, Environment, Verifier] {
+            let why = "a case is a task, an environment and a verifier";
+            return Err(Refused(why.into()));
+        }
+        let state = &self.state;
+        for r in case {
+            let mut known = self.known.borrow_mut();
+            self.registry.named(state, access, r, &mut known)?;
+        }
+        let all: Vec<_> = case.iter().filter_map(|r| state.find(&r.digest)).collect();
+        let family = &all[0].1;
+        if all.iter().any(|m| m.1 != *family) {
+            return Err(Refused(TWO_SOURCES.into()));
+        }
+        let window = access.window(family).ok_or(Unavailable)?;
+        // Which of the three each family has that a search has seen.
+        let mut others: HashMap<&Family, [bool; 3]> = HashMap::new();
+        for (made, family) in &state.made {
+            for (i, own) in all.iter().enumerate() {
+                if made.content == own.0.content && access.seen(family) {
+                    others.entry(family).or_default()[i] = true;
+                }
+            }
+        }
+        let seen = others.values().any(|has| *has == [true; 3]);
+        match kernel::may_enter(window, seen) {
+            true => Ok(window),
+            false => Err(Unavailable),
+        }
+    }
+}
+
 /// Where what is made comes from.
 struct How {
     of: Of,
@@ -1192,9 +1303,7 @@ impl Making {
         Ok(events)
     }
 
-    /// The same for a plugin: each event with its body as JSON, and next to
-    /// the hash of each blob its text. They end after `bytes` of these, but
-    /// with one event at least if there is one.
+    /// As [`Registry::events_shown`].
     pub fn shown(
         &self,
         r: &ArtifactRef,
@@ -1204,20 +1313,10 @@ impl Making {
     ) -> Result<Vec<(Event, String)>> {
         let mut known = Known::default();
         let input = self.input(r, &mut known)?;
-        let shown = || {
-            let events = self.registry.events_of(input, start, limit, &mut known)?;
-            let (mut all, mut size) = (Vec::new(), 0);
-            for event in events {
-                if size >= bytes {
-                    break;
-                }
-                let body = self.registry.shown(&event)?;
-                size += body.len();
-                all.push((event, body));
-            }
-            Ok(all)
-        };
-        let shown = shown().map_err(|e| self.access.hide(e))?;
+        let shown = self
+            .registry
+            .shown_of(input, start, limit, bytes, &mut known);
+        let shown = shown.map_err(|e| self.access.hide(e))?;
         let events: Vec<Event> = shown.iter().map(|(event, _)| event.clone()).collect();
         self.reads(r, &events);
         Ok(shown)

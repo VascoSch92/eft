@@ -15,6 +15,7 @@
 mod bindings;
 mod imports;
 mod making;
+mod sampling;
 mod training;
 
 use std::collections::BTreeMap;
@@ -50,7 +51,8 @@ pub use bindings::tool::harness::api::plugin_types::ToolSpec;
 pub use bindings::tool::harness::api::wire_types::{
     HttpRequest, HttpResponse, ModelPiece, ModelRequest, ModelResponse,
 };
-pub use making::{ArtifactDraft, FileEntry, Generator, Making, NewFile, Transformer};
+pub use making::{ArtifactDraft, FileEntry, Generator, Making, NewFile, Reading, Transformer};
+pub use sampling::{Example, Index, RunCase, Sampler};
 pub use training::{
     Attempt, Attributor, BuildReport, Critique, Outcome, ParamInfo, Rejection, Request, Search,
     SearchOutcome, Training, Window,
@@ -76,6 +78,7 @@ const LEDGER: &str = "harness:api/ledger@0.1.0";
 const CANDIDATES: &str = "harness:api/candidates@0.1.0";
 const TASK_TYPES: &str = "harness:api/task-types@0.1.0";
 const ARTIFACT_READ: &str = "harness:api/artifact-read@0.1.0";
+const ARTIFACT_INDEX: &str = "harness:api/artifact-index@0.1.0";
 const GENERATOR_SETTINGS: &str = "harness:api/generator-settings@0.1.0";
 const PROPOSER_MODEL: &str = "harness:api/proposer-model@0.1.0";
 
@@ -522,6 +525,7 @@ impl Shared {
             settings: ToolSettings::default(),
             training: None,
             making: None,
+            index: None,
             memory: Memory {
                 used: 0,
                 limit: limits.memory_bytes,

@@ -322,7 +322,7 @@ fn a_store_elsewhere_is_written_in_the_manifest() {
 }
 
 /// The default plugins.
-const DEFAULTS: [&str; 16] = [
+const DEFAULTS: [&str; 17] = [
     "attrib-trace",
     "context-agents-md",
     "context-basic",
@@ -332,6 +332,7 @@ const DEFAULTS: [&str; 16] = [
     "model-responses",
     "policy-base",
     "resolve-first",
+    "sample-failures",
     "search-policy",
     "task-original",
     "tool-fetch",
@@ -452,7 +453,7 @@ fn the_source_that_init_writes_builds_into_what_eft_ships() {
     assert!(stderr(&out).contains("is not set"), "{out:?}");
     assert!(!home.join("built").exists());
     let shipped = files(&home.join(".eft/store/artifacts"));
-    assert_eq!(shipped.len(), DEFAULTS.len() - 7);
+    assert_eq!(shipped.len(), DEFAULTS.len() - 8);
 
     // What the source builds into, when nothing is shipped.
     let root = home.join("logs");
@@ -476,6 +477,7 @@ fn the_source_that_init_writes_builds_into_what_eft_ships() {
         "attrib-trace",
         "grade-tests",
         "resolve-first",
+        "sample-failures",
         "search-policy",
         "verify-tests",
     ] {

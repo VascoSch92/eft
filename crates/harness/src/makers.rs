@@ -19,7 +19,7 @@ use host::{ArtifactDraft, FileEntry, Generator, Request, Transformer};
 use kernel::MakeLimits;
 use serde_json::{Map, Value, json};
 use train::{Access, ArtifactError, Draft, Files, Maker, NewFile, Registry};
-use types::{ArtifactKind, ArtifactRef, Digest, Event};
+use types::{ArtifactKind, ArtifactRef, Commit, Digest, Event};
 use versions::Versions;
 
 use crate::fresh::may_hold_secret;
@@ -40,7 +40,7 @@ const MAKES: MakeLimits = MakeLimits {
 const FAMILY: usize = 64;
 
 /// About what one answer to `events` holds, in bytes.
-const PAGE: usize = 1 << 20;
+pub(crate) const PAGE: usize = 1 << 20;
 
 /// The transformers and generators of a recipe, with one budget of model
 /// calls for all that is asked of them.
@@ -326,19 +326,73 @@ impl Call {
     }
 }
 
-impl host::Making for Call {
+/// An artifact as a plugin sees it.
+pub(crate) fn seen(a: train::Artifact) -> host::Artifact {
+    let parents = a.manifest.parents.iter();
+    host::Artifact {
+        schema: a.manifest.schema,
+        body: a.body,
+        parents: parents.map(|p| (&p.artifact).into()).collect(),
+    }
+}
+
+/// The files as a plugin sees them, or `None` if they are not known.
+pub(crate) fn listed(root: &Path, files: Files) -> Result<Option<Vec<FileEntry>>, String> {
+    Ok(match files {
+        Files::Kept(files) => {
+            let entry = |f: train::SourceFile| FileEntry {
+                path: f.path,
+                size: f.data.size,
+                executable: f.executable,
+            };
+            Some(files.into_iter().map(entry).collect())
+        }
+        Files::Snapshot(commit) => {
+            let entry = |f: snapshot::Kept| FileEntry {
+                path: f.path,
+                size: f.size,
+                executable: f.executable,
+            };
+            let files = snapshot::list(root, &commit)?;
+            Some(files.into_iter().map(entry).collect())
+        }
+        Files::Unknown => None,
+    })
+}
+
+/// Bytes of a file that a workspace started from, for a plugin: nothing of
+/// one that was redacted, or whose name often holds secrets and is not among
+/// `secret_files`. The outer error is that the snapshot can't be read.
+pub(crate) fn started_from(
+    registry: &Registry,
+    commit: &Commit,
+    secret_files: &[String],
+    path: &str,
+    start: u64,
+    max: usize,
+) -> Result<Result<Vec<u8>, ArtifactError>, String> {
+    let files = snapshot::list(registry.root(), commit)?;
+    let shown = |f: &&snapshot::Kept| f.path == path && !f.link;
+    let shown = files.iter().find(shown);
+    // As for a run: a plugin may put it in what it makes.
+    let Some(file) = shown.filter(|f| !may_hold_secret(&f.path, secret_files)) else {
+        return Ok(Err(ArtifactError::Refused("it has no such file".into())));
+    };
+    let data = snapshot::read(registry.root(), &[file])?.remove(0);
+    Ok(match registry.was_redacted(&data) {
+        Ok(true) => Err(ArtifactError::Unavailable),
+        Ok(false) => {
+            let start = usize::try_from(start).unwrap_or(usize::MAX);
+            Ok(data.into_iter().skip(start).take(max).collect())
+        }
+        Err(e) => Err(e),
+    })
+}
+
+impl host::Reading for Call {
     fn get(&self, r: &ArtifactRef) -> Result<Option<host::Artifact>, String> {
         let artifact = self.answer(self.making.get(r), |a| a.body.len())?;
-        Ok(artifact.map(|a| host::Artifact {
-            schema: a.manifest.schema,
-            body: a.body,
-            parents: a
-                .manifest
-                .parents
-                .iter()
-                .map(|p| (&p.artifact).into())
-                .collect(),
-        }))
+        Ok(artifact.map(seen))
     }
 
     fn events(
@@ -353,24 +407,7 @@ impl host::Making for Call {
 
     fn files(&self, r: &ArtifactRef) -> Result<Option<Vec<FileEntry>>, String> {
         let files = match self.making.files(r) {
-            Ok(Files::Kept(files)) => {
-                let entry = |f: train::SourceFile| FileEntry {
-                    path: f.path,
-                    size: f.data.size,
-                    executable: f.executable,
-                };
-                Ok(Some(files.into_iter().map(entry).collect()))
-            }
-            Ok(Files::Snapshot(commit)) => {
-                let entry = |f: snapshot::Kept| FileEntry {
-                    path: f.path,
-                    size: f.size,
-                    executable: f.executable,
-                };
-                let files = snapshot::list(&self.root, &commit)?;
-                Ok(Some(files.into_iter().map(entry).collect()))
-            }
-            Ok(Files::Unknown) => Ok(None),
+            Ok(files) => Ok(listed(&self.root, files)?),
             Err(e) => Err(e),
         };
         let size = |files: &Option<Vec<FileEntry>>| {
@@ -390,31 +427,17 @@ impl host::Making for Call {
         let max = max as usize;
         let read = match self.making.files(r) {
             Ok(Files::Snapshot(commit)) => {
-                let files = snapshot::list(&self.root, &commit)?;
-                let shown = |f: &&snapshot::Kept| f.path == path && !f.link;
-                let shown = files.iter().find(shown);
-                // As for a run: a plugin may put it in what it makes.
-                match shown.filter(|f| !may_hold_secret(&f.path, &self.secret_files)) {
-                    Some(file) => {
-                        let data = snapshot::read(&self.root, &[file])?.remove(0);
-                        match self.registry.was_redacted(&data) {
-                            Ok(true) => Err(ArtifactError::Unavailable),
-                            Ok(false) => {
-                                let start = usize::try_from(start).unwrap_or(usize::MAX);
-                                Ok(data.into_iter().skip(start).take(max).collect())
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                    None => Err(ArtifactError::Refused("it has no such file".into())),
-                }
+                let secret = &self.secret_files;
+                started_from(&self.registry, &commit, secret, path, start, max)?
             }
             Ok(_) => self.making.read_file(r, path, start, max),
             Err(e) => Err(e),
         };
         self.answer(read, Vec::len)
     }
+}
 
+impl host::Making for Call {
     fn settings(&self) -> String {
         self.settings.clone()
     }

@@ -45,6 +45,14 @@ world generator-with-index {
     include harness:api/generator@0.1.0;
     import harness:api/artifact-index@0.1.0;
 }
+world sampler-with-model {
+    include harness:api/sampler@0.1.0;
+    import harness:api/proposer-model@0.1.0;
+}
+world sampler-with-examples {
+    include harness:api/sampler@0.1.0;
+    import harness:api/examples@0.1.0;
+}
 
 world projection-with-gateway {
     include harness:api/projection@0.1.0;
@@ -449,7 +457,7 @@ fn a_model_adapter_importing_the_log_fails_to_load() {
 }
 
 #[test]
-fn a_transformer_asks_no_model_and_a_generator_lists_nothing() {
+fn a_plugin_of_tasks_imports_what_its_world_has_and_no_more() {
     let (_d, _s, host) = fuel_bound();
     let refused = |e: Option<LoadError>, import: &str| match e {
         Some(LoadError::Import(name)) => {
@@ -474,6 +482,15 @@ fn a_transformer_asks_no_model_and_a_generator_lists_nothing() {
     );
     let index = "harness:api/artifact-index@0.1.0";
     refused(host.generator(&generator).err(), index);
+    // A sampler asks no model either, and starts no run.
+    let sample = r#"(func (export "sample") (param i32 i32 i64) (result i32) (i32.const 32))"#;
+    let asks =
+        r#"(import "harness:api/proposer-model@0.1.0" "complete" (func (param i32 i32 i32 i32)))"#;
+    let sampler = component("sampler-with-model", &format!("{asks}{sample}"));
+    refused(host.sampler(&sampler).err(), model);
+    let runs = r#"(import "harness:api/examples@0.1.0" "sample" (func (param i32 i32 i64 i32)))"#;
+    let sampler = component("sampler-with-examples", &format!("{runs}{sample}"));
+    refused(host.sampler(&sampler).err(), "harness:api/examples@0.1.0");
 }
 
 #[test]

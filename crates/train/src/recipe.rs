@@ -174,6 +174,9 @@ pub struct Trainers {
     /// after the transformers.
     #[serde(default, deserialize_with = "plugins")]
     pub generators: Vec<String>,
+    /// The name of the one that chooses what a search looks at.
+    #[serde(default, deserialize_with = "some_plugin")]
+    pub sampler: Option<String>,
 }
 
 impl Trainers {
@@ -185,6 +188,7 @@ impl Trainers {
             .chain(&self.task_verifier)
             .chain(&self.transformers)
             .chain(&self.generators)
+            .chain(&self.sampler)
     }
 }
 

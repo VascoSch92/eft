@@ -1,8 +1,8 @@
 package harness:api@0.1.0;
 
 // Training on tasks that the harness can try again (docs/11, 11.13, and
-// docs/17). Specified, and only `transformer`, `generator`, `resolver` and
-// `task-verifier` are built.
+// docs/17). Specified, and only `transformer`, `generator`, `sampler`,
+// `resolver` and `task-verifier` are built.
 //
 // The worlds of train.wit stay as they are.
 

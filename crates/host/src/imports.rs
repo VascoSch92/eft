@@ -14,7 +14,8 @@ use crate::bindings::tool::harness::api::{
     log_read, plugin_types, settings, side_model, types as wit, wire_types,
 };
 use crate::{
-    Clock, Grant, HttpRequest, HttpResponse, Making, Memory, SideModel, ToolSettings, Training,
+    Clock, Grant, HttpRequest, HttpResponse, Index, Making, Memory, SideModel, ToolSettings,
+    Training,
 };
 
 /// The state of one call: what its `log-read` import may see, for `invoke`
@@ -35,6 +36,8 @@ pub struct Ctx {
     pub(crate) training: Option<Arc<dyn Training>>,
     /// The same for a plugin that makes artifacts.
     pub(crate) making: Option<Arc<dyn Making>>,
+    /// The same for one that chooses among them.
+    pub(crate) index: Option<Arc<dyn Index>>,
     pub(crate) memory: Memory,
     pub(crate) clock: Clock,
     pub(crate) table: ResourceTable,
